@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 494" width="880" height="494" role="img" aria-labelledby="t d">
+<title id="t">How MolBio fits together</title>
+<desc id="d">Your vault of Markdown notes and the MolBio views in Obsidian sit inside a boundary labelled &#x27;On your computer&#x27;. Inside it, an optional HTTP bridge on 127.0.0.1 and the molbio-mcp.js server connect to your AI agent, a separate program outside the boundary. Optional network lookups hang below MolBio and run only when you start one.</desc>
+<style>text{font-family:"Source Serif 4",Georgia,"Iowan Old Style",serif;font-kerning:normal}.m{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size-adjust:none}</style>
+<defs><marker id="ah-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#e7b957" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker><marker id="ah-text3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#958ca6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect x="0.5" y="0.5" width="879" height="493" rx="14" fill="#17151d" stroke="#3a3445"/>
+<text x="28" y="42" font-size="20" font-weight="600" fill="#f3eff8">How MolBio fits together</text>
+<text x="28" y="66" font-size="14" fill="#958ca6">Your notes stay Markdown files in your vault. Agent access and network lookups are opt-in.</text>
+<rect x="14" y="90" width="650" height="270" rx="14" fill="none" stroke="#958ca6" stroke-width="1.2" stroke-dasharray="5 5"/>
+<text x="30" y="113" font-size="14" font-weight="600" fill="#43d7d0">On your computer</text>
+<rect x="28" y="126" width="170" height="220" rx="10" fill="#221f2a" stroke="#3a3445" stroke-width="1"/>
+<text x="42" y="154" font-size="16" font-weight="600" fill="#f3eff8">Your vault</text>
+<text x="42" y="180" font-size="14" fill="#c9c2d6">Plain Markdown:</text>
+<text x="42" y="202" font-size="14" fill="#c9c2d6">plasmid notes,</text>
+<text x="42" y="224" font-size="14" fill="#c9c2d6">notebook entries,</text>
+<text x="42" y="246" font-size="14" fill="#c9c2d6">reports, primers,</text>
+<text x="42" y="268" font-size="14" fill="#c9c2d6">and inventory</text>
+<rect x="42" y="300" width="98.60000000000001" height="24" rx="12.0" fill="#292531" stroke="#3a3445" stroke-width="1"/>
+<text x="91.30000000000001" y="316.42" font-size="13" text-anchor="middle" class="m" fill="#958ca6">```plasmid</text>
+<rect x="226" y="126" width="196" height="220" rx="10" fill="#221f2a" stroke="#3a3445" stroke-width="1"/>
+<text x="240" y="154" font-size="16" font-weight="600" fill="#f3eff8">MolBio in Obsidian</text>
+<text x="240" y="180" font-size="14" fill="#c9c2d6">Workbench: sequence,</text>
+<text x="240" y="202" font-size="14" fill="#c9c2d6">map, cloning</text>
+<text x="240" y="224" font-size="14" fill="#c9c2d6">Notebook and Home</text>
+<text x="240" y="246" font-size="14" fill="#c9c2d6">plasmid and sequence</text>
+<text x="240" y="268" font-size="14" fill="#c9c2d6">blocks in your notes</text>
+<rect x="450" y="126" width="200" height="110" rx="10" fill="#221f2a" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="464" y="152" font-size="16" font-weight="600" fill="#f3eff8">HTTP bridge</text>
+<text x="464" y="174" font-size="14" fill="#c9c2d6">127.0.0.1 only</text>
+<text x="464" y="195" font-size="14" fill="#c9c2d6">Bearer token required</text>
+<rect x="464" y="205" width="103.19940000000001" height="24" rx="12.0" fill="#292531" stroke="#3a3445" stroke-width="1"/>
+<text x="515.5997" y="221.42" font-size="13" text-anchor="middle" fill="#958ca6">off by default</text>
+<rect x="450" y="266" width="200" height="80" rx="10" fill="#221f2a" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="464" y="292" font-size="16" font-weight="600" fill="#f3eff8">MCP server</text>
+<text x="464" y="313" font-size="13" class="m" fill="#c9c2d6">molbio-mcp.js</text>
+<text x="464" y="333" font-size="14" fill="#c9c2d6">Relays to the bridge</text>
+<rect x="706" y="206" width="160" height="140" rx="10" fill="#221f2a" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="720" y="232" font-size="16" font-weight="600" fill="#f3eff8">Your AI agent</text>
+<text x="720" y="256" font-size="14" fill="#c9c2d6">Claude Code,</text>
+<text x="720" y="276" font-size="14" fill="#c9c2d6">Claude Desktop,</text>
+<text x="720" y="296" font-size="14" fill="#c9c2d6">Codex, Gemini,</text>
+<text x="720" y="316" font-size="14" fill="#c9c2d6">Grok Build</text>
+<text x="720" y="336" font-size="13" fill="#958ca6">Separate program</text>
+<line x1="200" y1="236" x2="224" y2="236" stroke="#958ca6" stroke-width="1.6" stroke-linecap="round" marker-start="url(#ah-text3)" marker-end="url(#ah-text3)"/>
+<circle cx="212" cy="215" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="212" y="219.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">1</text>
+<line x1="424" y1="174" x2="448" y2="174" stroke="#958ca6" stroke-width="1.6" stroke-linecap="round" marker-start="url(#ah-text3)" marker-end="url(#ah-text3)"/>
+<circle cx="436" cy="153" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="436" y="157.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">2</text>
+<line x1="550" y1="238" x2="550" y2="264" stroke="#958ca6" stroke-width="1.6" stroke-linecap="round" marker-start="url(#ah-text3)" marker-end="url(#ah-text3)"/>
+<circle cx="574" cy="251" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="574" y="255.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">3</text>
+<line x1="652" y1="306" x2="704" y2="306" stroke="#958ca6" stroke-width="1.6" stroke-linecap="round" marker-start="url(#ah-text3)" marker-end="url(#ah-text3)"/>
+<circle cx="678" cy="285" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="678" y="289.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">4</text>
+<line x1="324" y1="348" x2="324" y2="396" stroke="#e7b957" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="4 4" marker-end="url(#ah-amber)"/>
+<text x="338" y="378" font-size="13" fill="#958ca6">only when you run one</text>
+<rect x="60" y="398" width="500" height="72" rx="10" fill="#221f2a" stroke="#e7b957" stroke-width="1.5" stroke-dasharray="6 4"/>
+<circle cx="80" cy="423" r="5" fill="#e7b957"/>
+<text x="94" y="428" font-size="16" font-weight="600" fill="#f3eff8">Optional network lookups</text>
+<text x="80" y="452" font-size="14" fill="#c9c2d6">NCBI, Addgene, UniProt, AlphaFold, RCSB and more.</text>
+<circle cx="596" cy="404" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="596" y="408.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">1</text>
+<text x="614" y="408" font-size="14" fill="#c9c2d6">Notes are plain Markdown files</text>
+<circle cx="596" cy="426" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="596" y="430.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">2</text>
+<text x="614" y="430" font-size="14" fill="#c9c2d6">Bridge: off until you enable it</text>
+<circle cx="596" cy="448" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="596" y="452.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">3</text>
+<text x="614" y="452" font-size="14" fill="#c9c2d6">MCP relays agent calls to it</text>
+<circle cx="596" cy="470" r="10" fill="#221f2a" stroke="#43d7d0" stroke-width="1.5"/>
+<text x="596" y="474.5" font-size="13" font-weight="600" text-anchor="middle" fill="#f3eff8">4</text>
+<text x="614" y="474" font-size="14" fill="#c9c2d6">You register MCP in your agent</text>
+</svg>

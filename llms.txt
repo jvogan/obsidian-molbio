@@ -1,0 +1,57 @@
+# MolBio
+
+> MolBio is an open-source Obsidian plugin for molecular biology. Plasmids, sequences, primers, digests, cloning plans, alignments, and a lab notebook are plain Markdown notes in the user's vault. An optional local HTTP bridge and an MCP server let AI agents read and work with those notes.
+
+These rules govern how you work with a MolBio vault:
+
+- The HTTP bridge is off by default. When the user turns it on, it listens on `127.0.0.1:7474` and requires a bearer token that changes each time the bridge starts.
+- The MCP server (`mcp-server/molbio-mcp.js`) reads the token file and relays tool calls to the bridge. Start with `molbio_health`, then `molbio_agent_context` for the vault, the open note, and the switch states.
+- Reads work when the bridge is on. Writes, local module runs, and outbound network fetches are separate switches, all off by default. If a call is refused, tell the user which switch to turn on.
+- Before you edit an existing plasmid note, read it and pass the `revision` you received as `expectedRevision` in MCP (or `If-Match` over HTTP), or pass the workflow's preview receipt. MolBio rejects edits based on an outdated revision.
+- A note marked private (`private: true`) stays out of Share packages, and `molbio_context_pack` omits private neighbors and refuses a private focal note.
+
+## Start here
+
+- [README.md#steps-for-your-ai-agent](README.md#steps-for-your-ai-agent): exact steps for an AI agent to download, check checksums, and install MolBio into a vault
+- [README.md](README.md): what MolBio does, alpha status, installation, quick start, agent access, network use, and files outside the vault
+- [docs/quick-start.md](docs/quick-start.md): hands-on walkthrough with an example EGFP sequence
+- [docs/user-guide.md](docs/user-guide.md): installation, workflows, editing, exporting, and troubleshooting
+- [docs/feature-index.md](docs/feature-index.md): each feature and the command that opens it
+- [docs/notebook-schema.md](docs/notebook-schema.md): the properties of MolBio notes and reports
+- [SECURITY.md](SECURITY.md): the bridge and local-module safety model
+- [PRIVACY.md](PRIVACY.md): what stays local, what leaves the vault, and what Share checks
+
+## Agent and tool interfaces
+
+- [mcp-server/README.md](mcp-server/README.md): MCP setup and reference for all 128 tools
+- [docs/non-claude-mcp-guide.md](docs/non-claude-mcp-guide.md): setup for other MCP clients
+- [docs/custom-modules.md](docs/custom-modules.md): the local module schema, its safety rules, and adapter examples
+- [docs/extension-api.md](docs/extension-api.md): events and operations for other Obsidian plugins
+- [src/http-bridge.ts](src/http-bridge.ts): the HTTP bridge
+- [src/operation-registry.ts](src/operation-registry.ts): the registry of operations that the bridge and MCP expose as `molbio_list_operations` and `molbio_run_operation`
+- [mcp-server/molbio-mcp.js](mcp-server/molbio-mcp.js): the MCP server and its tool definitions
+
+## Source map
+
+- [main.ts](main.ts): plugin entry; commands, settings, and code-block processors (`plasmid`, `sequence`, `alignment`, `molbio-msa`, `sanger`, `molbio-sanger-msa`, `molbio-primers`, `molbio-genbank-original`)
+- [src/plasmid/parse.ts](src/plasmid/parse.ts): the `plasmid` block parser
+- [src/plasmid/genbank.ts](src/plasmid/genbank.ts): GenBank import and export
+- [src/plasmid/restrict.ts](src/plasmid/restrict.ts): restriction enzymes and the site scanner
+- [src/plasmid/feature-library.ts](src/plasmid/feature-library.ts): the built-in feature library
+- [src/plasmid/primer.ts](src/plasmid/primer.ts): primer design
+- [src/plasmid/golden-gate.ts](src/plasmid/golden-gate.ts): Golden Gate planning
+- [src/plasmid/crispr.ts](src/plasmid/crispr.ts): CRISPR guide search
+- [src/plasmid/codon-optimize.ts](src/plasmid/codon-optimize.ts): codon optimizers
+- [src/plasmid/msa.ts](src/plasmid/msa.ts): multiple sequence alignment
+- [src/plasmid/ab1.ts](src/plasmid/ab1.ts): the ABIF (`.ab1`, `.abi`) trace parser
+- [src/view/molecular-workbench-view.ts](src/view/molecular-workbench-view.ts): the Molecular Workbench
+- [src/view/module-manager-modal.ts](src/view/module-manager-modal.ts): the Module Manager
+- [samples/starter-vault/](samples/starter-vault/): the sample notes that **MolBio: New: Install pUC19 + sample notes** writes
+
+## Optional
+
+- [CITATION.cff](CITATION.cff): how to cite MolBio
+- [docs/primer-design-defaults.md](docs/primer-design-defaults.md): PCR primer design defaults, Tm reaction conditions, and structure checks
+- [docs/inventory-guide.md](docs/inventory-guide.md): inventory notes and views
+- [docs/team-inventory-workflow.md](docs/team-inventory-workflow.md): sharing one inventory across computers
+- [docs/team-memory-gbrain-notion.md](docs/team-memory-gbrain-notion.md): Team memory GBrain page export and Notion Team inventory

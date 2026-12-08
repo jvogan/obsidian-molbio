@@ -1,0 +1,47 @@
+name: Install or update problem
+description: Report BRAT, manual install, release asset, or update issues.
+title: "[Install]: "
+labels: ["install"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this for BRAT, manual install, missing release assets, or startup problems.
+        Use synthetic, minimal, or redacted examples when possible. Do not paste secrets, proprietary constructs, patient data, unpublished experimental data, tokens, or full private vault notes.
+  - type: input
+    id: version
+    attributes:
+      label: MolBio version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - BRAT
+        - Manual release assets
+        - Build from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include the exact step that failed and any console output.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Obsidian version, OS, vault path shape, restricted mode state, plugin folder tree if this is a manual install, and whether an old `.obsidian/plugins/obsidian-molbio/` folder is still present.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence to attach
+      description: Add screenshots, safe console excerpts, and whether `manifest.json`, `main.js`, and `styles.css` are present.

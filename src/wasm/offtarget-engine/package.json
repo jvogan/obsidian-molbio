@@ -1,0 +1,16 @@
+{
+  "name": "offtarget-engine",
+  "type": "module",
+  "version": "0.1.0",
+  "license": "MIT",
+  "files": [
+    "offtarget_engine_bg.wasm",
+    "offtarget_engine.js",
+    "offtarget_engine.d.ts"
+  ],
+  "main": "offtarget_engine.js",
+  "types": "offtarget_engine.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

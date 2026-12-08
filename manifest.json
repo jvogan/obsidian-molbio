@@ -1,0 +1,11 @@
+{
+  "id": "molbio",
+  "name": "MolBio",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.4",
+  "description": "Keep a molecular biology notebook and plasmid library in your vault. View sequences and plasmid maps, record experiments, and plan primers, digests, and cloning.",
+  "author": "Jacob Vogan",
+  "authorUrl": "https://github.com/jvogan",
+  "fundingUrl": "https://github.com/sponsors/jvogan",
+  "isDesktopOnly": true
+}

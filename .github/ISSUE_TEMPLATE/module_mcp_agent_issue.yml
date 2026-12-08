@@ -1,0 +1,65 @@
+name: Module, MCP, or agent issue
+description: Report local adapter, HTTP bridge, MCP server, or agent-output problems.
+title: "[Agent/Module]: "
+labels: ["modules", "agent"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic, minimal, or redacted inputs when possible. Do not paste secrets, proprietary constructs, patient data, unpublished experimental data, tokens, or full private vault notes.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - Module Manager
+        - Local module probe
+        - Local module run
+        - HTTP bridge
+        - MCP server
+        - Agent-created output
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: MolBio version, Obsidian version, OS, install method, MCP client, and exact MCP launch command with secrets redacted.
+    validations:
+      required: true
+  - type: textarea
+    id: bridge_state
+    attributes:
+      label: Bridge and MCP settings
+      description: Include bridge enabled state, port, allowWrites, MOLBIO_BRIDGE_URL, MOLBIO_ALLOW_REMOTE_BRIDGE, /health output, exact tool or endpoint, HTTP status, and error body if available.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Adapter or client details
+      description: Include safe command paths, args, MCP client, and bridge settings. Do not paste secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output, report, or error
+      description: Include probe health, report path, stdout/stderr excerpts, or MCP error text.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence to attach
+      description: Include screenshots, generated note/report/provenance paths, safe console excerpts, and the exact MolBio version. Do not paste secrets.
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety toggles
+      options:
+        - label: HTTP bridge writes were enabled.
+        - label: MOLBIO_ALLOW_REMOTE_BRIDGE=1 was set.
+        - label: The adapter was enabled.
+        - label: The adapter was agent-visible.

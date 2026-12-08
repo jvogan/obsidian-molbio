@@ -1,0 +1,139 @@
+/**
+ * Portable path-component helpers shared by notebook exports and repair
+ * planners.
+ *
+ * Vault paths are POSIX-like, but exported packages may be materialized on
+ * Windows.  Keep this policy in one place so a research note, repair stub,
+ * and package entry cannot disagree about what is a safe filename.
+ */
+
+export const MAX_PORTABLE_PATH_SEGMENT_LENGTH = 180;
+
+const WINDOWS_RESERVED_BASENAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+export interface PortablePathSegmentOptions {
+  /** Value returned when sanitization would otherwise produce an empty name. */
+  fallback?: string;
+  /** Maximum UTF-16 code-unit length of the returned component. */
+  maxLength?: number;
+}
+
+/**
+ * Sanitize one path component for package/research-note materialization.
+ *
+ * This does not accept path separators as structure: callers that are
+ * handling a path should split it first and call this for each component.
+ */
+export function sanitizePortablePathSegment(
+  value: unknown,
+  options: PortablePathSegmentOptions = {},
+): string {
+  const maxLength = Number.isSafeInteger(options.maxLength) && (options.maxLength ?? 0) > 0
+    ? options.maxLength as number
+    : MAX_PORTABLE_PATH_SEGMENT_LENGTH;
+  const fallback = sanitizeComponent(options.fallback ?? "", maxLength, "");
+  const clean = sanitizeComponent(value, maxLength, fallback);
+  return clean || fallback;
+}
+
+/** Canonical key for IDs that must survive package/path normalization. */
+export function portableIdentityKey(value: unknown): string {
+  return String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036F]/g, "")
+    .replace(/[\\/]+/g, "-")
+    .replace(/[^A-Za-z0-9._~-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    || "entity";
+}
+
+/**
+ * Validate a source path before it is treated as a vault-relative path.
+ *
+ * This is intentionally stricter than `sanitizePortablePathSegment`: a
+ * source path is an identity-bearing input, so silently stripping a leading
+ * slash, drive letter, URI scheme, or encoded traversal would risk resolving
+ * a machine-local path as though it lived in the vault.  Callers that permit
+ * an omitted path may pass `undefined`; an empty string is handled by their
+ * required-field policy.
+ */
+export function portableSourcePathReason(value: string | undefined): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const raw = value.trim().replace(/\\/g, "/");
+
+  const decoded = decodePortablePath(raw);
+  if (decoded === null) return "invalid percent-encoding";
+  const candidates = decoded === raw ? [raw] : [raw, decoded];
+  for (const encodedCandidate of candidates) {
+    // A percent-decoded backslash is a path separator on Windows just as a
+    // literal backslash is. Normalize after decoding as well as before it so
+    // `%2e%2e%5csecret` and encoded UNC paths cannot cross the package root.
+    const candidate = encodedCandidate.replace(/\\/g, "/");
+    if (/[\u0000-\u001F\u007F]/.test(candidate)) return "control character";
+    if (
+      candidate.startsWith("/")
+      || candidate.startsWith("~/")
+      || candidate.startsWith("//")
+      || /^[A-Za-z]:/.test(candidate)
+      || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)
+    ) {
+      return /^[A-Za-z]:/.test(candidate) ? "drive-relative or absolute path" : "URI or absolute path";
+    }
+    if (candidate.split("/").some((segment) => segment === "..")) {
+      return "parent traversal";
+    }
+    if (candidate.split("/").some((segment) => segment === ".")) {
+      return "current-directory segment";
+    }
+    if (candidate.split("/").some((segment) => segment.length === 0)) {
+      return "empty path segment";
+    }
+  }
+  return undefined;
+}
+
+function decodePortablePath(value: string): string | null {
+  try {
+    // Decode to a fixed point so no depth of nested encoding can survive as
+    // `%2e%2e` and become traversal when a downstream path library performs
+    // one more decode. Reject excessive nesting instead of continuing for a
+    // number of full-string passes proportional to attacker-controlled input.
+    let current = value;
+    for (let pass = 0; pass < 32; pass++) {
+      const next = decodeURIComponent(current);
+      if (next === current) return current;
+      current = next;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeComponent(value: unknown, maxLength: number, fallback: string): string {
+  let clean = String(value ?? "")
+    .normalize("NFC")
+    .replace(/[\u0000-\u001F\u007F\u0080-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, "")
+    .replace(/[\\/:*?"<>|#^[\]\t\r\n]+/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  if (!clean) return fallback;
+
+  const extensionIndex = clean.lastIndexOf(".");
+  // Windows trims trailing dots/spaces from the basename while resolving
+  // reserved device names, so `CON .txt` and `AUX..csv` must be guarded just
+  // like their canonical spellings.
+  const basename = (extensionIndex > 0 ? clean.slice(0, extensionIndex) : clean).replace(/[. ]+$/g, "");
+  if (WINDOWS_RESERVED_BASENAME.test(basename)) clean = `_${clean}`;
+  return truncatePathComponent(clean, maxLength);
+}
+
+function truncatePathComponent(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  const dot = value.lastIndexOf(".");
+  const extension = dot > 0 && dot < value.length - 1 ? value.slice(dot) : "";
+  const stemLength = Math.max(1, maxLength - extension.length);
+  return `${value.slice(0, stemLength)}${extension}`.slice(0, maxLength);
+}

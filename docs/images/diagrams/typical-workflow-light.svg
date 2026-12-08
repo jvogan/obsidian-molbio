@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 610" width="860" height="610" role="img" aria-labelledby="t d">
+<title id="t">A typical MolBio workflow</title>
+<desc id="d">Five steps, each a command in the Obsidian command palette: start with a sequence, auto-annotate, design primers, digest and assemble, then record the work in the notebook. Each saved result is a note in your vault.</desc>
+<style>text{font-family:"Source Serif 4",Georgia,"Iowan Old Style",serif;font-kerning:normal}.m{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size-adjust:none}</style>
+<defs></defs>
+<rect x="0.5" y="0.5" width="859" height="609" rx="14" fill="#f6f5f9" stroke="#dcd8e5"/>
+<text x="28" y="42" font-size="20" font-weight="600" fill="#17151d">A typical workflow</text>
+<text x="28" y="66" font-size="14" fill="#6b647a">Each step is a command in the palette (Cmd/Ctrl+P). Each saved result is a note in your vault.</text>
+<line x1="46" y1="124" x2="46" y2="540" stroke="#dcd8e5" stroke-width="2" stroke-linecap="round"/>
+<rect x="14" y="84" width="832" height="96" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<circle cx="46" cy="124" r="16" fill="#ffffff" stroke="#0b7a74" stroke-width="1.6"/>
+<text x="46" y="129.5" font-size="15" font-weight="600" text-anchor="middle" fill="#17151d">1</text>
+<text x="76" y="114" font-size="17" font-weight="600" fill="#17151d">Bring in a sequence</text>
+<text x="76" y="138" font-size="14" fill="#3f3a4a">Paste DNA, or import a FASTA, GenBank or AB1 file.</text>
+<circle cx="82" cy="153" r="4.5" fill="#b7811c"/>
+<text x="94" y="158" font-size="14" fill="#6b647a">Fetching by accession or from Addgene goes online.</text>
+<rect x="525.9000000000001" y="96" width="304.09999999999997" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="536.9000000000001" y="112.5" font-size="13" class="m" fill="#17151d">MolBio: New: Start with a sequence…</text>
+<circle cx="548.4538" cy="164" r="3.5" fill="#2f9e55"/>
+<text x="830" y="168.5" font-size="14" text-anchor="end" fill="#3f3a4a">A plasmid note with sequence and map</text>
+<rect x="14" y="188" width="832" height="96" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<circle cx="46" cy="228" r="16" fill="#ffffff" stroke="#0b7a74" stroke-width="1.6"/>
+<text x="46" y="233.5" font-size="15" font-weight="600" text-anchor="middle" fill="#17151d">2</text>
+<text x="76" y="218" font-size="17" font-weight="600" fill="#17151d">Annotate it</text>
+<text x="76" y="242" font-size="14" fill="#3f3a4a">Scan against a built-in feature library: promoters,</text>
+<text x="76" y="262" font-size="14" fill="#3f3a4a">tags, markers, origins. Add or edit features by hand.</text>
+<rect x="550.0799999999999" y="200" width="279.92" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="561.0799999999999" y="216.5" font-size="13" class="m" fill="#17151d">MolBio: Sequence: Auto-annotate…</text>
+<circle cx="536.0568" cy="268" r="3.5" fill="#2f9e55"/>
+<text x="830" y="272.5" font-size="14" text-anchor="end" fill="#3f3a4a">Features on the map and in the sequence</text>
+<rect x="14" y="292" width="832" height="96" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<circle cx="46" cy="332" r="16" fill="#ffffff" stroke="#0b7a74" stroke-width="1.6"/>
+<text x="46" y="337.5" font-size="15" font-weight="600" text-anchor="middle" fill="#17151d">3</text>
+<text x="76" y="322" font-size="17" font-weight="600" fill="#17151d">Design primers</text>
+<text x="76" y="346" font-size="14" fill="#3f3a4a">Choose a target region and check Tm, dimers and</text>
+<text x="76" y="366" font-size="14" fill="#3f3a4a">hairpins. Save the pair to your primer library.</text>
+<rect x="550.0799999999999" y="304" width="279.92" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="561.0799999999999" y="320.5" font-size="13" class="m" fill="#17151d">MolBio: Cloning: Design primers…</text>
+<circle cx="629.7195999999999" cy="372" r="3.5" fill="#2f9e55"/>
+<text x="830" y="376.5" font-size="14" text-anchor="end" fill="#3f3a4a">Primers saved in your vault</text>
+<rect x="14" y="396" width="832" height="96" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<circle cx="46" cy="436" r="16" fill="#ffffff" stroke="#0b7a74" stroke-width="1.6"/>
+<text x="46" y="441.5" font-size="15" font-weight="600" text-anchor="middle" fill="#17151d">4</text>
+<text x="76" y="426" font-size="17" font-weight="600" fill="#17151d">Digest and assemble</text>
+<text x="76" y="450" font-size="14" fill="#3f3a4a">Simulate a digest with gel and fragment table, then</text>
+<text x="76" y="470" font-size="14" fill="#3f3a4a">ligate, or use Gibson, Golden Gate or PCR.</text>
+<rect x="477.54" y="408" width="352.46" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="488.54" y="424.5" font-size="13" class="m" fill="#17151d">MolBio: Digest: Restriction digest…</text>
+<rect x="477.54" y="435" width="352.46" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="488.54" y="451.5" font-size="13" class="m" fill="#17151d">MolBio: Cloning: Ligate digest fragments…</text>
+<circle cx="572.6934" cy="476" r="3.5" fill="#2f9e55"/>
+<text x="830" y="480.5" font-size="14" text-anchor="end" fill="#3f3a4a">A digest report and a construct note</text>
+<rect x="14" y="500" width="832" height="96" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<circle cx="46" cy="540" r="16" fill="#ffffff" stroke="#0b7a74" stroke-width="1.6"/>
+<text x="46" y="545.5" font-size="15" font-weight="600" text-anchor="middle" fill="#17151d">5</text>
+<text x="76" y="530" font-size="17" font-weight="600" fill="#17151d">Record it in your notebook</text>
+<text x="76" y="554" font-size="14" fill="#3f3a4a">Write an experiment or cloning plan from a template.</text>
+<text x="76" y="574" font-size="14" fill="#3f3a4a">Reports from the steps above appear beside it.</text>
+<rect x="582.3199999999999" y="512" width="247.68" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="593.3199999999999" y="528.5" font-size="13" class="m" fill="#17151d">MolBio: New: Notebook entry…</text>
+<rect x="582.3199999999999" y="539" width="247.68" height="24" rx="6" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="593.3199999999999" y="555.5" font-size="13" class="m" fill="#17151d">MolBio: Library: Notebook</text>
+<circle cx="550.8716" cy="580" r="3.5" fill="#2f9e55"/>
+<text x="830" y="584.5" font-size="14" text-anchor="end" fill="#3f3a4a">Searchable entries, reports and history</text>
+</svg>

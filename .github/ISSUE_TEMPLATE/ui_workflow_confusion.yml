@@ -1,0 +1,41 @@
+name: UI or workflow confusion
+description: Report unclear first-run, Notebook Home, generated-note, or workflow behavior.
+title: "[UX]: "
+labels: ["ux"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic, minimal, or redacted examples when possible. Do not paste secrets, proprietary constructs, patient data, unpublished experimental data, tokens, or full private vault notes.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - First-run welcome
+        - Workbench / plasmid panel
+        - Generated note
+        - Notebook Home
+        - Construct workflow
+        - Library / database
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: expectation
+    attributes:
+      label: What did you expect to do?
+    validations:
+      required: true
+  - type: textarea
+    id: confusion
+    attributes:
+      label: What was confusing?
+      description: Screenshots, MolBio version, Obsidian version, and the exact button/modal/note name are especially helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Related generated notes or reports
+      description: Paste generated note/report/provenance paths, safe excerpts, or cleanup output if relevant.

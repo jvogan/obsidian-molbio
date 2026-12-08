@@ -1,0 +1,11 @@
+node_modules/
+main.js
+*.js.map
+data.json
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Packaged release files
+release/

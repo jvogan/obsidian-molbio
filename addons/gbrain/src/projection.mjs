@@ -1,0 +1,1603 @@
+import { hasPublicFragmentEvidence } from "./fragment-evidence-privacy.mjs";
+import { createHash } from "crypto";
+import { privateSourceBiologicalSequenceRuns, publicBiologicalSequenceKmers, publicBiologicalSequenceWindows } from "./private-sequence-evidence.mjs";
+import { CURATED_PUBLIC_SEQUENCES } from "./public-sequence-corpus.mjs";
+import { createPublicSequenceIndex, addPublicSequenceNote, finishPublicSequenceIndex, privateSequenceKmersOutsideWhitelist, publicSequenceSourcesByPath, privateSequenceMatches, publicReferenceProseSource, publicReferenceProseValue } from "./public-sequence-policy.mjs";
+import { projectGenBankArchives, readGenBankArchiveEvidence, privateGenBankArchiveReviewReason, PRIVATE_DNA_WIDTH, biologicalSequenceRuns, biologicalSequenceKmers } from "./genbank-archive-privacy.mjs";
+import { privateProseSpans, privateFrontmatterProseSpans, privateProseOccurs, distinctivePrivateIdentifiers, PUBLIC_SOURCE_IDENTIFIER_LABELS, normalizePrivateProse, distinctivePrivateHeadings, privateReferenceLinks, privateProseExactTerms, addPrivateRuns, firstPrivateRun, privateRunTexts, privateFrontmatterRunTexts } from "./private-prose.mjs";
+import { markdownPlainText, publishedPrivacyText, markdownWikilinkLabel, stripMarkdownComments, privacyYamlBodies, privacyYamlQuotedScalars } from "./markdown-plain-text.mjs";
+import { createPublicReferenceCheck } from "./projection-public-references.mjs";
+import { redactCredentialUrls } from "./artifact-url-privacy.mjs";
+import { htmlReference } from "./html-entity-table.mjs";
+/**
+ * Pure MolBio -> GBrain projection planner.
+ *
+ * The Obsidian vault remains authoritative. This module produces a derived,
+ * disposable Markdown tree for GBrain to index. The default `coordination`
+ * profile includes structured team metadata and links, but no note bodies,
+ * sequence-bearing fields, or credentials. `knowledge` adds a redacted copy
+ * of the note body.
+ */
+
+import { MOLBIO_ID_FIELDS as IDENTITY_FIELDS, readMolBioId } from "./molbio-identity.mjs";
+
+import { isResearchFrontmatterPrivate } from "./notebook-privacy.mjs";
+import { NOTE_REFERENCE_FIELDS } from "./note-reference-fields.mjs";
+import { NOTE_REFERENCE_ADVICE } from "./note-reference-advice.mjs";
+
+export const MOLBIO_GBRAIN_SCHEMA_VERSION = "molbio.gbrain-projection.v1";
+export const MOLBIO_GBRAIN_PACK_NAME = "molbio-team";
+// Must match the app's persisted direct-Sanger evidence contract. A focused
+// test binds this add-on constant to src/plasmid/sanger-msa.ts.
+export const DIRECT_SANGER_VERIFICATION_EVIDENCE_VERSION = 6;
+
+export const GBRAIN_PROJECTION_PROFILES = ["coordination", "knowledge"];
+
+/** Why a page is skipped when text from a private note is still in it. */
+export const PRIVATE_CONTENT_SKIP_REASON = "it repeats text from a private note";
+
+const ROUTES = new Map([
+  ["plasmid", ["molbio/constructs", "molbio-construct"]],
+  ["construct", ["molbio/constructs", "molbio-construct"]],
+  ["protein", ["molbio/constructs", "molbio-construct"]],
+  ["part", ["molbio/constructs", "molbio-construct"]],
+  ["assembly-level", ["molbio/constructs", "molbio-construct"]],
+  ["inventory", ["molbio/inventory", "molbio-inventory"]],
+  ["material", ["molbio/materials", "molbio-material"]],
+  ["sample", ["molbio/samples", "molbio-sample"]],
+  ["dataset", ["molbio/datasets", "molbio-dataset"]],
+  ["result", ["molbio/results", "molbio-result"]],
+  ["article", ["molbio/articles", "molbio-article"]],
+  ["primer", ["molbio/oligos", "molbio-oligo"]],
+  ["oligo", ["molbio/oligos", "molbio-oligo"]],
+  ["operation-report", ["molbio/operations", "molbio-operation"]],
+  ["analysis", ["molbio/operations", "molbio-operation"]],
+  ["protocol", ["molbio/protocols", "molbio-protocol"]],
+  ["protocol-run", ["molbio/experiments", "molbio-experiment"]],
+  ["project", ["molbio/projects", "molbio-project"]],
+  ["experiment", ["molbio/experiments", "molbio-experiment"]],
+  ["review", ["molbio/reviews", "molbio-review"]],
+  ["verification", ["molbio/reviews", "molbio-review"]],
+  ["artifact", ["molbio/artifacts", "molbio-artifact"]],
+  ["sync-run", ["molbio/provenance", "molbio-provenance"]],
+  ["object-revision", ["molbio/provenance", "molbio-provenance"]],
+  ["provenance", ["molbio/provenance", "molbio-provenance"]],
+  ["other", ["molbio/notes", "molbio-note"]],
+]);
+
+const FOLDER_KIND_HINTS = [
+  [/^inventory\//i, "inventory"],
+  [/^plasmids?\//i, "plasmid"],
+  [/^constructs?\//i, "construct"],
+  [/^(primers?|oligos?)\//i, "oligo"],
+  [/^protocols?\//i, "protocol"],
+  [/^projects?\//i, "project"],
+  [/^experiments?\//i, "experiment"],
+  [/^reviews?\//i, "review"],
+  [/^artifacts?\//i, "artifact"],
+  [/^molbio\/provenance\//i, "provenance"],
+  [/^molbio reports?\//i, "operation-report"],
+];
+
+const SECRET_KEY = /(api[-_ ]?key|access[-_ ]?token|auth(orization)?|bearer|cookie|credential|password|private[-_ ]?key|client[-_ ]?secret)/i;
+const SEQUENCE_KEY = /(^|[-_ ])(sequence|sequences|bases|raw[-_ ]?(trace|reads?)|fasta|fastq|genbank|amino[-_ ]?acids?|nucleotides?|translation)($|[-_ ])/i;
+const SECRET_LINE = /^.*(?:api[-_ ]?key|access[-_ ]?token|authorization|bearer|credential|password|private[-_ ]?key|client[-_ ]?secret)\s*[:=].*$/gim;
+const MARKDOWN_REFERENCE = /&(?:#(?:x([0-9a-f]{1,6})|(\d{1,7}))|([a-z][a-z0-9]*));/gi;
+const GENERIC_PRIVATE_NAMES = new Set([
+  "project", "projects", "note", "notes", "result", "results", "protocol", "protocols",
+  "experiment", "experiments", "sample", "samples", "study", "data", "readme", "index",
+]);
+const PUBLIC_SOURCE_IDENTIFIERS = new Set(PUBLIC_SOURCE_IDENTIFIER_LABELS.map(normalizePrivateProse));
+// These Properties can be descriptive labels as well as note references.
+const TEXT_OR_LINK_FIELDS = new Set(["project", "projects", "source_plasmid"]);
+
+const COORDINATION_FIELDS = [
+  "status", "review-status", "reviewStatus", "curation-status", "owner",
+  "assignee", "due-date", "dueDate", "tags", "kind", "topology", "length",
+  "sequence-hash", "verification-status", "molbio-verification-status",
+  "molbio-verification-evidence-version",
+  "concentration", "amount", "expiry", "vendor", "catalog", "lot", "barcode",
+  "receivedAt", "openedAt", "biosafety", "storageTemp", "createdAt", "updatedAt",
+  "freezer", "shelf", "box", "well", "plate-id", "plateId", "sample",
+  "operation", "checksum", "mime-type", "mimeType", "role", "run-id", "runId",
+  "molbio-status",
+];
+
+const RELATION_FIELDS = [
+  { output: "derived_from", label: "Derived from", keys: ["molbio-parent-notes", "molbio-parent-ids", "molbio-derived-from", "derived-from", "derivedFrom", "derivativeOf", "parent", "parents"] },
+  { output: "children", label: "Children", keys: ["molbio-child-notes", "child-notes", "children"] },
+  { output: "stock_of", label: "Stock of", keys: ["plasmidPath", "plasmid-path"] },
+  { output: "has_stocks", label: "Inventory stocks", keys: ["inventory-stocks", "inventoryStocks", "inventory_stocks"] },
+  { output: "uses_primers", label: "Primers", keys: ["molbio-primers-used", "primers-used", "primers_used", "primers"] },
+  { output: "artifacts", label: "Artifacts", keys: ["artifacts", "artifact-paths", "molbio-artifact-paths", "outputs", "output-paths"] },
+  { output: "protocols", label: "Protocols", keys: ["protocol", "protocols", "protocol-path", "protocolPath"] },
+  { output: "projects", label: "Projects", keys: ["project", "projects", "project-path", "projectPath"] },
+  { output: "verifies", label: "Verifies", keys: ["verifies", "built-against", "built_against", "reference", "references"] },
+  { output: "inputs", label: "Inputs", keys: ["inputs", "input", "input-notes", "input-paths", "input_paths", "molbio-inputs", "molbio-source-notes", "molbio-source-note", "source-notes", "source_note", "source_id", "source_plasmid", "source_plasmid_id", "molbio-tree-source", "sources"] },
+];
+
+/** Attach Share's public-provenance context to a captured vault. Bare records
+ * remain conservative, just like Share references without an explicit whitelist.
+ * @template {{sourcePath: string, frontmatter: object, body: string, sourceText?: string, unreadableFrontmatter?: boolean, managedExport?: boolean}} T
+ * @param {T[]} records
+ * @param {readonly string[]} [builtInSequences]
+ * @param {readonly string[]} [scopePaths] Included copies cannot supply their own public provenance.
+ */
+export function withGBrainPublicSequenceWhitelist(records, builtInSequences = CURATED_PUBLIC_SEQUENCES, scopePaths = records.map(record => record.sourcePath)) {
+  const included = new Set(scopePaths.map(path => path.toLocaleLowerCase("en-US")));
+  const privateRecords = records.filter(record => !isAgentLedgerPath(record.sourcePath) && isResearchFrontmatterPrivate(record.frontmatter));
+  const runs = privateRecords.flatMap((record, sourceIndex) => privateSourceBiologicalSequenceRuns(record.sourceText ?? record.body,
+    record.unreadableFrontmatter ? null : record.frontmatter).map(run => ({ ...run, sourceIndex })));
+  const index = createPublicSequenceIndex(builtInSequences, runs, privateRecords.map(record => record.sourceText ?? record.body));
+  const notes = records.filter(record => !isAgentLedgerPath(record.sourcePath) && !isResearchFrontmatterPrivate(record.frontmatter)
+    && !record.managedExport && !isManagedExportPath(record.sourcePath)
+    && !included.has(record.sourcePath.toLocaleLowerCase("en-US"))).map(publicSequenceSource);
+  for (const note of publicSequenceSourcesByPath(notes).values()) addPublicSequenceNote(index, note);
+  const publicSequenceWhitelist = finishPublicSequenceIndex(index);
+  return records.map(record => ({ ...record, publicSequenceWhitelist }));
+}
+
+export function buildGBrainProjection(records, options = {}) {
+  const steps = projectionSteps(records, options);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+export async function buildGBrainProjectionAsync(records, options = {}, controls = {}) {
+  // Give queued input and the progress label a turn before any vault work.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const steps = projectionSteps(records, options);
+  const now = controls.now ?? (() => performance.now());
+  const budgetMs = controls.budgetMs ?? 8;
+  let deadline = now() + budgetMs;
+  let step;
+  while (true) {
+    if (controls.signal?.aborted) throw new DOMException("Projection cancelled", "AbortError");
+    step = steps.next();
+    if (step.done) return step.value;
+    if (now() >= deadline) {
+      controls.onProgress?.(step.value.completed, step.value.total);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      deadline = now() + budgetMs;
+    }
+  }
+}
+
+function* projectionSteps(records, options) {
+  if (!Array.isArray(records)) throw new Error("records must be an array");
+  const profile = options.profile ?? "coordination";
+  if (!GBRAIN_PROJECTION_PROFILES.includes(profile)) {
+    throw new Error(`profile must be one of ${GBRAIN_PROJECTION_PROFILES.join("|")}`);
+  }
+  const visibility = clean(options.visibility) || "team";
+  const includeSequences = profile === "knowledge" && options.includeSequences === true;
+  const includeUnclassified = options.includeUnclassified === true;
+  const includeExports = options.includeExports === true;
+  if (options.scopePaths !== undefined && (!Array.isArray(options.scopePaths)
+    || options.scopePaths.some((path) => typeof path !== "string" || !path))) {
+    throw new Error("scopePaths must be a list of exact vault paths");
+  }
+  const scopePaths = options.scopePaths === undefined ? null : new Set(options.scopePaths);
+  if (options.vaultPaths !== undefined && (!Array.isArray(options.vaultPaths)
+    || options.vaultPaths.some((path) => typeof path !== "string"))) {
+    throw new Error("vaultPaths must be a list of vault paths");
+  }
+  // Notes are the only records, so without this list an attachment cannot be told from a missing file.
+  const vaultFiles = options.vaultPaths === undefined ? null : vaultFileIndex(options.vaultPaths);
+  const warnings = [];
+  const skipped = [];
+
+  const total = records.length * 7;
+  let completed = 0;
+  const normalized = [];
+  const privateRecords = [];
+  const publicRecords = [];
+  for (const value of records) {
+    const record = normalizeRecord(value);
+    normalized.push(record);
+    (isAgentLedgerPath(record.sourcePath) || isResearchFrontmatterPrivate(record.frontmatter) ? privateRecords : publicRecords).push(record);
+    // Artifact privacy also applies to references in the containing note's body.
+    for (const artifact of isAgentLedgerPath(record.sourcePath) ? [] : structuredArtifacts(record.frontmatter)) {
+      if (!isResearchFrontmatterPrivate(artifact)) continue;
+      privateRecords.push(normalizeRecord({
+        sourcePath: artifact.path || artifact.url || artifact.href || artifact.filename || artifact.name,
+        frontmatter: { ...artifact, title: artifact.label || artifact.name },
+      }));
+    }
+    yield { completed: ++completed, total };
+  }
+  const privacy = yield* buildPrivateReferencePolicySteps(privateRecords, publicRecords, () => ({ completed: ++completed, total }));
+  const slugs = new Set();
+  const pathGuard = finalPrivatePathGuard(privateRecords, publicRecords, options, slugs);
+  const skipPrivate = (record, reason = PRIVATE_CONTENT_SKIP_REASON) => {
+    skipped.push({ sourcePath: record.sourcePath, reason });
+    warnings.push(`Skipped ${record.sourcePath}: ${reason}.`);
+    registerPrivateReference(record, privacy);
+    return false;
+  };
+  const candidates = [];
+  for (const record of normalized) {
+    const include = (() => {
+      // Scope controls publication, never the universe used to redact private references.
+      if (scopePaths && !scopePaths.has(record.sourcePath)) return false;
+      // Inventory history records describe writes, not current stocks. Keep
+      // them out of both the table and publication unless explicitly requested.
+      if (options.includeInventoryHistory !== true && isInventoryHistory(record)) return false;
+      if (!record.sourcePath) {
+        skipped.push({ sourcePath: "", reason: "missing sourcePath" });
+        return false;
+      }
+      if (isAgentLedgerPath(record.sourcePath) || isResearchFrontmatterPrivate(record.frontmatter)) {
+        skipped.push({ sourcePath: record.sourcePath, reason: "private note" });
+        return false;
+      }
+      if (!includeExports && (record.managedExport || isManagedExportPath(record.sourcePath))) {
+        skipped.push({ sourcePath: record.sourcePath, reason: "managed export copy" });
+        return false;
+      }
+      // Share blocks structured records that point at a private source. A stock
+      // title may reveal part of that source even when the relation is removed.
+      if (record.kind === "inventory" && ["plasmidPath", "plasmid-path"].some(key =>
+        stringList(record.frontmatter[key]).some(ref => isPrivateReference(ref, privacy) || isPrivateReference(record.resolvedReferences?.[ref], privacy)))) {
+        skipped.push({ sourcePath: record.sourcePath, reason: PRIVATE_CONTENT_SKIP_REASON });
+        registerPrivateReference(record, privacy);
+        return false;
+      }
+      const privateName = privateIdentityInRecord(record, privacy);
+      if (privateName) return skipPrivate(record, `its name refers to private note ${privateName}`);
+      const id = pathGuard && readMolBioId(record.frontmatter);
+      if (id && pathGuard.guard(id) !== id) return skipPrivate(record);
+      if (record.kind || includeUnclassified) return true;
+      skipped.push({ sourcePath: record.sourcePath, reason: "not a recognized MolBio/team record" });
+      return false;
+    })();
+    if (include) candidates.push(record);
+    yield { completed: ++completed, total };
+  }
+  candidates.sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
+
+  // Ambiguous registered identities must be repaired, never given order-dependent paths.
+  const registeredIds = new Set();
+  for (const record of normalized) {
+    // Managed package copies retain their source ID but do not own that identity.
+    if (record.managedExport || isManagedExportPath(record.sourcePath)) continue;
+    const id = readMolBioId(record.frontmatter);
+    if (!id) continue;
+    if (registeredIds.has(id)) throw new Error("Duplicate MolBio IDs; repair the records and preview again.");
+    registeredIds.add(id);
+  }
+  const pathCounts = new Map();
+  const planned = [];
+  for (const record of candidates) {
+    const [directory, pageType] = routeForKind(record.kind);
+    const preferredId = readMolBioId(record.frontmatter)
+      || basenameWithoutExtension(record.sourcePath);
+    const baseSlug = slugify(preferredId) || slugify(basenameWithoutExtension(record.sourcePath)) || "record";
+    const basePath = `${directory}/${baseSlug}.md`;
+    const seen = pathCounts.get(basePath) ?? 0;
+    pathCounts.set(basePath, seen + 1);
+    const relativePath = seen === 0
+      ? basePath
+      : `${directory}/${baseSlug}-${stableTextHash(record.sourcePath).slice(0, 8)}.md`;
+    if (seen > 0 && readMolBioId(record.frontmatter)) {
+      throw new Error("MolBio IDs produce the same page path; repair the IDs and preview again.");
+    }
+    if (seen > 0) warnings.push(`${record.sourcePath}: projection slug collision at ${basePath}; added a stable path suffix.`);
+    planned.push({ ...record, pageType, relativePath, slug: relativePath.replace(/\.md$/i, "") });
+    yield { completed: ++completed, total };
+  }
+
+  const resolver = buildResolver(planned);
+  let pages = [];
+  for (const record of planned) {
+    const written = projectRecord(record, { profile, visibility, resolver, warnings, privacy, vaultFiles, includeSequences });
+    // Decide on the page with sequences in place: withholding a quoted private
+    // sequence must not turn a skipped note into a published one.
+    const page = profile === "knowledge" && !includeSequences
+      ? projectRecord(record, { profile, visibility, resolver, warnings: [], privacy, vaultFiles, includeSequences: true })
+      : written;
+    const keep = (() => {
+      if (hasPublicFragmentEvidence(page.markdown) || hasPublicFragmentEvidence(written.markdown)) {
+        const reason = "it contains internal fragment evidence";
+        skipped.push({ sourcePath: page.sourcePath, reason });
+        warnings.push(`Skipped ${page.sourcePath}: ${reason}.`);
+        return false;
+      }
+      const archiveQuote = privateArchiveContentInText(page.markdown, privacy);
+      // Share's rule: any whole-word copy counts, wherever else it appears,
+      // except a label this note links to the same destination as the private
+      // note. Pages render image captions as text, so the note's source decides.
+      const pageText = markdownPlainText(page.markdown, { mapped: false }).text;
+      const publicReference = createPublicReferenceCheck(() => [record.body, JSON.stringify(record.frontmatter)], privacy.referenceLinks);
+      const writtenText = publishedPrivacyText(page.markdown, { mapped: false }).text;
+      // Share's published-text and whole-word policy applies to the complete
+      // serialized page: YAML keys and source hashes leave the vault too.
+      const identityCopy = privacy.identityMatcher.find(writtenText, identity => privateProseOccurs(writtenText, identity));
+      const privateCopy = (text, render = false) => privacy.privateLineMatcher.find(text, line => privateProseOccurs(text, line) && !publicReference(line))
+        ?? firstPrivateRun(text, privacy.privateRuns, (start, end) => publicReference(render
+          ? markdownPlainText(text.slice(start, end), { mapped: false }).text : text.slice(start, end)));
+      const found = privateCopy(pageText);
+      const writtenCopy = writtenText !== pageText && privateCopy(writtenText, true);
+      // The YAML decoder covers the generated JSON-subset front matter and
+      // retained fences, including escaped values and nested mapping keys.
+      // GBrain only needs scalar text; Share also requests source offsets.
+      const yamlCopy = !found && !writtenCopy && !archiveQuote && !identityCopy
+        && [...privacyYamlBodies(page.markdown, { mapped: false })].some(body => [...privacyYamlQuotedScalars(body.text)].some(value => {
+          const text = publishedPrivacyText(value, { mapped: false }).text;
+          return privateArchiveContentInText(value, privacy)
+            || privacy.identityMatcher.find(text, identity => privateProseOccurs(text, identity))
+            || privateCopy(text);
+        }));
+      if (!found && !writtenCopy && !archiveQuote && !identityCopy && !yamlCopy) return true;
+      return skipPrivate(record);
+    })();
+    if (keep) pages.push(written);
+    yield { completed: ++completed, total };
+  }
+  // The final privacy scan can withhold a previously planned page. Never leave
+  // links to that page in the survivors, including pages rendered before it.
+  if (pages.length !== planned.length) {
+    const kept = new Set(pages.map((page) => page.sourcePath));
+    const remaining = planned.filter((record) => kept.has(record.sourcePath));
+    const finalResolver = buildResolver(remaining);
+    pages = [];
+    for (const record of remaining) {
+      pages.push(projectRecord(record, { profile, visibility, resolver: finalResolver, warnings, privacy, vaultFiles, includeSequences }));
+      yield { completed: ++completed, total };
+    }
+  }
+  if (pathGuard) for (const page of pages) slugs.add(page.slug);
+  for (const page of pages) {
+    if (pathGuard) guardPagePaths(page, pathGuard);
+    if (hasPublicFragmentEvidence(page.markdown)) {
+      throw new Error(`GBrain projection blocked: ${page.sourcePath} still contains internal fragment evidence.`);
+    }
+    // The guard reads every page: the async builder may give the window a turn between pages.
+    if (pathGuard) yield { completed, total };
+  }
+  const redactionCount = pages.reduce((sum, page) => sum + page.redactions.length, 0);
+  const omittedFieldCount = pages.reduce((sum, page) => sum + page.omittedFields.length, 0);
+
+  return {
+    schemaVersion: MOLBIO_GBRAIN_SCHEMA_VERSION,
+    packName: MOLBIO_GBRAIN_PACK_NAME,
+    profile,
+    visibility,
+    pages,
+    skipped,
+    warnings: unique(warnings),
+    stats: {
+      inputRecords: records.length,
+      projectedPages: pages.length,
+      skippedRecords: skipped.length,
+      privateNameSkips: skipped.filter((item) => item.reason.startsWith("its name refers to private note ")).length,
+      privateContentSkips: skipped.filter((item) => item.reason === PRIVATE_CONTENT_SKIP_REASON).length,
+      redactions: redactionCount,
+      omittedFields: omittedFieldCount,
+      byType: countBy(pages, (page) => page.pageType),
+    },
+  };
+}
+
+function decodePagePathText(source) {
+  let text = source, starts, ends;
+  function decode(pattern, reading, percent = false) {
+    const from = starts, to = ends;
+    let cursor = 0;
+    const copy = (end) => {
+      while (cursor < end) {
+        starts.push(from?.[cursor] ?? cursor);
+        ends.push(to?.[cursor] ?? cursor + 1);
+        cursor++;
+      }
+    };
+    text = text.replace(pattern, (raw, ...args) => {
+      const value = reading(raw, ...args);
+      if (value === raw) return raw;
+      if (!cursor) { starts = []; ends = []; }
+      copy(args.at(-2));
+      for (const char of value) {
+        // Each decoded UTF-8 code point consumes its own bytes of the run.
+        const width = percent ? 3 * Buffer.byteLength(char) : raw.length;
+        for (let i = 0; i < char.length; i++) {
+          starts.push(from?.[cursor] ?? cursor);
+          ends.push(to?.[cursor + width - 1] ?? cursor + width);
+        }
+        if (percent) cursor += width;
+      }
+      if (!percent) cursor += raw.length;
+      return value;
+    });
+    if (cursor) copy(from?.length ?? source.length);
+  }
+  if (text.includes("&")) decode(MARKDOWN_REFERENCE, markdownReference);
+  if (text.includes("%")) decode(/(?:%[0-9a-f]{2})+/gi, raw => {
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  }, true);
+  return { text: text.replace(/\\/g, "/"), starts, ends };
+}
+
+function compactPathAlternation(paths, flexible) {
+  const sorted = [...new Set(paths)].sort((a, b) => b.length - a.length);
+  const join = branches => branches.length === 1 ? branches[0] : `(?:${branches.join("|")})`;
+  const suffix = (path, start) => {
+    const escaped = escapeRegExp(path.slice(start));
+    return flexible.has(path) ? escaped.replaceAll("/", "/(?:\\./)*") : escaped;
+  };
+  const unfactored = (group, start) => join(group.map(path => suffix(path, start)));
+  function factor(group, start) {
+    if (group.length === 1) return suffix(group[0], start);
+    // Bound recursion for unusually long common prefixes.
+    if (start === 256) return unfactored(group, start);
+    const branches = new Map();
+    for (const path of group) {
+      const char = path[start] ?? "";
+      // Leave Unicode case folding and alternative order to the regexp engine.
+      if (char.charCodeAt(0) > 127) return unfactored(group, start);
+      const key = char.toLowerCase();
+      const entries = branches.get(key);
+      if (entries) entries.push(path);
+      else branches.set(key, [path]);
+    }
+    return join([...branches].map(([char, entries]) => {
+      if (!char) return ""; // The shorter path follows its longer variants.
+      // Dot segments can change how much a branch consumes. Keep their original ordering.
+      if (char === "/" && entries.some(path => flexible.has(path))) return unfactored(entries, start);
+      return escapeRegExp(char) + factor(entries, start + 1);
+    }));
+  }
+  return factor(sorted, 0);
+}
+
+function finalPrivatePathGuard(privateRecords, publicRecords, { vaultRoots, vaultPaths = [] }, slugs) {
+  const forms = path => /\.md$/i.test(path) ? [path, path.slice(0, -3)] : [path];
+  const key = path => path.replace(/\\/g, "/").toLowerCase();
+  const roots = [...new Set(vaultRoots?.map(root => root.replace(/\\/g, "/").replace(/\/+$/, "")))];
+  const privatePaths = privateRecords.flatMap(({ sourcePath }) => {
+    if (!/\.md$/i.test(sourcePath) || sourcePath.includes(":") || isAgentLedgerPath(sourcePath)) return [];
+    const { text } = decodePagePathText(sourcePath);
+    return [...(sourcePath.includes("/") ? forms(text) : [text]), ...roots.flatMap(root => forms(`${root}/${text}`))];
+  });
+  if (!privatePaths.length) return;
+  // Keep an already-public longer path even when written with a dot segment.
+  const pattern = (paths, alternatives = new Set()) => new RegExp(
+    `(?<![\\p{L}\\p{N}_])(?:${compactPathAlternation(paths, alternatives)})(?![\\p{L}\\p{N}_/]|\\.[\\p{L}\\p{N}])`, "giu");
+  const privatePattern = pattern(privatePaths);
+  const privateFiles = new Set(privateRecords.map(({ sourcePath }) => key(sourcePath)));
+  const publicFiles = new Set(publicRecords.map(({ sourcePath }) => sourcePath));
+  for (const path of vaultPaths) if (!privateFiles.has(key(normalizeVaultPath(path)))) publicFiles.add(path);
+  const publicForms = [...publicFiles].flatMap(forms);
+  const publicPaths = new Set(publicForms.map(key));
+  const alternatives = publicForms.map(path => decodePagePathText(path).text)
+    .filter(path => [...path.matchAll(privatePattern)].some(match => match[0].length < path.length));
+  const publicAlternatives = new Set(alternatives.map(key));
+  const matches = alternatives.length ? pattern(privatePaths.concat(alternatives), new Set(alternatives)) : privatePattern;
+  const rootPrefixes = roots.map(root => key(root) + "/");
+  let slugPattern;
+  function guard(source) {
+    // Every private form holds a "/" or ends in ".md"; a string can spell neither without one of these.
+    if (!/[/\\%&]|\.md/i.test(source)) return source;
+    const { text, starts, ends } = decodePagePathText(source);
+    let output = "", cursor = 0, slugMatches;
+    for (const match of text.matchAll(matches)) {
+      const [path] = match;
+      const at = match.index, after = at + path.length;
+      if (publicAlternatives.has(key(path).replace(/\/(?:\.\/)+/g, "/"))) continue;
+      if (slugs.size && slugPattern === undefined) {
+        const relevant = [...slugs].filter(slug => slug.search(privatePattern) >= 0);
+        slugPattern = relevant.length ? pattern(relevant) : null;
+      }
+      if (slugPattern && (slugMatches ??= [...text.matchAll(slugPattern)])
+        .some(slug => slug.index <= at && after <= slug.index + slug[0].length)) continue;
+      if (!path.includes("/") && text[at - 1] === "/") {
+        const prefix = text.slice(0, at);
+        if (!rootPrefixes.some(root => key(prefix).endsWith(root)) && !/obsidian:\/\/vault\/[^/?#]*\/$/i.test(prefix)) continue;
+      }
+      let start = starts?.[at] ?? at, end = ends?.[after - 1] ?? after;
+      if (publicPaths.has(key(source.slice(start, end)))) continue;
+      if (text.slice(at - 2, at) === "[[") {
+        const close = /^(?:[|#][^\]]*)?\]\]/.exec(text.slice(after));
+        if (close) {
+          const open = at - (text[at - 3] === "!" ? 3 : 2);
+          start = starts?.[open] ?? open;
+          end = ends?.[after + close[0].length - 1] ?? after + close[0].length;
+        }
+      }
+      if (start < cursor) continue;
+      output += source.slice(cursor, start) + "[private reference omitted]";
+      cursor = end;
+    }
+    return cursor ? output + source.slice(cursor) : source;
+  }
+
+  const maxPathParts = publicForms.reduce((max, path) => Math.max(max, path.split(".").length), 1);
+  function guardLabel(label) {
+    const parts = label.split(".");
+    const output = [];
+    for (let start = 0; start < parts.length;) {
+      let end = Math.min(start + maxPathParts, parts.length);
+      for (; end > start + 1; end--) {
+        const path = parts.slice(start, end).join(".");
+        if (publicPaths.has(key(path))) {
+          output.push(path);
+          break;
+        }
+      }
+      if (end === start + 1) output.push(guard(parts[start]));
+      start = end;
+    }
+    return output.join(".");
+  }
+  return { guard, guardLabel };
+}
+
+function guardPagePaths(page, { guard, guardLabel }) {
+  const lines = page.markdown.split("\n");
+  const frontmatterEnd = lines.indexOf("---", 1);
+  let sequenceProperties = false;
+  const markdown = lines.map((line, index) => {
+    if (index === 0 || index === frontmatterEnd) return line;
+    if (index > frontmatterEnd) {
+      if (line.startsWith("## ")) sequenceProperties = line === "## Sequence properties";
+      const property = sequenceProperties && /^(- \*\*)(.*?)(:\*\* .*)$/.exec(line);
+      return property ? property[1] + guardLabel(property[2]) + guard(property[3]) : guard(line);
+    }
+    const valueAt = line.indexOf(": ") + 2;
+    let changed = false;
+    const rewrite = text => {
+      const next = guard(text);
+      changed ||= next !== text;
+      return next;
+    };
+    const value = JSON.parse(line.slice(valueAt), (_, entry) => {
+      if (typeof entry === "string") return rewrite(entry);
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const keys = new Set(Object.keys(entry));
+        return Object.fromEntries(Object.entries(entry).map(([key, value]) => {
+          const rewritten = rewrite(key);
+          if (key === rewritten) return [key, value];
+          // A private key can redact to the same name as another entry.
+          let name = rewritten;
+          for (let suffix = 2; keys.has(name); suffix++) name = `${rewritten} (${suffix})`;
+          keys.add(name);
+          return [name, value];
+        }));
+      }
+      return entry;
+    });
+    return changed ? line.slice(0, valueAt) + JSON.stringify(value) : line;
+  }).join("\n");
+  const title = guard(page.title);
+  const kind = guard(page.kind) === page.kind ? page.kind : "note";
+  if (markdown === page.markdown && title === page.title && kind === page.kind) return;
+  Object.assign(page, { markdown, title, kind, contentHash: stableTextHash(markdown) });
+  if (!page.redactions.includes("private reference")) page.redactions.push("private reference");
+}
+
+function sequenceSummary(sequence) {
+  const value = sequence.replace(/[^A-Za-z*]/g, "").toUpperCase();
+  return `[Sequence withheld: ${value.length} residues; SHA-256 ${createHash("sha256").update(value).digest("hex")}]`;
+}
+
+// Explicit sequence properties can hold short oligos, but a settings object
+// is still an object. Only residue-valued scalars receive a summary.
+function sequenceResidues(value) {
+  return typeof value === "string" && /^[A-Za-z*\s\d.-]+$/.test(value) && /[A-Za-z]/.test(value)
+    ? value.replace(/[^A-Za-z*]/g, "").toUpperCase() : null;
+}
+
+function withholdSequences(text) {
+
+  function withholdYamlSequences(text) {
+    const replacements = new Map();
+    for (const body of [{ text, originalOffset: at => at }, ...privacyYamlBodies(text)]) {
+      const anchors = new Map();
+      const replace = (start, end, text) => replacements.set(body.originalOffset(start), { end: body.originalOffset(end - 1) + 1, text });
+      function withholdYamlSequenceValue(text, sequence, offset) {
+        const scopes = [];
+        const edits = new Map();
+        const edit = (start, end, value) => start >= offset && end <= offset + text.length
+          ? edits.set(start - offset, { end: end - offset, text: value }) : replace(start, end, value);
+        let key = "";
+        text.replace(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|#[^\r\n]*|[\[\]{},:]|[^\[\]{},:'"#]+/g, (token, at) => {
+          const value = token.trim();
+          if (!value || value.startsWith("#")) return token;
+          if (value === "[" || value === "{") { scopes.push({ array: value === "[", sequence }); sequence = value === "[" && sequence; }
+          else if (value === "]" || value === "}") { scopes.pop(); sequence = false; }
+          else if (value === ",") sequence = scopes.at(-1)?.array && scopes.at(-1).sequence;
+          else if (value === ":") sequence = isRawSequenceField(key);
+          else {
+            const anchor = /^&([^\s]+)[ \t]+([\s\S]*)$/.exec(value);
+            const scalar = anchor ? anchor[2] : value;
+            key = /^["']/.test(scalar) ? [...privacyYamlQuotedScalars(scalar)][0] : scalar;
+            const range = { value: key, start: offset + at + token.indexOf(scalar), end: offset + at + token.indexOf(scalar) + scalar.length };
+            if (anchor) anchors.set(anchor[1], range);
+            const aliased = /^\*([^\s]+)$/.exec(scalar);
+            const target = aliased ? anchors.get(aliased[1]) : range;
+            const residues = sequence && target && !/^(?:true|false|null|~)$/i.test(scalar) && sequenceResidues(target.value);
+            if (residues) {
+              const summary = JSON.stringify(sequenceSummary(residues));
+              if (aliased && !target.withheld) edit(target.start, target.end, summary);
+              target.withheld = true;
+              edit(range.start, range.end, summary);
+            }
+          }
+          return token;
+        });
+        for (const [start, replacement] of [...edits].sort((a, b) => b[0] - a[0])) {
+          text = text.slice(0, start) + replacement.text + text.slice(replacement.end);
+        }
+        return text;
+      }
+      const parents = [];
+      const lines = [...body.text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)];
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index], prefix = /^[ \t]*(?:-[ \t]+)?/.exec(line[1])[0];
+        const indent = /^[ \t]*/.exec(prefix)[0].length, list = prefix.includes("-");
+        if (!line[1].trim()) continue;
+        while (parents.length && (parents.at(-1).indent > indent || (parents.at(-1).indent === indent && !list))) parents.pop();
+        const content = line[1].slice(prefix.length);
+        const field = /^(("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#]+?)[ \t]*:[ \t]*)(.*)$/.exec(content);
+        const key = field && (/^["']/.test(field[2]) ? [...privacyYamlQuotedScalars(field[2])][0] : field[2].trim());
+        const sequence = field ? isRawSequenceField(key) : parents.at(-1)?.sequence;
+        let value = field ? field[3] : content;
+        if (field && !value.trim()) { parents.push({ indent, sequence }); continue; }
+        let start = line.index + prefix.length + (field?.[1].length ?? 0), end = line.index + line[1].length;
+        let replacement;
+        if (/^["'[{]/.test(value)) {
+          let depth = 0;
+          for (const token of body.text.slice(start).matchAll(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|[\[\]{}]/g)) {
+            if (token[0] === "[" || token[0] === "{") depth++;
+            else if (token[0] === "]" || token[0] === "}") depth--;
+            if (!depth) { value = body.text.slice(start, start + token.index + token[0].length); end = start + value.length; break; }
+          }
+        }
+        const block = /^(?:(?<anchor>&[^\s]+)[ \t]+)?[|>][\d+-]*[ \t]*$/.exec(value);
+        if (block && (sequence || block.groups.anchor)) {
+          const parts = [];
+          while (index + 1 < lines.length && (!lines[index + 1][1].trim() || /^[ \t]*/.exec(lines[index + 1][1])[0].length > indent)) {
+            const next = lines[++index]; parts.push(next[1]); end = next.index + next[1].length;
+          }
+          const residues = sequenceResidues(parts.join("\n"));
+          const anchor = block.groups.anchor;
+          if (anchor) anchors.set(anchor.slice(1), { value: parts.join("\n"), start: start + value.search(/[|>]/), end, withheld: !!(sequence && residues) });
+          if (sequence && residues) replacement = (anchor ? anchor + " " : "") + JSON.stringify(sequenceSummary(residues));
+        } else replacement = withholdYamlSequenceValue(value, sequence, start);
+        while (index + 1 < lines.length && lines[index + 1].index < end) index++;
+        if (replacement != null && replacement !== value) replace(start, end, replacement);
+      }
+    }
+    for (const [start, replacement] of [...replacements].sort((a, b) => b[0] - a[0])) {
+      text = text.slice(0, start) + replacement.text + text.slice(replacement.end);
+    }
+    return text;
+  }
+
+  text = withholdYamlSequences(text);
+  // Explicit sequence fences are withheld even when the sequence is short.
+  text = text.replace(/^([ \t]*)(`{3,}|~{3,})(sequence|dna|rna|fasta|fastq)[^\r\n]*\r?\n([\s\S]*?)^\1\2[ \t]*$/gim, (block, indent, fence, language, contents) => {
+    const sequences = /^fasta$/i.test(language)
+      ? contents.split(/^>[^\r\n]*(?:\r?\n|$)/m).filter(part => part.trim())
+      : /^fastq$/i.test(language) ? contents.match(/^@[^\r\n]*\r?\n([^\r\n]+)\r?\n\+[^\r\n]*\r?\n[^\r\n]+/gm)?.map(record => record.split(/\r?\n/)[1]) ?? []
+      : [contents];
+    const residues = sequences.map(sequenceResidues);
+    return residues.length && residues.every(Boolean)
+      ? `${indent}${fence}${language}\n${residues.map(sequenceSummary).join("\n")}\n${indent}${fence}` : block;
+  });
+  // Protein fences often put the residues after a metadata separator.
+  text = text.replace(/^([ \t]*)(`{3,}|~{3,})(?:protein|peptide|amino[-_ ]?acids?)[^\r\n]*\r?\n([\s\S]*?)^\1\2[ \t]*$/gim, (block, indent, fence, contents) => {
+    const runs = [...contents.matchAll(/^(?:[A-Za-z*]+[ \t]*\r?\n?)+/gm)];
+    for (const run of runs.reverse()) contents = contents.slice(0, run.index) + sequenceSummary(run[0]) + "\n" + contents.slice(run.index + run[0].length);
+    return `${indent}${fence}protein\n${contents}${indent}${fence}`;
+  });
+  // Unlabelled DNA in prose or FASTA, including wrapped lines.
+  // Keep the scanner's offsets while excluding header letters from residues.
+  const scan = text.replace(/^(?:[ \t]*(?:>[ \t]?|[-+*][ \t]+))*[ \t]*(ORIGIN\b[^\r\n]*)$|^>[^\s\r\n][^\r\n]*$/gim, (line, origin) =>
+    !origin && line.startsWith(">") && (line.includes(":") || /^[>\s\dACGTURYSWKMBDHVN]+$/i.test(line) || /[ACGTURYSWKMBDHVN]{20,}/i.test(line))
+      ? line : " ".repeat(line.length));
+  const ranges = [...biologicalSequenceRuns(scan, undefined, 20, false)].filter(run => run.offsets.length);
+  for (const run of ranges.sort((a, b) => b.offsets[0] - a.offsets[0])) {
+    const start = run.offsets[0], end = run.offsets[run.offsets.length - 1] + 1;
+    text = text.slice(0, start) + sequenceSummary(run.value) + text.slice(end);
+  }
+  return text;
+}
+
+export function sanitizeGBrainKnowledgeBody(body, privacy, includeSequences = true) {
+  const archiveProjection = projectGenBankArchives(typeof body === "string" ? body : "");
+  let text = stripMarkdownComments(archiveProjection.text);
+  const redactions = archiveProjection.needsReview ? ["Original GenBank archive needs review"] : [];
+  text = redactCredentialUrls(text, () => redactions.push("URL credentials"));
+  text = text.replace(/^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)\n[\s\S]*?^[ \t]{0,3}\1[ \t]*$/gm, (block, fence, info) => {
+    const label = String(info).trim();
+    if (/(?:^|[-_])json\b/i.test(label)) {
+      redactions.push("JSON provenance block");
+      return "> [JSON provenance block omitted from the shared-memory projection.]";
+    }
+    if (/(?:^|\n)---\r?\n[\s\S]*?\bmolbio[-_]kind\s*:/i.test(block)) {
+      redactions.push("embedded note source block");
+      return "> [Embedded note source omitted from the shared-memory projection.]";
+    }
+    return block;
+  });
+  text = text.replace(SECRET_LINE, () => {
+    redactions.push("credential-like line");
+    return "> [Credential-like line omitted from the shared-memory projection.]";
+  });
+  if (!includeSequences) text = withholdSequences(text);
+  const scrubbed = scrubPrivateText(text, privacy);
+  if (scrubbed !== text) redactions.push("private reference");
+  text = scrubbed;
+  return { body: text.trim(), redactions: unique(redactions) };
+}
+
+export function buildGBrainSetupPlan(input) {
+  const sourceId = clean(input?.sourceId) || "molbio-team";
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(sourceId)) {
+    throw new Error("sourceId must be 1-32 lowercase alphanumeric characters with optional interior hyphens");
+  }
+  const projectionPath = clean(input?.projectionPath);
+  if (!projectionPath) throw new Error("projectionPath is required");
+  const packName = clean(input?.packName) || MOLBIO_GBRAIN_PACK_NAME;
+  if (packName !== MOLBIO_GBRAIN_PACK_NAME) throw new Error("The guarded native setup uses the checked-in MolBio schema pack; review a separate adapter before selecting another pack.");
+  const displayName = clean(input?.displayName) || "MolBio Team Knowledge";
+  const federated = input?.federated !== false;
+  // An absolute helper path makes every command runnable as pasted from any folder.
+  const helper = ["node", clean(input?.helperPath) || "addons/gbrain/bin/molbio-gbrain.mjs"];
+  const connection = clean(input?.connectionPath) || "<reviewed-local-connection.json>";
+  const native = (command, apply = false) => [...helper, command, "--connection", connection, "--output", projectionPath, ...(apply ? ["--apply"] : [])];
+  const commands = [
+    { id: "validate-pack", mutates: false, mayUseProviders: false, argv: [...helper, "native-status", "--connection", connection] },
+    {
+      id: "register-source",
+      mutates: true,
+      mayUseProviders: false,
+      argv: native("native-connect", true),
+    },
+    { id: "bind-schema", mutates: false, mayUseProviders: false, argv: [...helper, "native-status", "--connection", connection] },
+    { id: "preview-sync", mutates: false, mayUseProviders: false, argv: native("native-sync") },
+    { id: "sync", mutates: true, mayUseProviders: false, argv: native("native-sync", true) },
+    { id: "verify", mutates: false, mayUseProviders: false, argv: native("native-verify") },
+  ];
+  const words = clean(input?.exampleQuery).match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu);
+  if (words?.length) {
+    const query = words.slice(0, 6).join(" ");
+    commands.push({ id: "query", mutates: false, mayUseProviders: false,
+      argv: [...helper, "native-query", "--connection", connection, "--query", query] });
+  }
+  return {
+    schemaVersion: MOLBIO_GBRAIN_SCHEMA_VERSION,
+    sourceId,
+    projectionPath,
+    packName,
+    mode: "native-keyword",
+    connectionPath: connection,
+    suggestedSnapshotPath: `${projectionPath}-ingest`,
+    displayName,
+    requestedFederated: federated,
+    federatedOnConnect: false,
+    commands: commands.map((command) => ({ ...command, shell: command.argv.map(shellQuote).join(" ") })),
+    notes: [
+      "Review a local connection file naming the dedicated keyless runtime, separate committed snapshot, external ingestion ledger, and private allowed/denied OAuth credential files. Native connect registers an empty source and validates/binds the checked-in MolBio pack.",
+      "Provision independent source-scoped readers before syncing. Approve the exact generation, profile, visibility, privacy review, and removal paths. The native helper checks access before publication and enforces no embeddings, model calls, extraction, or Git pull/push.",
+      "Native sync records actual indexed Git watermarks and current native page hashes/revisions, then verifies citations, denied access, and searchable deletion. A local projection receipt alone is insufficient.",
+      "For separate team access scopes use separate authenticated sources. Folder conventions alone are not an authorization boundary; local shared files/database credentials remain a different trust boundary.",
+    ],
+  };
+}
+
+/** Only link-bearing fields need Obsidian lookup; never scan sequence/evidence payloads. */
+export function gbrainRelationReferences(frontmatter) {
+  return unique([
+    ...RELATION_FIELDS.flatMap(relation => relation.keys.flatMap(key => stringList(frontmatter[key]))),
+    ...stringList(frontmatter.source),
+    ...(Array.isArray(frontmatter.links) ? frontmatter.links : [])
+      .filter(link => link && typeof link === "object" && link.target)
+      .map(link => String(link.target)),
+  ]);
+}
+
+function projectRecord(record, context) {
+  const omittedFields = [];
+  const redactions = [];
+  const metadata = {};
+  const rawDirectStatus = record.frontmatter["molbio-verification-status"];
+  const directStatus = typeof rawDirectStatus === "string" ? rawDirectStatus.trim().toLowerCase() : null;
+  const recognizedDirectStatus = ["verified", "warning", "unverified"].includes(directStatus) ? directStatus : null;
+  const savedReview = recognizedDirectStatus === "verified" || recognizedDirectStatus === "warning";
+  const earlierPolicy = record.frontmatter["molbio-verification-evidence-version"] !== DIRECT_SANGER_VERIFICATION_EVIDENCE_VERSION;
+  // A projection has no live trace/reference check. Keep the saved claim separately
+  // so a team reader can distinguish review history from verified current evidence.
+  const projectedStatus = savedReview
+    ? (earlierPolicy && recognizedDirectStatus === "verified" ? "warning" : "unverified")
+    : recognizedDirectStatus;
+  for (const key of COORDINATION_FIELDS) {
+    if (!(key in record.frontmatter)) continue;
+    // Any canonical direct verdict wins over a conflicting descriptive alias.
+    if (key === "verification-status" && "molbio-verification-status" in record.frontmatter) continue;
+    if (SECRET_KEY.test(key) || isRawSequenceField(key)) {
+      omittedFields.push(key);
+      continue;
+    }
+    const sourceValue = key === "molbio-verification-status"
+      ? projectedStatus ?? record.frontmatter[key]
+      : key === "molbio-verification-evidence-version"
+        ? Number.isSafeInteger(record.frontmatter[key]) && record.frontmatter[key] > 0
+          ? record.frontmatter[key]
+          : undefined
+        : record.frontmatter[key];
+    const value = sanitizeMetadataValue(sourceValue, redactions, context.privacy, key, context.includeSequences);
+    if (value !== undefined && value !== "") {
+      metadata[toSnakeCase(key)] = value;
+      if (key === "molbio-verification-status" && savedReview) {
+        const saved = sanitizeMetadataValue(recognizedDirectStatus, redactions, context.privacy, key, context.includeSequences);
+        if (saved !== undefined && saved !== "") {
+          metadata.molbio_saved_verification_status = saved;
+          metadata.molbio_verification_standing = earlierPolicy ? "reviewed-earlier" : "evidence-unchecked";
+        }
+      }
+    }
+  }
+  const location = record.frontmatter.location;
+  if (location && typeof location === "object" && !Array.isArray(location)) {
+    for (const key of ["freezer", "shelf", "box", "well"]) {
+      const value = sanitizeMetadataValue(location[key], redactions, context.privacy, key, context.includeSequences);
+      if (value !== undefined && value !== "") metadata[key] = value;
+    }
+  }
+  for (const key of Object.keys(record.frontmatter)) {
+    if (SECRET_KEY.test(key) || isRawSequenceField(key)) omittedFields.push(key);
+  }
+
+  const relations = {};
+  for (const relation of RELATION_FIELDS) {
+    const refs = relation.keys.flatMap((key) => stringList(record.frontmatter[key]).map((ref) => ({ key, ref })));
+    if (relation.output === "inputs" && typeof record.frontmatter.source === "string"
+      && context.resolver(record.frontmatter.source, record.sourcePath)) refs.push({ key: "source", ref: record.frontmatter.source });
+    const resolved = [];
+    const textValues = new Map();
+    for (const { key, ref } of refs) {
+      if (isPrivateReference(ref, context.privacy) || isPrivateReference(record.resolvedReferences?.[ref], context.privacy)) {
+        redactions.push("private relation");
+        continue;
+      }
+      const slug = context.resolver(ref, record.sourcePath);
+      if (slug) {
+        resolved.push(slug);
+        if (context.resolver.isNotePath(ref, record.sourcePath)) {
+          context.warnings.push(plainPathWarning(record.sourcePath, key, ref, record.aliasedValues?.[key]?.includes(ref), NOTE_REFERENCE_FIELDS.has(key)));
+        }
+      }
+      else if (TEXT_OR_LINK_FIELDS.has(key) && !/^\[\[[\s\S]*\]\]$/.test(ref)) {
+        const value = sanitizeMetadataValue(ref, redactions, context.privacy, key, context.includeSequences);
+        if (value) textValues.set(key, [...(textValues.get(key) ?? []), value]);
+      }
+      else if (relation.output !== "artifacts" || isMissingArtifactReference(ref, record.sourcePath, context.vaultFiles)) {
+        context.warnings.push(`${record.sourcePath}: unresolved ${relation.output} reference ${JSON.stringify(ref)}.`);
+      }
+    }
+    for (const [key, values] of textValues) {
+      metadata[toSnakeCase(key)] = Array.isArray(record.frontmatter[key]) ? values : values.join(", ");
+    }
+    if (resolved.length > 0) relations[relation.output] = unique(resolved).sort();
+  }
+  for (const [index, link] of (Array.isArray(record.frontmatter.links) ? record.frontmatter.links : []).entries()) {
+    if (!link || typeof link !== "object" || !link.target) continue;
+    if (isPrivateReference(String(link.target), context.privacy) || isPrivateReference(record.resolvedReferences?.[String(link.target)], context.privacy)) {
+      redactions.push("private relation");
+      continue;
+    }
+    const slug = context.resolver(String(link.target), record.sourcePath);
+    if (!slug) {
+      context.warnings.push(`${record.sourcePath}: unresolved links[${index}].target reference ${JSON.stringify(String(link.target))}.`);
+      continue;
+    }
+    const relation = toSnakeCase(String(link.relation || "related"));
+    const field = relation === "derived_from" ? "derived_from"
+      : ["native_result", "expected_report"].includes(relation) ? "results"
+      : relation === "citation" ? "articles"
+      : relation === "private_review" ? "reviews"
+      : ["project", "experiment", "protocol", "result", "material", "sample", "dataset", "article", "artifact"].includes(relation)
+        ? `${relation}s` : "related";
+    if (context.resolver.isNotePath(String(link.target), record.sourcePath)) {
+      context.warnings.push(plainPathWarning(record.sourcePath, field, String(link.target), record.aliasedValues?.links?.includes(String(link.target).trim())));
+    }
+    relations[field] = unique([...(relations[field] ?? []), slug]).sort();
+  }
+
+  const artifacts = [];
+  for (const artifact of structuredArtifacts(record.frontmatter)) {
+    const target = artifact.path || artifact.url || artifact.href || artifact.filename;
+    if (isResearchFrontmatterPrivate(artifact) || (target && isPrivateReference(target, context.privacy))) {
+      redactions.push("private artifact");
+      continue;
+    }
+    // Explicit allowlist: scan evidence and arbitrary metadata are not a sharing contract.
+    const projected = {};
+    for (const key of ["id", "kind", "type", "path", "url", "href", "filename", "name", "label", "mimeType", "sensitivity", "private"]) {
+      const value = sanitizeMetadataValue(artifact[key], redactions, context.privacy, key, context.includeSequences);
+      if (value !== undefined) projected[key] = value;
+    }
+    artifacts.push(projected);
+    const slug = target && context.resolver(target, record.sourcePath);
+    if (slug) relations.artifacts = unique([...(relations.artifacts ?? []), slug]).sort();
+  }
+  artifacts.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+  const id = readMolBioId(record.frontmatter)
+    || record.slug;
+  // The app augments parsed frontmatter with hidden cloning metadata; the CLI
+  // does not. Hash the captured source frontmatter for identical page bytes,
+  // stripping any leading UTF-8 BOM because Obsidian strips it on read.
+  const rawFrontmatter = record.sourceText?.match(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/)?.[0]?.replace(/^\uFEFF/, "");
+  const sourceHash = typeof record.sourceText === "string"
+    ? stableTextHash(withholdSequences(scrubPrivateText(rawFrontmatter ?? "", context.privacy).replace(SECRET_LINE, "[credential withheld]")))
+    : firstString(record.frontmatter, ["source-hash", "sourceHash", "sequence-hash"])
+      || stableTextHash(JSON.stringify(safeFingerprintValue(record.frontmatter, context.privacy)));
+  const frontmatter = {
+    title: record.title,
+    type: record.pageType,
+    molbio_id: id,
+    molbio_kind: record.kind || "note",
+    source_path: record.sourcePath,
+    source_hash: sourceHash,
+    projection_schema: MOLBIO_GBRAIN_SCHEMA_VERSION,
+    projection_profile: context.profile,
+    visibility: context.visibility,
+    ...metadata,
+    ...relations,
+    ...(artifacts.length ? { artifact_records: artifacts } : {}),
+  };
+
+  const lines = [
+    "---",
+    ...Object.keys(frontmatter).sort().map((key) => `${key}: ${JSON.stringify(frontmatter[key])}`),
+    "---",
+    "",
+    `# ${record.title}`,
+    "",
+    `> Derived from \`${record.sourcePath}\`. The MolBio vault remains the source of truth.`,
+  ];
+  const metadataEntries = Object.entries(metadata);
+  if (metadataEntries.length > 0) {
+    lines.push("", "## Team metadata", "", ...metadataEntries.map(([key, value]) => `- **${humanize(key)}:** ${formatMarkdownValue(value)}`));
+  }
+  const relationEntries = Object.entries(relations);
+  if (relationEntries.length > 0) {
+    lines.push("", "## Relationships", "");
+    for (const [key, slugs] of relationEntries) {
+      const label = RELATION_FIELDS.find((entry) => entry.output === key)?.label ?? humanize(key);
+      lines.push(`- **${label}:** ${slugs.map((slug) => `[[${slug}]]`).join(", ")}`);
+    }
+  }
+  if (context.profile === "knowledge") {
+    const archiveProjection = projectGenBankArchives(record.body);
+    const sanitized = sanitizeGBrainKnowledgeBody(remapBodyLinks(archiveProjection.text, record.sourcePath, context), context.privacy, context.includeSequences);
+    const sequenceFields = [];
+    const seen = new Set();
+    const collect = (value, path = "") => {
+      if (!value || typeof value !== "object" || seen.has(value)) return;
+      seen.add(value);
+      for (const [key, entry] of Object.entries(value)) {
+        const label = path ? `${path}.${key}` : key;
+        if (SECRET_KEY.test(key)) continue;
+        if (isRawSequenceField(key)) {
+          if (/(?:trace|reads?|genbank|fastq)/i.test(key)) continue;
+          for (const sequence of Array.isArray(entry) ? entry : [entry]) {
+            if (typeof sequence === "string" && sequence.trim()) sequenceFields.push([label, sequence]);
+            else collect(sequence, label);
+          }
+        } else collect(entry, label);
+      }
+    };
+    collect(record.frontmatter);
+    if (sequenceFields.length) lines.push("", "## Sequence properties", "", ...sequenceFields.map(([key, value]) => `- **${key}:** ${context.includeSequences ? value : sequenceSummary(value)}`));
+    if (archiveProjection.needsReview) redactions.push("Original GenBank archive needs review");
+    redactions.push(...sanitized.redactions);
+    if (sanitized.body) lines.push("", "## Shared note", "", sanitized.body);
+  }
+  const markdown = `${lines.join("\n").trim()}\n`;
+  return {
+    sourcePath: record.sourcePath,
+    relativePath: record.relativePath,
+    slug: record.slug,
+    pageType: record.pageType,
+    kind: record.kind || "note",
+    title: record.title,
+    markdown,
+    contentHash: stableTextHash(markdown),
+    omittedFields: unique(omittedFields).sort(),
+    redactions: unique(redactions),
+  };
+}
+
+function isInventoryHistory(record) {
+  if (["inventory-transaction", "inventory-operation"].includes(record.kind)) return true;
+  // Match the inventory writer's portable namespace rules (case, slashes,
+  // Unicode NFC, and Windows trailing-dot/space aliases).
+  const path = record.sourcePath.replace(/\\/g, "/").normalize("NFC").toLowerCase()
+    .split("/").filter((part) => part && part !== ".")
+    .map((part) => part.replace(/[ .]+$/g, "")).join("/");
+  return ["inventory/transactions", "inventory/operations", "_molbio/inventory-operations", "inventory/.recovery"]
+    .some((folder) => path === folder || path.startsWith(`${folder}/`));
+}
+
+function publicSequenceSource(record) {
+  return { path: record.sourcePath, content: record.sourceText ?? `${JSON.stringify(record.frontmatter)}\n${record.body}` };
+}
+
+function normalizeRecord(value) {
+  const input = value && typeof value === "object" ? value : {};
+  const sourcePath = normalizeVaultPath(input.sourcePath ?? input.path ?? "");
+  const frontmatter = input.frontmatter && typeof input.frontmatter === "object" && !Array.isArray(input.frontmatter)
+    ? input.frontmatter
+    : {};
+  const declaredKind = firstString(frontmatter, ["molbio-kind", "molbio_kind"]);
+  const researchKind = firstString(frontmatter, ["molbio-research-kind", "molbio_research_kind"]);
+  const hintedKind = FOLDER_KIND_HINTS.find(([pattern]) => pattern.test(sourcePath))?.[1];
+  const kind = clean((declaredKind && declaredKind.toLowerCase() !== "other" ? declaredKind : "") || researchKind || firstString(frontmatter, ["type"]) || (declaredKind || hintedKind)).toLowerCase();
+  const title = firstString(frontmatter, ["title", "name", "displayName"])
+    || basenameWithoutExtension(sourcePath)
+    || "Untitled MolBio record";
+  return { sourcePath, frontmatter, resolvedReferences: input.resolvedReferences, aliasedValues: input.aliasedValues, body: typeof input.body === "string" ? input.body : "", publicSequenceWhitelist: input.publicSequenceWhitelist, sourceText: typeof input.sourceText === "string" ? input.sourceText : undefined, unreadableFrontmatter: input.unreadableFrontmatter === true, kind, title, managedExport: input.managedExport === true };
+}
+
+function routeForKind(kind) {
+  return ROUTES.get(kind) ?? ["molbio/notes", "molbio-note"];
+}
+
+function buildResolver(records) {
+  const bindings = new Map(records.map(record => [record.sourcePath, record.resolvedReferences ?? {}]));
+  const exact = new Map(records.map((record) => [normalizeReference(record.sourcePath), record.slug]));
+  const aliases = new Map();
+  const ambiguous = new Set();
+  const resolved = new Map();
+  for (const record of records) {
+    const values = [
+      record.sourcePath,
+      record.sourcePath.replace(/\.md$/i, ""),
+      basenameWithoutExtension(record.sourcePath),
+      readMolBioId(record.frontmatter),
+    ].filter(Boolean);
+    for (const value of values) {
+      const key = normalizeReference(value);
+      if (!key) continue;
+      const prior = aliases.get(key);
+      if (prior && prior !== record.slug) ambiguous.add(key);
+      else aliases.set(key, record.slug);
+    }
+  }
+  const noteAliases = new Set(records.map(record => normalizeReference(basenameWithoutExtension(record.sourcePath))));
+  const ids = new Set(records.map(record => normalizeReference(readMolBioId(record.frontmatter))).filter(Boolean));
+  const resolver = (reference, sourcePath = "") => {
+    const cacheKey = `${sourcePath}\n${reference}`;
+    if (resolved.has(cacheKey)) return resolved.get(cacheKey);
+    const sourceBindings = bindings.get(sourcePath);
+    const bound = sourceBindings && Object.prototype.hasOwnProperty.call(sourceBindings, reference)
+      && typeof sourceBindings[reference] === "string" ? sourceBindings[reference] : "";
+    const key = normalizeReference(bound || reference);
+    const linkpath = clean(reference).replace(/^\[\[/, "").replace(/\]\]$/, "").split(/[|#]/, 1)[0];
+    const relative = normalizeReference(resolveRelativeReference(linkpath, sourcePath));
+    // Explicit relative links must never be redirected to a root path or alias.
+    const explicitRelative = !bound && /^(?:\.\.?\/)/.test(linkpath.replace(/^<|>$/g, ""));
+    const slug = bound ? exact.get(key) || (key && !ambiguous.has(key) ? aliases.get(key) : undefined)
+      : explicitRelative ? exact.get(relative)
+      : exact.get(key) || exact.get(relative) || (key && !ambiguous.has(key) ? aliases.get(key) : undefined);
+    resolved.set(cacheKey, slug);
+    return slug;
+  };
+  resolver.isNotePath = (reference, sourcePath) => {
+    if (reference.trim().startsWith("[[") || /^[a-z][a-z\d+.-]*:/i.test(reference)) return false;
+    // A bare name such as "pUC19" is a label, not a path a move would break.
+    if (!/\/|\.[A-Za-z0-9]+$/.test(reference.trim())) return false;
+    const key = normalizeReference(reference);
+    if (ids.has(key)) return false;
+    return exact.has(key) || exact.has(normalizeReference(resolveRelativeReference(reference, sourcePath))) || noteAliases.has(key);
+  };
+  return resolver;
+}
+
+function vaultFileIndex(paths) {
+  const full = new Set();
+  const names = new Set();
+  for (const path of paths) {
+    const key = normalizeReference(path);
+    full.add(key);
+    names.add(key.split("/").pop());
+  }
+  return { full, names };
+}
+
+/**
+ * An `artifacts` value that no note resolves is either a missing note or a file
+ * that is not a note. A file that exists is no warning. When the vault's files
+ * are unknown, a file path is not guessed to be missing.
+ */
+function isMissingArtifactReference(reference, sourcePath, vaultFiles) {
+  const linkpath = clean(reference).replace(/^\[\[/, "").replace(/\]\]$/, "").split(/[|#]/, 1)[0].trim();
+  if (/^[a-z][a-z\d+.-]*:/i.test(linkpath) || /\.md$/i.test(linkpath) || !/\.[A-Za-z0-9]+$/.test(linkpath)) return true;
+  if (!vaultFiles) return false;
+  const key = normalizeReference(linkpath);
+  return !(vaultFiles.full.has(key)
+    || vaultFiles.full.has(normalizeReference(resolveRelativeReference(linkpath, sourcePath)))
+    || (!linkpath.includes("/") && vaultFiles.names.has(key)));
+}
+
+function plainPathWarning(sourcePath, field, reference, aliased = false, migrated = true) {
+  // The migration skips a value under a YAML anchor or alias, and every key
+  // outside NOTE_REFERENCE_FIELDS, so it cannot keep those.
+  const advice = aliased ? NOTE_REFERENCE_ADVICE.aliased
+    : migrated ? NOTE_REFERENCE_ADVICE.migrate
+    : NOTE_REFERENCE_ADVICE.skippedKey;
+  return `${sourcePath}: Plain path in ${field}: ${reference}. ${advice}`;
+}
+
+function structuredArtifacts(frontmatter) {
+  return (Array.isArray(frontmatter.artifacts) ? frontmatter.artifacts : [])
+    .filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry));
+}
+
+function resolveRelativeReference(reference, sourcePath) {
+  const parts = sourcePath.split("/").slice(0, -1);
+  for (const part of reference.replace(/^<|>$/g, "").split("/")) {
+    if (part === "..") parts.pop();
+    else if (part && part !== ".") parts.push(part);
+  }
+  return parts.join("/");
+}
+
+function remapBodyLinks(body, sourcePath, context) {
+  const remap = (target, label, original) => {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("#")) return original;
+    if (isPrivateReference(target, context.privacy)
+      || isPrivateReference(resolveRelativeReference(target, sourcePath), context.privacy)) return "[private reference omitted]";
+    const slug = context.resolver(target, sourcePath);
+    if (!slug) return label; // Excluded and unresolved notes must not become dangling projected links.
+    const anchor = target.match(/#[^?]*$/)?.[0] ?? "";
+    return `[[${slug}${anchor}|${label}]]`;
+  };
+  const rewrite = text => text
+    .replace(/!?\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (original, target, label) => original.startsWith("!") ? ""
+      : remap(target, label || markdownWikilinkLabel(target), original))
+    .replace(/!?\[([^\[\]]*)\]\((<[^>]+>|[^\s)]+)(?:\s+"[^"]*")?\)/g, (original, label, target) => remap(target.replace(/^<|>$/g, ""), label, original));
+  // Diagram brackets are grammar (Mermaid's [[label]] is a node shape).
+  // Rewriting them as wikilinks can erase the shape and hide its label from
+  // the final privacy check. Preserve the shared reader's diagram labels.
+  const diagrams = /`{3}|~{3}/u.test(body)
+    ? markdownPlainText(body, { mapped: false }).blocks.filter(block => block.kind === "diagram") : [];
+  if (!diagrams.length) return rewrite(body);
+  const chunks = []; let cursor = 0;
+  for (const { start, end } of diagrams) {
+    chunks.push(rewrite(body.slice(cursor, start)), body.slice(start, end)); cursor = end;
+  }
+  chunks.push(rewrite(body.slice(cursor)));
+  return chunks.join("");
+}
+
+function sanitizeMetadataValue(value, redactions, privacy, key = "", includeSequences = false) {
+  if (value == null) return undefined;
+  if (typeof value === "string") {
+    if (/(?:path|url|href|link|source|parent|sample|operation|artifact|note|molbio[-_]id)/i.test(key)
+      && isPrivateReference(value, privacy)) {
+      redactions.push("private reference");
+      return "[private reference omitted]";
+    }
+    const sanitized = sanitizeGBrainKnowledgeBody(value, privacy, includeSequences);
+    redactions.push(...sanitized.redactions);
+    return sanitized.body;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map((entry) => sanitizeMetadataValue(entry, redactions, privacy, key, includeSequences)).filter((entry) => entry !== undefined);
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, nested] of Object.entries(value)) {
+      if (SECRET_KEY.test(key) || isRawSequenceField(key)) continue;
+      const cleanValue = sanitizeMetadataValue(nested, redactions, privacy, key, includeSequences);
+      if (cleanValue !== undefined) out[key] = cleanValue;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function safeFingerprintValue(value, privacy) {
+  if (value == null || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") return sanitizeGBrainKnowledgeBody(value, privacy).body;
+  if (Array.isArray(value)) return value.map((entry) => safeFingerprintValue(entry, privacy));
+  if (typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (SECRET_KEY.test(key) || isRawSequenceField(key)) continue;
+      out[key] = safeFingerprintValue(value[key], privacy);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function normalizeReference(value) {
+  let text = clean(value);
+  const wiki = text.match(/^\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]$/);
+  if (wiki) text = wiki[1];
+  text = text.replace(/^<|>$/g, "").split(/[?#]/, 1)[0].replace(/^\.\//, "");
+  try { text = decodeURIComponent(text); } catch { /* Keep an invalid encoded path literal. */ }
+  return normalizeVaultPath(text).replace(/\.md$/i, "").toLowerCase();
+}
+
+// Mirrors the vault-normalized ledger scope in src/agent-write-ledger.ts;
+// this standalone Node module cannot import the plugin's TypeScript runtime.
+function isAgentLedgerPath(path) {
+  const key = normalizeVaultPath(path).replace(/\u00A0|\u202F/g, " ").normalize("NFC").split("/")
+    .filter(part => part !== ".").map(part => part.replace(/[. ]+$/, "")).join("/").trim().toLowerCase();
+  return key === "molbio/agent ledger.md" || key.startsWith("molbio/agent ledger.md/")
+    || key === "molbio/agent ledger" || key.startsWith("molbio/agent ledger/");
+}
+
+function isManagedExportPath(path) {
+  return normalizeVaultPath(path).split("/")[0]?.normalize("NFC").toLowerCase() === "molbio exports";
+}
+
+function* buildPrivateReferencePolicySteps(records, publicRecords, progress) {
+  const exact = new Set();
+  const names = [];
+  const privateLines = new Set();
+  const privateRuns = new Set();
+  const referenceLinks = new Set();
+  const proseNames = new Set();
+  const archiveDna = new Set();
+  const archiveProtein = new Set();
+  const archiveSpans = new Set();
+  const supplied = records.find(record => record.publicSequenceWhitelist)?.publicSequenceWhitelist;
+  // A private link label that names a public note is that note's name, which
+  // its own page shows. Any other label is evidence.
+  const publicNotePaths = new Set(publicRecords.flatMap(record => [normalizeReference(record.sourcePath), normalizeReference(basenameWithoutExtension(record.sourcePath))]));
+  const publicRoots = new Set(publicRecords.map(record => normalizeReference(record.sourcePath)).filter(path => !path.includes("/")));
+  const isPublicNote = (destination) => !/^(?:\[\[)?[a-z][a-z0-9+.-]*:/iu.test(destination)
+    && (publicNotePaths.has(normalizeReference(destination)) || publicNotePaths.has(normalizeReference(destination).split("/").pop()));
+  for (const record of records) {
+    const base = basenameWithoutExtension(record.sourcePath);
+    registerPrivateReference(record, { exact, publicRoots });
+    // Ledger files remain excluded link destinations without contributing evidence.
+    if (isAgentLedgerPath(record.sourcePath)) { yield progress(); continue; }
+    const identities = [base, record.title, ...identityIds(record.frontmatter), ...stringList(record.frontmatter.aliases), ...stringList(record.frontmatter.alias)];
+    for (const identity of identities) {
+      if (identity.length >= 4 && !GENERIC_PRIVATE_NAMES.has(identity.toLowerCase())
+        && !/^[ACDEFGHIKLMNPQRSTVWY]{40,}$/.test(identity)) {
+        names.push({ identity: identity.toLowerCase(), note: base,
+          pattern: new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(identity)}(?![\\p{L}\\p{N}_])`, "iu") });
+        proseNames.add(identity);
+      }
+    }
+    // Stored hashes are source identifiers even when copied into unrelated
+    // fields or mapping keys. Keep the established organism/reagent rules.
+    const hashValues = [];
+    JSON.stringify(record.frontmatter, (key, value) => {
+      if (/(?:hash|checksum|fingerprint)/iu.test(key) && value != null) {
+        hashValues.push(typeof value === "string" ? value : JSON.stringify(value));
+      }
+      return value;
+    });
+    for (const identifier of distinctivePrivateIdentifiers(hashValues.join("\n"))) {
+      const term = normalizePrivateProse(identifier);
+      if (!PUBLIC_SOURCE_IDENTIFIERS.has(term)) privateLines.add(term);
+    }
+    for (const identifier of distinctivePrivateIdentifiers(record.body, record.frontmatter, true)) privateLines.add(normalizePrivateProse(identifier));
+    const proseBody = supplied ? publicReferenceProseSource(record.body, supplied) : record.body;
+    const proseFrontmatter = supplied ? publicReferenceProseValue(record.frontmatter, supplied) : record.frontmatter;
+    const spans = [...privateProseSpans(proseBody, true, false, isPublicNote), ...privateFrontmatterProseSpans(proseFrontmatter)];
+    for (const value of spans) for (const term of privateProseExactTerms(value)) {
+      if (!PUBLIC_SOURCE_IDENTIFIERS.has(normalizePrivateProse(term))) privateLines.add(term);
+    }
+    for (const value of new Set([...spans, ...privateRunTexts(proseBody, isPublicNote), ...privateFrontmatterRunTexts(proseFrontmatter)])) addPrivateRuns(value, privateRuns);
+    // Share also takes one-word headings; a page skip on "Primers" costs too much.
+    for (const value of distinctivePrivateHeadings(record.body, 2)) privateLines.add(value);
+    for (const pair of privateReferenceLinks(record.body)) referenceLinks.add(pair);
+    const evidence = readGenBankArchiveEvidence(record.body);
+    if (evidence.needsReview) throw new Error(privateGenBankArchiveReviewReason(record.sourcePath));
+    // Share reads front matter with the body; a primer list there is private.
+    const proteinNote = record.frontmatter["molbio-kind"] === "protein";
+    for (const { kind, value } of privateSourceBiologicalSequenceRuns(record.sourceText ?? record.body, record.unreadableFrontmatter ? null : record.frontmatter, evidence, proteinNote)) {
+      if (PUBLIC_SOURCE_IDENTIFIERS.has(normalizePrivateProse(value))) continue;
+      const index = kind === "dna" ? archiveDna : archiveProtein;
+      for (const kmer of biologicalSequenceKmers(value, kind)) index.add(kmer);
+    }
+    for (const span of evidence.spans) if (!PUBLIC_SOURCE_IDENTIFIERS.has(normalizePrivateProse(span))) archiveSpans.add(span.toLowerCase());
+    yield progress();
+  }
+  if (!supplied) {
+    // Like Share, one public quote is insufficient to declare private DNA public.
+    // Only promote k-mers found in two independent public source notes.
+    const publicCounts = new Map();
+    const publicPaths = new Set();
+    const shortDnaWidths = new Set(Array.from(archiveDna, kmer => kmer.length).filter(width => width < PRIVATE_DNA_WIDTH));
+    for (const record of publicRecords) {
+      if (archiveDna.size === 0 && archiveProtein.size === 0) { yield progress(); continue; }
+      if (publicPaths.has(record.sourcePath)) continue;
+      publicPaths.add(record.sourcePath);
+      const seen = new Set();
+      const text = `${JSON.stringify(record.frontmatter)}\n${projectGenBankArchives(record.body).text}`;
+      for (const { kind, value } of biologicalSequenceRuns(text, undefined, PRIVATE_DNA_WIDTH, archiveProtein.size > 0, false)) {
+        const index = kind === "dna" ? archiveDna : archiveProtein;
+        for (const kmer of publicBiologicalSequenceWindows(value, kind, index, shortDnaWidths)) seen.add(kmer);
+      }
+      for (const kmer of seen) publicCounts.set(kmer, (publicCounts.get(kmer) ?? 0) + 1);
+      yield progress();
+    }
+    for (const [kmer, count] of publicCounts) if (count >= 2) {
+      archiveDna.delete(kmer);
+      archiveProtein.delete(kmer);
+      if (kmer.length === PRIVATE_DNA_WIDTH) for (const token of publicBiologicalSequenceKmers(kmer, "dna", shortDnaWidths)) archiveDna.delete(token);
+    }
+  } else {
+    const privateKmers = privateSequenceKmersOutsideWhitelist(archiveDna, archiveProtein, supplied);
+    archiveDna.clear(); archiveProtein.clear();
+    for (const kmer of privateKmers.dnaKmers) archiveDna.add(kmer);
+    for (const kmer of privateKmers.proteinKmers) archiveProtein.add(kmer);
+  }
+  const archiveSpanMatcher = yield* buildTextMatcherSteps(archiveSpans, progress);
+  const privateLineMatcher = yield* buildTextMatcherSteps(privateLines, progress);
+  const identities = [...proseNames].sort((a, b) => b.length - a.length || a.localeCompare(b));
+  const prosePattern = identities.length > 0
+    ? new RegExp(`(?<![\\p{L}\\p{N}_])(?:${identities.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_])`, "giu")
+    : null;
+  const identityMatcher = yield* buildTextMatcherSteps(new Set(names.map(({ identity }) => publishedPrivacyText(identity, { mapped: false }).text).filter(Boolean)), progress);
+  return { publicSequenceWhitelist: supplied, exact, publicRoots, names, identityMatcher, privateLineMatcher, privateRuns, referenceLinks, prosePattern, archiveDna, archiveProtein, archiveSpanMatcher };
+}
+
+function privateArchiveContentInText(text, privacy) {
+  if (privacy.archiveSpanMatcher.find(text.toLowerCase(), () => true)) return true;
+  for (const _match of privateSequenceMatches(text, privacy.archiveDna, privacy.archiveProtein, privacy.publicSequenceWhitelist)) return true;
+  return false;
+}
+
+function registerPrivateReference(record, privacy) {
+  for (const identity of [record.sourcePath, record.sourcePath.replace(/\.md$/i, ""),
+    basenameWithoutExtension(record.sourcePath), ...identityIds(record.frontmatter),
+    record.title, ...stringList(record.frontmatter.aliases), ...stringList(record.frontmatter.alias)]) {
+    if (identity) {
+      privacy.exact.add(normalizeReference(identity));
+      // Record paths collapse URI slashes; retain the file identity too.
+      for (const key of obsidianFileKeys(identity.replace(/^(<?obsidian:)\/(?=open\?|vault\/)/i, "$1//")) ?? []) {
+        privacy.exact.add(key);
+        privacy.publicRoots?.delete(key);
+      }
+    }
+  }
+  privacy.publicRoots?.delete(normalizeReference(record.sourcePath));
+}
+
+function privateIdentityInRecord(record, privacy) {
+  const own = [record.sourcePath, record.title, ...identityIds(record.frontmatter)];
+  // Most public identities contain no private name. The combined expression
+  // rejects those in one pass; retain the ordered checks for the matching
+  // cases so the reported private note remains exactly the same.
+  if (!privacy.prosePattern || !own.some((value) => {
+    privacy.prosePattern.lastIndex = 0;
+    return privacy.prosePattern.test(value);
+  })) return undefined;
+  return privacy.names.find(({ pattern }) => own.some((value) => pattern.test(value)))?.note;
+}
+
+function identityIds(frontmatter) {
+  return IDENTITY_FIELDS.map((key) => firstString(frontmatter, [key])).filter(Boolean);
+}
+
+function obsidianFileKeys(value, allReferences = false) {
+  // Markdown reads &amp;, &#38; and &#x26; as "&", with leading zeros up to 7 decimal or 6 hex digits.
+  // It reads every other complete character reference too, in one pass; a title after a link is not part of it.
+  const text = allReferences ? clean(value).replace(/^<|>$/g, "").replace(MARKDOWN_REFERENCE, markdownReference).replace(/\s+"[^"]*"$/, "")
+    : clean(value).replace(/^<|>$/g, "").replace(/&(?:amp|#0{0,5}38|#x0{0,4}26);/gi, "&");
+  const uri = text.match(/^obsidian:\/\/open\?([^#]*)/i);
+  // obsidian://vault/<vault>/<path> opens <path>, as file= does; a "+" in a path is literal.
+  const vault = text.match(/^obsidian:\/\/vault\/[^/?#]*\/([^?#]+)/i);
+  if (!uri && !vault) return;
+  const files = uri ? [...uri[1].matchAll(/(?:^|&)file=([^&]*)/gi)].flatMap(file => [file[1], file[1].replace(/\+/g, " ")]) : [vault[1]];
+  return files.map(path => {
+    try { path = decodeURIComponent(path); } catch { /* Keep an invalid encoded path literal. */ }
+    return normalizeReference(path);
+  });
+}
+
+function markdownReference(ref, hex, decimal, name) {
+  if (name) return htmlReference(`${name};`) ?? ref;
+  const code = hex ? parseInt(hex, 16) : Number(decimal);
+  return String.fromCodePoint(code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? 0xfffd : code);
+}
+
+function isPrivateReference(value, privacy) {
+  if (!privacy) return false;
+  // Obsidian paths are exact; a public root note wins over a private basename.
+  const privateKey = key => privacy.exact.has(key) && (key.includes("/") || !privacy.publicRoots.has(key));
+  // The reading of every reference may only add: the reading below still decides when it finds nothing.
+  if (obsidianFileKeys(value, true)?.some(privateKey)) return true;
+  const keys = obsidianFileKeys(value);
+  if (keys) return keys.some(privateKey);
+  const key = normalizeReference(value);
+  if (privacy.exact.has(key)) return true;
+  const base = key.split("/").pop();
+  return Boolean(base && privacy.exact.has(base));
+}
+
+function scrubPrivateText(value, privacy) {
+  if (typeof value !== "string" || !privacy) return value;
+  let text = value.replace(/!?\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g, (match, target) =>
+    isPrivateReference(target, privacy) ? "[private reference omitted]" : match);
+  text = text.replace(/^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(<[^>\n]+>|[^\s]+)(?:[ \t]+(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\)))?[ \t]*\r?$/gm, (match, target) =>
+    !/^<?(?!obsidian:)[a-z][a-z0-9+.-]*:/i.test(target) && isPrivateReference(target, privacy) ? "[private reference omitted]" : match);
+  text = text.replace(/!?\[[^\]]*\]\((<[^>]+>|[^\s)]+)\s+(?:'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))\)/g, (match, target) =>
+    !/^<?(?!obsidian:)[a-z][a-z0-9+.-]*:/i.test(target) && isPrivateReference(target, privacy) ? "[private reference omitted]" : match);
+  text = text.replace(/!?\[([^\]]*)\]\(([^)]+)\)/g, (match, label, target) =>
+    isPrivateReference(target, privacy) ? "[private reference omitted]" : match);
+  text = text.replace(/`([^`\n]+)`/g, (match, target) =>
+    isPrivateReference(target, privacy) ? "[private reference omitted]" : match);
+  text = text.replace(/<obsidian:\/\/(?:open\?|vault\/)[^\s<>]*>|obsidian:\/\/(?:open\?|vault\/)[^\s<>`"'\]]*/gi, match => {
+    if (isPrivateReference(match, privacy)) return "[private reference omitted]";
+    // A link in prose may end a bracket, a sentence or emphasis: retry without each trailing mark in turn
+    // (a private name may end in one) and keep what was taken off.
+    let target = match;
+    while (/[).,;:!?*_]$/.test(target)) {
+      target = target.slice(0, -1);
+      if (isPrivateReference(target, privacy)) return "[private reference omitted]" + match.slice(target.length);
+    }
+    return match;
+  });
+  text = text.split("\n").map((line) => {
+    if (/^\s*(?:>\s*)?(?:derived from|copied from|source note|source path|provenance)\s*:?\s*/i.test(line)
+      && privacy.names.some(({ pattern }) => pattern.test(line))) return "[private reference omitted]";
+    const field = line.match(/^\s*(?:[-*]\s*)?(?:molbio[-_]id|(?:source|parent|input|output|artifact|provenance)[-_ ]?(?:path|note|id)?)\s*:\s*(.+)$/i);
+    if (field && isPrivateReference(field[1].replace(/^['"]|['"]$/g, ""), privacy)) return "[private reference omitted]";
+    return line;
+  }).join("\n");
+  if (privacy.prosePattern) text = text.replace(privacy.prosePattern, "[private reference omitted]");
+  return text;
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function* buildTextMatcherSteps(values, progress) {
+  const nodes = [{ next: new Map(), fail: 0, output: [] }];
+  for (const value of values) {
+    let state = 0;
+    for (const char of value) {
+      let next = nodes[state].next.get(char);
+      if (next === undefined) {
+        next = nodes.length;
+        nodes[state].next.set(char, next);
+        nodes.push({ next: new Map(), fail: 0, output: [] });
+      }
+      state = next;
+    }
+    nodes[state].output.push(value);
+    yield progress();
+  }
+  const queue = [...nodes[0].next.values()];
+  for (let index = 0; index < queue.length; index++) {
+    const state = queue[index];
+    for (const [char, next] of nodes[state].next) {
+      let fail = nodes[state].fail;
+      while (fail && !nodes[fail].next.has(char)) fail = nodes[fail].fail;
+      nodes[next].fail = nodes[fail].next.get(char) ?? 0;
+      nodes[next].output.push(...nodes[nodes[next].fail].output);
+      queue.push(next);
+    }
+    if (index % 256 === 0) yield progress();
+  }
+  const find = (text, accept) => {
+    let state = 0;
+    // accept depends on the matched value, not its position. In particular,
+    // a rejected reference label must not trigger whole-note work per hit.
+    const checked = new Set();
+    for (const char of text) {
+      while (state && !nodes[state].next.has(char)) state = nodes[state].fail;
+      state = nodes[state].next.get(char) ?? 0;
+      for (const value of nodes[state].output) {
+        if (checked.has(value)) continue;
+        checked.add(value);
+        if (accept(value)) return value;
+      }
+    }
+    return undefined;
+  };
+  return {
+    find,
+    scan(text, visit) {
+      let state = 0;
+      for (const char of text) {
+        while (state && !nodes[state].next.has(char)) state = nodes[state].fail;
+        state = nodes[state].next.get(char) ?? 0;
+        for (const value of nodes[state].output) visit(value);
+      }
+    },
+  };
+}
+
+function isRawSequenceField(key) {
+  return SEQUENCE_KEY.test(key.replace(/([a-z])([A-Z])/g, "$1 $2")) && !/(?:hash|checksum)/i.test(key);
+}
+
+function normalizeVaultPath(value) {
+  return clean(value).replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+}
+
+function firstString(object, keys) {
+  for (const key of keys) {
+    const value = object?.[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function stringList(value) {
+  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  return values.flatMap((entry) => {
+    if (typeof entry === "string") return entry.split(",").map((part) => part.trim()).filter(Boolean);
+    if (typeof entry === "number") return [String(entry)];
+    return [];
+  });
+}
+
+function basenameWithoutExtension(path) {
+  return clean(path).split("/").pop()?.replace(/\.md$/i, "") ?? "";
+}
+
+function slugify(value) {
+  return clean(value)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 96);
+}
+
+function toSnakeCase(value) {
+  return clean(value).replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
+}
+
+function humanize(value) {
+  const text = clean(value).replace(/[_-]+/g, " ");
+  // A "molbio_" key reads "MolBio …", the product's own spelling.
+  return text ? (text[0].toUpperCase() + text.slice(1)).replace(/^Molbio\b/, "MolBio") : "Value";
+}
+
+function formatMarkdownValue(value) {
+  if (Array.isArray(value)) return value.map(String).join(", ");
+  if (value && typeof value === "object") return `\`${JSON.stringify(value)}\``;
+  return String(value);
+}
+
+function countBy(values, selector) {
+  const out = {};
+  for (const value of values) {
+    const key = selector(value);
+    out[key] = (out[key] ?? 0) + 1;
+  }
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function unique(values) {
+  return [...new Set(values.filter(Boolean))];
+}
+
+function clean(value) {
+  return typeof value === "string" ? value.trim() : value == null ? "" : String(value).trim();
+}
+
+function stableTextHash(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/** Quote one argument for a POSIX shell; arguments of plain path characters stay bare. */
+export function shellQuote(value) {
+  const text = String(value);
+  return /^[A-Za-z0-9_./:@+-]+$/.test(text) ? text : `'${text.replace(/'/g, `'"'"'`)}'`;
+}
