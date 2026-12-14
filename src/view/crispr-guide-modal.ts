@@ -672,7 +672,7 @@ export class CrisprGuideModal extends MolBioModal {
   private markSettingsChanged(): void {
     this.settingsStale = true;
     this.formErrorEl?.empty();
-    if (this.staleEl && (this.scanned || this.activeScanController)) this.staleEl.style.display = "";
+    if (this.staleEl && (this.scanned || this.activeScanController)) this.staleEl.style.removeProperty("display");
   }
 
   /** The 1-based inclusive region guides must touch, or null for the whole record. Throws a user-facing message. */
@@ -740,7 +740,7 @@ export class CrisprGuideModal extends MolBioModal {
     const scanHadFocus = this.scanBtn.ownerDocument.activeElement === this.scanBtn;
     this.scanBtn.disabled = true;
     this.scanBtn.textContent = "Scanning…";
-    this.cancelScanBtn.style.display = "";
+    this.cancelScanBtn.style.removeProperty("display");
     this.cancelScanBtn.disabled = false;
 
     const controller = new AbortController();

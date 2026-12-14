@@ -1012,7 +1012,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
       if (preview.warnings.length === 0) {
         this.previewWarningsEl.hide();
       } else {
-        this.previewWarningsEl.style.display = "";
+        this.previewWarningsEl.style.removeProperty("display");
         // Cap visible warnings at 10 entries with a trailing "... N more" hint when
         // the engine returns more. Long warning lists (e.g. 30+ unresolved primer
         // paths in a paste-bomb scenario) would otherwise push the preview region
@@ -1084,14 +1084,14 @@ export class StrategyCanvasFormModal extends MolBioModal {
       actionsEl.hide();
       return;
     }
-    wrapper.style.display = "";
+    wrapper.style.removeProperty("display");
     // The role="alert" + aria-live live on the inner message span ONLY.
     // The outer wrapper carries no role so children aren't part of the
     // alert. setInlineStatus uses setText (replaces children), so we're
     // safe to call it on a span that previously held only text.
     setInlineStatus(messageEl, message, { error: opts.error });
     if (opts.withRetry) {
-      actionsEl.style.display = "";
+      actionsEl.style.removeProperty("display");
       this.retryBtn = actionsEl.createEl("button", {
         text: "Retry",
         cls: "molbio-strategy-retry-btn",
@@ -1133,7 +1133,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
       row.hide();
       return;
     }
-    row.style.display = "";
+    row.style.removeProperty("display");
     for (const c of this.additionalConstructs) {
       const chip = row.createSpan({
         cls: "molbio-strategy-construct-chip",
@@ -1345,8 +1345,8 @@ export class StrategyCanvasFormModal extends MolBioModal {
       this.collisionActionsEl.remove();
       this.collisionActionsEl = null;
     }
-    wrapper.style.display = "";
-    actionsEl.style.display = "";
+    wrapper.style.removeProperty("display");
+    actionsEl.style.removeProperty("display");
     // Use the non-error variant so the visual band reads as a soft
     // status rather than an alarming error. The user hasn't done
     // anything wrong — they're just being asked a confirmation

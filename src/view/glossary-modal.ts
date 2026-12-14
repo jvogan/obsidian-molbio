@@ -457,7 +457,7 @@ export class GlossaryModal extends MolBioModal {
           text: "No matching terms. Try a shorter query.",
         });
       }
-      this.emptyEl.style.display = "";
+      this.emptyEl.style.removeProperty("display");
     } else if (this.emptyEl) {
       this.emptyEl.hide();
     }

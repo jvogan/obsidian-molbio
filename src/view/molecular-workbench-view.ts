@@ -9972,7 +9972,7 @@ export class MolecularWorkbenchView extends ItemView {
     const bounds = (button.closest<HTMLElement>('[data-workbench-concurrent-view="map"]') ?? host).getBoundingClientRect();
     const rect = button.getBoundingClientRect();
     const left = Math.max(8, Math.min(rect.left - hostRect.left, hostRect.width - panel.offsetWidth - 8));
-    panel.style.maxHeight = "";
+    panel.style.removeProperty("max-height");
     const natural = panel.offsetHeight;
     const below = bounds.bottom - rect.bottom - 14;
     const above = rect.top - bounds.top - 14;
@@ -10095,7 +10095,7 @@ export class MolecularWorkbenchView extends ItemView {
         const detailBounds = focusDetail.getBoundingClientRect();
         focusDetail.style.right = `${Math.max(8, viewport.clientWidth - Math.max(bounds.right, detailBounds.width + 8))}px`;
         if (detailBounds.bottom > viewport.clientHeight) {
-          focusDetail.style.top = "";
+          focusDetail.style.removeProperty("top");
           focusDetail.style.bottom = `${viewport.clientHeight - bounds.top + 4}px`;
         }
       };

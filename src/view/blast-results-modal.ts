@@ -1437,7 +1437,7 @@ export class BlastResultsModal extends MolBioModal {
         this.clipboardOfferAvailable = false;
         this.clipboardCandidate = null;
         if (pasteFromClipboardBtnEl) pasteFromClipboardBtnEl.hide();
-        if (clearBtnEl) clearBtnEl.style.display = "";
+        if (clearBtnEl) clearBtnEl.style.removeProperty("display");
         const len = sanitizeSequenceForBlast(candidate).length;
         if (lengthHintEl) {
           lengthHintEl.setText(blastSendHint(len));
@@ -1467,7 +1467,7 @@ export class BlastResultsModal extends MolBioModal {
         // If the clipboard candidate is still available, re-offer it.
         if (this.clipboardCandidate && pasteFromClipboardBtnEl) {
           this.clipboardOfferAvailable = true;
-          pasteFromClipboardBtnEl.style.display = "";
+          pasteFromClipboardBtnEl.style.removeProperty("display");
         }
         if (lengthHintEl) {
           lengthHintEl.setText(blastSendHint(0));
@@ -1526,7 +1526,7 @@ export class BlastResultsModal extends MolBioModal {
       const verdict = looksLikeSequence(this.effectiveSequence());
       const programExpects = QUERY_TYPE_FOR_PROGRAM[this.selectedProgram];
       if (verdict && verdict !== programExpects) {
-        mismatchHintEl.style.display = "";
+        mismatchHintEl.style.removeProperty("display");
         mismatchHintEl.setText(
           `Looks like ${verdict}, but ${this.selectedProgram} expects ${programExpects}. ` +
             `Try ${verdict === "protein" ? "blastp" : "blastn"}, or NCBI will likely return no hits.`,
@@ -1699,7 +1699,7 @@ export class BlastResultsModal extends MolBioModal {
       this.clipboardOfferAvailable = true;
       this.clipboardNote = `Clipboard looks like a ${verdict === "nucleotide" ? "nucleotide" : "protein"} sequence (${sanitized.length.toLocaleString()} ${verdict === "nucleotide" ? "bp" : "residues"}). Click "Paste from clipboard" if you'd like to use it.`;
       if (noteEl) noteEl.setText(this.clipboardNote);
-      if (pasteBtnEl) pasteBtnEl.style.display = "";
+      if (pasteBtnEl) pasteBtnEl.style.removeProperty("display");
       // When the probe classifies the clipboard as protein, bump the consent
       // screen's program/DB select to (blastp, nr) — unless the user has
       // already touched the dropdown themselves. The clipboard
@@ -3350,7 +3350,7 @@ export class BlastResumeRidPrompt extends MolBioModal {
 
   private showError(msg: string): void {
     if (!this.errorEl) return;
-    this.errorEl.style.display = "";
+    this.errorEl.style.removeProperty("display");
     this.errorEl.setText(msg);
   }
 

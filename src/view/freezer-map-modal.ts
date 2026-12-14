@@ -660,7 +660,7 @@ async function keepButtonWidth(button: HTMLButtonElement, run: () => Promise<voi
   if (button.disabled || button.getAttribute("aria-disabled") === "true") return;
   const width = button.offsetWidth;
   if (width) button.style.minWidth = `${width}px`;
-  try { await run(); } finally { button.style.minWidth = ""; }
+  try { await run(); } finally { button.style.removeProperty("min-width"); }
 }
 
 function countLabel(count: number, noun: string): string {

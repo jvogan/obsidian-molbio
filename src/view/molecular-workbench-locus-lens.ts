@@ -480,7 +480,7 @@ export function mountWorkbenchLocusLens(
       orientation,
       "circular",
     );
-    ribbonScroller.style.maxWidth = "";
+    ribbonScroller.style.removeProperty("max-width");
     const availableWidth = Math.max(320, ribbonScroller.clientWidth || 720);
     const pitch = Math.max(8, Math.min(14, (availableWidth - 70) / Math.max(1, projection.positions.length)));
     currentBasePitch = pitch;

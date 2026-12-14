@@ -1942,7 +1942,7 @@ export class MsaModal extends MolBioModal {
       rowEl.toggleClass("is-vault", !manual);
       manualTextarea.style.display = manual ? "" : "none";
       autocompleteWrap.style.display = manual ? "none" : "";
-      regionInput.style.display = "";
+      regionInput.style.removeProperty("display");
       this.populateFeatureOptions(entry);
       const switchLabel = manual ? "Vault file" : "Paste sequence";
       modeSwitchBtn.setText(switchLabel);
@@ -2208,7 +2208,7 @@ export class MsaModal extends MolBioModal {
       container.hide();
       return;
     }
-    container.style.display = "";
+    container.style.removeProperty("display");
     for (const [index, vp] of matches.entries()) {
       const item = container.createDiv({ cls: "molbio-msa-suggestion-item" });
       item.id = `${container.id}-option-${index + 1}`;
@@ -2265,7 +2265,7 @@ export class MsaModal extends MolBioModal {
       container.hide();
       return;
     }
-    container.style.display = "";
+    container.style.removeProperty("display");
     container.createDiv({
       cls: "molbio-msa-source-recovery-heading",
       text: "Needs sequence before alignment",

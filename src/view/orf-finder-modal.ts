@@ -336,7 +336,7 @@ export class OrfFinderModal extends MolBioModal {
     // Reveal the Cancel scan button while the scan is in flight.
     // Hidden again when the scan resolves, errors, or
     // is aborted by the user.
-    if (this.cancelScanBtn) this.cancelScanBtn.style.display = "";
+    if (this.cancelScanBtn) this.cancelScanBtn.style.removeProperty("display");
 
     void findOrfsAsync(
       this.plasmid.sequence ?? "",

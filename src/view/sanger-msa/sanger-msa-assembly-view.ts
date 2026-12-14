@@ -654,7 +654,6 @@ export function renderAssemblyView(
     let pendingX: number | null = null;
     let moveRaf = 0;
 
-    document.body.style.setProperty("--assembly-drag-cursor", "grabbing");
     vpIndicator.classList.add("is-dragging");
 
     function applyMove(ex: number): void {
@@ -712,7 +711,6 @@ export function renderAssemblyView(
       document.removeEventListener("touchmove", onTouchMove);
       document.removeEventListener("mouseup",   onEnd);
       document.removeEventListener("touchend",  onEnd);
-      document.body.style.removeProperty("--assembly-drag-cursor");
       vpIndicator.classList.remove("is-dragging");
 
       // Inertial momentum, disabled for reduced motion.

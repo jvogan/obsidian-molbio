@@ -714,7 +714,7 @@ export class ImportFastaModal extends MolBioModal {
     });
 
     const container = this.recordSelectSetting.settingEl.closest(".molbio-import-record-selector") as HTMLElement | null;
-    if (container) container.style.display = "";
+    if (container) container.style.removeProperty("display");
   }
 
   /** Hide the record-selector dropdown. */

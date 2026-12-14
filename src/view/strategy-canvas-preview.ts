@@ -645,7 +645,7 @@ export function renderStrategyPreviewInto(
     if (preview.warnings.length === 0) {
       targets.warningsEl.hide();
     } else {
-      targets.warningsEl.style.display = "";
+      targets.warningsEl.style.removeProperty("display");
       const WARNING_CAP = 10;
       const total = preview.warnings.length;
       const visible = preview.warnings.slice(0, WARNING_CAP);

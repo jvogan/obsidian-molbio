@@ -380,7 +380,7 @@ export class AllActionsModal extends MolBioModal {
         this.contextBannerEl.hide();
         this.contextBannerEl.setAttribute("aria-hidden", "true");
       } else {
-        this.contextBannerEl.style.display = "";
+        this.contextBannerEl.style.removeProperty("display");
         this.contextBannerEl.removeAttribute("aria-hidden");
         this.contextBannerEl.setAttribute("role", "note");
         this.contextBannerEl.removeAttribute("aria-live");
@@ -600,7 +600,7 @@ export class AllActionsModal extends MolBioModal {
             q ? `No actions match "${q}".` : "No actions available.",
           );
         }
-        this.emptyEl.style.display = "";
+        this.emptyEl.style.removeProperty("display");
       } else {
         this.emptyEl.hide();
       }

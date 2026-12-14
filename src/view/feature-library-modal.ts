@@ -414,7 +414,7 @@ export class EditFeatureModal extends MolBioModal {
       const result = validateFeatureLibrarySequence(raw);
       if (!result.ok) {
         seqError.textContent = result.reason;
-        seqError.style.display = "";
+        seqError.style.removeProperty("display");
         seqArea.classList.add("is-invalid");
         seqArea.setAttribute("aria-invalid", "true");
       } else {
@@ -432,7 +432,7 @@ export class EditFeatureModal extends MolBioModal {
       const result = validateFeatureLibrarySequence(this.sequence);
       if (!result.ok) {
         seqError.textContent = result.reason;
-        seqError.style.display = "";
+        seqError.style.removeProperty("display");
         seqArea.classList.add("is-invalid");
         seqArea.setAttribute("aria-invalid", "true");
       }

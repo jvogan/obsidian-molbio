@@ -449,7 +449,7 @@ export class ImportAccessionModal extends MolBioModal {
   private showStatus(msg: string): void {
     if (!this.statusEl) return;
     this.statusEl.setText(msg);
-    this.statusEl.style.display = "";
+    this.statusEl.style.removeProperty("display");
   }
 
   private clearStatus(): void {
@@ -464,7 +464,7 @@ export class ImportAccessionModal extends MolBioModal {
       // Reveal the alert before mutating its text so assistive technology
       // observes the live-region update instead of discovering pre-filled
       // content only after a display:none transition.
-      this.errorEl.style.display = "";
+      this.errorEl.style.removeProperty("display");
       this.errorEl.setText(msg);
     }
 
@@ -501,7 +501,7 @@ export class ImportAccessionModal extends MolBioModal {
   ): void {
     if (!this.summaryEl) return;
     this.summaryEl.empty();
-    this.summaryEl.style.display = "";
+    this.summaryEl.style.removeProperty("display");
     this.summaryEl.toggleClass("is-ready", true);
     this.summaryEl.createEl("div", {
       cls: "molbio-import-summary-title",
@@ -603,7 +603,7 @@ export class ImportAccessionModal extends MolBioModal {
     );
     this.clearError();
     // Cancel is available only while a request is pending.
-    if (this.cancelFetchBtn) this.cancelFetchBtn.style.display = "";
+    if (this.cancelFetchBtn) this.cancelFetchBtn.style.removeProperty("display");
 
     const label = this.source === "ncbi" ? "NCBI" : "Addgene";
     this.showStatus(`Fetching from ${label}…`);

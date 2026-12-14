@@ -661,7 +661,7 @@ export class FindReplaceModal extends MolBioModal {
           modal.addClass("molbio-find-replace-docked");
           modal.toggleClass("molbio-find-replace-docked--compact", side === null);
           // A resize pin leaves its own top behind; the docked class sets the top.
-          modal.style.top = "";
+          modal.style.removeProperty("top");
           modal.style.left = side !== null
             ? `${side}px`
             : `${Math.max(8, (window.innerWidth - modalRect.width) / 2)}px`;

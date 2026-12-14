@@ -650,7 +650,7 @@ export class PrimerDesignModal extends MolBioModal {
     featureRadio.addEventListener("change", () => {
       if (featureRadio.checked) {
         this.targetMode = "feature";
-        this.featureRow.style.display = "";
+        this.featureRow.style.removeProperty("display");
         this.rangeRow.hide();
         this.clearRangeMessage();
         this.refreshDesignBtnEnabled();
@@ -661,7 +661,7 @@ export class PrimerDesignModal extends MolBioModal {
       if (rangeRadio.checked) {
         this.targetMode = "range";
         this.featureRow.hide();
-        this.rangeRow.style.display = "";
+        this.rangeRow.style.removeProperty("display");
         this.clearRangeMessage();
         this.refreshDesignBtnEnabled();
         this.scheduleDraftSave();
@@ -760,8 +760,8 @@ export class PrimerDesignModal extends MolBioModal {
     pairRadio.addEventListener("change", () => {
       if (pairRadio.checked) {
         this.designMode = "pair";
-        this.productSizeSection.style.display = "";
-        if (this.tailsEl) this.tailsEl.style.display = "";
+        this.productSizeSection.style.removeProperty("display");
+        if (this.tailsEl) this.tailsEl.style.removeProperty("display");
         this.clearRangeMessage();
         this.refreshDesignBtnEnabled();
         this.scheduleDraftSave();
@@ -1021,7 +1021,7 @@ export class PrimerDesignModal extends MolBioModal {
     const issue = this.validateLimits?.();
     if (issue && this.designHintEl) {
       this.designHintEl.setText(issue);
-      this.designHintEl.style.display = "";
+      this.designHintEl.style.removeProperty("display");
       this.designBtn.disabled = true;
       return;
     }
@@ -1031,7 +1031,7 @@ export class PrimerDesignModal extends MolBioModal {
         this.designHintEl.setText(
           "Select a feature or switch to Custom range to design primers.",
         );
-        this.designHintEl.style.display = "";
+        this.designHintEl.style.removeProperty("display");
       }
     } else {
       this.designBtn.removeAttribute("disabled");
@@ -1534,7 +1534,7 @@ export class PrimerDesignModal extends MolBioModal {
    */
   private evenAdviceSlots(container: HTMLElement): void {
     const fit = (): void => {
-      container.style.setProperty("--molbio-advisory-height", "0px");
+      container.style.removeProperty("--molbio-advisory-height");
       const tallest = Math.max(0, ...Array.from(container.querySelectorAll<HTMLElement>(".molbio-primer-advisory-slot")).map((slot) => slot.offsetHeight));
       container.style.setProperty("--molbio-advisory-height", `${tallest}px`);
     };

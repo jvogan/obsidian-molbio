@@ -1111,7 +1111,7 @@ export class OperationsListModal extends MolBioModal {
           copy = "No operations match. Try widening your search.";
         }
         this.emptyFilteredCopyEl.setText(copy);
-        this.emptyFilteredEl.style.display = "";
+        this.emptyFilteredEl.style.removeProperty("display");
       } else {
         this.emptyFilteredEl.hide();
       }

@@ -9584,7 +9584,7 @@ function wireDragHandle(
     track.classList.remove("is-dragging");
     // Reset transform on seq-wrap
     const seqWrap = track.querySelector<HTMLElement>(".molbio-smsa-seq-wrap");
-    if (seqWrap) seqWrap.style.transform = "";
+    if (seqWrap) seqWrap.style.removeProperty("transform");
     ghost.classList.remove("is-visible");
     document.removeEventListener("keydown", onKeyDown);
   }
@@ -9689,7 +9689,7 @@ function wireDragHandle(
     } else {
       // No movement: restore transform
       const seqWrap = track.querySelector<HTMLElement>(".molbio-smsa-seq-wrap");
-      if (seqWrap) seqWrap.style.transform = "";
+      if (seqWrap) seqWrap.style.removeProperty("transform");
     }
   });
 
@@ -10978,7 +10978,7 @@ function renderTraceOverlay(
   // A read that does not align keeps its lane and says why it is empty.
   if (alignmentConfidence(a) === "unaligned") {
     // Unclipped, so the note holds beside the name panel as the body scrolls.
-    area.style.marginLeft = "";
+    area.style.removeProperty("margin-left");
     area.classList.add("is-unaligned");
     area.createEl("div", {
       cls:  "molbio-smsa-no-trace-indicator is-unplaced",

@@ -1392,7 +1392,7 @@ export class CreatePlasmidModal extends MolBioModal {
       if (this.destinationProblem) {
         // The "After create" buttons stay visible when Create is disabled; say why they did nothing.
         this.inlineErrorEl.setText(this.destinationProblem);
-        this.inlineErrorEl.style.display = "";
+        this.inlineErrorEl.style.removeProperty("display");
         return null;
       }
 
@@ -1534,7 +1534,7 @@ export class CreatePlasmidModal extends MolBioModal {
         if (!this.isModalSessionCurrent(session)) return null;
         const msg = err instanceof Error ? err.message : String(err);
         this.inlineErrorEl.setText(`Failed to create file: ${msg}`);
-        this.inlineErrorEl.style.display = "";
+        this.inlineErrorEl.style.removeProperty("display");
         // The path that was free a moment ago may not be: show the one Create would use now.
         this.renderDestination();
         return null;
@@ -1545,7 +1545,7 @@ export class CreatePlasmidModal extends MolBioModal {
       // Say so; a closed dialog has nobody to tell.
       if (run.edited && !run.committed && this.isModalSessionCurrent(session)) {
         this.inlineErrorEl.setText("Nothing was saved because the form changed while the note was being created. Check the details and press Create again.");
-        this.inlineErrorEl.style.display = "";
+        this.inlineErrorEl.style.removeProperty("display");
       }
     }
   }

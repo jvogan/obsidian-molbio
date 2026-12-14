@@ -814,7 +814,7 @@ export class ShortcutsModal extends MolBioModal {
             ? `No shortcuts or commands match "${q}".`
             : `No shortcuts match "${q}". Turn on Show all commands to search every command.`,
         );
-        this.emptyEl.style.display = "";
+        this.emptyEl.style.removeProperty("display");
       } else {
         this.emptyEl.hide();
       }

@@ -2369,7 +2369,7 @@ export class PlasmidLibraryModal extends MolBioModal {
       if (visibleCount === 0) {
         this.populateEmptyStateContent(this.emptyTd);
         this.emptyTd.setAttribute("colspan", String(this.visibleColumnCount()));
-        this.emptyTr.style.display = "";
+        this.emptyTr.style.removeProperty("display");
       } else {
         this.emptyTr.hide();
       }

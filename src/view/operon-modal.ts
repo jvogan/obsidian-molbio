@@ -1197,7 +1197,7 @@ export class OperonModal extends MolBioModal {
       banner.hide();
       return;
     }
-    banner.style.display = "";
+    banner.style.removeProperty("display");
     banner.setAttribute("role", "status");
     const list = banner.createEl("ul", { cls: "molbio-operon-banner-list" });
     for (const w of warnings.slice(0, 6)) {

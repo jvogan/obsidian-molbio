@@ -178,7 +178,7 @@ export class ArticleImportModal extends MolBioModal {
       setButtonDisabledReason(this.importButton, true, "Import is already fetching Crossref metadata.", this.statusEl);
     }
     // Cancel is available only while a request is pending.
-    if (this.cancelFetchBtn) this.cancelFetchBtn.style.display = "";
+    if (this.cancelFetchBtn) this.cancelFetchBtn.style.removeProperty("display");
     try {
       const url = buildCrossrefWorkUrl(doi);
 

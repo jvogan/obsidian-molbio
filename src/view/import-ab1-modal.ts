@@ -380,7 +380,7 @@ export class ImportAb1Modal extends MolBioModal {
     this.multiTraces = null;
     if (this.filenameInput) this.filenameInput.disabled = false;
     // Back to one trace: the Save as row and the Import trace action return.
-    if (this.saveAsRowEl) this.saveAsRowEl.style.display = "";
+    if (this.saveAsRowEl) this.saveAsRowEl.style.removeProperty("display");
     this.createBtn?.setText("Import trace");
     this.updateDestination();
   }

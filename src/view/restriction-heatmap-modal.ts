@@ -621,14 +621,14 @@ export class RestrictionHeatmapModal extends MolBioModal {
     }).slice(0, 24); // Cap so the modal stays compact.
 
     if (matches.length === 0) {
-      this.enzymeAddResultsEl.style.display = "";
+      this.enzymeAddResultsEl.style.removeProperty("display");
       const empty = this.enzymeAddResultsEl.createDiv({ cls: "molbio-rxh-enzyme-add-empty" });
       empty.createEl("div", { cls: "molbio-modal-empty-state-title", text: "No matches." });
       empty.createEl("div", { cls: "molbio-modal-empty-state-desc", text: "Try a different search term." });
       return;
     }
 
-    this.enzymeAddResultsEl.style.display = "";
+    this.enzymeAddResultsEl.style.removeProperty("display");
     for (const enz of matches) {
       const item = this.enzymeAddResultsEl.createEl("button", {
         cls: "molbio-rxh-enzyme-add-item",
@@ -748,7 +748,7 @@ export class RestrictionHeatmapModal extends MolBioModal {
       this.warningsEl.hide();
       return;
     }
-    this.warningsEl.style.display = "";
+    this.warningsEl.style.removeProperty("display");
     for (const w of warnings) {
       this.warningsEl.createDiv({ cls: "molbio-rxh-warning", text: w });
     }

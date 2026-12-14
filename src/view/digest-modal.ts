@@ -1238,7 +1238,7 @@ export class DigestModal extends MolBioModal {
     this.gelHoverCardEl?.remove();
     this.gelHoverCardEl = null;
     // Clear the reserved min-height so the contentEl is reset for next open.
-    this.contentEl.style.minHeight = "";
+    this.contentEl.style.removeProperty("min-height");
     this.contentEl.empty();
     super.onClose();
   }
@@ -1698,7 +1698,7 @@ export class DigestModal extends MolBioModal {
         if (this.allEnzymesWasCollapsed) {
           this.setAllEnzymesCollapsed(true);
         }
-        this.innerFilterInput.style.display = "";
+        this.innerFilterInput.style.removeProperty("display");
         this.innerFilterInput.value = "";
       }
 
@@ -3283,7 +3283,7 @@ export class DigestModal extends MolBioModal {
     const targets = [this.summaryEl, this.cutLocationsEl, this.gelEl, this.tableEl];
     const section = this.tableEl.closest<HTMLElement>(".molbio-digest-result-section");
     if (enzymes.length === 0) {
-      if (section) section.style.minHeight = "";
+      if (section) section.style.removeProperty("min-height");
       for (const target of targets) target.empty();
       this.setDigestPreviewPending(false);
       this.gelEl.toggleClass("is-empty", false);

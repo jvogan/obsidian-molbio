@@ -1163,7 +1163,7 @@ export class TaxonomyModal extends MolBioModal {
       banner.hide();
       return;
     }
-    banner.style.display = "";
+    banner.style.removeProperty("display");
     banner.setAttribute("role", "status");
     if (warnings.length > 0) {
       const list = banner.createEl("ul", { cls: "molbio-taxonomy-banner-list" });

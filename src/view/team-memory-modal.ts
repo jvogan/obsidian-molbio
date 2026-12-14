@@ -798,7 +798,7 @@ export class TeamMemoryModal extends MolBioModal {
     }
     this.placeConsent();
     this.contentEl.scrollTop = 0;
-    if (this.scrollKeepEl) { this.scrollKeepEl.hidden = true; this.scrollKeepEl.style.height = ""; }
+    if (this.scrollKeepEl) { this.scrollKeepEl.hidden = true; this.scrollKeepEl.style.removeProperty("height"); }
   }
 
   /**
@@ -1016,7 +1016,7 @@ export class TeamMemoryModal extends MolBioModal {
     if (split?.classList.contains("is-stale")) split.style.minHeight = `${split.offsetHeight}px`;
     split?.removeClass("is-stale");
     split?.removeAttribute("aria-busy");
-    const settle = () => { if (split) split.style.minHeight = ""; };
+    const settle = () => { if (split) split.style.removeProperty("min-height"); };
     const changePath = this.shareChangePath;
     const focusPath = this.shareFocusPath;
     this.shareChangePath = null;

@@ -11,7 +11,7 @@ export type CanvasFade = "blank" | "shown" | "default";
  * Later paint frames may still write an in-between opacity, which wins over the class.
  */
 export function setCanvasFade(canvas: HTMLElement, fade: CanvasFade): void {
-  canvas.style.opacity = "";
+  canvas.style.removeProperty("opacity");
   canvas.classList.toggle("molbio-canvas-blank", fade === "blank");
   canvas.classList.toggle("molbio-canvas-shown", fade === "shown");
 }

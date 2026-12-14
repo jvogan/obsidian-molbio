@@ -599,7 +599,7 @@ export class PcrModal extends MolBioModal {
     resultsEl.removeAttribute("aria-busy");
     resultsEl.inert = false;
     resultsEl.classList.remove("is-pending");
-    resultsEl.style.minHeight = "";
+    resultsEl.style.removeProperty("min-height");
   }
 
   private clearRenderedResultsAfterInputChange(): void {
@@ -1804,7 +1804,7 @@ export class PcrModal extends MolBioModal {
       manualOpt.selected = true;
       startInput.value = String(selectedRange.startBp);
       endInput.value = String(selectedRange.endBp);
-      manualRow.style.display = "";
+      manualRow.style.removeProperty("display");
     }
 
     targetSelect.addEventListener("change", () => {

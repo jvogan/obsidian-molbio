@@ -225,7 +225,7 @@ function applyCanvasRestrictionOverlayLane(
   const top = strand === "bottom"
     ? Number.parseFloat(canvas.dataset.bottomStrandTop ?? String(lineHeight))
     : Number.parseFloat(canvas.dataset.topStrandTop ?? "0");
-  el.style.display = "";
+  el.style.removeProperty("display");
   el.style.top = `${Number.isFinite(top) ? top : 0}px`;
   el.style.height = `${lineHeight}px`;
   el.classList.add("molbio-seq-canvas-lane-placed");
@@ -9892,8 +9892,8 @@ function stampRestrictionCutBridge(
   const bottomColumn = site.bottomCutColumn;
   if (strand !== "top" || topColumn == null || bottomColumn == null) {
     mark.dataset.restrictBridgeLine = "false";
-    mark.style.setProperty("--molbio-restrict-cut-bridge-left", "0%");
-    mark.style.setProperty("--molbio-restrict-cut-bridge-width", "0%");
+    mark.style.removeProperty("--molbio-restrict-cut-bridge-left");
+    mark.style.removeProperty("--molbio-restrict-cut-bridge-width");
     return;
   }
 
@@ -11603,7 +11603,7 @@ function wireResizeHandle(
       const result = previewFeatureResize(feature, resizeContext, which, startPosition + deltaBp);
       if (!result.ok) {
         restoreBoxGeometry();
-        featureBox.style.opacity = "";
+        featureBox.style.removeProperty("opacity");
         featureBox.classList.add("is-resize-preview");
         showLabel(which === "start" ? "Start cannot pass the end" : "End cannot pass the start", true);
         return;
@@ -13272,8 +13272,8 @@ export function buildMiniMap(layout: LinearLayout, opts: MiniMapOptions): HTMLEl
 
     if (visibleRowIndices.size === 0) {
       // No tracked rows yet — hide the rect rather than show a stale position.
-      viewport.style.left = "";
-      viewport.style.width = "";
+      viewport.style.removeProperty("left");
+      viewport.style.removeProperty("width");
       viewport.classList.toggle("is-collapsed", true);
       return;
     }
@@ -13894,19 +13894,19 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
   };
   const resetOverflowGeometryStyles = (resetScrollTop = false): void => {
     overflowPopover.classList.remove("molbio-seq-overflow-popover--above");
-    overflowPopover.style.left = "";
+    overflowPopover.style.removeProperty("left");
     overflowPopover.classList.remove("is-clamped", "is-scrollable", "is-placed");
-    overflowPopover.style.width = "";
-    overflowPopover.style.maxWidth = "";
-    overflowPopover.style.maxHeight = "";
+    overflowPopover.style.removeProperty("width");
+    overflowPopover.style.removeProperty("max-width");
+    overflowPopover.style.removeProperty("max-height");
     if (resetScrollTop) overflowPopover.scrollTop = 0;
   };
   const resetOverflowAnchorStyles = (): void => {
-    overflowAnchor.style.left = "";
-    overflowAnchor.style.top = "";
+    overflowAnchor.style.removeProperty("left");
+    overflowAnchor.style.removeProperty("top");
     overflowAnchor.classList.remove("is-placed");
-    overflowAnchor.style.width = "";
-    overflowAnchor.style.height = "";
+    overflowAnchor.style.removeProperty("width");
+    overflowAnchor.style.removeProperty("height");
   };
   const updateOverflowGeometry = (): void => {
     if (!overflowGeometryOpen || overflowPopover.hidden || !bar.isConnected) return;

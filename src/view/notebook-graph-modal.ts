@@ -1485,7 +1485,7 @@ export class NotebookGraphModal extends MolBioModal {
       overflowWidth = containerWidth;
       const active = chipRow.ownerDocument.activeElement;
       const hadFocus = overflowChipEls.some((el) => el === active || el.contains(active));
-      for (const el of overflowChipEls) el.style.display = "";
+      for (const el of overflowChipEls) el.style.removeProperty("display");
       overflowSelect.hide();
       const narrow = settleChipRow(chipRow, containerWidth, (folded) => {
         for (const el of overflowChipEls) el.style.display = folded ? "none" : "";

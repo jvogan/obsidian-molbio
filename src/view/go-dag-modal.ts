@@ -734,7 +734,7 @@ export class GoDagModal extends MolBioModal {
       this.warningsEl.hide();
       return;
     }
-    this.warningsEl.style.display = "";
+    this.warningsEl.style.removeProperty("display");
     const banner = this.warningsEl.createDiv({
       cls: "molbio-go-dag-warning-banner",
     });

@@ -780,7 +780,7 @@ export class SangerTraceView extends FileView {
     this.errorEl.empty();
     // The header's band stays while a read loads (CSS reserves its height), so the trace under it
     // does not move down when the read's name and tools arrive.
-    this.headerEl.style.display = "";
+    this.headerEl.style.removeProperty("display");
     this.headerEl.empty();
     this.chromHostEl.empty();
     this.dropWarningStrip();
@@ -805,7 +805,7 @@ export class SangerTraceView extends FileView {
     this.dropReferenceReserve();
     // Delegate to the shared error renderer so the FileView error chrome
     // matches the ```sanger block renderer (renderCodeblockError).
-    this.errorEl.style.display = "";
+    this.errorEl.style.removeProperty("display");
     renderCodeblockError(this.errorEl, "sanger trace", msg);
   }
 
@@ -882,7 +882,7 @@ export class SangerTraceView extends FileView {
   // ── Header bar ────────────────────────────────────────────────────────────
 
   private renderHeader(parsed: ReturnType<typeof parseAb1>): void {
-    this.headerEl.style.display = "";
+    this.headerEl.style.removeProperty("display");
     this.headerEl.empty();
     if (parsed.baseCalls.length === 0) this.dropReferenceReserve();
 

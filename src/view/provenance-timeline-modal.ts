@@ -1036,7 +1036,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       el.hide();
       return;
     }
-    el.style.display = "";
+    el.style.removeProperty("display");
     const first = visibleWarnings[0];
     const more = visibleWarnings.length - 1;
     el.createSpan({

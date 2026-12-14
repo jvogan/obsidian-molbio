@@ -4454,15 +4454,15 @@ export function buildAnnotationPanel(
     panel.dataset.panelVisible = String(active);
     if (active) {
       panel.classList.remove("is-collapsed");
-      panel.style.display = "";
+      panel.style.removeProperty("display");
       // Pin min-width alongside width so flex/grid parents can't
       // squeeze the panel via the overflow-y:auto → min-content=0 path.
       panel.style.width = `${currentPanelWidth}px`;
       panel.style.minWidth = `${currentPanelWidth}px`;
     } else {
       panel.classList.add("is-collapsed");
-      panel.style.width = "";
-      panel.style.minWidth = "";
+      panel.style.removeProperty("width");
+      panel.style.removeProperty("min-width");
     }
   };
   setVisible(visible);
@@ -5362,7 +5362,7 @@ export function buildAnnotationPanel(
     const isEmpty = currentFeatures.length === 0;
     emptyEl.style.display = isEmpty ? "" : "none";
     table.style.display = isEmpty ? "none" : "";
-    toolbar.style.display = "";
+    toolbar.style.removeProperty("display");
 
     if (!isEmpty) {
       renderRows();

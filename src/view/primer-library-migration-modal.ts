@@ -7,5 +7,5 @@ export function offerPrimerLibraryMigration(
 ): void {
   if (!(error && typeof error === "object" && "conversionAvailable" in error && error.conversionAvailable === true)) return;
   parent.setText(error instanceof Error ? error.message : "Convert the hand-kept records before saving.");
-  parent.style.display = "";
+  parent.style.removeProperty("display");
 }

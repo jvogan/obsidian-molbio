@@ -285,7 +285,7 @@ export function confirmCollision(
           // First click: reveal the inline confirm UI. Disable the original
           // buttons so the modal has a single active state at a time.
           confirmRow.empty();
-          confirmRow.style.display = "";
+          confirmRow.style.removeProperty("display");
           renameBtn.setAttribute("disabled", "true");
           overwriteBtn.setAttribute("disabled", "true");
           cancelBtn.setAttribute("disabled", "true");
@@ -654,7 +654,7 @@ export function promptDialog(
         if (opts.validate) {
           const err = opts.validate(val);
           if (err !== null) {
-            errorEl.style.display = "";
+            errorEl.style.removeProperty("display");
             errorEl.setText(err);
             return;
           }

@@ -2764,10 +2764,7 @@ export class ConnectionsCenterModal extends MolBioModal {
           "aria-label": `${this.displayNoteTitle(result.path)}, similarity ${formatScore(result.score)}.`,
         },
       });
-      const dot = btn.createSpan({ cls: "molbio-connections-semantic-dot" });
-      // Dot uses the semantic lens color so the row reads as "this is a
-      // semantic suggestion" at a glance.
-      dot.style.setProperty("--molbio-dot-fill", "var(--molbio-color-lens-semantic)");
+      btn.createSpan({ cls: "molbio-connections-semantic-dot" });
       const text = btn.createSpan({ cls: "molbio-connections-semantic-text" });
       text.createSpan({
         text: this.displayNoteTitle(result.path),

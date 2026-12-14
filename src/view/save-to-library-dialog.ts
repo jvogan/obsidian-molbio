@@ -381,7 +381,7 @@ export class SaveToLibraryDialog extends MolBioModal {
           }
         } catch (e) {
           errorEl.setText(e instanceof Error ? e.message : String(e));
-          errorEl.style.display = "";
+          errorEl.style.removeProperty("display");
           invalidInput.setAttribute("aria-invalid", "true");
           invalidInput.focus();
           return;
@@ -445,7 +445,7 @@ export class SaveToLibraryDialog extends MolBioModal {
             const msg = err instanceof Error ? err.message : String(err);
             const isDuplicateName = msg.startsWith("Primer name already exists");
             errorEl.setText(isDuplicateName ? msg : `Save failed: ${msg}`);
-            errorEl.style.display = "";
+            errorEl.style.removeProperty("display");
             offerPrimerLibraryMigration(errorEl, this.app, libraryPath, err);
             if (isDuplicateName) {
               const invalid = companionNameInput && msg.endsWith(`"${companionName}".`) ? companionNameInput : nameInput;
@@ -489,7 +489,7 @@ export class SaveToLibraryDialog extends MolBioModal {
     } catch (error) {
       if (!this.isModalSessionCurrent(session)) return;
       errorEl.setText(`Could not read the primer library: ${error instanceof Error ? error.message : String(error)}`);
-      errorEl.style.display = "";
+      errorEl.style.removeProperty("display");
     }
   }
 
