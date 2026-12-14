@@ -29,7 +29,7 @@
   "author": "Jacob Vogan",
   "license": "MIT",
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "3dmol": "2.5.2",
     "acorn": "^8.19.0",
     "builtin-modules": "^5.5.0",
