@@ -1,0 +1,74 @@
+---
+molbio-kind: plasmid
+molbio_id: PL-<% tp.date.now("YYYYMMDD-HHmm") %>
+created: <% tp.date.now("YYYY-MM-DD") %>
+<%* const rawParent = await tp.system.prompt("Parent plasmid wikilink (leave blank if de novo)", ""); const parentTarget = typeof rawParent === "string" ? rawParent.trim().replace(/^\[\[/, "").replace(/\]\]$/, "") : ""; if (parentTarget) { const parentLink = `[[${parentTarget}]]`; tR += `molbio-parent-notes:\n  - ${JSON.stringify(parentLink)}\nmolbio-derived-from: ${JSON.stringify(parentLink)}\n`; } %>
+molbio-topology: <% tp.system.suggester(["circular", "linear"], ["circular", "linear"], false, "Topology?") %>
+molbio-length: <% tp.system.prompt("Sequence length (bp)", "0") %>
+molbio-has-sequence: false
+cssclasses:
+  - molbio-workbench-note
+---
+
+# <% tp.file.title %>
+
+## Description
+
+<% tp.system.prompt("One-line description", "") %>
+
+## Sequence
+
+```plasmid
+name: <% tp.file.title %>
+length: 0
+topology: circular
+features:
+  - name: ori
+    type: rep_origin
+    start: 1
+    end: 100
+    strand: +
+sequence: |
+  ; paste sequence here, or leave empty and let MolBio import a GenBank/FASTA
+```
+
+## Lineage
+
+- **Created on:** [[<% tp.date.now("YYYY-MM-DD") %>]]
+
+## Construction notes
+
+<% tp.system.prompt("Cloning strategy (Gibson, Golden Gate, ligation, etc.)", "") %>
+
+- [ ] Design primers <% tp.date.now("YYYY-MM-DD") %> 📅 <% tp.date.now("YYYY-MM-DD", 1) %> #molbio/design
+- [ ] PCR amplify fragments 📅 <% tp.date.now("YYYY-MM-DD", 3) %> #molbio/pcr
+- [ ] Assemble construct 📅 <% tp.date.now("YYYY-MM-DD", 5) %> #molbio/assembly
+- [ ] Transform and pick colonies 📅 <% tp.date.now("YYYY-MM-DD", 6) %> #molbio/transformation
+- [ ] Sanger verify 📅 <% tp.date.now("YYYY-MM-DD", 9) %> #molbio/verification
+
+## Verifications
+
+| Date | Method | Outcome | Trace / Report |
+| ---- | ------ | ------- | -------------- |
+|      |        |         |                |
+
+## Operation reports
+
+> Generated reports backlink to this construct via `molbio-parent-notes`.
+> Use the dataview block below to surface them, or rely on Bases.
+
+```dataview
+TABLE WITHOUT ID
+  file.link AS "Report",
+  operation AS "Operation",
+  operation_status AS "Status",
+  created AS "Date"
+FROM "" WHERE contains(file.outlinks, this.file.link)
+  AND molbio-kind = "operation-report"
+SORT created DESC
+LIMIT 25
+```
+
+## References
+
+-

@@ -1,0 +1,60 @@
+---
+type: molbio-operation-report
+molbio-kind: operation-report
+molbio-node-role: report
+molbio-node-state: review
+# <%* const operation = JSON.stringify(await tp.system.prompt("Operation kind (slug)", "manual-step")); tR += `\noperation: ${operation}\nmolbio-operation: ${operation}\n`; %>
+operation_status: <% tp.system.suggester(["succeeded", "warning", "failed"], ["succeeded", "warning", "failed"], false, "Status?") %>
+source: <% JSON.stringify(await tp.system.prompt("Where did this operation run? (HTTP bridge, MCP, manual…)", "manual")) %>
+by: <% JSON.stringify(tp.user.name || "research") %>
+created: <% tp.date.now("YYYY-MM-DD") %>
+created-on: <% JSON.stringify(`[[${tp.date.now("YYYY-MM-DD")}]]`) %>
+# <%* const rawTarget = await tp.system.prompt("Target note (leave blank if none)", ""); const target = typeof rawTarget === "string" ? rawTarget.trim().replace(/^\[\[/, "").replace(/\]\]$/, "") : ""; if (target) { const link = JSON.stringify(`[[${target}]]`); tR += `\ntarget: ${link}\nmolbio-parent-notes:\n  - ${link}\n`; } %>
+tags:
+  - molbio
+  - operation-report
+  - <% tp.date.now("YYYY-MM") %>
+---
+
+# <% tp.system.prompt("Title (e.g. 'Ligation report - pAAV-GFP')", tp.file.title) %>
+
+<% tp.system.prompt("One-line summary of what happened", "") %>
+
+## Run on
+
+[[<% tp.date.now("YYYY-MM-DD") %>]]
+
+## Inputs
+
+| Reagent / Parameter | Value | Notes |
+| ------------------- | ----- | ----- |
+|                     |       |       |
+
+## Steps
+
+1.
+2.
+3.
+
+## Outputs
+
+| Output | Value | Unit / Notes |
+| ------ | ----- | ------------ |
+|        |       |              |
+
+## Next actions
+
+- [ ] <% tp.system.prompt("First follow-up task", "Verify outcome") %> 📅 <% tp.date.now("YYYY-MM-DD", 1) %> #molbio/follow-up
+- [ ] Document outcome in research notebook #molbio/notes
+
+## Discussion
+
+<% tp.system.prompt("Observations, anomalies, hypotheses…", "") %>
+
+## Artifacts
+
+-
+
+## References
+
+-

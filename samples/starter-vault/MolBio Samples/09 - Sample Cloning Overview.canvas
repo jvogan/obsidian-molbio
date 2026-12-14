@@ -1,0 +1,66 @@
+{
+  "nodes": [
+    {
+      "id": "sample-project",
+      "type": "text",
+      "x": 230,
+      "y": 0,
+      "width": 400,
+      "height": 176,
+      "text": "### Sample Cloning Overview\n\nFollow a link to open a note in this fictional project.\n\n[[MolBio Samples/00 - Sample Project.md|Open Sample Project]]"
+    },
+    {
+      "id": "sample-reference",
+      "type": "text",
+      "x": 0,
+      "y": 264,
+      "width": 260,
+      "height": 120,
+      "text": "**Reference**\n\n[[pUC19.md|pUC19]]"
+    },
+    {
+      "id": "sample-entry",
+      "type": "text",
+      "x": 300,
+      "y": 264,
+      "width": 260,
+      "height": 120,
+      "text": "**Notebook entry**\n\n[[MolBio Samples/03 - pUC19 Digest Review.md|pUC19 Digest Review]]"
+    },
+    {
+      "id": "sample-report",
+      "type": "text",
+      "x": 600,
+      "y": 264,
+      "width": 260,
+      "height": 120,
+      "text": "**Saved result**\n\n[[MolBio Samples/07 - Sample Digest Report.md|Sample Digest Report]]"
+    }
+  ],
+  "edges": [
+    {
+      "id": "link-sample-reference",
+      "fromNode": "sample-project",
+      "fromSide": "left",
+      "toNode": "sample-reference",
+      "toSide": "top",
+      "toEnd": "none"
+    },
+    {
+      "id": "link-sample-entry",
+      "fromNode": "sample-project",
+      "fromSide": "bottom",
+      "toNode": "sample-entry",
+      "toSide": "top",
+      "toEnd": "none"
+    },
+    {
+      "id": "link-sample-report",
+      "fromNode": "sample-project",
+      "fromSide": "right",
+      "toNode": "sample-report",
+      "toSide": "top",
+      "toEnd": "none"
+    }
+  ]
+}

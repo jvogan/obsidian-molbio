@@ -1,0 +1,59 @@
+name: Module, MCP, or agent issue
+description: Report local adapter, HTTP bridge, MCP server, or agent-output problems.
+title: "[Agent/Module]: "
+labels: ["modules", "agent"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** [Report security concerns privately](https://github.com/jvogan/obsidian-molbio/security/advisories/new).
+
+        Leave out vault names, notes, file paths, credentials, patient data, and unpublished work.
+        Do not paste commands, logs, requests, or responses. Even `/health` includes your vault name.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - Module Manager
+        - Local module probe
+        - Local module run
+        - HTTP bridge
+        - MCP server
+        - Agent-created output
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: What are you running?
+      description: Give the MolBio and Obsidian versions, operating system, and MCP client name if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What were you trying to do?
+      description: Describe the action and the result you expected. Use a built-in tool name if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What happened instead?
+      description: Summarize the error in your own words. Include the HTTP status code if you know it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Which settings were on at the time?
+      description: Check only the ones you know were on. Leave your settings unchanged.
+      options:
+        - label: Enable HTTP bridge
+        - label: Allow write access via HTTP bridge
+        - label: Allow local module runs via HTTP bridge
+        - label: Allow outbound network fetches via HTTP bridge
+        - label: Module enabled
+        - label: Module visible to agents

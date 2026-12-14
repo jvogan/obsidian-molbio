@@ -1,0 +1,37 @@
+{
+  "name": "obsidian-molbio-mcp",
+  "version": "1.0.0",
+  "description": "MCP server wrapping the obsidian-molbio HTTP bridge — exposes plasmid CRUD as first-class MCP tools",
+  "type": "module",
+  "main": "molbio-mcp.js",
+  "scripts": {
+    "start": "node molbio-mcp.js"
+  },
+  "bin": {
+    "molbio-mcp": "./molbio-mcp.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "undici": "8.14.1"
+  },
+  "overrides": {
+    "@hono/node-server": "2.1.6",
+    "body-parser": "2.4.0",
+    "fast-uri": "^3.1.9",
+    "hono": "^4.13.16",
+    "ip-address": "^10.7.1",
+    "qs": "6.16.1",
+    "zod": "4.6.6"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "keywords": [
+    "obsidian",
+    "molbio",
+    "mcp",
+    "plasmid",
+    "biology"
+  ],
+  "license": "MIT"
+}

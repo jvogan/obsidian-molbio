@@ -1,0 +1,51 @@
+name: Install or update problem
+description: Report install, update, or missing release file problems.
+title: "[Install]: "
+labels: ["install"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** [Report security concerns privately](https://github.com/jvogan/obsidian-molbio/security/advisories/new).
+
+        Leave out vault names, notes, file paths, credentials, patient data, unpublished work, and console logs.
+  - type: input
+    id: version
+    attributes:
+      label: MolBio version
+      description: Enter the version you tried to install, or “unknown” if you cannot tell.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - Obsidian Community plugins
+        - AI agent install
+        - Manual install from the release files
+        - BRAT
+        - Build from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Which step failed? Summarize any error in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Which Obsidian version and operating system are you using?
+      description: If you know, say whether Restricted mode is on.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: For a manual install, are any plugin files missing?
+      description: Check for `manifest.json`, `main.js`, and `styles.css`. List only the missing filenames.

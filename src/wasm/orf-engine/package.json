@@ -1,0 +1,16 @@
+{
+  "name": "orf-engine",
+  "type": "module",
+  "version": "0.1.0",
+  "license": "MIT",
+  "files": [
+    "orf_engine_bg.wasm",
+    "orf_engine.js",
+    "orf_engine.d.ts"
+  ],
+  "main": "orf_engine.js",
+  "types": "orf_engine.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

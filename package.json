@@ -1,0 +1,53 @@
+{
+  "name": "obsidian-molbio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Map plasmids, run digests, plan cloning, design primers, and align sequences in an open-source molecular biology workbench. Keep your research notebook and inventory as plain Markdown notes that your AI agents can read and write.",
+  "main": "main.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "npm run typecheck && node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "lint": "eslint main.ts src",
+    "lint:a11y": "node scripts/lint-a11y-labels.mjs",
+    "test": "npm run test:core",
+    "test:core": "node --experimental-strip-types --no-warnings --test \"tests/*.test.mjs\" \"tests/*.test.mts\"",
+    "check:release-version": "node scripts/test-release-version.mjs",
+    "package:release": "npm run build && node scripts/package-release.mjs",
+    "test:release-package": "node scripts/test-release-package.mjs"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "bioinformatics",
+    "plasmid",
+    "molecular-biology"
+  ],
+  "author": "Jacob Vogan",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "3dmol": "2.5.2",
+    "acorn": "^8.19.0",
+    "builtin-modules": "^5.5.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-obsidianmd": "^0.6.0",
+    "obsidian": "1.11.4",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.35.1",
+    "yaml": "^2.9.1"
+  },
+  "overrides": {
+    "moment": "^2.31.0",
+    "@microsoft/eslint-plugin-sdl": {
+      "eslint-plugin-n": "17.24.0"
+    }
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

@@ -1,0 +1,43 @@
+name: UI or workflow confusion
+description: Tell us where you got stuck or what was hard to find.
+title: "[UX]: "
+labels: ["ux"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** [Report security concerns privately](https://github.com/jvogan/obsidian-molbio/security/advisories/new).
+
+        Leave out vault names, notes, file paths, credentials, patient data, and unpublished work. Check screenshots for private details.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - First-run welcome
+        - Workbench / plasmid panel
+        - Generated note
+        - Home or project sidebar
+        - Notebook
+        - Construct workflow
+        - Library / database
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: expectation
+    attributes:
+      label: What were you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: confusion
+    attributes:
+      label: What was confusing?
+      description: Which button, menu, or step was unclear? What did you expect to happen?
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: MolBio and Obsidian versions

@@ -1,0 +1,29 @@
+name: Docs feedback
+description: Report unclear, stale, or missing documentation.
+title: "[Docs]: "
+labels: ["docs"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** [Report security concerns privately](https://github.com/jvogan/obsidian-molbio/security/advisories/new).
+
+        Use only public or made-up examples. Leave out sequences, patient data, unpublished work, vault names, notes, file paths, and credentials.
+  - type: input
+    id: page
+    attributes:
+      label: Page or section
+      placeholder: "README, Manual install"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What is wrong or missing?
+      description: Tell us which step was unclear or what happened when you followed it.
+    validations:
+      required: true
+  - type: textarea
+    id: suggested
+    attributes:
+      label: What wording would help?

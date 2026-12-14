@@ -1,0 +1,53 @@
+name: Biology result concern
+description: Report a result that looks wrong or differs from what you expected.
+title: "[Biology]: "
+labels: ["biology-result", "needs-review"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** [Report security concerns privately](https://github.com/jvogan/obsidian-molbio/security/advisories/new).
+
+        Use only public or made-up examples. Leave out sequences, patient data, unpublished work, vault names, notes, file paths, and credentials.
+  - type: dropdown
+    id: operation
+    attributes:
+      label: Operation
+      options:
+        - Import / export
+        - Restriction digest
+        - Ligation
+        - PCR / primer design
+        - Gibson / Golden Gate
+        - Gateway
+        - Codon optimization
+        - Alignment / MSA
+        - Annotation / features
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: Describe the operation and how you checked the expected result.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What did MolBio show?
+      description: Summarize the difference in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Can you reproduce this with a built-in sample?
+      description: If so, give the sample name, steps, and MolBio version.
+  - type: checkboxes
+    id: review
+    attributes:
+      label: Impact
+      options:
+        - label: This may affect other results or how I interpret them.

@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use MolBio in your research, please cite it using these metadata."
+title: MolBio
+type: software
+authors:
+  - family-names: Vogan
+    given-names: Jacob
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/jvogan/obsidian-molbio"
