@@ -30,7 +30,7 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.20.7",
-    "3dmol": "2.5.2",
+    "3dmol": "2.5.5",
     "acorn": "^8.19.0",
     "builtin-modules": "^5.5.0",
     "esbuild": "^0.28.2",
