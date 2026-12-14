@@ -1,0 +1,24 @@
+{
+  "_doc": [
+    "Allowlist for scripts/lint-a11y-labels.mjs.",
+    "Each key is a path relative to repo root; each value is a list of",
+    "substrings. Any finding whose code snippet contains an allowlisted",
+    "substring is suppressed. We use substrings (vs. line numbers) so the",
+    "allowlist survives unrelated edits that shift line numbers.",
+    "",
+    "Add a one-line WHY below each entry so future readers see the rationale."
+  ],
+
+  "src/view/ui-utils.ts": [
+    "el.setAttribute(\"role\", \"tab\")"
+  ],
+
+  "src/view/glossary-modal.ts": [
+    "summary.setAttribute(\"role\", \"button\")"
+  ],
+
+  "src/view/inventory-note-card.ts": [
+    "actions.createEl(\"button\", { text,",
+    "WHY: the button's visible text comes from a [label, action] pair (Use…, Update), which the lint cannot read statically."
+  ]
+}

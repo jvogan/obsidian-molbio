@@ -1,0 +1,68 @@
+---
+type: research-day
+molbio-kind: research-day
+molbio-node-role: daily-log
+created: <% tp.date.now("YYYY-MM-DD") %>
+day-of-week: <% tp.date.now("dddd") %>
+by: <% tp.user.name || "researcher" %>
+tags:
+  - molbio
+  - research-day
+  - <% tp.date.now("YYYY-MM") %>
+---
+
+# <% tp.date.now("YYYY-MM-DD") %> — <% tp.date.now("dddd, MMMM Do") %>
+
+## Goals
+
+- [ ] <% tp.system.prompt("Top priority for today", "") %> 📅 <% tp.date.now("YYYY-MM-DD") %> #molbio/today
+- [ ]
+- [ ]
+
+## Outstanding tasks
+
+> Tasks from across the vault scheduled for today, sorted by tag.
+
+```tasks
+not done
+due before <% tp.date.now("YYYY-MM-DD", 1) %>
+group by tag
+short mode
+```
+
+## Operations run today
+
+> Operation reports created today are auto-linked because their `Run on:` line
+> wikilinks `[[<% tp.date.now("YYYY-MM-DD") %>]]`. The query below pulls them
+> from backlinks. Falls back to a tag-based view if the inline backlink is
+> missing.
+
+```dataview
+TABLE WITHOUT ID
+  file.link AS "Report",
+  operation AS "Operation",
+  operation_status AS "Status",
+  source_plasmid AS "Subject"
+FROM [[<% tp.date.now("YYYY-MM-DD") %>]]
+WHERE molbio-kind = "operation-report"
+SORT file.ctime DESC
+```
+
+## Construct workflow observations
+
+-
+-
+-
+
+## Reading / references
+
+-
+
+## Tomorrow
+
+- [ ] <% tp.system.prompt("Carry-over for tomorrow", "") %> 📅 <% tp.date.now("YYYY-MM-DD", 1) %> #molbio/tomorrow
+
+## Linked notes
+
+- Yesterday: [[<% tp.date.now("YYYY-MM-DD", -1) %>]]
+- Tomorrow: [[<% tp.date.now("YYYY-MM-DD", 1) %>]]

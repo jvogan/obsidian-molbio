@@ -1,0 +1,52 @@
+name: Biology result concern
+description: Report a suspected incorrect sequence, primer, digest, assembly, feature, or report result.
+title: "[Biology]: "
+labels: ["biology-result", "needs-review"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic, minimal, or redacted sequences when possible. Do not paste secrets, proprietary constructs, patient data, unpublished experimental data, tokens, or full private vault notes.
+  - type: dropdown
+    id: operation
+    attributes:
+      label: Operation
+      options:
+        - Import / export
+        - Restriction digest
+        - Ligation
+        - PCR / primer design
+        - Gibson / Golden Gate
+        - Gateway
+        - Codon optimization
+        - Alignment / MSA
+        - Annotation / features
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input and expected result
+      description: Include minimal sequence/feature excerpts when possible.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include generated report/provenance paths or safe excerpts.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence to attach
+      description: Add screenshots, generated note/report/provenance paths, MolBio version, and any safe sequence/feature excerpts needed to reproduce.
+  - type: checkboxes
+    id: review
+    attributes:
+      label: Review status
+      options:
+        - label: I reviewed the generated note/report before using it experimentally.
+        - label: This may affect downstream use or data interpretation.

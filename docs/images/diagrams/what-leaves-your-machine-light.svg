@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 624" width="860" height="624" role="img" aria-labelledby="t d">
+<title id="t">What leaves your machine</title>
+<desc id="d">MolBio sends nothing on its own. A left panel lists what stays on your computer. Four groups on the right list the optional network features by trigger: after a prompt in the app (after you choose Do not ask again, BLAST skips the prompt for a selected sequence; a pasted sequence always asks), when you start a lookup or import, one-time downloads that send no vault data, and optional services that need your own account or key.</desc>
+<style>text{font-family:"Source Serif 4",Georgia,"Iowan Old Style",serif;font-kerning:normal}.m{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size-adjust:none}</style>
+<defs></defs>
+<rect x="0.5" y="0.5" width="859" height="623" rx="14" fill="#f6f5f9" stroke="#dcd8e5"/>
+<text x="28" y="42" font-size="20" font-weight="600" fill="#17151d">What leaves your machine</text>
+<text x="28" y="66" font-size="14" fill="#6b647a">MolBio sends nothing on its own. Each network feature runs only when you use it.</text>
+<rect x="14" y="92" width="296" height="470" rx="10" fill="#ffffff" stroke="#0b7a74" stroke-width="1.5"/>
+<text x="32" y="124" font-size="17" font-weight="600" fill="#17151d">Stays on your computer</text>
+<circle cx="36" cy="157" r="4.5" fill="#0b7a74"/>
+<text x="50" y="162" font-size="15" font-weight="600" fill="#17151d">Notes and sequences</text>
+<text x="50" y="182" font-size="14" fill="#6b647a">stored as Markdown in your vault</text>
+<circle cx="36" cy="238.9" r="4.5" fill="#0b7a74"/>
+<text x="50" y="243.9" font-size="15" font-weight="600" fill="#17151d">Built-in analysis</text>
+<text x="50" y="263.9" font-size="14" fill="#6b647a">digests, primers and cloning</text>
+<circle cx="36" cy="320.8" r="4.5" fill="#0b7a74"/>
+<text x="50" y="325.8" font-size="15" font-weight="600" fill="#17151d">3D structure viewer</text>
+<text x="50" y="345.8" font-size="14" fill="#6b647a">bundled, no code downloaded</text>
+<circle cx="36" cy="402.7" r="4.5" fill="#0b7a74"/>
+<text x="50" y="407.7" font-size="15" font-weight="600" fill="#17151d">No telemetry or analytics</text>
+<text x="50" y="427.7" font-size="14" fill="#6b647a">dialog counts are never sent</text>
+<circle cx="36" cy="484.6" r="4.5" fill="#0b7a74"/>
+<text x="50" y="489.6" font-size="15" font-weight="600" fill="#17151d">Share and export</text>
+<text x="50" y="509.6" font-size="14" fill="#6b647a">write local files, upload nothing</text>
+<rect x="326" y="92" width="520" height="132" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<rect x="326" y="92" width="5" height="132" rx="2" fill="#b7811c"/>
+<text x="346" y="120" font-size="16" font-weight="600" fill="#17151d">Asks first</text>
+<rect x="696.4846" y="102" width="133.5154" height="24" rx="12.0" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="763.2423" y="118.42" font-size="13" text-anchor="middle" fill="#6b647a">prompt in the app</text>
+<text x="346" y="146" font-size="14"><tspan font-weight="600" fill="#17151d">NCBI BLAST: </tspan><tspan font-weight="400" fill="#3f3a4a">the selected or pasted sequence and search settings</tspan></text>
+<text x="346" y="168" font-size="14"><tspan font-weight="600" fill="#17151d">Do not ask again: </tspan><tspan font-weight="400" fill="#3f3a4a">skips the BLAST prompt for selections only</tspan></text>
+<text x="346" y="190" font-size="14"><tspan font-weight="600" fill="#17151d">Structure lookup: </tspan><tspan font-weight="400" fill="#3f3a4a">UniProt, AlphaFold, RCSB get a name or accession</tspan></text>
+<text x="346" y="212" font-size="14"><tspan font-weight="600" fill="#17151d">ESMFold: </tspan><tspan font-weight="400" fill="#3f3a4a">also the protein sequence, up to 768 residues</tspan></text>
+<rect x="326" y="234" width="520" height="110" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<rect x="326" y="234" width="5" height="110" rx="2" fill="#b7811c"/>
+<text x="346" y="262" font-size="16" font-weight="600" fill="#17151d">When you start a lookup or import</text>
+<rect x="719.5790999999999" y="244" width="110.42090000000002" height="24" rx="12.0" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="774.78955" y="260.42" font-size="13" text-anchor="middle" fill="#6b647a">on your action</text>
+<text x="346" y="288" font-size="14"><tspan font-weight="600" fill="#17151d">NCBI E-utilities: </tspan><tspan font-weight="400" fill="#3f3a4a">an accession, a taxon, or a locus range</tspan></text>
+<text x="346" y="310" font-size="14"><tspan font-weight="600" fill="#17151d">Addgene: </tspan><tspan font-weight="400" fill="#3f3a4a">a GenBank URL.  </tspan><tspan font-weight="600" fill="#17151d">Crossref: </tspan><tspan font-weight="400" fill="#3f3a4a">a DOI you enter</tspan></text>
+<text x="346" y="332" font-size="14"><tspan font-weight="600" fill="#17151d">STRING: </tspan><tspan font-weight="400" fill="#3f3a4a">protein IDs and species.  </tspan><tspan font-weight="600" fill="#17151d">QuickGO: </tspan><tspan font-weight="400" fill="#3f3a4a">GO term IDs</tspan></text>
+<rect x="326" y="354" width="520" height="66" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<rect x="326" y="354" width="5" height="66" rx="2" fill="#b7811c"/>
+<text x="346" y="382" font-size="16" font-weight="600" fill="#17151d">One-time downloads</text>
+<rect x="729.7607" y="364" width="100.23930000000001" height="24" rx="12.0" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="779.88035" y="380.42" font-size="13" text-anchor="middle" fill="#6b647a">no vault data</text>
+<text x="346" y="408" font-size="14"><tspan font-weight="600" fill="#17151d">GitHub Releases: </tspan><tspan font-weight="400" fill="#3f3a4a">CRISPR and E. coli reference data, on first use</tspan></text>
+<rect x="326" y="430" width="520" height="132" rx="10" fill="#ffffff" stroke="#dcd8e5" stroke-width="1"/>
+<rect x="326" y="430" width="5" height="132" rx="2" fill="#b7811c"/>
+<text x="346" y="458" font-size="16" font-weight="600" fill="#17151d">Optional, with your own account or key</text>
+<rect x="729.7607" y="440" width="100.23930000000001" height="24" rx="12.0" fill="#eeecf3" stroke="#dcd8e5" stroke-width="1"/>
+<text x="779.88035" y="456.42" font-size="13" text-anchor="middle" fill="#6b647a">only if set up</text>
+<text x="346" y="484" font-size="14"><tspan font-weight="600" fill="#17151d">Biohub: </tspan><tspan font-weight="400" fill="#3f3a4a">the protein sequence and your token (ESM-C, ESM3 modules)</tspan></text>
+<text x="346" y="506" font-size="14"><tspan font-weight="600" fill="#17151d">NVIDIA hosted API: </tspan><tspan font-weight="400" fill="#3f3a4a">the DNA and your key (Evo 2 module)</tspan></text>
+<text x="346" y="528" font-size="14"><tspan font-weight="600" fill="#17151d">Notion add-on: </tspan><tspan font-weight="400" fill="#3f3a4a">stock requests and a dated copy of stock</tspan></text>
+<text x="346" y="550" font-size="14"><tspan font-weight="600" fill="#17151d">Modules you add: </tspan><tspan font-weight="400" fill="#3f3a4a">whichever endpoints you configure</tspan></text>
+<text x="28" y="594" font-size="14" fill="#3f3a4a">To stay fully offline, skip these actions and keep the bridge and remote-capable modules off.</text>
+<text x="28" y="614" font-size="14" fill="#6b647a">The full list, with what each service receives, is in PRIVACY.md.</text>
+</svg>

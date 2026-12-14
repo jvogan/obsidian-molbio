@@ -1,0 +1,28 @@
+name: Docs feedback
+description: Report unclear, stale, or missing documentation.
+title: "[Docs]: "
+labels: ["docs"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic, minimal, or redacted examples when possible. Do not paste secrets, proprietary constructs, patient data, unpublished experimental data, tokens, or full private vault notes.
+  - type: input
+    id: page
+    attributes:
+      label: Page or section
+      placeholder: "README, MCP README, a specific workflow"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What is wrong or missing?
+      description: Include the screenshot, command, or workflow step that disagrees with the docs.
+    validations:
+      required: true
+  - type: textarea
+    id: suggested
+    attributes:
+      label: Suggested wording or example
+      description: Screenshots and short replacement text are useful.
