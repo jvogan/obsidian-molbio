@@ -31,7 +31,7 @@
   "devDependencies": {
     "@types/node": "^22.20.7",
     "3dmol": "2.5.2",
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "builtin-modules": "^5.5.0",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
