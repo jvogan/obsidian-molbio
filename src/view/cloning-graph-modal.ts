@@ -9,14 +9,12 @@
  *
  *   - One column per workflow role: SAMPLES → INSERTS → PRIMERS →
  *     STEPS → ASSEMBLY → QC → FINAL (+ REPORTS if any).
- *   - Rounded node cards (bold title + 1-line descriptor).
- *   - Bezier-curve edges with arrowheads.
- *   - Numbered circular flow markers at edge midpoints.
+ *   - Flat node cards with a title and a wrapping descriptor.
+ *   - Numbered connectors routed around intervening cards.
  *   - Active spine (SAMPLES → STEPS → ASSEMBLY → QC + FINAL)
  *     highlighted with `var(--text-accent)`; off-spine inputs
  *     (primers branching into PCR) rendered muted by default.
- *   - Click a node → bright outline + detail panel on the right.
- *   - Hover → 1px lift + thickened edge.
+ *   - Click a node to inspect it or follow its neighbors.
  *
  * The layout math is a pure helper (`computeCloningGraphLayout`) so
  * tests can exercise it without an Obsidian runtime. The Modal class
@@ -32,12 +30,14 @@
  */
 
 import { App, FuzzySuggestModal, renderResults, type FuzzyMatch, TFile } from "obsidian";
+import { cloningGraphScreen } from "./cloning-graph-screen";
 import { captureAndRestoreFocus } from "./modal-utils";
 import { setSvgAccessibleLabel } from "../util/svg-accessible-label";
 import { MolBioModal } from "./molbio-modal";
 import { renderModalFooter } from "./modal-footer-actions";
 import { peekRestorablePersistedState, splitListInput } from "./strategy-canvas-preview";
 import { readAllRelation } from "../molbio-relation-keys";
+import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import { vaultLocalStorageKey } from "../util/vault-namespace";
 import { isDefaultScopePath } from "../vault-scope";
 import {
@@ -198,9 +198,11 @@ export function computeCloningGraphLayout(
   // emit nodes. The spine is the chain of WORKFLOW STEPS that the
   // backbone passes through:
   //   backbone → (digest if hasDigest else nothing) → assembly → qc → final
-  // Inserts/primers are feeders into the spine; PCR is a feeder on the
-  // insert's path; reports hang off final. None of those are spine.
-  const hasDigest = enzymes.length > 0;
+  // One-pot Type IIS Golden Gate performs restriction + ligation in a single
+  // reaction, so it does not emit a separate pre-assembly Digest step.
+  const isOnePotGoldenGate = method === "Golden Gate"
+    && enzymes.some((e) => isTypeIIsEnzymeName(e));
+  const hasDigest = enzymes.length > 0 && !isOnePotGoldenGate;
   const willPcr = primers.length > 0;
 
   const nodes: CloningGraphNode[] = [];
@@ -291,10 +293,13 @@ export function computeCloningGraphLayout(
   );
 
   // FINAL (col 6) - spine.
+  const finalSubtitle = insertName.toLowerCase() === input.plasmid.name.trim().toLowerCase()
+    ? input.plasmid.name
+    : `${input.plasmid.name} + ${insertName}`;
   nodes.push(
     makeNode("final", "final", 0, {
       title: "Final plasmid",
-      subtitle: `${input.plasmid.name} + ${insertName}`,
+      subtitle: finalSubtitle,
       isOnActiveSpine: true,
     }),
   );
@@ -319,9 +324,9 @@ export function computeCloningGraphLayout(
   });
 
   // ── Edges ──────────────────────────────────────────────────────────────
-  // Emit in the order the cloning narrative reads: spine first
-  // (backbone → digest → assembly → QC; assembly → final), then
-  // off-spine inputs (primers → PCR; insert → digest/PCR).
+  // Emit in causal stage order (inputs into STEPS first, then STEPS into
+  // ASSEMBLY, then ASSEMBLY outputs, then REPORTS) so numbered steps match
+  // actual bench execution order.
   const edges: CloningGraphEdge[] = [];
   let seq = 1;
   const push = (fromId: string, toId: string, label?: string, onSpine = true): void => {
@@ -335,35 +340,42 @@ export function computeCloningGraphLayout(
     });
   };
 
-  // Backbone routing - through digest if enzymes are present. Both
-  // segments are spine (backbone→digest→assembly is the central path).
+  const digestPcrAmplicon = method === "Ligation" && willPcr && hasDigest;
+
+  // Stage 1: Inputs feeding preparation steps (Digest / PCR).
   if (hasDigest) {
     push("backbone", "digest", "digest");
-    push("digest", "assembly", "linearized");
-  } else {
-    push("backbone", "assembly", "vector");
   }
-
-  // Insert routing - off-spine (the insert is a feeder, not the backbone).
   if (willPcr) {
     push("insert", "pcr", "amplify", false);
-    push("pcr", "assembly", "amplicon", false);
+    for (const pid of primerIds) {
+      push(pid, "pcr", "primer", false);
+    }
   } else if (hasDigest) {
     push("insert", "digest", "co-digest", false);
-  } else {
-    push("insert", "assembly", "insert", false);
+  }
+  if (digestPcrAmplicon) {
+    push("pcr", "digest", "digest amplicon", false);
   }
 
-  // Primer routing - always off-spine (primers are scaffold feeders).
-  for (const pid of primerIds) {
-    if (willPcr) {
-      push(pid, "pcr", "primer", false);
-    } else {
+  // Stage 2: Prepared fragments or direct inputs feeding ASSEMBLY.
+  if (hasDigest) {
+    push("digest", "assembly", "linearized");
+  } else {
+    push("backbone", "assembly", isOnePotGoldenGate ? "one-pot" : "vector");
+  }
+  if (willPcr && !digestPcrAmplicon) {
+    push("pcr", "assembly", "amplicon", false);
+  } else if (!willPcr && !hasDigest) {
+    push("insert", "assembly", isOnePotGoldenGate ? "part" : "insert", false);
+  }
+  if (!willPcr) {
+    for (const pid of primerIds) {
       push(pid, "assembly", "primer", false);
     }
   }
 
-  // Spine endpoints - assembly → qc, assembly → final.
+  // Stage 3: Spine endpoints - assembly → qc, assembly → final.
   push("assembly", "qc", "verify");
   push("assembly", "final", "yields");
 
@@ -434,8 +446,12 @@ function assemblyTitle(method: AssemblyMethod): string {
 const UNCONFIGURED = "Unconfigured — edit in Strategy Canvas";
 
 function assemblySubtitle(method: AssemblyMethod, enzymes: readonly string[], primerCount: number): string {
+  if (method === "Gibson" && primerCount > 0) {
+    const enzSuffix = enzymes.length > 0 ? ` · ${enzymes.slice(0, 2).join(", ")}` : "";
+    return `Overlap assembly · ${primerCount} primer${primerCount === 1 ? "" : "s"}${enzSuffix}`;
+  }
   if (method === "Golden Gate") {
-    const enz = enzymes.find((e) => TYPE_IIS.has(e.toLowerCase().trim()));
+    const enz = enzymes.find((e) => isTypeIIsEnzymeName(e));
     return enz ? `${enz} · one-pot Type IIS` : UNCONFIGURED;
   }
   if (method === "PCR" && primerCount > 0) return `Overlap-extension · ${primerCount} primer${primerCount === 1 ? "" : "s"}`;
@@ -443,7 +459,18 @@ function assemblySubtitle(method: AssemblyMethod, enzymes: readonly string[], pr
   return UNCONFIGURED;
 }
 
-const TYPE_IIS = new Set(["bsai", "bsmbi", "esp3i", "sapi", "bbsi", "aari", "paqci"]);
+const TYPE_IIS = new Set([
+  "bsai", "bsmbi", "esp3i", "sapi", "bbsi", "aari", "paqci",
+  "bsmai", "btgzi", "bfuai", "eari", "mlyi", "foki", "bspqi", "btsi", "hgai",
+]);
+
+function isTypeIIsEnzymeName(raw: string): boolean {
+  const normalized = raw.toLowerCase().trim();
+  if (!normalized) return false;
+  if (TYPE_IIS.has(normalized)) return true;
+  const base = normalized.replace(/-(?:hfv?\d*|v\d+|fd)$/i, "");
+  return TYPE_IIS.has(base);
+}
 
 /**
  * Build a bezier-curve path from `(sx,sy)` to `(tx,ty)` using a
@@ -674,6 +701,8 @@ let methodIdSeq = 0;
 export class CloningGraphModal extends MolBioModal {
   private readonly cloneOpts: CloningGraphModalOptions;
   private layout: CloningGraphLayout | null = null;
+  private sourceLayout: CloningGraphLayout | null = null;
+  private routes: ReturnType<typeof cloningGraphScreen>["routes"] = new Map();
   private rootEl!: HTMLDivElement;
   private graphEl: HTMLDivElement | null = null;
   private svgEl: SVGSVGElement | null = null;
@@ -681,12 +710,15 @@ export class CloningGraphModal extends MolBioModal {
   private nodeEls: Map<string, HTMLButtonElement> = new Map();
   private selectedNodeId: string | null = null;
   private currentZoom = 1;
+  private inOverview = false;
   private methodSelectEl: HTMLSelectElement | null = null;
   private pendingFitFrame: number | null = null;
   private pendingFitTimers: number[] = [];
   private userInteractedWithViewport = false;
   private programmaticScrollPending = false;
   private detachViewportListeners: (() => void) | null = null;
+  private provenanceHydrated = false;
+  private userChangedMethod = false;
 
   // Hub-embed mode (see ConstructDepsModal for the same pattern).
   private readonly hubEmbed: boolean;
@@ -765,23 +797,96 @@ export class CloningGraphModal extends MolBioModal {
   private attachViewportInteractionListeners(graphEl: HTMLElement): void {
     this.detachViewportListeners?.();
     const markInteracted = (): void => {
+      this.programmaticScrollPending = false;
       this.userInteractedWithViewport = true;
       this.cancelPendingFit();
     };
+    const wheel = (event: WheelEvent) => {
+      markInteracted();
+      if (!event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = graphEl.getBoundingClientRect();
+      const x = event.clientX - rect.left, y = event.clientY - rect.top;
+      const scale = this.currentZoom;
+      const left = (graphEl.scrollLeft + x) / scale, top = (graphEl.scrollTop + y) / scale;
+      const delta = event.deltaMode === 0 ? event.deltaY : Math.sign(event.deltaY) * 100;
+      if (scale <= 0.4 && delta > 0) return;
+      this.setZoom(scale * Math.exp(-Math.max(-100, Math.min(100, delta)) / 500));
+      graphEl.scrollLeft = left * this.currentZoom - x;
+      graphEl.scrollTop = top * this.currentZoom - y;
+    };
+    const win = graphEl.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
+    let pan: { id: number; x: number; y: number } | undefined;
+    const endPan = (event?: PointerEvent) => {
+      if (event && pan && event.pointerId !== pan.id) return;
+      if (pan) {
+        try {
+          if (graphEl.hasPointerCapture?.(pan.id)) graphEl.releasePointerCapture?.(pan.id);
+        } catch { /* detached or synthetic pointer */ }
+      }
+      pan = undefined;
+      graphEl.classList.remove("is-panning");
+      win?.removeEventListener("pointerup", endPan);
+      win?.removeEventListener("pointercancel", endPan);
+    };
+    const down = (event: PointerEvent) => {
+      markInteracted();
+      if (!event.isPrimary || event.button !== 0 || event.pointerType === "touch"
+          || (event.target as Element).closest("button")) return;
+      try { graphEl.setPointerCapture?.(event.pointerId); } catch { /* synthetic or detached pointer */ }
+      pan = { id: event.pointerId, x: graphEl.scrollLeft + event.clientX, y: graphEl.scrollTop + event.clientY };
+      graphEl.classList.add("is-panning");
+      win?.addEventListener("pointerup", endPan);
+      win?.addEventListener("pointercancel", endPan);
+    };
+    const move = (event: PointerEvent) => {
+      if (!pan || event.pointerId !== pan.id) return;
+      graphEl.scrollLeft = pan.x - event.clientX;
+      graphEl.scrollTop = pan.y - event.clientY;
+    };
     const onScroll = (): void => {
-      if (this.programmaticScrollPending && graphEl.scrollLeft === 0 && graphEl.scrollTop === 0) {
+      if (this.programmaticScrollPending) {
         this.programmaticScrollPending = false;
         return;
       }
-      this.programmaticScrollPending = false;
       markInteracted();
     };
-    graphEl.addEventListener("wheel", markInteracted, { passive: true });
-    graphEl.addEventListener("pointerdown", markInteracted, { passive: true });
+    // Keep a visible selection in view when the inspector moves below the
+    // canvas. A user who panned away should stay where they were.
+    const Observer = graphEl.ownerDocument?.defaultView?.ResizeObserver;
+    let previousWidth = graphEl.clientWidth;
+    const resize = Observer && new Observer(() => {
+      const width = graphEl.clientWidth;
+      const selected = this.layout?.nodes.find(node => node.id === this.selectedNodeId);
+      if (width && previousWidth && previousWidth !== width && selected) {
+        const center = (selected.x + selected.width / 2) * this.currentZoom;
+        const visible = center - graphEl.scrollLeft;
+        const wasCentered = Math.abs(visible - previousWidth / 2) < 2;
+        const clipped = visible + selected.width * this.currentZoom / 2 > width;
+        if (wasCentered || (visible >= 0 && visible <= previousWidth && clipped)) {
+          graphEl.scrollLeft = this.selectionLeft(selected, width);
+        }
+      }
+      if (width) previousWidth = width;
+    });
+    resize?.observe(graphEl);
+    graphEl.addEventListener("wheel", wheel, { passive: false });
+    graphEl.addEventListener("pointerdown", down);
+    graphEl.addEventListener("pointermove", move);
+    graphEl.addEventListener("pointerup", endPan);
+    graphEl.addEventListener("pointercancel", endPan);
+    graphEl.addEventListener("lostpointercapture", endPan);
     graphEl.addEventListener("scroll", onScroll, { passive: true });
     this.detachViewportListeners = () => {
-      graphEl.removeEventListener("wheel", markInteracted);
-      graphEl.removeEventListener("pointerdown", markInteracted);
+      endPan();
+      resize?.disconnect();
+      graphEl.removeEventListener("wheel", wheel);
+      graphEl.removeEventListener("pointerdown", down);
+      graphEl.removeEventListener("pointermove", move);
+      graphEl.removeEventListener("pointerup", endPan);
+      graphEl.removeEventListener("pointercancel", endPan);
+      graphEl.removeEventListener("lostpointercapture", endPan);
       graphEl.removeEventListener("scroll", onScroll);
     };
   }
@@ -811,6 +916,8 @@ export class CloningGraphModal extends MolBioModal {
     this.graphEl = null;
     this.detailEl = null;
     this.layout = null;
+    this.sourceLayout = null;
+    this.routes.clear();
     this.cancelPendingFit();
     this.userInteractedWithViewport = false;
     this.programmaticScrollPending = false;
@@ -833,7 +940,7 @@ export class CloningGraphModal extends MolBioModal {
     sourceNotePath?: string;
     sourceNotePaths?: readonly string[];
   } | null {
-    const layout = this.layout;
+    const layout = this.sourceLayout ?? this.layout;
     if (!layout || layout.nodes.length === 0) return null;
     const nodes = layout.nodes.map((n) => ({
       id: n.id,
@@ -869,6 +976,8 @@ export class CloningGraphModal extends MolBioModal {
     this.graphEl = null;
     this.detailEl = null;
     this.layout = null;
+    this.sourceLayout = null;
+    this.routes.clear();
     this.cancelPendingFit();
     this.userInteractedWithViewport = false;
     this.programmaticScrollPending = false;
@@ -907,6 +1016,7 @@ export class CloningGraphModal extends MolBioModal {
     }
     this.methodSelectEl.value = this.cloneOpts.assemblyMethod ?? "Gibson";
     this.methodSelectEl.addEventListener("change", () => {
+      this.userChangedMethod = true;
       void this.buildLayoutAndRender();
     });
 
@@ -917,33 +1027,94 @@ export class CloningGraphModal extends MolBioModal {
       text: "−",
     });
     const zoomReset = actions.createEl("button", {
-      cls: "clickable-icon molbio-cloning-graph-btn",
-      attr: { type: "button", "aria-label": "Fit to screen" },
-      text: "Fit",
+      cls: "molbio-cloning-graph-btn molbio-cloning-graph-percent",
+      attr: { type: "button", "aria-label": "Reset zoom to 100%" },
+      text: "100%",
     });
     const zoomIn = actions.createEl("button", {
       cls: "clickable-icon molbio-cloning-graph-btn",
       attr: { type: "button", "aria-label": "Zoom in" },
       text: "+",
     });
+    const fit = actions.createEl("button", {
+      cls: "molbio-cloning-graph-btn",
+      attr: { type: "button", "aria-label": "Fit all diagram items" },
+      text: "Fit all",
+    });
+    fit.addEventListener("click", () => {
+      if (!this.graphEl || !this.layout) return;
+      this.userInteractedWithViewport = true;
+      this.cancelPendingFit();
+      // Only the explicit overview action may shrink below the ordinary
+      // zoom floor. A click on a card returns it to reading size.
+      const scale = Math.min(this.graphEl.clientWidth / this.layout.width,
+        this.graphEl.clientHeight / this.layout.height);
+      this.setZoom(Math.min(1, scale * 0.98), true);
+      this.graphEl.scrollTo({ left: 0, top: 0, behavior: "auto" });
+    });
     zoomOut.addEventListener("click", () => {
       this.userInteractedWithViewport = true;
       this.cancelPendingFit();
       this.setZoom(this.currentZoom / 1.2);
+      this.revealSelection();
     });
     zoomIn.addEventListener("click", () => {
       this.userInteractedWithViewport = true;
       this.cancelPendingFit();
       this.setZoom(this.currentZoom * 1.2);
+      this.revealSelection();
     });
     zoomReset.addEventListener("click", () => {
+      this.userInteractedWithViewport = true;
       this.cancelPendingFit();
-      this.fitToScreen();
+      this.setZoom(1);
+      this.revealSelection();
     });
   }
 
-  private setZoom(z: number): void {
-    this.currentZoom = Math.max(0.4, Math.min(2.5, z));
+  /** Shift the camera slightly when centering would slice through a marker.
+   * Keep the entire selected card in the viewport whenever it fits. */
+  private selectionLeft(node: CloningGraphNode, width: number): number {
+    const scale = this.currentZoom;
+    const desired = Math.max(0, (node.x + node.width / 2) * scale - width / 2);
+    if (width <= node.width * scale || !this.svgEl) return desired;
+    const spans = Array.from(this.svgEl.querySelectorAll<SVGTextElement>(".molbio-cloning-graph-edge-label"))
+      .filter(label => typeof label.getBBox === "function")
+      .map(label => {
+        const box = label.getBBox();
+        const center = (box.x + box.width / 2) * scale;
+        const half = (Math.max(12, box.width / 2) + 4) * scale;
+        return { left: center - half, right: center + half };
+      });
+    const allowed = (left: number) => left >= 0 && left <= node.x * scale
+      && left + width >= (node.x + node.width) * scale
+      && spans.every(span => (left <= span.left || left >= span.right)
+        && (left + width <= span.left || left + width >= span.right));
+    if (allowed(desired)) return desired;
+    return spans.flatMap(s => [s.left, s.right, s.left - width, s.right - width])
+      .filter(allowed).sort((a, b) => Math.abs(a - desired) - Math.abs(b - desired))[0] ?? desired;
+  }
+
+  private revealSelection() {
+    const node = this.layout?.nodes.find(n => n.id === this.selectedNodeId);
+    if (!node || !this.graphEl) return;
+    this.graphEl.scrollLeft = this.selectionLeft(node, this.graphEl.clientWidth);
+    const y = node.y * this.currentZoom, height = node.height * this.currentZoom;
+    if (y < this.graphEl.scrollTop || y + height > this.graphEl.scrollTop + this.graphEl.clientHeight) {
+      this.graphEl.scrollTop = y + (height - this.graphEl.clientHeight) / 2;
+    }
+  }
+
+  private setZoom(z: number, overview = false): void {
+    this.inOverview = overview;
+    this.currentZoom = Math.max(overview ? 0.05 : 0.4, Math.min(2.5, z));
+    const controls = this.rootEl?.querySelector(".molbio-cloning-graph-actions");
+    if (controls) {
+      const [less, percent, more] = Array.from(controls.querySelectorAll("button"));
+      less.disabled = this.currentZoom <= 0.4;
+      more.disabled = this.currentZoom >= 2.5;
+      percent.textContent = Math.round(this.currentZoom * 100) + "%";
+    }
     if (this.graphEl) {
       this.graphEl.style.setProperty("--molbio-cg-zoom", String(this.currentZoom));
     }
@@ -976,10 +1147,13 @@ export class CloningGraphModal extends MolBioModal {
     const zoom = hubCloningGraphFitZoom({ width: w, height: h }, this.layout, this.smallestLabelPx());
     this.setZoom(this.hubEmbed ? zoom
       : Math.max(zoom, Math.min(1.5, Math.min(w / this.layout.width, h / this.layout.height) * 0.95)));
-    if (this.graphEl.scrollLeft !== 0 || this.graphEl.scrollTop !== 0) {
-      this.programmaticScrollPending = true;
-    }
-    this.graphEl.scrollTo({ left: 0, top: 0, behavior: "auto" });
+    // Fit keeps text readable on large schemes, so center the selected
+    // node when the complete diagram cannot fit in the scrollport.
+    const selected = this.layout.nodes.find(node => node.id === this.selectedNodeId);
+    const left = selected ? this.selectionLeft(selected, w) : 0;
+    const top = selected ? Math.max(0, (selected.y + selected.height / 2) * this.currentZoom - h / 2) : 0;
+    this.programmaticScrollPending = true;
+    this.graphEl.scrollTo({ left, top, behavior: "auto" });
   }
 
   private hasUsableViewportSize(): boolean {
@@ -1054,10 +1228,10 @@ export class CloningGraphModal extends MolBioModal {
   }
 
   private async buildLayoutAndRender(): Promise<void> {
+    const plasmid = await this.loadPlasmidStub();
     const method = (this.methodSelectEl?.value as AssemblyMethod | undefined)
       ?? this.cloneOpts.assemblyMethod
       ?? "Gibson";
-    const plasmid = await this.loadPlasmidStub();
     const input: BuildStrategyCanvasInput = {
       plasmid,
       insertName: this.cloneOpts.insertName ?? "Insert",
@@ -1065,15 +1239,19 @@ export class CloningGraphModal extends MolBioModal {
       digestEnzymes: this.cloneOpts.digestEnzymes ?? [],
       assemblyMethod: method,
     };
-    this.layout = computeCloningGraphLayout(input);
+    this.sourceLayout = computeCloningGraphLayout(input);
+    const screen = cloningGraphScreen(this.sourceLayout);
+    this.layout = screen.layout;
+    this.routes = screen.routes;
     this.renderGraph();
     this.fitToScreenAfterRender();
   }
 
   /**
    * Load minimum metadata from the picked plasmid note (length,
-   * topology) so the SAMPLES card shows real values. Failures are
-   * non-fatal: the engine accepts a stub plasmid.
+   * topology) so the SAMPLES card shows real values. Also hydrates
+   * hidden cloning provenance on initial load when the caller did not
+   * supply method, enzymes, or part labels.
    */
   private async loadPlasmidStub(): Promise<Plasmid & { path?: string }> {
     const base: Plasmid & { path?: string } = {
@@ -1094,6 +1272,36 @@ export class CloningGraphModal extends MolBioModal {
         if (lengthM) base.length = parseInt(lengthM[1], 10) || 0;
         const topoM = block.match(/^\s*topology\s*:\s*(circular|linear)\s*$/m);
         if (topoM) base.topology = topoM[1] as "circular" | "linear";
+      }
+      if (!this.provenanceHydrated) {
+        this.provenanceHydrated = true;
+        const cachedFm = this.app.metadataCache?.getFileCache?.(file)?.frontmatter as Record<string, unknown> | undefined;
+        const meta = readCloningNoteMetadata(content, cachedFm ?? {});
+        if (!this.cloneOpts.assemblyMethod && !this.userChangedMethod) {
+          const inferred = methodFromText(
+            meta["assembly-method"] ?? meta["method"] ?? meta["assembly-system"] ?? meta["molbio-operation"],
+          );
+          if (inferred) {
+            this.cloneOpts.assemblyMethod = inferred;
+            if (this.methodSelectEl) this.methodSelectEl.value = inferred;
+          }
+        }
+        if (!this.cloneOpts.digestEnzymes?.length) {
+          const inferredEnzymes = listFromText(
+            meta["enzymes"] ?? meta["digest"] ?? meta["molbio-digest-enzymes"] ?? meta["assembly-enzyme"],
+          );
+          if (inferredEnzymes.length > 0) this.cloneOpts.digestEnzymes = inferredEnzymes;
+        }
+        if (!this.cloneOpts.insertName && Array.isArray(meta["assembly-parts"]) && meta["assembly-parts"].length > 0) {
+          const names = (meta["assembly-parts"] as unknown[])
+            .map((p) => (p && typeof p === "object" && typeof (p as Record<string, unknown>).name === "string"
+              ? ((p as Record<string, unknown>).name as string).trim()
+              : ""))
+            .filter(Boolean);
+          if (names.length > 0) {
+            this.cloneOpts.insertName = names.length > 1 ? names.slice(1).join(" + ") : names[0];
+          }
+        }
       }
     } catch {
       // Stub remains usable.
@@ -1116,8 +1324,9 @@ export class CloningGraphModal extends MolBioModal {
     // is discoverable without the SVG.
     this.appendSrSummary(this.graphEl, this.layout);
 
-    // Inner zoom container - sized to the layout, transformed via CSS var.
-    const inner = this.graphEl.createDiv({ cls: "molbio-cloning-graph-inner" });
+    // The outer box occupies the scaled extent. Only the stage is transformed.
+    const frame = this.graphEl.createDiv({ cls: "molbio-cloning-graph-inner" });
+    const inner = frame.createDiv({ cls: "molbio-cloning-graph-stage" });
     inner.style.width = `${this.layout.width}px`;
     inner.style.height = `${this.layout.height}px`;
 
@@ -1128,8 +1337,9 @@ export class CloningGraphModal extends MolBioModal {
       const hdr = headerStrip.createDiv({
         cls: `molbio-cloning-graph-column molbio-cloning-graph-column--${col.role}`,
       });
-      hdr.style.left = `${colX(col.column)}px`;
-      hdr.style.width = `${CARD_W}px`;
+      const first = this.layout.nodes.find(node => node.column === col.column)!;
+      hdr.style.left = `${first.x}px`;
+      hdr.style.width = `${first.width}px`;
       hdr.createSpan({
         cls: "molbio-cloning-graph-column-label",
         text: ROLE_LABEL[col.role],
@@ -1164,7 +1374,8 @@ export class CloningGraphModal extends MolBioModal {
     defs.appendChild(this.makeArrowMarker("molbio-cg-arrow-muted", "arrow-muted"));
     svg.appendChild(defs);
 
-    // Draw edges.
+    // Draw every connector below the labels, including at branch points.
+    const annotations = document.createElementNS(svgNs, "g");
     for (const e of this.layout.edges) {
       const from = this.layout.nodes.find((n) => n.id === e.fromId);
       const to = this.layout.nodes.find((n) => n.id === e.toId);
@@ -1174,7 +1385,8 @@ export class CloningGraphModal extends MolBioModal {
       const tx = to.x;
       const ty = to.y + to.height / 2;
       const path = document.createElementNS(svgNs, "path");
-      path.setAttribute("d", buildBezierPath(sx, sy, tx, ty));
+      const route = this.routes.get(e.id);
+      path.setAttribute("d", route?.path ?? buildBezierPath(sx, sy, tx, ty));
       path.setAttribute(
         "class",
         `molbio-cloning-graph-edge${e.isOnActiveSpine ? " is-active" : " is-muted"}`,
@@ -1184,7 +1396,7 @@ export class CloningGraphModal extends MolBioModal {
       svg.appendChild(path);
 
       // Numbered circle marker at midpoint.
-      const mid = bezierMidpoint(sx, sy, tx, ty);
+      const mid = route ?? bezierMidpoint(sx, sy, tx, ty);
       const g = document.createElementNS(svgNs, "g");
       g.setAttribute(
         "class",
@@ -1202,7 +1414,7 @@ export class CloningGraphModal extends MolBioModal {
       text.setAttribute("class", "molbio-cloning-graph-edge-marker-text");
       text.textContent = String(e.sequenceNumber);
       g.appendChild(text);
-      svg.appendChild(g);
+      annotations.appendChild(g);
 
       // Optional edge label (small text under the marker).
       if (e.label) {
@@ -1215,9 +1427,10 @@ export class CloningGraphModal extends MolBioModal {
           `molbio-cloning-graph-edge-label${e.isOnActiveSpine ? " is-active" : " is-muted"}`,
         );
         label.textContent = e.label;
-        svg.appendChild(label);
+        annotations.appendChild(label);
       }
     }
+    svg.appendChild(annotations);
 
     // Draw nodes (HTML/CSS over the SVG).
     for (const n of this.layout.nodes) {
@@ -1243,7 +1456,13 @@ export class CloningGraphModal extends MolBioModal {
         text: n.subtitle,
       });
       // A button already activates on Enter and Space.
-      nodeEl.addEventListener("click", () => this.selectNode(n.id));
+      nodeEl.addEventListener("click", () => {
+        this.selectNode(n.id);
+        if (this.inOverview) {
+          this.setZoom(1);
+          this.revealSelection();
+        }
+      });
       this.nodeEls.set(n.id, nodeEl);
     }
 
@@ -1374,6 +1593,7 @@ export class CloningGraphModal extends MolBioModal {
       return;
     }
     this.renderDetail(node);
+    this.detailEl.scrollTop = 0;
   }
 
   private renderDetailEmpty(): void {
@@ -1402,6 +1622,16 @@ export class CloningGraphModal extends MolBioModal {
       text: node.subtitle,
     });
 
+    const jump = (li: HTMLElement, id: string, text: string) => {
+      const link = li.createEl("button", { cls: "molbio-cloning-graph-neighbor", text, attr: { type: "button" } });
+      link.addEventListener("click", () => {
+        this.selectNode(id);
+        if (this.inOverview) this.setZoom(1);
+        this.revealSelection();
+        this.nodeEls.get(id)?.focus({ preventScroll: true });
+      });
+    };
+
     // Wire incoming + outgoing edges.
     const layout = this.layout;
     if (!layout) return;
@@ -1417,10 +1647,10 @@ export class CloningGraphModal extends MolBioModal {
         const li = list.createEl("li");
         li.createSpan({
           cls: "molbio-cloning-graph-detail-edge-num",
-          text: `${e.sequenceNumber}.`,
+          text: String(e.sequenceNumber),
         });
         const fromNode = layout.nodes.find((n) => n.id === e.fromId);
-        li.createSpan({ text: ` ${fromNode?.title ?? e.fromId}${e.label ? ` (${e.label})` : ""}` });
+        jump(li, e.fromId, `${fromNode?.title ?? e.fromId}${e.label ? ` (${e.label})` : ""}`);
       }
     }
     if (outgoing.length > 0) {
@@ -1433,10 +1663,10 @@ export class CloningGraphModal extends MolBioModal {
         const li = list.createEl("li");
         li.createSpan({
           cls: "molbio-cloning-graph-detail-edge-num",
-          text: `${e.sequenceNumber}.`,
+          text: String(e.sequenceNumber),
         });
         const toNode = layout.nodes.find((n) => n.id === e.toId);
-        li.createSpan({ text: ` ${toNode?.title ?? e.toId}${e.label ? ` (${e.label})` : ""}` });
+        jump(li, e.toId, `${toNode?.title ?? e.toId}${e.label ? ` (${e.label})` : ""}`);
       }
     }
 
@@ -1444,7 +1674,7 @@ export class CloningGraphModal extends MolBioModal {
     if (node.plasmidPath) {
       const linkRow = this.detailEl.createDiv({ cls: "molbio-cloning-graph-detail-actions" });
       const openBtn = linkRow.createEl("button", {
-        cls: "mod-cta molbio-cloning-graph-detail-btn",
+        cls: "molbio-cloning-graph-detail-btn",
         text: "Open note",
         attr: { type: "button" },
       });
@@ -1463,15 +1693,22 @@ function primerFromLink(app: App, raw: string, from: string): PrimerSpec | null 
   const name = linkPath(raw);
   if (!name) return null;
   const dest = app.metadataCache?.getFirstLinkpathDest?.(name, from) ?? app.vault.getAbstractFileByPath(name);
-  return dest instanceof TFile ? { name, path: dest.path } : { name };
+  if (dest instanceof TFile) {
+    const fm = app.metadataCache?.getFileCache?.(dest)?.frontmatter;
+    const kind = String(fm?.["molbio-kind"] ?? fm?.type ?? "").trim().toLowerCase();
+    if (kind === "primer-library") return null;
+    return { name, path: dest.path };
+  }
+  return { name };
 }
 
 function methodFromText(raw: unknown): AssemblyMethod | null {
   const lower = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (lower === "gibson") return "Gibson";
-  if (lower === "ligation") return "Ligation";
-  if (lower === "pcr") return "PCR";
-  return lower === "golden gate" || lower === "goldengate" ? "Golden Gate" : null;
+  if (!lower) return null;
+  if (lower === "gibson" || lower === "gibson-assembly" || lower === "gibson assembly") return "Gibson";
+  if (lower === "ligation" || lower === "ligate" || lower === "restriction-ligation") return "Ligation";
+  if (lower === "pcr" || lower === "simulate-pcr" || lower.startsWith("virtual-pcr")) return "PCR";
+  return lower === "golden gate" || lower === "goldengate" || lower === "golden-gate" ? "Golden Gate" : null;
 }
 
 function listFromText(raw: unknown): string[] {
@@ -1525,8 +1762,12 @@ export function readCloningGraphSeed(
         if (primer) primers.push(primer);
       }
     }
-    if (enzymes.length === 0) enzymes = listFromText(fm["enzymes"] ?? fm["digest"] ?? fm["molbio-digest-enzymes"]);
-    seed.assemblyMethod ??= methodFromText(fm["assembly-method"] ?? fm["method"]) ?? undefined;
+    if (enzymes.length === 0) {
+      enzymes = listFromText(fm["enzymes"] ?? fm["digest"] ?? fm["molbio-digest-enzymes"] ?? fm["assembly-enzyme"]);
+    }
+    seed.assemblyMethod ??= methodFromText(
+      fm["assembly-method"] ?? fm["method"] ?? fm["assembly-system"] ?? fm["molbio-operation"],
+    ) ?? undefined;
     if (enzymes.length === 0) enzymes = newestDigestReportEnzymes(app, path);
   } catch {
     // Best-effort seeding only.

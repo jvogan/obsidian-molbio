@@ -631,9 +631,8 @@ function moduleInputText(body: Record<string, unknown>): string | null {
   if (Array.isArray(sequences)) {
     const rows: string[] = [];
     for (let i = 0; i < sequences.length; i++) {
-      const entry = sequences[i];
-      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
-      const rec = entry as Record<string, unknown>;
+      const rec: unknown = sequences[i];
+      if (!isBridgeRecord(rec)) return null;
       if (typeof rec.name !== "string" || !rec.name.trim() || /[\u0000\r\n]/.test(rec.name)) return null;
       if (typeof rec.sequence !== "string") return null;
       const name = rec.name.trim();
@@ -1664,6 +1663,15 @@ async function readBody(
   });
 }
 
+/** An omitted options object uses defaults. Malformed options must never start a write. */
+function parseOptionalObjectBody(text: string, res: ServerResponse): Record<string, unknown> | null {
+  if (!text.trim()) return {};
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { sendInvalidJson(res); return null; }
+  if (!isBridgeRecord(body)) { sendInvalidBody(res); return null; }
+  return body;
+}
+
 /**
  * Convert an HTTP client disconnect into an AbortSignal for bridge-owned
  * process work. MCP request timeouts close the fetch response socket; without
@@ -1830,6 +1838,8 @@ export class HttpBridge {
   private moduleRunsStopping = false;
   /** Serializes start/stop calls so an in-flight listen cannot outlive stop(). */
   private lifecycleTail: Promise<void> = Promise.resolve();
+  private accessSuspended = false;
+  private listenerSession = {};
   private permanentStop?: Promise<void>;
   constructor(app: App, pluginVersion: string, config: HttpBridgeConfig) {
     this.app = app;
@@ -1840,6 +1850,10 @@ export class HttpBridge {
     this.chimeraXPort = config.chimeraXPort;
     this.moduleConfigs = config.moduleConfigs ?? [];
     this.onModuleDraftSubmitted = config.onModuleDraftSubmitted;
+  }
+
+  get permissions() {
+    return { allowWrites: this.allowWrites, allowLocalModuleRuns: this.allowLocalModuleRuns, allowNetwork: this.allowNetwork };
   }
 
   /** Update the allowWrites flag without restarting the server. */
@@ -1975,6 +1989,24 @@ export class HttpBridge {
     return typeof vault.read === "function"
       ? vault.read(file)
       : vault.cachedRead(file);
+  }
+
+  /** Record the durable targets before response reads can fail or see a later edit. */
+  private async confirmCommittedNote(
+    res: ServerResponse, path: string, file: TFile | undefined, revision: VaultRevision | undefined,
+    artifactPath?: string,
+  ): Promise<VaultRevision> {
+    markResponseMutationCommitted(res, path, revision);
+    if (artifactPath) markResponseMutationCommitted(res, artifactPath);
+    const isCurrent = () => file?.path === path && this.app.vault.getAbstractFileByPath(path) === file;
+    if (!(file instanceof TFile) || !revision || !isCurrent()) {
+      throw new BridgeHttpError(409, "OUTPUT_CHANGED", "The saved note is no longer available for verification.");
+    }
+    const source = await this.app.vault.read(file);
+    if (!isCurrent() || computeVaultRevision(source) !== revision) {
+      throw new BridgeHttpError(409, "OUTPUT_CHANGED", "The note changed after it was saved.");
+    }
+    return revision;
   }
 
   /** Revision of the settings collections used by bridge restriction routes. */
@@ -2560,7 +2592,11 @@ export class HttpBridge {
    * disabled for this session.
    */
   start(port: number): Promise<void> {
-    return this.enqueueLifecycle(() => this.startExclusive(port));
+    const session = this.listenerSession;
+    return this.enqueueLifecycle(() => {
+      if (session === this.listenerSession && !this.disposed) this.accessSuspended = false;
+      return this.startExclusive(port);
+    });
   }
 
   private async startExclusive(port: number): Promise<void> {
@@ -2662,6 +2698,8 @@ export class HttpBridge {
    * if available; falls back to a timed force-close otherwise.
    */
   stop(): Promise<void> {
+    this.accessSuspended = true;
+    this.listenerSession = {};
     return this.enqueueLifecycle(() => this.permanentStop ?? this.stopExclusive());
   }
 
@@ -2948,6 +2986,10 @@ export class HttpBridge {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.accessSuspended || this.disposed) {
+      sendError(res, 503, "Bridge is stopping.", "BRIDGE_STOPPING");
+      return;
+    }
     const origin = firstHeaderValue(req.headers["origin"]);
     if (isRestrictedBridgeBrowserRequest(req.headers)) {
       sendError(
@@ -3961,12 +4003,11 @@ export class HttpBridge {
   private watchPlasmidChanges(): void {
     const updateSangerFile = (file?: { path: string }, deleted = false) => {
       if (!this.sangerTraceFiles) return;
-      if (file instanceof TFile || (file && typeof (file as { extension?: unknown }).extension === "string")) {
-        const typed = file as TFile;
-        if (!deleted && /^(?:ab1|abi)$/i.test(typed.extension)) {
-          this.sangerTraceFiles.set(typed.path, typed);
+      if (file instanceof TFile) {
+        if (!deleted && /^(?:ab1|abi)$/i.test(file.extension)) {
+          this.sangerTraceFiles.set(file.path, file);
         } else {
-          this.sangerTraceFiles.delete(typed.path);
+          this.sangerTraceFiles.delete(file.path);
         }
       } else if (!deleted && file && Array.isArray((file as { children?: unknown }).children) && ((file as { children?: unknown[] }).children?.length ?? -1) === 0) {
         return;
@@ -6101,14 +6142,9 @@ export class HttpBridge {
     }
     const { file, entry: targetEntry } = resolved;
 
-    // Consume body (no required fields; this is a stateful toggle, so callers
-    // should supply Idempotency-Key when retries are possible).
-    try {
-      await readBody(req);
-    } catch (err) {
-      sendBodyReadError(res, err);
-      return;
-    }
+    let bodyText: string;
+    try { bodyText = await readBody(req); } catch (err) { sendBodyReadError(res, err); return; }
+    if (!parseOptionalObjectBody(bodyText, res)) return;
 
     const content = await this.app.vault.cachedRead(file);
     const block = extractFirstPlasmidBlock(content);
@@ -6231,30 +6267,15 @@ export class HttpBridge {
     }
     const { file, entry: targetEntry } = resolved;
 
-    let bodyText = "";
-    try {
-      bodyText = await readBody(req);
-    } catch (err) {
-      sendBodyReadError(res, err);
+    let bodyText: string;
+    try { bodyText = await readBody(req); } catch (err) { sendBodyReadError(res, err); return; }
+    const options = parseOptionalObjectBody(bodyText, res);
+    if (!options) return;
+    if (options.nameSuffix !== undefined && typeof options.nameSuffix !== "string") {
+      sendError(res, 400, '"nameSuffix" must be a string.', "INVALID_FIELD");
       return;
     }
-
-    let nameSuffix = " copy";
-    if (bodyText.trim()) {
-      let body: unknown;
-      try {
-        body = JSON.parse(bodyText);
-      } catch {
-        sendInvalidJson(res);
-        return;
-      }
-      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
-        const b = body as Record<string, unknown>;
-        if (typeof b["nameSuffix"] === "string") {
-          nameSuffix = b["nameSuffix"] as string;
-        }
-      }
-    }
+    const nameSuffix = options.nameSuffix ?? " copy";
 
     const content = await this.app.vault.cachedRead(file);
     const block = extractFirstPlasmidBlock(content);
@@ -6371,9 +6392,9 @@ export class HttpBridge {
   private async handleDesignPrimers(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let text: string;
     try { text = await readBody(req); } catch (error) { sendBodyReadError(res, error); return; }
-    let body: Record<string, unknown>;
+    let body: unknown;
     try { body = JSON.parse(text); } catch { sendInvalidJson(res); return; }
-    if (!body || typeof body !== "object" || Array.isArray(body)) { sendError(res, 400, "Request body must be an object.", "INVALID_BODY"); return; }
+    if (!isBridgeRecord(body)) { sendError(res, 400, "Request body must be an object.", "INVALID_BODY"); return; }
     const file = await this.primerTarget(body);
     let snapshot: VaultPlasmidSourceSnapshot;
     try { snapshot = await captureVaultPlasmidSource(this.app, file.path); }
@@ -6422,9 +6443,9 @@ export class HttpBridge {
     let text: string;
     try { text = await readBody(req, SANGER_PARSE_BODY_MAX_BYTES + 8192); }
     catch (error) { sendBodyReadError(res, error); return; }
-    let body: Record<string, unknown>;
+    let body: unknown;
     try { body = JSON.parse(text); } catch { sendInvalidJson(res); return; }
-    if (!body || typeof body !== "object" || Array.isArray(body)) { sendError(res, 400, "Request body must be an object.", "INVALID_BODY"); return; }
+    if (!isBridgeRecord(body)) { sendError(res, 400, "Request body must be an object.", "INVALID_BODY"); return; }
     try {
       const result = await importBridgeTrace(this.app, body, bridgeActorForResponse(res), (path, revision) => markResponseMutationCommitted(res, path, revision), async (plan) => {
         const mutation = responseMutationContexts.get(res);
@@ -7031,10 +7052,12 @@ export class HttpBridge {
           for (const path of [plan.paths.reportPath, plan.paths.gelPath]) {
             if (this.app.vault.getAbstractFileByPath(path)) throw new BridgeHttpError(409, "OUTPUT_CHANGED", `Digest output path is occupied: ${path}. Preview again.`);
           }
+          let reportFile: TFile | undefined;
           let reportRevision: VaultRevision | undefined;
           const saved = await createDigestResult(this.app, plan.snapshot, {
             by: bridgeActorForResponse(res),
             paths: plan.paths,
+            outputPathsLocked: true,
             beforeWrite: async () => {
               await assertVaultPlasmidSourcesCurrent(this.app, [plan.source], true);
               const mutation = responseMutationContexts.get(res);
@@ -7044,6 +7067,7 @@ export class HttpBridge {
               return { isPrivate: plan.source.isPrivate };
             },
             afterCreate: async (file, gel) => {
+              reportFile = file;
               await assertVaultPlasmidSourcesCurrent(this.app, [plan.source], true);
               const sourceFile = this.app.vault.getAbstractFileByPath(plan.source.path);
               if (!(sourceFile instanceof TFile)) throw new VaultPlasmidSourceChangedError(plan.source.path, plan.source.revision);
@@ -7056,16 +7080,12 @@ export class HttpBridge {
               if (!logged) throw new Error("Digest activity could not be saved. Preview again and retry.");
             },
           });
-          // Report, gel and Activity are durable before response reads can fail.
-          markResponseMutationCommitted(res, saved.path, reportRevision ?? computeVaultRevision(saved.note));
           const mutation = responseMutationContexts.get(res);
           if (mutation) { mutation.parents = [{ path: plan.source.path, revision: plan.source.revision }]; mutation.summary = `Saved digest result ${saved.path}`; }
-          markResponseMutationCommitted(res, saved.gel.path);
+          const revision = await this.confirmCommittedNote(res, saved.path, reportFile, reportRevision, saved.gel.path);
           const sourceFile = this.app.vault.getAbstractFileByPath(plan.source.path);
           const sourceRevision = sourceFile instanceof TFile ? computeVaultRevision(await this.app.vault.read(sourceFile)) : null;
 
-          const revision = computeVaultRevision(await this.app.vault.read(this.app.vault.getAbstractFileByPath(saved.path) as TFile));
-          markResponseMutationCommitted(res, saved.path, revision);
           sendJson(res, 201, { ...plan.response, previewOnly: false, saved: true, path: saved.path, revision,
             reviewedSourceRevision: plan.source.revision, sourceRevision,
             output: { path: saved.path, revision }, reportPath: saved.path, gelPath: saved.gel.path, artifacts: saved.artifacts });
@@ -7820,6 +7840,18 @@ export class HttpBridge {
       return;
     }
 
+    const bodyText = await readBody(req);
+    const options = parseOptionalObjectBody(bodyText, res);
+    if (!options) return;
+    let filename: string | undefined;
+    if (options.filename !== undefined) {
+      if (typeof options.filename !== "string" || !options.filename.trim()) {
+        sendError(res, 400, '"filename" must be a non-empty string.', "INVALID_FIELD");
+        return;
+      }
+      filename = options.filename.trim();
+    }
+
     const content = await this.readVaultText(file);
     this.assertVaultRevision(content, this.expectedRevisionForResponse(res)!);
     const block = extractFirstPlasmidBlock(content);
@@ -7838,32 +7870,6 @@ export class HttpBridge {
       return;
     }
     const { plasmid } = parseResult;
-
-    // Optional filename override from body
-    // An empty body resolves normally; body timeout/size errors must reach the
-    // bridge's structured error handler instead of silently selecting a
-    // default filename and continuing the export.
-    const bodyText = await readBody(req);
-    let filename: string | undefined;
-    if (bodyText.trim().length > 0) {
-      let bodyParsed: unknown;
-      try {
-        bodyParsed = JSON.parse(bodyText);
-      } catch {
-        sendInvalidJson(res);
-        return;
-      }
-      if (typeof bodyParsed === "object" && bodyParsed !== null && !Array.isArray(bodyParsed)) {
-        const bp = bodyParsed as Record<string, unknown>;
-        if (bp["filename"] != null) {
-          if (typeof bp["filename"] !== "string" || bp["filename"].trim().length === 0) {
-            sendError(res, 400, '"filename" must be a non-empty string.', "INVALID_FIELD");
-            return;
-          }
-          filename = bp["filename"].trim();
-        }
-      }
-    }
 
     const requestedSnapshotName = (filename ?? `${sanitizeVaultSegment(`${plasmid.name}-map`, "plasmid-map")}`)
       .replace(/\.png$/i, "");
@@ -9128,14 +9134,17 @@ export class HttpBridge {
         await ensureGeneratedOutputFolder(this.app, plan.outputPath.split("/").slice(0, -1).join("/"));
         await assertVaultPlasmidSourcesCurrent(this.app, plan.sources.map(({ snapshot }) => snapshot));
         const created = await this.app.vault.create(plan.outputPath, note);
+        let outputRevision: VaultRevision | undefined;
         try {
           // Parent writers outside the bridge do not share our lease. Cancel
           // this exact new note if biology changed while create was awaited.
           await assertVaultPlasmidSourcesCurrent(this.app, plan.sources.map(({ snapshot }) => snapshot));
-          await promoteCloningProductPrivacy(this.app, created, plan.outputPath, note,
+          const expectedSource = await promoteCloningProductPrivacy(this.app, created, plan.outputPath, note,
             plan.sources.some(({ snapshot }) => snapshot.isPrivate));
           await this.recordBridgeCloningActivity(created, operation, plan.parentTargets, plan.product, res, plan.request,
-            plan.sources.map(({ snapshot }) => captureResultSourceRevision(snapshot.path, snapshot.plasmid)));
+            plan.sources.map(({ snapshot }) => captureResultSourceRevision(snapshot.path, snapshot.plasmid)),
+            (source) => { outputRevision = computeVaultRevision(source); },
+            { path: plan.outputPath, source: expectedSource });
         } catch (error) {
           try { await flagStaleCloningProduct(this.app, created, plan.outputPath, note, error,
             await cloningPrivacyOnCancellation(this.app, plan.sources.map(({ snapshot }) => snapshot))); }
@@ -9144,9 +9153,6 @@ export class HttpBridge {
             if (mutation) { mutation.didMutate = false; mutation.targets = []; }
           }
         }
-        // Product and Activity are durable now. A later response read failure
-        // must report a committed result, so clients do not retry the save.
-        markResponseMutationCommitted(res, plan.outputPath);
         const mutation = responseMutationContexts.get(res);
         // Parents keep their bytes, so a pending receipt on them stays valid;
         // the product's parent links and the agent ledger carry the lineage.
@@ -9154,8 +9160,7 @@ export class HttpBridge {
           mutation.parents = plan.sources.map(({ snapshot }) => ({ path: snapshot.path, revision: snapshot.revision }));
           if (operation === "ligation") mutation.summary = `Created ${plan.product.name} by ligation`;
         }
-        const revision = computeVaultRevision(await this.app.vault.read(created));
-        markResponseMutationCommitted(res, plan.outputPath, revision);
+        const revision = await this.confirmCommittedNote(res, plan.outputPath, created, outputRevision);
         const output = { path: plan.outputPath, id: plan.product.id, name: plan.product.name, revision };
         // Ligation keeps the identity and provenance fields its direct save returned.
         const ligation = operation === "ligation" ? {

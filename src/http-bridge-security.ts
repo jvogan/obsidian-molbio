@@ -1,17 +1,18 @@
 import type { IncomingHttpHeaders } from "http";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import {
-  chmodSync,
   closeSync,
   constants as fsConstants,
-  existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
+  type Stats,
   unlinkSync,
   writeFileSync,
 } from "fs";
@@ -147,6 +148,58 @@ export function bridgeTokenFilePath(
   return join(tmpdir(), `obsidian-molbio-${userSuffix}`, `bridge-${port}.token`);
 }
 
+interface TokenFile { path: string; stat: Stats }
+const activeFiles = new Map<string, { file: TokenFile; marker?: TokenFile }>();
+const credentialBytes = 44; // 43 base64url characters followed by LF.
+
+function privateOwned(stat: Stats): boolean {
+  return process.platform === "win32" || ((stat.mode & 0o077) === 0 && (typeof process.getuid !== "function" || stat.uid === process.getuid()));
+}
+function safeFile(stat: Stats): boolean {
+  return stat.isFile() && stat.nlink === 1 && privateOwned(stat);
+}
+function sameFile(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+function unchanged(file: TokenFile): boolean {
+  const current = lstatSync(file.path, { throwIfNoEntry: false });
+  return !!current && safeFile(current) && sameFile(current, file.stat)
+    && current.ctimeMs === file.stat.ctimeMs && current.size === file.stat.size;
+}
+function removeIfUnchanged(file?: TokenFile): void {
+  try { if (file && unchanged(file)) unlinkSync(file.path); }
+  catch { /* Already removed, replaced, or inaccessible. */ }
+}
+
+function readCredential(file: TokenFile): string | null {
+  if (!safeFile(file.stat) || file.stat.size !== credentialBytes) return null;
+  const fd = openSync(file.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!safeFile(opened) || !sameFile(opened, file.stat)) return null;
+    const bytes = Buffer.alloc(credentialBytes + 1);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== credentialBytes || bytes[credentialBytes - 1] !== 10) return null;
+    const token = bytes.toString("utf8", 0, credentialBytes - 1);
+    return isValidBridgeBearerToken(token) ? token : null;
+  } finally { closeSync(fd); }
+}
+
+/** An empty companion file identifies a custom handoff after an unclean shutdown.
+ * Bind its name to this path, inode, and credential, without storing a second secret. */
+function markerPath(tokenPath: string, stat: Stats, token: string): string {
+  const digest = createHash("sha256").update(JSON.stringify([tokenPath, stat.dev, stat.ino, token])).digest("hex");
+  return join(dirname(tokenPath), `.molbio-bridge-${digest}.owner`);
+}
+function existingMarker(file: TokenFile): TokenFile {
+  const credential = readCredential(file);
+  if (credential) {
+    const path = markerPath(file.path, file.stat, credential);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat && safeFile(stat) && stat.size === 0) return { path, stat };
+  }
+  throw new Error("The custom MolBio bridge token path is occupied. Choose an unused file path.");
+}
+
 /** Write the rotating credential to a private runtime file for MCP handoff. */
 export function writeBridgeTokenFile(
   port: number,
@@ -158,47 +211,68 @@ export function writeBridgeTokenFile(
   }
   const tokenPath = bridgeTokenFilePath(port, env);
   const tokenDir = dirname(tokenPath);
-  const tokenDirAlreadyExisted = existsSync(tokenDir);
   const usesExplicitPath = Boolean(env[BRIDGE_TOKEN_FILE_ENV]?.trim());
   mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
   const dirStat = lstatSync(tokenDir);
-  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-    throw new Error("MolBio bridge token directory must be a real directory, not a symlink.");
+  if (!dirStat.isDirectory() || (!usesExplicitPath && !privateOwned(dirStat))) {
+    throw new Error("MolBio needs a real, private bridge token directory.");
   }
-  // The default directory belongs exclusively to MolBio. For an explicit
-  // token-file location, never chmod an existing user-selected parent such as
-  // /tmp or ~/.config; the token file itself is still forced to mode 0600.
-  if (!usesExplicitPath || !tokenDirAlreadyExisted) chmodSync(tokenDir, 0o700);
-  if (existsSync(tokenPath) && lstatSync(tokenPath).isSymbolicLink()) {
-    throw new Error("MolBio bridge token file must not be a symlink.");
-  }
+  const stat = lstatSync(tokenPath, { throwIfNoEntry: false });
+  if (stat && !safeFile(stat)) throw new Error("MolBio needs a private bridge token file without links.");
+  const prior = stat && { path: tokenPath, stat };
+  const priorMarker = prior && usesExplicitPath ? existingMarker(prior) : undefined;
 
-  // Never truncate the configured path in place. In a user-selected shared
-  // parent an attacker could swap a checked regular file for a hard link
-  // between lstat() and open(O_TRUNC), causing an unrelated file to be
-  // destroyed. Build a private same-directory inode and atomically replace
-  // the directory entry instead; rename never follows the prior target.
-  const temporaryPath = join(
-    tokenDir,
-    `.${tokenPath.slice(tokenDir.length + 1)}.${randomBytes(16).toString("hex")}.tmp`,
-  );
-  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
-  const fd = openSync(
-    temporaryPath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
-    0o600,
-  );
+  // Stage in the same directory. Neither creation nor rotation truncates a configured path in place.
+  const temporaryPath = join(tokenDir, `.molbio-${randomBytes(16).toString("hex")}.tmp`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(temporaryPath, flags, 0o600);
+  let marker: TokenFile | undefined;
+  let staged: TokenFile | undefined;
+  let published = false;
   try {
     try {
       if (process.platform !== "win32") fchmodSync(fd, 0o600);
       writeFileSync(fd, `${token}\n`, "utf8");
       fsyncSync(fd);
     } finally {
-      closeSync(fd);
+      try { staged = { path: temporaryPath, stat: fstatSync(fd) }; }
+      finally { closeSync(fd); }
     }
-    renameSync(temporaryPath, tokenPath);
+    if (usesExplicitPath) {
+      const path = markerPath(tokenPath, staged.stat, token);
+      const owner = openSync(path, "wx", 0o600);
+      try { marker = { path, stat: fstatSync(owner) }; }
+      finally { closeSync(owner); }
+    }
+    if (!sameFile(dirStat, lstatSync(tokenDir)) || !unchanged(staged)
+      || (marker && !unchanged(marker)) || (priorMarker && !unchanged(priorMarker))) {
+      throw new Error("MolBio bridge token files changed during setup.");
+    }
+    if (usesExplicitPath && !prior) {
+      // Publish only if the path is still free. A file created during setup wins.
+      linkSync(temporaryPath, tokenPath);
+      published = true;
+      unlinkSync(temporaryPath);
+    } else {
+      if (prior && !unchanged(prior)) throw new Error("MolBio bridge token file changed during rotation.");
+      renameSync(temporaryPath, tokenPath);
+      published = true;
+      removeIfUnchanged(priorMarker);
+    }
+    const saved = lstatSync(tokenPath);
+    if (!safeFile(saved) || !sameFile(saved, staged.stat)) throw new Error("MolBio bridge token file changed during setup.");
+    activeFiles.set(tokenPath, { file: { path: tokenPath, stat: saved }, marker });
   } catch (error) {
-    try { unlinkSync(temporaryPath); } catch { /* Already moved or unavailable. */ }
+    if (!published) {
+      removeIfUnchanged(staged);
+      removeIfUnchanged(marker);
+    } else if (staged && usesExplicitPath && !prior) {
+      // Keep the published credential's marker for the next rotation. Retry only the staging link we created.
+      try {
+        const temporary = lstatSync(temporaryPath);
+        if (sameFile(temporary, staged.stat) && sameFile(temporary, lstatSync(tokenPath))) unlinkSync(temporaryPath);
+      } catch { /* The staging link may already be gone. */ }
+    }
     throw error;
   }
   return tokenPath;
@@ -207,11 +281,17 @@ export function writeBridgeTokenFile(
 /** Remove only the file that still contains this bridge instance's token. */
 export function removeBridgeTokenFile(tokenPath: string | null, token: string | null): void {
   if (!tokenPath || !token) return;
+  const active = activeFiles.get(tokenPath);
+  if (!active) return;
   try {
-    const stat = lstatSync(tokenPath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128) return;
-    const current = readFileSync(tokenPath, "utf8").trim();
-    if (bridgeBearerTokenMatches(current, token)) unlinkSync(tokenPath);
+    if (unchanged(active.file)) {
+      const current = readCredential(active.file);
+      if (!current || !bridgeBearerTokenMatches(current, token)) return;
+      if (!unchanged(active.file)) return;
+      unlinkSync(active.file.path);
+    }
+    removeIfUnchanged(active.marker);
+    activeFiles.delete(tokenPath);
   } catch {
     // Already removed, rotated by another instance, or inaccessible.
   }

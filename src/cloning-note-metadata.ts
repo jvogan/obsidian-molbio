@@ -11,8 +11,8 @@ export const CLONING_PROVENANCE_KEYS = [
   "molbio-native-operation-state", "molbio-native-run-id", "molbio-native-run-witness",
   "molbio-native-content-fingerprint",
   "molbio-digest-fragment",
-  // Golden Gate: ordered part records and applied domestication mutations.
-  "assembly-parts", "domestication-mutations",
+  // Assembly provenance: ordered part records, junction records, and domestication mutations.
+  "assembly-parts", "assembly-junctions", "domestication-mutations",
   // Structured, generated, or internal values that should not appear as
   // raw JSON or implementation details in Properties.
   "molbio-pcr-products", "molbio-generated-property-values", "molbio-node-role", "molbio-role",

@@ -17,6 +17,11 @@
     "summary.setAttribute(\"role\", \"button\")"
   ],
 
+  "src/view/scheme-visual.ts": [
+    "slider.type = \"range\";",
+    "WHY: paintZoom sets the diagram slider's aria-valuetext on first render and every zoom change."
+  ],
+
   "src/view/inventory-note-card.ts": [
     "actions.createEl(\"button\", { text,",
     "WHY: the button's visible text comes from a [label, action] pair (Use…, Update), which the lint cannot read statically."

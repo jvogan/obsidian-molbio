@@ -13,16 +13,21 @@ hub to review. Obsidian must be open on the team hub to apply a request.
 ## How it works
 
 Stock notes stay in the vault, and your sync service copies them between
-computers. MolBio keeps the team record, credentials, and private keys on each
-computer that owns them, outside the vault. The shared folder,
-`_molbio/team-requests/` inside the vault, carries signed requests and answers
-between computers.
+computers. The shared folder `_molbio/team-requests/` inside the vault carries
+signed requests and answers. The hub keeps a separate team record and
+recovery copies on its own disk. Vault sync does not distribute that record.
 
 Members can send requests through the shared folder or the team's Notion
 queue. An MCP client can also submit requests with a team credential.
 [Notion add-on](notion-sync-addon.md) · [MCP access](#agents-and-the-mcp-tool)
 
 ## Before you start
+
+**The hub saves full Markdown copies of stock notes and linked plasmid
+notes outside the vault.** These plain text copies can include private
+content anywhere in a note, even when MolBio checks only its stock list.
+They remain on disk after you turn team inventory off. Choose a hub and
+backup location suitable for that content.
 
 1. Back up the vault.
 2. Open **Inventory Health** and resolve unfinished inventory changes.
@@ -38,8 +43,8 @@ queue. An MCP client can also submit requests with a team credential.
    characters.
 3. Select **Make this computer the team hub**.
 
-MolBio records the stock notes and the stock lists of linked plasmid notes.
-It writes `_molbio/team-inventory.json` so other computers recognize the team
+During setup, the hub starts saving [recovery copies](#what-each-computer-keeps-for-itself)
+and writes `_molbio/team-inventory.json` so other computers recognize the team
 when the vault syncs.
 
 If setup stops, select **Resume setup** on the **Review** tab. If a stock note
@@ -57,6 +62,10 @@ changed during setup, compare it under **Review interrupted setup** and select
    and reopen Team inventory.
 
 ### Ask to join
+
+Anyone with access to the shared folder can read the computer name and
+requests. This computer keeps a local list of sent requests. The hub keeps
+its own request history even after a member leaves.
 
 1. On the member computer, open **Requests**.
 2. Enter a name in **Name for this computer**. The name can have 1 to 60
@@ -187,11 +196,11 @@ Files under `_molbio/team-requests/` carry requests and answers.
 | `hub.json` | The hub's public signing details |
 
 MolBio checks for files when Obsidian reports a change, during periodic checks,
-and when you open or refresh Team inventory. The hub removes request answers
-after 30 days. The files contain readable names, stock paths, amounts, and
-reasons. Anyone with shared-folder access can read them, and anyone with write
-access can delete or replace them. Check the hub's record if a member's answer
-appears to change after sync.
+and when you open or refresh Team inventory. A running hub removes final
+answers older than 30 days. Anyone with shared-folder access can read names,
+stock paths, amounts and reasons. Anyone with write access can delete or
+replace these files. Check the hub's record if a member's answer appears
+to change after sync.
 
 ## Sync services: what to set
 
@@ -301,9 +310,10 @@ Run one hub per vault. If you restore a hub computer from a backup, close
 Obsidian on the original computer before opening the vault on the replacement.
 Two hubs can apply the same request before their answers sync.
 
-If the hub is lost for good, end the team from a member computer. You lose
-access to the old team record, waiting requests, and credentials. The next
-team starts from the stock notes as last synced.
+If the hub is lost for good, end the team from a member computer. This
+removes the shared team file and disconnects that member. It cannot erase
+credentials, history or recovery copies on the lost hub. The next team starts
+from the stock notes as last synced.
 
 1. On the member, open **Access → Stop using team inventory**.
 2. Open **The team hub's computer is gone for good**.
@@ -316,6 +326,23 @@ team starts from the stock notes as last synced.
 
 ## Stop using team inventory
 
+**MolBio archives local records when you close or leave a team.** It
+removes team token files from `credentials/` on that computer. For members
+using shared-folder requests, it also removes the local request key, join
+file copy and list of sent requests. Then MolBio renames the
+[local folder](#what-each-computer-keeps-for-itself).
+
+- When you **turn off the team on the hub**, the folder becomes
+  `<hash>.closed-<UTC timestamp>`. It retains the team history and full note
+  copies. The hub's signing secret remains in `device.json`.
+- When you **leave or join a replacement team**, the folder becomes
+  `<hash>.left-<UTC timestamp>`. It retains the old device settings and any
+  saved drafts. A former hub also keeps its team history, full note copies
+  and signing secret there.
+
+Treat these folders and backups as private. Local archives have no automatic
+expiry. The 30-day cleanup of shared answers does not affect them.
+
 ### Turn it off for the team
 
 1. On the team hub, open **Access → Stop using team inventory**.
@@ -324,14 +351,18 @@ team starts from the stock notes as last synced.
 3. Type the team name as shown and select **Turn off team inventory for
    <team>**.
 
-MolBio writes the signed turn-off record and removes the team file. If turning
-off stops part way, follow the recovery instruction in the status box. Members
-can leave after the turn-off record syncs.
+MolBio writes the signed turn-off record and removes the team file. It tries
+to remove the team's join and request files, leaving the answers in
+`outbox/` for members to read. If turning off stops part way, follow the
+recovery instruction in the status box. Members can leave after the turn-off
+record syncs.
 
 ### Leave on a member
 
 After the turn-off record arrives, select **Leave the team** in the status
-box. Stock notes stay in the vault, and you can edit them locally.
+box. Stock notes stay in the vault, and you can edit them locally. MolBio
+tries to remove this computer's join file, outstanding requests and answers
+from the shared folder. Leaving can finish even if that cleanup fails.
 
 If the hub is gone for good and the team file is missing, open **Access**,
 type the team name as shown, and select **Leave anyway**. If the team is still
@@ -405,7 +436,21 @@ review, stays out of the publication. [Team memory](team-memory-gbrain-notion.md
 
 ## What each computer keeps for itself
 
-A synced vault can carry MolBio's general settings. Configure the external
-aligner, approve local modules, and set BLAST consent on each computer where
-you use them. Team credentials and private state stay on the computer that
-owns them. [Local modules](custom-modules.md)
+MolBio keeps a folder for each vault under
+`~/.local/state/obsidian-molbio/team-inventory/<hash>/`. The hash comes
+from the vault's local path. Keep this folder outside shared sync locations.
+
+| Computer | File or folder | Contents |
+| --- | --- | --- |
+| Hub and members | `device.json` | Vault path, team and device settings, credential grants and token hashes. The hub's file also holds the secret used to sign answers. |
+| Hub and members | `dashboard-drafts.json` | Saved drafts and reviews |
+| Hub and members | `credentials/` | Team token files issued on this computer |
+| Member using shared-folder requests | `vault-request-key.json` and `vault-join-copy.json` | Private signing key and a copy of the join request |
+| Member using shared-folder requests | `vault-sent-requests.json` | Recent requests, including paths, amounts and reasons |
+| Hub only | `coordinator/receipts.jsonl` | Requests, decisions and change plans that can include earlier note text |
+| Hub only | `coordinator/evidence/` | Full Markdown copies of stock and linked plasmid notes. As changes are applied, copies can also include transaction notes and operation journals. |
+
+When you stop using a team, [some files remain on disk](#stop-using-team-inventory).
+A synced vault can also carry MolBio's general settings. Configure the
+external aligner, approve local modules, and set BLAST consent on each
+computer where you use them. [Local modules](custom-modules.md)

@@ -5,6 +5,9 @@ kind, amount, and storage location. Open **MolBio: Library: Inventory** to
 browse, register, and update stock. To share stock records across computers,
 use [team inventory](team-inventory-workflow.md).
 
+In a stock note, select **Lot history** to see the five most recent transactions.
+Select **Show more** for older records. Opening the history leaves the note unchanged.
+
 ## Why store inventory in the vault
 
 A stock note can link to its plasmid note, and Connections Center can show

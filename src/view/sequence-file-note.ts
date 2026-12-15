@@ -1,11 +1,11 @@
-import { TFile, type App, type MarkdownView } from "obsidian";
+import { TFile, type App, type WorkspaceLeaf } from "obsidian";
 import { parseGenBank, plasmidToGenBank } from "../plasmid/genbank";
 import type { FastaRecord } from "../plasmid/fasta";
 import { readGenBankArchive, type GenBankArchive } from "../plasmid/genbank-archive";
 import { extractFirstPlasmidBlock, extractPlasmidBlockBody } from "../plasmid/feature-yaml";
 import { parsePlasmidBlock } from "../plasmid/parse";
 import type { Plasmid, Topology } from "../plasmid/types";
-import { privateArtifactReferences } from "../notebook-export-linked-artifacts";
+import { normalizeLinkedArtifactPath, privateArtifactReferences } from "../notebook-export-linked-artifacts";
 import { isResearchFrontmatterPrivate } from "../notebook-research";
 import { parseSourceFrontmatter } from "../util/source-frontmatter";
 import { sanitizeVaultSegment } from "../vault-names";
@@ -77,15 +77,49 @@ export function captureVaultSequencePrivacy(app: App, file: File | TFile, text: 
 /** Standalone reports and Notebook entries declare ownership with the same
  * artifact properties. Check both, including an owner made private after upload. */
 export async function sequenceFileIsPrivate(app: App, source: TFile, text: string): Promise<boolean> {
+  return !await publicSourceGuard(app, source, text);
+}
+
+const privacyChanged = () => new Error("The note’s privacy may have changed. Review it and try again.");
+
+/** Keep a public decision valid through a queued write. An owner can change
+ * without touching the source, including a save with unchanged file stats. */
+export async function withSequenceFilePrivacy<T>(
+  app: App, source: TFile, text: string,
+  write: (isPrivate: boolean, assertPublic: () => void) => Promise<T>,
+  options?: { ignoreFile?: TFile },
+): Promise<T> {
+  const { vault } = app;
+  let modified = false;
+  const ref = typeof vault.on === "function" && typeof vault.offref === "function" ? vault.on("modify", file => {
+    if (/\.md$/i.test(file.path)) modified = true;
+  }) : undefined;
+  try {
+    const guard = await publicSourceGuard(app, source, text, options?.ignoreFile);
+    return await write(!guard || modified, () => {
+      if (!guard || modified) throw privacyChanged();
+      guard();
+    });
+  } finally {
+    if (ref) vault.offref(ref);
+  }
+}
+
+/** Absence of a guard means the source is private or its owners were uncertain. */
+async function publicSourceGuard(app: App, source: TFile, text: string, ignoreFile?: TFile): Promise<(() => void) | undefined> {
   const vault = app.vault;
   const path = source.path;
   const current = () => source.path === path && vault.getAbstractFileByPath(path) === source;
+  const artifactPath = normalizeLinkedArtifactPath(path);
+  const ownsSource = (metadata: Record<string, unknown>, ownerPath: string) =>
+    privateArtifactReferences(metadata, ownerPath).some(ref => ref.path && normalizeLinkedArtifactPath(ref.path) === artifactPath);
   const adjacentReport = (ownerPath: string): boolean =>
     ownerPath.startsWith(path + ".") && /^(?:\d+\.)?report\.md$/.test(ownerPath.slice(path.length + 1));
+  const ignored = ignoreFile && ignoreFile !== source && !adjacentReport(ignoreFile.path) ? ignoreFile : undefined;
   const couldOwn = (text: string, ownerPath: string): boolean => {
     if (adjacentReport(ownerPath)) return true;
     const { frontmatter, present } = parseSourceFrontmatter(text);
-    if (frontmatter) return privateArtifactReferences(frontmatter, ownerPath).some(ref => ref.path === path);
+    if (frontmatter) return ownsSource(frontmatter, ownerPath);
     // A broken unrelated note is not evidence about this source. A broken
     // artifact list may hide an ownership declaration, so keep it private.
     return present && /(?:^|[\s{,'"])(?:molbio-)?artifacts['"]?\s*:/im.test(text);
@@ -97,44 +131,67 @@ export async function sequenceFileIsPrivate(app: App, source: TFile, text: strin
       ["artifacts", "molbio-artifacts"].map(key => [key, [frontmatter[key]].flat().filter(entry =>
         entry && typeof entry === "object" && isResearchFrontmatterPrivate(entry as Record<string, unknown>))]),
     );
-    return privateArtifactReferences(ownership, ownerPath).some(ref => ref.path === path);
+    return ownsSource(ownership, ownerPath);
   };
   try {
-    if (!current()) return true;
+    if (!current()) return;
     const metadata = parseSourceFrontmatter(text);
-    if (metadata.present && (!metadata.frontmatter || isResearchFrontmatterPrivate(metadata.frontmatter))) return true;
+    if (metadata.present && (!metadata.frontmatter || isResearchFrontmatterPrivate(metadata.frontmatter))) return;
     const index = getVaultNoteIndex(app);
     if (index) await index.settle();
     const cached = new Map(index?.allEntries().map(entry => [entry.path, entry]));
     const markdown = () => vault.getMarkdownFiles?.() ?? vault.getFiles?.().filter(file => file.extension.toLowerCase() === "md");
     const notes = markdown();
-    if (!notes) return true;
+    if (!notes) return;
     const canonicalReport = vault.getAbstractFileByPath(path + ".report.md");
-    if (canonicalReport && !notes.includes(canonicalReport as TFile)) return true;
+    if (canonicalReport && !notes.some(file => file === canonicalReport)) return;
     const snapshot = notes.map(file => ({ file, path: file.path, mtime: file.stat.mtime, size: file.stat.size }));
     for (const note of snapshot) {
+      if (ignored && note.file === ignored) continue;
       if (!adjacentReport(note.path)) {
         const record = cached.get(note.path);
         // Use the event-maintained index when available and the vault's
         // content cache during startup. Re-read candidate owners from disk.
         if (record?.file === note.file && record.mtime === note.mtime && record.size === note.size && record.sourceText !== undefined) {
-          if (record.frontmatter ? !privateArtifactReferences(record.frontmatter, note.path).some(ref => ref.path === path)
+          if (record.frontmatter ? !ownsSource(record.frontmatter, note.path)
             : !couldOwn(record.sourceText, note.path)) continue;
         } else {
           const candidate = await (vault.cachedRead ? vault.cachedRead(note.file) : vault.read(note.file));
           if (!couldOwn(candidate, note.path)) continue;
         }
       }
-      if (privateOwner(await vault.read(note.file), note.path)) return true;
+      if (privateOwner(await vault.read(note.file), note.path)) return;
     }
-    for (const leaf of app.workspace?.getLeavesOfType?.("markdown") ?? []) {
-      const view = leaf.view as Partial<MarkdownView>;
-      if (view.editor && view.file && privateOwner(view.editor.getValue(), view.file.path)) return true;
-    }
-    return !current() || index?.settledState === false || markdown()?.length !== snapshot.length
-      || snapshot.some(note => vault.getAbstractFileByPath(note.path) !== note.file || note.file.stat.mtime !== note.mtime || note.file.stat.size !== note.size);
+    const checkDraft = (leaf: WorkspaceLeaf) => {
+      const view = leaf.view as unknown as {
+        file?: { path?: string } | null;
+        editor?: { getValue?: () => unknown };
+        getMode?: () => string;
+      } | null | undefined;
+      // A Reading view's hidden editor can lag the file and cannot hold typing.
+      if (!view?.editor || typeof view.editor.getValue !== "function" || !view.file?.path || view.getMode?.() === "preview") return;
+      const draft = view.editor.getValue();
+      if (typeof draft !== "string") return;
+      if (view.file.path === path) {
+        const draftMetadata = parseSourceFrontmatter(draft);
+        if (draftMetadata.present && (!draftMetadata.frontmatter || isResearchFrontmatterPrivate(draftMetadata.frontmatter))) {
+          throw privacyChanged();
+        }
+      }
+      if (privateOwner(draft, view.file.path)) throw privacyChanged();
+    };
+    const indexSettled = () => !index || (ignored ? index.isSettledExcept(ignored) : index.settledState);
+    const assertPublic = () => {
+      if (app.workspace?.iterateAllLeaves) app.workspace.iterateAllLeaves(checkDraft);
+      else app.workspace?.getLeavesOfType?.("markdown").forEach(checkDraft);
+      if (!current() || !indexSettled() || markdown()?.length !== snapshot.length
+        || snapshot.some(note => note.file.path !== note.path || vault.getAbstractFileByPath(note.path) !== note.file
+          || note.file.stat.mtime !== note.mtime || note.file.stat.size !== note.size)) throw privacyChanged();
+    };
+    assertPublic();
+    return assertPublic;
   } catch {
-    return true;
+    return;
   }
 }
 

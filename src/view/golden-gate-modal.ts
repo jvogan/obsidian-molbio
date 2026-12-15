@@ -1,3 +1,5 @@
+import { mountStripReview, type SchemeVisual, type StripReviewRecord } from "./scheme-visual";
+import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
 import { copyStandaloneExport } from "../standalone-export-privacy";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { localDate } from "../util/local-date.ts";
@@ -85,6 +87,7 @@ import {
   GOLDEN_BRAID_ROLE_OVERHANGS,
   GoldenGatePreviewCache,
   orientGoldenGateSourceFeatures,
+  predictGoldenGateConstruct,
   releaseGoldenGateLinearPart,
   validateGoldenBraidBackboneRetention,
   validateGoldenBraidFusionSiteRepair,
@@ -1397,6 +1400,12 @@ export class GoldenGateModal extends MolBioModal {
   private fragmentListEl: HTMLElement | null = null;
   private plannerSurfaceEl: HTMLElement | null = null;
   private liveFlowEl: HTMLElement | null = null;
+  private updateStripReview?: ReturnType<typeof mountStripReview>;
+  private orderHintEl: HTMLDivElement | null = null;
+  private stripVisual: SchemeVisual | undefined;
+  private stripSequence: MountedSchemeSequence | undefined;
+  private stripSequenceOpen = false;
+  private stripGraphicalActive = false;
   private openSourcePrimerEntries = new WeakSet<FragmentEntry>();
   private workflowSummaryEl: HTMLElement | null = null;
   private createBtn: HTMLButtonElement | null = null;
@@ -1784,6 +1793,10 @@ export class GoldenGateModal extends MolBioModal {
     this.suppressRestorePromptOnce = false;
     this.maybeRenderRestoreBanner(contentEl, meta);
 
+    this.stripSequence?.destroy();
+    this.stripSequence = undefined;
+    this.stripVisual?.destroy();
+    this.stripVisual = undefined;
     this.buildWizard(contentEl);
     this.focusInitialControl(
       contentEl.querySelector<HTMLElement>(
@@ -1857,6 +1870,10 @@ export class GoldenGateModal extends MolBioModal {
     this.cancelPendingValidationRefresh();
     this.draftWriter.flush();
     this.previewCache.clear();
+    this.stripSequence?.destroy();
+    this.stripSequence = undefined;
+    this.stripVisual?.destroy();
+    this.stripVisual = undefined;
     super.onClose();
     releaseStepHeight(this);
     if (activeGoldenGateModal === this) {
@@ -2344,12 +2361,141 @@ export class GoldenGateModal extends MolBioModal {
     syncBraidHint();
 
     // ── Fragments section ───────────────────────────────────────────────────
-    parent.createEl("h3", { text: "Assembly order", cls: "molbio-ligation-section-label" });
-    parent.createDiv({
+    const orderHeader = parent.createDiv({ cls: "molbio-scheme-top" });
+    orderHeader.createEl("h3", { text: "Assembly order", cls: "molbio-ligation-section-label" });
+    const stripHintText = "Joined top to bottom, the last back to the first. Edit 5′/3′ overhangs directly; matching colors join.";
+    const graphicalHintText = "Drag cards in Board to reorder, or click any junction to edit/fix 5′/3′ ends. Changes update the assembly and sequence live.";
+    this.orderHintEl = parent.createDiv({
       cls: "molbio-batch-hint molbio-golden-gate-order-hint",
-      text: "Joined top to bottom, the last back to the first. Edit 5′/3′ overhangs directly; matching colors join.",
+      text: stripHintText,
     });
-    this.liveFlowEl = parent.createDiv({ cls: "molbio-golden-gate-live-flow" });
+    const strip = this.liveFlowEl = parent.createDiv({ cls: "molbio-golden-gate-live-flow" });
+    this.stripGraphicalActive = false;
+    this.updateStripReview = mountStripReview(orderHeader, strip, {
+      onToggle: (graphical) => {
+        this.stripGraphicalActive = graphical;
+        this.orderHintEl?.setText(graphical ? graphicalHintText : stripHintText);
+      },
+      onVisualMount: (visual) => {
+        this.stripVisual = visual;
+      },
+      onAfterUpdate: (visual) => {
+        this.syncLiveGraphicalSequence(visual);
+      },
+      editor: {
+        onReorder: (fromIdx, toIdx) => this.reorderFragment(fromIdx, toIdx),
+        canFlipItem: (idx) => Boolean(this.entries[idx] && this.canFlipEntryStrand(this.entries[idx])),
+        onFlipItem: (idx) => this.flipEntryStrand(idx),
+        onEditItem: (idx) => {
+          const input = this.contentEl.querySelector<HTMLInputElement>(`#${this.fragmentControlId(idx, "five-overhang")}`);
+          input?.scrollIntoView?.({ block: "nearest" });
+          input?.focus();
+        },
+        renderToolbarActions: (host) => {
+          const autoBtn = host.createEl("button", {
+            text: "Auto-link",
+            attr: { type: "button", "data-focus": "gg-auto-link", "aria-description": "Assign compatible circular overhangs across unlocked parts" },
+          });
+          autoBtn.addEventListener("click", () => this.autoLinkCircularOverhangs());
+        },
+        renderItemControls: (host, idx) => {
+          const entry = this.entries[idx];
+          if (!entry) return;
+          const locked = this.isEntryOverhangLocked(entry);
+          const makeRow = (label: string, key: "fivePrime" | "threePrime", val: string) => {
+            const row = host.createDiv({ cls: "molbio-scheme-editor-row" });
+            const id = `molbio-gg-scheme-${idx}-${key}`;
+            row.createEl("label", { text: label, attr: { for: id } });
+            const inp = row.createEl("input", {
+              cls: "molbio-scheme-overhang-input",
+              attr: {
+                id,
+                type: "text",
+                maxlength: String(this.enzymeChoice.overhangLength),
+                autocomplete: "off",
+                spellcheck: "false",
+                "data-focus": `gg-item-${key}`,
+                "aria-label": `${this.fragmentRef(idx)} ${label}`,
+              },
+            }) as HTMLInputElement;
+            inp.value = val;
+            inp.disabled = locked;
+            inp.addEventListener("change", () => this.setEntryOverhang(idx, key, inp.value));
+            inp.addEventListener("keydown", (e) => {
+              if (e.key !== "Enter" || e.isComposing) return;
+              e.preventDefault();
+              this.setEntryOverhang(idx, key, inp.value);
+            });
+          };
+          makeRow("5′ overhang", "fivePrime", entry.fivePrime);
+          makeRow("3′ overhang", "threePrime", entry.threePrime);
+        },
+        renderLinkControls: (host, _linkIdx, link) => {
+          const upEntry = this.entries[link.from];
+          const downEntry = this.entries[link.to];
+          if (!upEntry || !downEntry) return;
+          const upLocked = this.isEntryOverhangLocked(upEntry);
+          const downLocked = this.isEntryOverhangLocked(downEntry);
+          const addEndInput = (label: string, targetIdx: number, key: "threePrime" | "fivePrime", value: string, disabled: boolean) => {
+            const row = host.createDiv({ cls: "molbio-scheme-editor-row" });
+            const id = `molbio-gg-junc-${link.from}-${link.to}-${key}`;
+            row.createEl("label", { text: label, attr: { for: id } });
+            const inp = row.createEl("input", {
+              cls: "molbio-scheme-overhang-input",
+              attr: {
+                id,
+                type: "text",
+                maxlength: String(this.enzymeChoice.overhangLength),
+                autocomplete: "off",
+                spellcheck: "false",
+                "data-focus": `gg-junc-${key}`,
+                "aria-label": `${label} overhang`,
+              },
+            }) as HTMLInputElement;
+            inp.value = value;
+            inp.disabled = disabled;
+            inp.addEventListener("change", () => this.setEntryOverhang(targetIdx, key, inp.value));
+            inp.addEventListener("keydown", (e) => {
+              if (e.key !== "Enter" || e.isComposing) return;
+              e.preventDefault();
+              this.setEntryOverhang(targetIdx, key, inp.value);
+            });
+          };
+          addEndInput(`Part ${link.from + 1} 3′`, link.from, "threePrime", upEntry.threePrime, upLocked);
+          addEndInput(`Part ${link.to + 1} 5′`, link.to, "fivePrime", downEntry.fivePrime, downLocked);
+
+          const upVal = upEntry.threePrime.toUpperCase();
+          const downVal = downEntry.fivePrime.toUpperCase();
+          const expectedLen = this.enzymeChoice.overhangLength;
+          const acgt = /^[ACGT]+$/;
+          if (link.status !== "reported") {
+            const actions = host.createDiv({ cls: "molbio-scheme-editor-actions" });
+            if (upVal.length === expectedLen && acgt.test(upVal) && !downLocked && upVal !== downVal) {
+              const btn = actions.createEl("button", {
+                cls: "molbio-scheme-editor-btn is-fix",
+                text: `Match → ${upVal}`,
+                attr: { type: "button", "data-focus": "gg-match-right", "aria-description": `Set Part ${link.to + 1} 5′ overhang to ${upVal}` },
+              });
+              btn.addEventListener("click", () => this.setEntryOverhang(link.to, "fivePrime", upVal));
+            }
+            if (downVal.length === expectedLen && acgt.test(downVal) && !upLocked && upVal !== downVal) {
+              const btn = actions.createEl("button", {
+                cls: "molbio-scheme-editor-btn is-fix",
+                text: `Match ← ${downVal}`,
+                attr: { type: "button", "data-focus": "gg-match-left", "aria-description": `Set Part ${link.from + 1} 3′ overhang to ${downVal}` },
+              });
+              btn.addEventListener("click", () => this.setEntryOverhang(link.from, "threePrime", downVal));
+            }
+            const autoFix = actions.createEl("button", {
+              cls: "molbio-scheme-editor-btn",
+              text: "Auto-link all",
+              attr: { type: "button", "data-focus": "gg-auto-fix" },
+            });
+            autoFix.addEventListener("click", () => this.autoLinkCircularOverhangs());
+          }
+        },
+      },
+    });
     this.fragmentListEl = parent.createDiv({
       cls: "molbio-golden-gate-fragment-list",
       attr: { role: "list", "aria-label": "Golden Gate fragments in assembly order" },
@@ -2623,7 +2769,7 @@ export class GoldenGateModal extends MolBioModal {
     const count = this.entries.length;
     if (count < 2) return;
     const len = this.enzymeChoice.overhangLength;
-    const locked = this.entries.map((entry) => this.syncLinearPartEnds(entry));
+    const locked = this.entries.map((entry) => this.isEntryOverhangLocked(entry));
     const junctionOverhangs: string[] = [];
     const chosen: OverhangPair[] = [];
     for (let i = 0; i < count; i++) {
@@ -3396,6 +3542,119 @@ export class GoldenGateModal extends MolBioModal {
       ...(this.braidMode ? { braidPosition: "(extra)", partRole: "EXTRA" } : {}),
       assemblyLevel: this.braidMode ? this.entryLevel(this.entries[0]) : "manual",
     });
+  }
+
+  private reorderFragment(fromIdx: number, toIdx: number): void {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= this.entries.length || toIdx >= this.entries.length) return;
+    const [entry] = this.entries.splice(fromIdx, 1);
+    if (!entry) return;
+    this.entries.splice(toIdx, 0, entry);
+    this.hasEditedDesign = true;
+    this.renderFragments();
+    this.refreshValidation();
+    this.scheduleDraftSave();
+  }
+
+  private isEntryOverhangLocked(entry: FragmentEntry): boolean {
+    return Boolean(entry.preparedDigest?.sourceRevision || entry.fusionSiteRepair || this.linearPartRelease(entry));
+  }
+
+  private canFlipEntryStrand(entry: FragmentEntry): boolean {
+    return !(
+      entry.derivedSourcePath
+      || entry.domesticationMutations?.length
+      || entry.fusionSiteRepair
+      || (this.braidMode && this.entryPlannerRole(entry) === "backbone")
+    );
+  }
+
+  private flipEntryStrand(idx: number): void {
+    const entry = this.entries[idx];
+    if (!entry || !this.canFlipEntryStrand(entry)) return;
+    entry.rangeStrand = (entry.rangeStrand ?? 1) === -1 ? 1 : -1;
+    delete entry.preparedDigest;
+    this.hasEditedDesign = true;
+    this.renderFragments();
+    this.refreshValidation();
+    this.scheduleDraftSave();
+  }
+
+  private setEntryOverhang(idx: number, end: "fivePrime" | "threePrime", raw: string): void {
+    const entry = this.entries[idx];
+    if (!entry || this.isEntryOverhangLocked(entry)) return;
+    const cleaned = raw.toUpperCase().replace(/[^ACGT]/g, "").slice(0, this.enzymeChoice.overhangLength);
+    if (entry[end] === cleaned) return;
+    entry[end] = cleaned;
+    if (this.entryPlannerRole(entry) === "backbone") delete entry.preparedDigest;
+    this.hasEditedDesign = true;
+    const inputId = this.fragmentControlId(idx, end === "fivePrime" ? "five-overhang" : "three-overhang");
+    const formInput = this.contentEl.querySelector<HTMLInputElement>(`#${inputId}`);
+    if (formInput && formInput.value !== cleaned) {
+      formInput.value = cleaned;
+      tintOverhang(formInput, cleaned);
+    }
+    this.refreshValidation();
+    this.scheduleDraftSave();
+  }
+
+  private estimateEntryLength(entry: FragmentEntry): number | undefined {
+    const core = this.resolvedEntryCoreSequence(entry);
+    if (core && core.length > 0) return core.length;
+    if (entry.source.startsWith("vault:")) {
+      const vp = this.availablePlasmidByPath.get(entry.source.slice("vault:".length));
+      if (vp?.plasmid.length) return vp.plasmid.length;
+    }
+    return undefined;
+  }
+
+  private syncLiveGraphicalSequence(visual: SchemeVisual): void {
+    if (!this.stripGraphicalActive) return;
+    if (this.stripSequence?.root.isConnected) {
+      this.stripSequenceOpen = this.stripSequence.root.open;
+    }
+    this.stripSequence?.destroy();
+    this.stripSequence = undefined;
+    const validation = validateOverhangs(this.entries, this.enzymeChoice.overhangLength);
+    if (!validation.ok) return;
+    const resolved = this.resolveFragments();
+    if (!resolved.ok || resolved.parts.length < 2) return;
+    try {
+      const namedParts = resolved.parts.map((part, idx) => ({
+        ...part,
+        name: part.name?.trim() || `Part ${idx + 1}`,
+        sequence: part.sequence ?? part.coreSequence ?? "",
+        fivePrimeOverhang: part.fivePrimeOverhang ?? part.fivePrime ?? "",
+        threePrimeOverhang: part.threePrimeOverhang ?? part.threePrime ?? "",
+      }));
+      if (namedParts.some((part) => !part.sequence || !part.fivePrimeOverhang || !part.threePrimeOverhang)) return;
+      const predicted = predictGoldenGateConstruct(namedParts, {
+        name: `Golden Gate (${this.enzymeChoice.name})`,
+        circular: true,
+      });
+      if (!predicted.sequence.length) return;
+      const partFeatures = predicted.partSpans.map((span) => ({
+        name: span.name,
+        start: span.start,
+        end: span.end,
+      }));
+      this.stripSequence = mountSchemeSequence(
+        visual,
+        `Golden Gate (${this.enzymeChoice.name})`,
+        predicted.sequence,
+        partFeatures,
+        true,
+        {
+          preserveOrder: true,
+          initiallyOpen: this.stripSequenceOpen,
+          note: "Live assembled construct sequence · updates automatically when you drag parts, flip strands, or edit 5′/3′ overhangs.",
+        },
+      );
+      this.stripSequence?.root.addEventListener("toggle", () => {
+        if (this.stripSequence) this.stripSequenceOpen = this.stripSequence.root.open;
+      });
+    } catch {
+      // Keep the graphical scheme interactive even while sources are incomplete or under edit.
+    }
   }
 
   private moveFragment(idx: number, delta: -1 | 1): void {
@@ -4707,6 +4966,83 @@ export class GoldenGateModal extends MolBioModal {
     if (liveFlow) {
       liveFlow.empty();
       this.renderAssemblyStrip(liveFlow, overview, { compact: true });
+      const palindromeSet = new Set(validation.palindromes.map((p) => p.toUpperCase()));
+      const duplicateSet = new Set(validation.duplicates.map((d) => d.toUpperCase()));
+      const rcConflictSet = new Set(validation.reverseComplementConflicts.flatMap((pair) => [pair.first.toUpperCase(), pair.second.toUpperCase()]));
+      const junctionByFrom = new Map(validation.junctions.map((j) => [j.upstream, j]));
+      const lengths = this.entries.map((entry) => this.estimateEntryLength(entry));
+      const totalKnownBp = lengths.every((n) => typeof n === "number" && n > 0)
+        ? lengths.reduce((sum, n) => sum! + n!, 0)
+        : undefined;
+      const expectedLen = this.enzymeChoice.overhangLength;
+      const acgt = /^[ACGT]+$/;
+      const resolvedJunctions = overview.relationships.junctions.map((junction) => {
+        const fromIdx = overview.relationships.parts.findIndex((p) => p.id === junction.upstreamPartId);
+        const toIdx = overview.relationships.parts.findIndex((p) => p.id === junction.downstreamPartId);
+        const upEnd = (this.entries[fromIdx]?.threePrime ?? "").toUpperCase();
+        const downEnd = (this.entries[toIdx]?.fivePrime ?? "").toUpperCase();
+        const checked = junctionByFrom.get(fromIdx);
+        const upValid = upEnd.length === expectedLen && acgt.test(upEnd);
+        const downValid = downEnd.length === expectedLen && acgt.test(downEnd);
+        const exactMatch = upValid && downValid && upEnd === downEnd;
+        const isPal = exactMatch && palindromeSet.has(upEnd);
+        const isDup = exactMatch && duplicateSet.has(upEnd);
+        const isRcConflict = exactMatch && rcConflictSet.has(upEnd);
+        const ok = exactMatch && !isPal && !isDup && !isRcConflict && (checked ? checked.ok : true);
+        const label = upEnd && downEnd
+          ? (upEnd === downEnd ? upEnd : `${upEnd} ≠ ${downEnd}`)
+          : (upEnd || downEnd || "?");
+        let reason: string;
+        if (!upEnd || !downEnd) {
+          reason = `Enter ${expectedLen}-nt overhangs on both sides`;
+        } else if (!upValid || !downValid) {
+          reason = `Overhangs must be ${expectedLen} A/C/G/T bases (${upEnd} vs ${downEnd})`;
+        } else if (upEnd !== downEnd || (checked && !checked.ok)) {
+          reason = `${upEnd} does not match ${downEnd}`;
+        } else if (isPal) {
+          reason = `${upEnd} is palindromic and can self-ligate`;
+        } else if (isDup) {
+          reason = `${upEnd} is reused at another junction and can misassemble`;
+        } else if (isRcConflict) {
+          reason = `${upEnd} conflicts with its reverse complement at another junction`;
+        } else {
+          reason = `Compatible ${this.enzymeChoice.name} sticky end (${upEnd})`;
+        }
+        return {
+          upstreamPartId: junction.upstreamPartId,
+          downstreamPartId: junction.downstreamPartId,
+          ok,
+          label,
+          reason,
+          upstreamEnd: upEnd || undefined,
+          downstreamEnd: downEnd || undefined,
+          kind: "overhang" as const,
+        };
+      });
+      const failCount = resolvedJunctions.filter((j) => !j.ok).length;
+      const stripRecord: StripReviewRecord = {
+        topology: "circular",
+        summary: failCount > 0
+          ? `${failCount} junction issue${failCount === 1 ? "" : "s"}`
+          : totalKnownBp
+            ? `~${totalKnownBp.toLocaleString()} bp · ${this.enzymeChoice.name}`
+            : this.enzymeChoice.name,
+        parts: overview.relationships.parts.map((part, idx) => {
+          const entry = this.entries[idx];
+          return {
+            id: part.id,
+            name: part.name,
+            role: part.role,
+            length: lengths[idx],
+            strand: entry?.rangeStrand ?? 1,
+            fivePrimeOverhang: entry?.fivePrime || "",
+            threePrimeOverhang: entry?.threePrime || "",
+            ...(entry?.rangeStart && entry?.rangeEnd ? { range: `${entry.rangeStart.toLocaleString()}–${entry.rangeEnd.toLocaleString()}` } : {}),
+          };
+        }),
+        junctions: resolvedJunctions,
+      };
+      this.updateStripReview?.(stripRecord);
     }
     if (!host) return;
     const problems = this.collectPlannerProblems(overview, validation);
@@ -7065,10 +7401,15 @@ export class GoldenGateModal extends MolBioModal {
     return [...new Set(parts.map((part) => this.goldenGatePartSourceLabel(part)).filter((value): value is string => Boolean(value)))];
   }
 
-  private goldenGateAssemblyPartRecords(parts: readonly GoldenGateOperationPart[]): Record<string, unknown>[] {
+  private goldenGateAssemblyPartRecords(
+    parts: readonly GoldenGateOperationPart[],
+    partSpans?: readonly { index: number; start: number; end: number }[],
+  ): Record<string, unknown>[] {
+    const spanByIndex = new Map((partSpans ?? []).map((span) => [span.index, span]));
     return parts.map((part, index) => {
       const mutations = part.domesticationMutations ?? [];
       const unreviewed = mutations.filter((mutation) => mutation.reviewStatus === "unreviewed").length;
+      const span = spanByIndex.get(index);
       return {
         id: part.id ?? part.partId ?? this.fragmentRef(index),
         name: part.name ?? `Part ${index + 1}`,
@@ -7078,6 +7419,7 @@ export class GoldenGateModal extends MolBioModal {
         sourceStart: part.sourceRange?.start,
         sourceEnd: part.sourceRange?.end,
         sourceStrand: part.sourceRange?.strand ?? 1,
+        ...(span ? { productStart: span.start, productEnd: span.end } : {}),
         role: part.role,
         level: part.level,
         fivePrime: part.fivePrime ?? part.fivePrimeOverhang,
@@ -7311,7 +7653,28 @@ export class GoldenGateModal extends MolBioModal {
     let sourcePrivate = parts.some((part) =>
       part.sourcePath && this.availablePlasmidByPath.get(part.sourcePath)?.isPrivate,
     );
-    const assemblyParts = this.goldenGateAssemblyPartRecords(parts);
+    let predictedPartSpans: ReadonlyArray<{ index: number; start: number; end: number }> | undefined;
+    try {
+      const namedParts = parts.map((part, idx) => ({
+        ...part,
+        name: part.name?.trim() || `Part ${idx + 1}`,
+        sequence: part.sequence ?? part.coreSequence ?? "",
+        fivePrimeOverhang: part.fivePrimeOverhang ?? part.fivePrime ?? "",
+        threePrimeOverhang: part.threePrimeOverhang ?? part.threePrime ?? "",
+      }));
+      if (namedParts.every((part) => part.sequence.length > 0 && part.fivePrimeOverhang.length > 0 && part.threePrimeOverhang.length > 0)) {
+        const predicted = predictGoldenGateConstruct(namedParts, {
+          name: plasmid.name,
+          circular: plasmid.topology !== "linear",
+        });
+        if (predicted.sequence.length === plasmid.length && predicted.partSpans.length === parts.length) {
+          predictedPartSpans = predicted.partSpans;
+        }
+      }
+    } catch {
+      predictedPartSpans = undefined;
+    }
+    const assemblyParts = this.goldenGateAssemblyPartRecords(parts, predictedPartSpans);
     const domesticationMutations = this.goldenGateDomesticationMutationRecords(parts);
     const unreviewedDomesticationCount = domesticationMutations
       .filter((mutation) => mutation.reviewStatus === "unreviewed").length;

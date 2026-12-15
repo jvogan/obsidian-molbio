@@ -319,7 +319,7 @@ export function buildArtifactReferenceIndex(
   return index;
 }
 
-function normalizeLinkedArtifactPath(value: string): string {
+export function normalizeLinkedArtifactPath(value: string): string {
   return value.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/{2,}/g, "/");
 }
 

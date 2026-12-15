@@ -150,13 +150,14 @@ export function toStoredFilePins(
 const pinKey = (p: StoredTranslationPin): string =>
   `${p.source}${p.start}.${p.end}${p.strand}${p.frame}${p.featureId ?? ""}${p.table ?? ""}${p.initiator ? "i" : ""}`;
 const pinSig = (p: StoredTranslationPin): string => pinKey(p) + (p.dnaHash ?? "");
+export const sameTranslationPin = (a: StoredTranslationPin, b: StoredTranslationPin): boolean => pinSig(a) === pinSig(b);
 /** Whether a stored pin still reads the bases it was made on. */
 const pinFits = ({ sequence: seq, features }: PinShape, pin: StoredTranslationPin): boolean =>
   (!pin.dnaHash || !seq
     || hashPinnedDna(pin.start <= pin.end ? seq.slice(pin.start - 1, pin.end) : seq.slice(pin.start - 1) + seq.slice(0, pin.end)) === pin.dnaHash)
   && (pin.source !== "cds" || !features || Boolean(matchStoredCds(features, pin)));
 const samePinSet = (a: readonly StoredTranslationPin[], b: readonly StoredTranslationPin[]): boolean =>
-  a.length === b.length && a.every((p, i) => pinSig(p) === pinSig(b[i]));
+  a.length === b.length && a.every((p, i) => sameTranslationPin(p, b[i]));
 
 type PinListener = (filePath: string) => void;
 /** The sequence a pane shows; its bases and features let a change drop pins that no longer fit. */
@@ -282,6 +283,28 @@ const STORE_KEY = Symbol.for("molbio.translationPinStore.1");
 export function pinStoreFor(app: object): TranslationPinStore {
   const host = app as { [STORE_KEY]?: TranslationPinStore };
   return host[STORE_KEY] ??= new TranslationPinStore();
+}
+
+/** Add one selection's frames together, notifying other panes once or leaving all pins untouched. */
+export function addTranslationPins(
+  store: TranslationPinStore,
+  path: string,
+  shape: PinShape,
+  additions: readonly StoredTranslationPin[],
+): "ok" | "stale" | "limit" {
+  const current = store.get(path);
+  if (current && (current.length !== shape.length || current.topology !== shape.topology)) return "stale";
+  if (additions.some((pin) => !pinFits(shape, pin))) return "stale";
+  let pins = [...(current?.pins ?? [])];
+  for (const pin of additions) {
+    const index = pins.findIndex((existing) => pinKey(existing) === pinKey(pin));
+    if (index < 0) pins.push(pin);
+    else if (!pinFits(shape, pins[index])) pins[index] = pin;
+  }
+  if (pins.length > MAX_PINS_PER_FILE) pins = pins.filter((pin) => pinFits(shape, pin));
+  if (pins.length > MAX_PINS_PER_FILE) return "limit";
+  store.set(path, { length: shape.length, topology: shape.topology, pins });
+  return "ok";
 }
 
 /**

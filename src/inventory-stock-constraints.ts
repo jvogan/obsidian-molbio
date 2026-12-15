@@ -1,4 +1,4 @@
-import { inventoryBarcodeYamlText, isInventoryReservedNamespacePath, normalizeInventoryIdentity, normalizeInventoryWell, parseInventoryFrontmatterMarkdown, parseInventoryItemMarkdown, preserveInventoryBarcodeYamlText, readInventoryOwnershipClaims, type InventoryItem } from "./notebook-inventory";
+import { inventoryBarcodeYamlText, isInventoryReservedNamespacePath, normalizeInventoryIdentity, normalizeInventoryWell, parseInventoryDocument, parseInventoryFrontmatterMarkdown, parseInventoryItemMarkdown, preserveInventoryBarcodeYamlText, readInventoryOwnershipClaims, type InventoryItem } from "./notebook-inventory";
 import { isAlias, isMap, isScalar, isSeq, parseDocument } from "./plasmid/yaml-browser";
 import { OperationRefusalError } from "./operation-refusal";
 import { vaultPathLockIdentity, vaultPathLockKey, withVaultPathLocks } from "./vault-write-lock";
@@ -737,7 +737,7 @@ export async function refreshInventoryStockIndex(vaultObject: object, index?: In
         const version = writeVersions.get(vaultPathLockIdentity(vaultObject))?.get(path) ?? 0;
         const cached = currentIndex.get(path) ?? nonstocks.get(path);
         // Re-read an apparent owner as well: stale cache data cannot authorize a collision.
-        const owns = desired && cached?.claims && (normalizeInventoryIdentity(cached.claims.id) === normalizeInventoryIdentity(desired.id)
+        const owns = !verifyBytes && desired && cached?.claims && (normalizeInventoryIdentity(cached.claims.id) === normalizeInventoryIdentity(desired.id)
           || (desired.barcode && barcodeIdentity(cached.claims.barcode) === barcodeIdentity(desired.barcode))
           || (inventoryStockWellKey(desired) && inventoryStockWellKey(cached.claims) === inventoryStockWellKey(desired)));
         if (!verifyBytes && cached && typeof file.stat?.mtime === "number" && cached.file === file && cached.stamp === stamp && cached.version === version && !owns) {
@@ -779,14 +779,15 @@ export async function refreshInventoryStockIndex(vaultObject: object, index?: In
             if (rawFrontmatterBlocks(source).length > 1) {
               throw new Error(`${path}: ${STOCK_DETAILS_REPAIR}${hasGitConflict(source) ? " Resolve the conflict before retrying." : ""}`);
             }
-            const fm = frontmatter = parseInventoryFrontmatterMarkdown(source, path);
+            const parsed = parseInventoryDocument(source, path);
+            const fm = frontmatter = parsed.frontmatter;
             const kinds = Array.isArray(fm["molbio-kind"]) ? fm["molbio-kind"] : [fm["molbio-kind"]];
             declaresInventory = kinds.some(kind => typeof kind === "string" && kind.trim().toLowerCase() === "inventory");
             if (declaresInventory) {
               claims = readInventoryOwnershipClaims(fm, path);
               // Keep the known claims even when a location field cannot be read.
               assertStrictInventoryLocation(fm, path);
-              item = parseInventoryItemMarkdown(source, path);
+              item = parsed.readItem();
             } else if (rawFrontmatterDeclaresInventory(source) || witness || adopted) {
               // The bytes name the barcode and well the stock holds now; its record may predate them.
               assertStrictInventoryLocation(fm, path);

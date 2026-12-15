@@ -1,4 +1,5 @@
 import type { App } from "obsidian";
+import type { HttpBridge } from "../http-bridge";
 import { formatBp } from "../plasmid/format-range";
 import { PRIMER_TM_METHOD } from "../plasmid/primer";
 import type { Plasmid } from "../plasmid/types";
@@ -46,6 +47,8 @@ export interface WorkbenchRuntimeSettings {
   httpBridgeEnabled?: boolean;
   httpBridgePort?: number;
   httpBridgeAllowWrites?: boolean;
+  httpBridgeAllowLocalModuleRuns?: boolean;
+  httpBridgeAllowNetwork?: boolean;
   useWasmRestriction?: boolean;
   useWasmOrfFinder?: boolean;
   useWorkerLayout?: boolean;
@@ -59,6 +62,8 @@ export interface WorkbenchRuntimeSettings {
 export interface WorkbenchHttpBridgeRuntime {
   running: boolean | null;
   lastStartError: string | null;
+  lastListeningPort?: number;
+  permissions?: HttpBridge["permissions"];
 }
 
 export interface WorkbenchWorkerRuntime {
@@ -88,10 +93,7 @@ export interface BuildWorkbenchStatusChipsInput {
 
 interface MolBioPluginRuntime {
   settings?: WorkbenchRuntimeSettings;
-  httpBridge?: {
-    isRunning?: () => boolean;
-    lastStartError?: unknown;
-  };
+  httpBridge?: Partial<Pick<HttpBridge, "isRunning" | "lastStartError" | "lastListeningPort" | "permissions">>;
   layoutClient?: WorkerClientRuntime;
   autoAnnotateClient?: WorkerClientRuntime;
   parserClient?: WorkerClientRuntime;
@@ -115,6 +117,8 @@ export function resolveMolecularWorkbenchRuntime(app: App): WorkbenchStatusRunti
     httpBridge: plugin.httpBridge ? {
       running: readBridgeRunning(plugin.httpBridge),
       lastStartError: stringOrNull(plugin.httpBridge.lastStartError),
+      lastListeningPort: plugin.httpBridge.lastListeningPort,
+      permissions: plugin.httpBridge.permissions,
     } : undefined,
     workers: {
       layout: workerStarted(plugin.layoutClient),
@@ -243,7 +247,8 @@ export function buildMolecularWorkbenchStatusChips(input: BuildWorkbenchStatusCh
   ));
   // The engine, worker and bridge rows are for troubleshooting, so a setting turns them on; with it
   // off, only a real fault shows, in plain words.
-  const faults = faultChips(input.runtime);
+  const http = httpBridgeChip(input.runtime);
+  const faults = faultChips(input.runtime, http);
   if (input.runtime?.settings?.showStatusDiagnostics === true) {
     // A row that carries a fault is a fault row, so a narrow pane, which hides the engine rows, still shows it.
     const faultIds = new Set(faults.map((fault) => fault.id));
@@ -251,7 +256,7 @@ export function buildMolecularWorkbenchStatusChips(input: BuildWorkbenchStatusCh
       rendererChip(input.runtime?.settings),
       wasmChip(input.runtime?.settings),
       workerChip(input.runtime),
-      httpBridgeChip(input.runtime),
+      http,
       mcpChip(input.runtime),
     ]) chips.push(faultIds.has(row.id) ? { ...row, priority: "fault" } : row);
   } else {
@@ -260,15 +265,14 @@ export function buildMolecularWorkbenchStatusChips(input: BuildWorkbenchStatusCh
   return chips;
 }
 
-/**
- * The faults the runtime can report: the bridge that did not start or stopped, and a worker that could not start
- * (its client could not be made, or its first start failed and the work runs on the main thread).
- */
-function faultChips(runtime: WorkbenchStatusRuntime | undefined): WorkbenchStatusChip[] {
+/** Keep unexpected access and startup failures visible even with diagnostics off. */
+function faultChips(runtime: WorkbenchStatusRuntime | undefined, http: WorkbenchStatusChip): WorkbenchStatusChip[] {
   const settings = runtime?.settings;
+  const bridge = runtime?.httpBridge;
   const faults: WorkbenchStatusChip[] = [];
-  if (settings?.httpBridgeEnabled === true) {
-    const bridge = runtime?.httpBridge;
+  if (http.priority === "fault") {
+    faults.push({ ...http, label: "Local bridge" });
+  } else if (settings?.httpBridgeEnabled === true && bridge?.running !== true) {
     if (bridge?.lastStartError) {
       faults.push(chip("http-bridge", "Local bridge", "could not start", `The local bridge could not start: ${bridge.lastStartError}`, "danger", "fault"));
     } else if (bridge?.running === false) {
@@ -347,37 +351,56 @@ function workerChip(runtime: WorkbenchStatusRuntime | undefined): WorkbenchStatu
 
 function httpBridgeChip(runtime: WorkbenchStatusRuntime | undefined): WorkbenchStatusChip {
   const settings = runtime?.settings;
-  if (!hasSetting(settings, "httpBridgeEnabled")) {
-    return chip("http-bridge", "HTTP", "local only", "HTTP bridge settings are unavailable; no bridge state was queried.", "muted", "runtime");
-  }
-  const port = Number.isFinite(settings?.httpBridgePort) ? settings?.httpBridgePort : 7474;
-  if (settings?.httpBridgeEnabled !== true) {
-    return chip("http-bridge", "HTTP", "off", `HTTP bridge is disabled. Configured port: ${port}.`, "neutral", "runtime");
-  }
   const bridge = runtime?.httpBridge;
-  const access = settings.httpBridgeAllowWrites === true ? "write" : "read";
+  const configuredPort = Number.isFinite(settings?.httpBridgePort) ? settings?.httpBridgePort : 7474;
+  // A listener can outlive a settings change while a save or stop is pending.
+  if (bridge?.running === true) {
+    const port = bridge.lastListeningPort ?? configuredPort;
+    const live = bridge.permissions;
+    const writes = live?.allowWrites ?? settings?.httpBridgeAllowWrites;
+    const programs = live?.allowLocalModuleRuns ?? settings?.httpBridgeAllowLocalModuleRuns;
+    const network = live?.allowNetwork ?? settings?.httpBridgeAllowNetwork;
+    const switchedOff = settings?.httpBridgeEnabled === false;
+    const unexpected = switchedOff || (writes && settings?.httpBridgeAllowWrites === false)
+      || (programs && settings?.httpBridgeAllowLocalModuleRuns === false)
+      || (network && settings?.httpBridgeAllowNetwork === false);
+    const access = [writes ? "read/write" : "read", programs && "programs", network && "network"].filter(Boolean).join(" + ");
+    const state = (flag?: boolean) => flag === undefined ? "unknown" : flag ? "on" : "off";
+    const title = [
+      `Authenticated agents can read notes through the bridge on 127.0.0.1:${port}.`,
+      switchedOff ? "The bridge is still running with its switch off." : unexpected ? "Active access exceeds the settings." : "",
+      live ? "" : "Only configured permissions are available.",
+      `Note writes ${state(writes)}. Local module runs ${state(programs)}. Bridge network requests ${state(network)}.`,
+      programs ? "Approved programs can access files and networks with your account’s permissions independently of the bridge switches." : "",
+    ].filter(Boolean).join(" ");
+    return chip("http-bridge", "HTTP", `${switchedOff ? "still on · " : ""}${access} :${port}`, title,
+      unexpected ? "danger" : writes || programs || network || !live ? "warning" : "ok", unexpected ? "fault" : "runtime");
+  }
+  if (!hasSetting(settings, "httpBridgeEnabled")) {
+    return chip("http-bridge", "HTTP", "unknown", "Bridge settings are unavailable.", "muted", "runtime");
+  }
+  if (settings.httpBridgeEnabled !== true) {
+    return chip("http-bridge", "HTTP", "off", `HTTP bridge is disabled on configured port ${configuredPort}.`, "neutral", "runtime");
+  }
   if (bridge?.lastStartError) {
     return chip("http-bridge", "HTTP", "error", `HTTP bridge is enabled but last start failed: ${bridge.lastStartError}`, "danger", "runtime");
   }
-  if (bridge?.running === true) {
-    return chip("http-bridge", "HTTP", `${access} :${port}`, `Authenticated HTTP bridge is running on 127.0.0.1:${port}; write access is ${settings.httpBridgeAllowWrites === true ? "enabled" : "disabled"}.`, settings.httpBridgeAllowWrites === true ? "warning" : "ok", "runtime");
-  }
   if (bridge?.running === false) {
-    return chip("http-bridge", "HTTP", `stopped :${port}`, `HTTP bridge is enabled in settings but is not running on port ${port}.`, "warning", "runtime");
+    return chip("http-bridge", "HTTP", `stopped :${configuredPort}`, `HTTP bridge is enabled in settings but is not running on port ${configuredPort}.`, "warning", "runtime");
   }
-  return chip("http-bridge", "HTTP", `enabled :${port}`, `HTTP bridge is enabled in settings on port ${port}; runtime running state is unavailable.`, "warning", "runtime");
+  return chip("http-bridge", "HTTP", `enabled :${configuredPort}`, `HTTP bridge is enabled in settings on port ${configuredPort}. Running state is unavailable.`, "warning", "runtime");
 }
 
 function mcpChip(runtime: WorkbenchStatusRuntime | undefined): WorkbenchStatusChip {
   const settings = runtime?.settings;
+  if (runtime?.httpBridge?.running === true) {
+    return chip("mcp-bridge", "MCP", "via HTTP", "The separate MCP server can use the running HTTP bridge.", settings?.httpBridgeEnabled === false ? "warning" : "ok", "runtime");
+  }
   if (!hasSetting(settings, "httpBridgeEnabled")) {
     return chip("mcp-bridge", "MCP", "external", "MCP server is external; bridge settings are unavailable in this view.", "muted", "runtime");
   }
   if (settings?.httpBridgeEnabled !== true) {
     return chip("mcp-bridge", "MCP", "off", "MCP server proxies the HTTP bridge; HTTP bridge is disabled.", "neutral", "runtime");
-  }
-  if (runtime?.httpBridge?.running === true) {
-    return chip("mcp-bridge", "MCP", "via HTTP", "MCP server is a separate process; HTTP bridge is running for proxy traffic.", "ok", "runtime");
   }
   return chip("mcp-bridge", "MCP", "waiting", "MCP server is external; HTTP bridge is enabled but not confirmed running.", "warning", "runtime");
 }
@@ -466,7 +489,7 @@ function readBridgeRunning(bridge: { isRunning?: () => boolean }): boolean | nul
   try {
     return bridge.isRunning();
   } catch {
-    return false;
+    return null;
   }
 }
 

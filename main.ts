@@ -1,6 +1,7 @@
 import { importDroppedSequenceFiles, pickSequenceFiles, registerSequenceFileDrop } from "./src/view/sequence-file-drop";
 import { renameDirectReviewSource } from "./src/vault-metadata";
-import { readDevicePreference, writeDevicePreference, readExternalAlignerPreferences, writeExternalAlignerPreferences } from "./src/device-preferences";
+import { recentHomePaths } from "./src/view/home-model";
+import { BRIDGE_OFF, type BridgeAccess, readBridgeAccess, writeBridgeAccess, readDevicePreference, writeDevicePreference, readExternalAlignerPreferences, writeExternalAlignerPreferences } from "./src/device-preferences";
 import { TEAM_INVENTORY_MARKER, installTeamInventoryVaultWriteGuard, markTeamInventoryClosing, pinTeamInventoryVault, startTeamInventory, teamInventoryAccessMode, teamInventoryDevicePinKey } from "./src/team-inventory-access";
 /**
  * main.ts — Obsidian plugin entry for MolBio.
@@ -25,6 +26,7 @@ import { TEAM_INVENTORY_MARKER, installTeamInventoryVaultWriteGuard, markTeamInv
 import { applyInlineMapInk } from "./src/view/svg-export-style";
 import { applyMolbioTheme, MOLBIO_PALETTE_CHANGE_EVENT } from "./src/molbio-theme";
 import { registerPrimerLinkRenames } from "./src/primer-link-rename";
+import { trackMarkdownChildren } from "./src/markdown-child-lifetime";
 import { registerNotebookArtifactRenames } from "./src/notebook-artifact-renames";
 import { registerReportPropertiesFold } from "./src/view/report-properties-fold";
 import { refreshNativeGibsonJunctionTables } from "./src/view/native-cloning-save";
@@ -33,14 +35,12 @@ import { registerAgentRuns } from "./src/view/agent-runs-view";
 import { registerResultParentNotices, startResultSourceTracking } from "./src/view/result-source-check";
 import { addMsaFilesMenuItems, addMsaMenuItem } from "./src/view/msa-open-menu";
 import type { MsaBuilderLaunch } from "./src/view/msa-builder-modal";
-import { blockEndPastView } from "./src/live-preview-blocks";
-import { inventoryCardSection, inventoryNoteLivePreview } from "./src/inventory-note-view";
+import { registerLivePreview } from "./src/live-preview-extensions";
+import { inventoryCardSection } from "./src/inventory-note-view";
 import { drawLengthOnlyPlasmidSetupCard, registerPlasmidSetupCard } from "./src/plasmid-note-setup-card";
 import { mountInventoryCard } from "./src/view/inventory-note-card";
 import { registerProjectEntriesCard } from "./src/project-note-entries";
-import { forceParsing, syntaxTreeAvailable } from "@codemirror/language";
-import { ViewPlugin } from "@codemirror/view";
-import { App, FileView, ItemView, MarkdownRenderChild, MarkdownView, Modal, Plugin, PluginSettingTab, Setting, SettingGroup, TAbstractFile, TFile, TFolder, TextComponent, WorkspaceLeaf, DropdownComponent, editorInfoField, editorLivePreviewField, normalizePath, type Events, type Scope, type ViewStateResult } from "obsidian";
+import { App, FileView, ItemView, MarkdownRenderChild, MarkdownView, Modal, Plugin, PluginSettingTab, Setting, SettingGroup, TAbstractFile, TFile, TFolder, TextComponent, WorkspaceLeaf, DropdownComponent, normalizePath, type Events, type Scope, type ViewStateResult } from "obsidian";
 import { applyLayoutPrefs, LAYOUT_PREFS_CHANGED_EVENT, mergeLayoutOrder, NOTEBOOK_TAB_LAYOUT, WORKBENCH_TAB_LAYOUT, type LayoutPrefs } from "./src/layout-prefs";
 import { MOLECULAR_WORKBENCH_RAIL_TABS } from "./src/view/molecular-workbench-rail";
 import { BUILT_IN_HOME_SECTIONS, extensionHomeSections } from "./src/home-section-registry";
@@ -260,6 +260,7 @@ import { registerPlasmidHoverPreview } from "./src/view/plasmid-hover-preview";
 import { registerMolbioRowHoverSources, registerNotebookFileMenu } from "./src/view/file-row-conventions";
 import {
   cloneSettingsDefaults,
+  isStoredModuleDefinition,
   migrateCanvasRendererDefault,
   mergeLegacySettingsData,
   rebaseSettingsUpdate,
@@ -267,6 +268,7 @@ import {
 } from "./src/settings-persistence";
 import {
   buildMolBioSettingsBundle,
+  retainedLocalSettingsForImport,
   PORTABLE_LOCAL_STORAGE_BASE_KEYS,
   parseMolBioSettingsImportText,
   type MolBioSettingsBundleLocalStorageEntry,
@@ -824,6 +826,12 @@ function cloneDefaultSettings(): MolBioSettings {
 /** Clone a plain settings record without sharing nested arrays/objects. */
 function cloneSettingsRecord(raw: unknown): Record<string, unknown> {
   const record = { ...settingsRecord(raw) };
+  delete record.homeRecentPaths;
+  delete record.blastSkipPrivacyPrompt;
+  delete record.httpBridgeEnabled;
+  delete record.httpBridgeAllowWrites;
+  delete record.httpBridgeAllowLocalModuleRuns;
+  delete record.httpBridgeAllowNetwork;
   delete record.externalAlignerEnabled;
   delete record.externalAlignerBinary;
   delete record.externalAlignerType;
@@ -969,6 +977,14 @@ function applyMolbioHighContrast(enabled: boolean): void {
 // Plugin
 // ────────────────────────────────────────────────────────────────────────────
 
+// Editor states and the session pin store can outlive a plugin instance.
+// Release the settings callbacks that otherwise keep that instance alive.
+function clearSettingsResolvers(): void {
+  setUseWasmRestrictionResolver(() => false);
+  setUseWasmOrfFinderResolver(() => false);
+  setLayoutPrecomputeWasmFlagsResolver(() => ({ useWasmRestriction: false, useWasmOrfFinder: false }));
+}
+
 export default class MolBioPlugin extends Plugin {
   registerHomeFileDrop(view: MolBioHomeView): void {
     registerSequenceFileDrop(view, view.contentEl, files => {
@@ -1006,6 +1022,8 @@ export default class MolBioPlugin extends Plugin {
   private teamInventoryRuntimeLoaded = false;
   private teamInventoryDashboardSessionLoaded = false;
   private bridgeDisposed = false;
+  private bridgeSession = {};
+  get bridgeAccessSession(): object { return this.bridgeSession; }
   private inventoryRecoveryCancelled = false;
   private cancelDeferredInventoryOwnershipScan?: () => void;
 
@@ -1225,6 +1243,7 @@ export default class MolBioPlugin extends Plugin {
     // and access app. Unbind happens in onunload.
     msaSelectionMode.bind(this);
     this.registerDomEvent(document, "keydown", (event) => msaSelectionMode.handleKeydown(event), true);
+    this.register(clearSettingsResolvers);
     setUseWasmRestrictionResolver(() => this.settings.useWasmRestriction === true);
     setUseWasmOrfFinderResolver(() => this.settings.useWasmOrfFinder === true);
     // Tag the layout-precompute caches with the active WASM flags so a
@@ -1308,9 +1327,9 @@ export default class MolBioPlugin extends Plugin {
 
     if (this.settings.httpBridgeEnabled) {
       if (!this.bridgeDisposed) {
-        void this.ensureBridge().then((bridge) => bridge.start(this.settings.httpBridgePort)).catch((err) => {
+        void this.startHttpBridge().catch((err) => {
           notify.error("Start MolBio HTTP bridge", err);
-        });
+        }).finally(() => this.refreshBridgeStatus());
       }
     }
 
@@ -1985,61 +2004,17 @@ export default class MolBioPlugin extends Plugin {
         .then(({ renderSangerMsaBlock }) => renderSangerMsaBlock(source, el, ctx, this.app, child))
         .catch((error) => notify.error("Load Sanger MSA block", error));
     });
-    // Live Preview stops parsing just past the viewport, so a long block (a
-    // saved MSA report's) stays source until the parse reaches its end. One
-    // bounded parse; a block it cannot finish completes on scroll.
-    const MOLBIO_CODE_FENCE_RE = /^ {0,3}(?:`{3,}|~{3,})(?:molbio-|plasmid|sequence|sanger|msa)/m;
-    this.registerEditorExtension(ViewPlugin.define((view) => {
-      let parseTimer: number | null = null;
-      const clearParseTimer = (): void => {
-        if (parseTimer !== null) {
-          window.clearTimeout(parseTimer);
-          parseTimer = null;
-        }
-      };
-      const check = () => {
-        if (syntaxTreeAvailable(view.state)) {
-          clearParseTimer();
-          return;
-        }
-        const doc = view.state.doc;
-        const from = doc.lineAt(Math.max(0, Math.min(doc.length, view.viewport.from - 2048))).from;
-        const to = doc.lineAt(Math.max(0, Math.min(doc.length, view.viewport.to + 2048))).to;
-        const hasNearbyMolbioFence = MOLBIO_CODE_FENCE_RE.test(doc.sliceString(from, to))
-          || (from > 0 && MOLBIO_CODE_FENCE_RE.test(doc.sliceString(0, Math.min(from, 4096))));
-        if (!hasNearbyMolbioFence) {
-          clearParseTimer();
-          return;
-        }
-        const end = syntaxTreeAvailable(view.state) ? 0 : blockEndPastView(view.state.doc.toString(), view.viewport.to);
-        clearParseTimer();
-        if (end) {
-          parseTimer = window.setTimeout(() => {
-            parseTimer = null;
-            forceParsing(view, end, 500);
-          }, 50);
-        }
-      };
-      check();
-      return {
-        update: (update) => { if (update.viewportChanged || update.docChanged) check(); },
-        destroy: clearParseTimer,
-      };
-    }));
-    // An inventory note opens with its item card; its stored metadata block
-    // stays in the file but out of sight. Source mode is untouched.
-    this.registerEditorExtension(inventoryNoteLivePreview(editorLivePreviewField, (el, view) => {
-      const path = view.state.field(editorInfoField, false)?.file?.path;
-      return path ? mountInventoryCard(this.app, el, path, view.state.doc.toString()) : () => {};
-    }));
+    const attachChild = trackMarkdownChildren(this);
+    registerLivePreview(this, (file) => void this.openSequenceRecoveryModal({ file }));
     this.registerMarkdownPostProcessor((el, ctx) => {
       const info = ctx.getSectionInfo(el);
       if (!info || !inventoryCardSection(info.text, info.lineStart)) return;
       const card = createDiv();
       el.prepend(card);
       const child = new MarkdownRenderChild(card);
+      child.register(() => card.remove());
       child.register(mountInventoryCard(this.app, card, ctx.sourcePath, info.text));
-      ctx.addChild(child);
+      attachChild(ctx, child);
     });
     registerProjectEntriesCard(this);
     // A note marked as a plasmid with no map yet opens with one line
@@ -3453,7 +3428,7 @@ export default class MolBioPlugin extends Plugin {
       name: "Settings: Set up agent access",
       callback: () => {
         this.settings.agentAccessSettingsOpen = true;
-        void this.saveSettings();
+        void this.saveSettings().catch((error: unknown) => notify.error("Save agent settings", error));
         const settings = (this.app as App & { setting?: { open: () => void; openTabById: (id: string) => void; activeTab?: { revealAgentAccessSettings?: () => void } | null } }).setting;
         settings?.open(); settings?.openTabById(this.manifest.id);
         settings?.activeTab?.revealAgentAccessSettings?.();
@@ -5143,25 +5118,26 @@ export default class MolBioPlugin extends Plugin {
       id: "reset-blast-consent",
       name: "Settings: Reset BLAST consent",
       callback: () => {
-        void (async () => {
-          const wasSkipping = this.settings.blastSkipPrivacyPrompt === true;
-          this.settings.blastSkipPrivacyPrompt = false;
-          writeDevicePreference(this.app, "blast-skip-privacy", "0");
-          await this.saveSettings();
-          // Clear any unscoped localStorage preference if present.
-          try {
-            if (typeof window !== "undefined") {
-              window.localStorage?.removeItem("molbio.blast.skipPrivacyPrompt");
-            }
-          } catch {
-            // Unavailable storage leaves the prompt enabled on reload.
+        const wasSkipping = this.settings.blastSkipPrivacyPrompt === true;
+        this.settings.blastSkipPrivacyPrompt = false;
+        if (!writeDevicePreference(this.app, "blast-skip-privacy", "0")) {
+          this.settings.blastSkipPrivacyPrompt = wasSkipping;
+          notify.warn("Could not save the privacy prompt preference on this device.");
+          return;
+        }
+        // Clear any unscoped localStorage preference if present.
+        try {
+          if (typeof window !== "undefined") {
+            window.localStorage?.removeItem("molbio.blast.skipPrivacyPrompt");
           }
-          notify.ok(
-            wasSkipping
-              ? "BLAST consent reset. You'll be asked before the next NCBI search."
-              : "BLAST consent is already set to ask each time.",
-          );
-        })();
+        } catch {
+          // Unavailable storage leaves the prompt enabled on reload.
+        }
+        notify.ok(
+          wasSkipping
+            ? "BLAST consent reset. You'll be asked before the next NCBI search."
+            : "BLAST consent is already set to ask each time.",
+        );
       },
     });
 
@@ -5178,7 +5154,7 @@ export default class MolBioPlugin extends Plugin {
         done: () => this.settings.firstRunComplete,
         open: (canOpen) => this.openWelcomeModal(() => {
           this.settings.firstRunComplete = true;
-          void this.saveSettings();
+          void this.saveSettings().catch((error: unknown) => notify.error("Save welcome preference", error));
         }, canOpen),
       }));
     }
@@ -5786,9 +5762,70 @@ export default class MolBioPlugin extends Plugin {
   }
 
   async startHttpBridge(): Promise<void> {
+    const session = this.bridgeSession;
     const bridge = await this.ensureBridge();
-    await bridge.start(this.settings?.httpBridgePort ?? DEFAULT_SETTINGS.httpBridgePort);
-    if (!bridge.isRunning()) throw new Error("Bridge startup failed");
+    if (this.bridgeDisposed || !this.settings.httpBridgeEnabled || session !== this.bridgeSession) return;
+    await bridge.start(this.settings.httpBridgePort);
+    if (session === this.bridgeSession && !this.bridgeDisposed && !bridge.isRunning()) {
+      throw new Error(bridge.lastStartError || "Bridge startup failed");
+    }
+  }
+
+  /** Disabling the listener also forgets all optional grants. A future start
+   * from either Settings or the operations list always begins read-only. */
+  async disableBridgeAccess(): Promise<void> {
+    this.bridgeSession = {};
+    Object.assign(this.settings, BRIDGE_OFF);
+    this.httpBridge?.setAllowWrites(false);
+    this.httpBridge?.setAllowLocalModuleRuns(false);
+    this.httpBridge?.setAllowNetwork(false);
+    const stopped = this.httpBridge?.stop();
+    const cleared = writeBridgeAccess(this.app, BRIDGE_OFF);
+    await stopped;
+    if (!cleared) throw new Error("Access is off for this session. Could not clear the saved grant. Retry before restarting Obsidian.");
+  }
+
+  async setBridgeAccess(key: keyof BridgeAccess, value: boolean): Promise<void> {
+    if (key === "httpBridgeEnabled") {
+      if (!value) return this.disableBridgeAccess();
+      if (this.bridgeDisposed) return;
+      if (!this.settings.httpBridgeEnabled) {
+        const grant = { ...BRIDGE_OFF, httpBridgeEnabled: true };
+        if (!writeBridgeAccess(this.app, grant)) throw new Error("Cannot save device permissions. The bridge remains off this session. Check access before restarting Obsidian.");
+        Object.assign(this.settings, grant);
+      }
+      const session = this.bridgeSession;
+      try {
+        await this.startHttpBridge();
+      } catch (error) {
+        if (session === this.bridgeSession) await this.disableBridgeAccess();
+        throw error;
+      }
+      return;
+    }
+    if (value && (!this.settings.httpBridgeEnabled || this.bridgeDisposed)) {
+      throw new Error("Enable the HTTP bridge first.");
+    }
+    const apply = () => {
+      this.settings[key] = value;
+      if (key === "httpBridgeAllowWrites") this.httpBridge?.setAllowWrites(value);
+      if (key === "httpBridgeAllowLocalModuleRuns") this.httpBridge?.setAllowLocalModuleRuns(value);
+      if (key === "httpBridgeAllowNetwork") this.httpBridge?.setAllowNetwork(value);
+    };
+    if (!value) apply();
+    if (!writeBridgeAccess(this.app, { ...this.settings, [key]: value })) {
+      if (value) throw new Error("Cannot save device permissions. Access was not granted this session. Check access before restarting Obsidian.");
+      await this.disableBridgeAccess();
+      throw new Error("Could not save individual permissions. The bridge was turned off.");
+    }
+    if (value) apply();
+  }
+
+  refreshBridgeStatus(): void {
+    if (this.bridgeDisposed) return;
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_MOLECULAR_WORKBENCH)) {
+      if (leaf.view instanceof MolecularWorkbenchView) leaf.view.refreshStatusDetails();
+    }
   }
 
   operationsListModalHost(): import("./src/view/operations-list-modal").OperationsListModalPlugin {
@@ -5992,6 +6029,11 @@ export default class MolBioPlugin extends Plugin {
     if (workbench?.getCurrentFilePath() === file.path) {
       await workbench.refreshFromFile(file);
     }
+  }
+
+  /** Use the same undo stack and activity details for features added from an alignment. */
+  recordMsaFeatureSave(file: TFile, result: FeatureSaveResult): Promise<void> {
+    return this.handleCommandFeatureSaved(file, result);
   }
 
   private digestOverlayCallbacksForFile(file: TFile): Pick<DigestModalOptions, "onSelectedEnzymesChange" | "onSavedEnzymeSetsChange"> {
@@ -6531,9 +6573,10 @@ export default class MolBioPlugin extends Plugin {
         }
       }
       const line = JSON.stringify(event) + "\n";
-      const fileExists = await adapter.exists(path).catch(() => false);
-      if (fileExists && typeof (adapter as any).append === "function") {
-        await (adapter as any).append(path, line);
+      // An unreadable file is not evidence that it is safe to create a new log.
+      const fileExists = await adapter.exists(path);
+      if (fileExists && typeof adapter.append === "function") {
+        await adapter.append(path, line);
       } else if (fileExists) {
         const prior = await adapter.read(path);
         await adapter.write(path, prior + line);
@@ -6565,7 +6608,10 @@ export default class MolBioPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     // A plugin this one replaces may still be writing the pins it holds.
     await pinStoreFor(this.app).pendingSave;
-    const saved = await this.loadData();
+    await this.applySettingsRecord(await this.loadData());
+  }
+
+  private async applySettingsRecord(saved: unknown, importing = false): Promise<void> {
     this.sangerReferenceMemory ??= readSangerReferenceMemory(saved);
     const savedObj = saved && typeof saved === "object" && !Array.isArray(saved)
       ? (saved as Record<string, unknown>)
@@ -6581,6 +6627,24 @@ export default class MolBioPlugin extends Plugin {
     const normalizedLoaded = normalizeLoadedSettings(savedRecord);
     this.settings = normalizedLoaded.settings;
     Object.assign(this.settings, readExternalAlignerPreferences(this.app));
+    Object.assign(this.settings, readBridgeAccess(this.app));
+    if (savedRecord.httpBridgeEnabled === true && !this.settings.httpBridgeEnabled) {
+      notify.warn("HTTP bridge access is now device-specific. To reconnect agents, enable it in MolBio settings.");
+    }
+    const deviceOnlyKeys = [
+      ...Object.keys(BRIDGE_OFF), "homeRecentPaths", "blastSkipPrivacyPrompt",
+      "externalAlignerEnabled", "externalAlignerBinary", "externalAlignerType",
+    ];
+    if (deviceOnlyKeys.some(key => Object.hasOwn(savedRecord, key))) settingsNeedsSave = true;
+    try {
+      const paths: unknown = this.app.loadLocalStorage("molbio:home-recent");
+      if (paths == null) {
+        this.settings.homeRecentPaths = recentHomePaths(this.settings.homeRecentPaths);
+        if (this.settings.homeRecentPaths.length) this.saveHomeRecentPaths();
+      } else {
+        this.settings.homeRecentPaths = Array.isArray(paths) ? recentHomePaths(paths) : [];
+      }
+    } catch { this.settings.homeRecentPaths = []; }
     this.settings.blastSkipPrivacyPrompt = readDevicePreference(this.app, "blast-skip-privacy") === "1";
     settingsNeedsSave = settingsNeedsSave || normalizedLoaded.changed;
     settingsNeedsSave = migrateCanvasRendererDefault(savedRecord, this.settings) || settingsNeedsSave;
@@ -6641,9 +6705,35 @@ export default class MolBioPlugin extends Plugin {
       rawSavedEnzymeSets,
       restrictionEnzymeNameResolver(this.settings.customRestrictionEnzymes),
     );
-    this.settings.moduleConfigs = Array.isArray((savedRecord as any)?.moduleConfigs)
-      ? ((savedRecord as any).moduleConfigs as Partial<LocalModuleConfig>[]).map((config) => normalizeLocalModuleConfig(config))
-      : [];
+    const savedModules: unknown[] = this.settings.moduleConfigs;
+    this.settings.moduleConfigs = [];
+    for (const entry of savedModules) {
+      if (!isStoredModuleDefinition(entry)) continue;
+      try {
+        const config = normalizeLocalModuleConfig(entry);
+        if (!config.id) {
+          // A display name may have no characters usable in an ASCII id.
+          // Keep it as an editable draft with a distinct, unapproved id.
+          config.id = `recovered-${crypto.randomUUID()}`;
+          if (typeof entry.id === "string" && !String(entry.label ?? "").trim()) config.label = entry.id.trim();
+          config.enabled = false;
+          config.agentEnabled = false;
+          delete config.approval;
+          delete config.lastHealthCheck;
+          delete config.lastRun;
+        }
+        if (typeof config.lastHealthCheck?.message !== "string") delete config.lastHealthCheck;
+        if (typeof config.lastRun?.message !== "string") delete config.lastRun;
+        this.settings.moduleConfigs.push(config);
+      } catch {
+        // A malformed nested record must not prevent loading its neighbors.
+      }
+    }
+    const skippedModules = savedModules.length - this.settings.moduleConfigs.length;
+    if (skippedModules) {
+      console.warn(`MolBio: skipped ${skippedModules} invalid local module definition(s).`);
+      settingsNeedsSave = true;
+    }
     const refreshedModelContracts = refreshLegacyModelRecipeContracts(this.settings.moduleConfigs);
     if (refreshedModelContracts.refreshedIds.length > 0) {
       this.settings.moduleConfigs = refreshedModelContracts.configs;
@@ -6654,7 +6744,9 @@ export default class MolBioPlugin extends Plugin {
       );
     }
     settingsNeedsSave = initializeLocalModuleDeviceApprovals(this.app, this.settings.moduleConfigs) || settingsNeedsSave;
-    if (this.settings.moduleConfigs.length === 0 && this.settings.externalAlignerBinary.trim()) {
+    // Only pre-module settings need migration. An empty or damaged list
+    // must not recreate a program the user may have removed.
+    if (!Object.hasOwn(savedRecord, "moduleConfigs") && this.settings.externalAlignerBinary.trim()) {
       const legacyId = this.settings.externalAlignerType === "muscle" ? "muscle" : "clustal-omega";
       const migratedDraft: Partial<LocalModuleConfig> = {
         id: legacyId,
@@ -6705,13 +6797,22 @@ export default class MolBioPlugin extends Plugin {
       this.settings.preferredMsaBackendId = "builtin";
       settingsNeedsSave = true;
     }
+    // Persist newly assigned identifiers and normalized legacy definitions
+    // once. A later load of the same settings needs no migration write.
+    for (const key of ["customFeatures", "customRestrictionEnzymes", "savedEnzymeSets", "moduleConfigs"] as const) {
+      if (settingsNeedsSave) break;
+      const raw = savedRecord[key];
+      if (Array.isArray(raw) && JSON.stringify(raw) !== JSON.stringify(this.settings[key])) settingsNeedsSave = true;
+    }
     // Keep a committed baseline for the settings write queue.  Each save
     // captures a snapshot against this baseline; queued independent updates
     // can then be rebased onto the latest successful write instead of
     // serially persisting stale full-object snapshots.
-    this.settingsWriteCommitted = settingsNeedsSave
-      ? cloneSettingsRecord(savedRecord)
-      : cloneSettingsRecord(this.settings);
+    if (!importing) {
+      this.settingsWriteCommitted = settingsNeedsSave
+        ? cloneSettingsRecord(savedRecord)
+        : cloneSettingsRecord(this.settings);
+    }
     if (settingsNeedsSave) {
       try {
         await this.saveSettings();
@@ -6791,6 +6892,11 @@ export default class MolBioPlugin extends Plugin {
     void this.writeSettingsData(() => this.settings).catch(() => undefined);
   }
 
+  saveHomeRecentPaths(): void {
+    try { this.app.saveLocalStorage("molbio:home-recent", this.settings.homeRecentPaths); }
+    catch { /* Keep recents in memory if device storage is unavailable. */ }
+  }
+
   async saveSettingsData(): Promise<void> {
     return this.writeSettingsData(() => this.settings);
   }
@@ -6809,6 +6915,50 @@ export default class MolBioPlugin extends Plugin {
     await this.saveSettings();
   }
 
+  // Keep uncommitted edits out of listener startup and unrelated snapshots.
+  saveBridgePort(port: number): Promise<void> {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      return Promise.reject(new Error("Enter a port from 1024 to 65535."));
+    }
+    return this.writeSettingsData(() => this.settings, () => {
+      this.settings.httpBridgePort = port;
+    }, port);
+  }
+
+  async resetSettings(): Promise<void> {
+    await this.disableBridgeAccess().finally(() => this.refreshBridgeStatus());
+    await this.settingsWriteChain;
+    const current = this.settings;
+    const before = cloneSettingsDefaults({ ...current });
+    const fresh = cloneDefaultSettings();
+    const preservedCustomRestrictionEnzymes = current.customRestrictionEnzymes;
+    const preservedCustomRestrictionEnzymeReviewQueue = current.customRestrictionEnzymeReviewQueue;
+    fresh.blastSkipPrivacyPrompt = current.blastSkipPrivacyPrompt;
+    fresh.customFeatures = current.customFeatures;
+    fresh.savedEnzymeSets = current.savedEnzymeSets;
+    fresh.customRestrictionEnzymes = preservedCustomRestrictionEnzymes;
+    fresh.customRestrictionEnzymeReviewQueue = preservedCustomRestrictionEnzymeReviewQueue;
+    fresh.moduleConfigs = current.moduleConfigs;
+    fresh.notionSync = current.notionSync;
+    fresh.firstRunComplete = current.firstRunComplete;
+    fresh.legacyPluginDataMigratedAt = current.legacyPluginDataMigratedAt;
+
+    // Access revocations stand even if the settings file cannot be written.
+    await this.writeSettingsRecord({ ...fresh });
+    // An open editor may have queued its own update while reset was writing.
+    const changes: Partial<MolBioSettings> = { ...fresh };
+    for (const key of Object.keys(fresh) as (keyof MolBioSettings)[]) {
+      if (JSON.stringify(current[key]) !== JSON.stringify(before[key])) delete changes[key];
+    }
+    Object.assign(current, changes);
+    this.saveHomeRecentPaths();
+    if (!writeExternalAlignerPreferences(this.app, current)) {
+      Object.assign(current, readExternalAlignerPreferences(this.app));
+      notify.warn("Could not reset the external program preferences on this device.");
+    }
+    this.vaultNoteIndex?.refreshScope();
+  }
+
   private writeSettingsRecord(record: Record<string, unknown>): Promise<void> {
     return this.writeSettingsData(() => record);
   }
@@ -6816,6 +6966,7 @@ export default class MolBioPlugin extends Plugin {
   private writeSettingsData(
     data: () => unknown,
     afterWrite?: () => void,
+    bridgePort?: number,
   ): Promise<void> {
     // Capture the value and whether this is the live mutable settings object
     // synchronously, before another modal/agent can replace it.  A direct
@@ -6833,6 +6984,9 @@ export default class MolBioPlugin extends Plugin {
       if (isLiveSettings && baseline && this.settingsWriteCommitted) {
         value = rebaseSettingsUpdate(baseline, snapshot, this.settingsWriteCommitted);
       }
+      // An explicit edit wins even if the user typed the original value
+      // while another port was still being written.
+      if (bridgePort !== undefined) value.httpBridgePort = bridgePort;
       // Keep the existing `data()` call shape: the complete record is handed
       // to Obsidian's saveData boundary here.
       data = () => ({
@@ -6860,7 +7014,6 @@ export default class MolBioPlugin extends Plugin {
     const bundle = buildMolBioSettingsBundle(this.settings, {
       exportedAt: now.toISOString(),
       pluginVersion: this.manifest.version,
-      vaultName: this.app.vault.getName(),
       localStorageEntries: this.collectPortableSettingsLocalStorage(),
     });
     await ensureParentFolder(this.app, path);
@@ -6872,30 +7025,28 @@ export default class MolBioPlugin extends Plugin {
   async importSettingsBundleText(text: string): Promise<{ source: string; warnings: string[] }> {
     const parsed = parseMolBioSettingsImportText(text, {
       allowedKeys: Object.keys(cloneDefaultSettings()),
+      normalize: normalizeLoadedSettings,
     });
     const warnings = [...parsed.warnings];
     const migrationMarker = this.settings.legacyPluginDataMigratedAt ?? new Date().toISOString();
+    await this.disableBridgeAccess().finally(() => this.refreshBridgeStatus());
+    // A pending port edit becomes local state only after its write succeeds.
+    await this.settingsWriteChain;
+    const before = cloneSettingsRecord(this.settings);
     await this.writeSettingsRecord({
       ...parsed.settings,
+      ...retainedLocalSettingsForImport(this.settings, parsed.settings),
       legacyPluginDataMigratedAt: migrationMarker,
     });
-    await this.loadSettings();
-    this.settings.legacyPluginDataMigratedAt = migrationMarker;
-    await this.saveSettings();
+    // Use the successful write directly. A second disk read can fail or race
+    // another editor. Its pending edits belong on top of the imported record.
+    const updated = rebaseSettingsUpdate(before, cloneSettingsRecord(this.settings), this.settingsWriteCommitted);
+    await this.applySettingsRecord(updated, true);
+    this.vaultNoteIndex?.refreshScope();
     applyDisplaySettings(this.settings);
     applyMolbioHighContrast(this.settings.highContrastMode);
     applyMolbioTheme(this.settings.molbioTheme, this.app.workspace);
-    if (!this.settings.httpBridgeEnabled && this.httpBridge?.isRunning()) {
-      await this.httpBridge.stop();
-    }
-    this.httpBridge?.setAllowWrites(this.settings.httpBridgeAllowWrites);
-    this.httpBridge?.setAllowLocalModuleRuns(this.settings.httpBridgeAllowLocalModuleRuns);
-    this.httpBridge?.setAllowNetwork(this.settings.httpBridgeAllowNetwork);
-    this.httpBridge?.setExternalAlignerConfig(
-      this.settings.externalAlignerEnabled,
-      this.settings.externalAlignerBinary,
-      this.settings.externalAlignerType,
-    );
+    this.httpBridge?.setModuleConfigs(this.settings.moduleConfigs);
     document.dispatchEvent(new CustomEvent(MOLBIO_DIGEST_CUSTOM_RESTRICTION_ENZYMES_EVENT, {
       detail: {
         enzymes: this.settings.customRestrictionEnzymes.map((entry) => entry.name),
@@ -7226,6 +7377,10 @@ class MolBioSettingTab extends PluginSettingTab {
   private readonly plugin: MolBioPlugin;
   private bridgeStatusUpdate?: () => void;
   private bridgePortApply?: () => Promise<void>;
+  private pendingPort?: { port: number };
+  private portInput?: HTMLInputElement;
+  private portTask?: Promise<void>;
+  private accessIntent?: object;
   private displaySliderSaveTimer: number | null = null;
   private displaySliderSaveQueued = false;
   private displaySliderListeners: AbortController | null = null;
@@ -7268,14 +7423,17 @@ class MolBioSettingTab extends PluginSettingTab {
       if (error) return;
       const path = value.trim();
       this.plugin.settings[key] = path ? normalizePath(path) : "";
-      await this.plugin.saveSettings();
+      await this.savePreference();
     });
   }
 
+  private async savePreference(): Promise<void> {
+    try { await this.plugin.saveSettings(); }
+    catch (error) { notify.error("Save MolBio settings", error); }
+  }
+
   private persistDisplaySliderSettings(): void {
-    void this.plugin.saveSettings().catch((error: unknown) => {
-      console.warn("MolBio: display settings save failed", error);
-    });
+    void this.savePreference();
   }
 
   private scheduleDisplaySliderSettingsSave(): void {
@@ -7315,7 +7473,7 @@ class MolBioSettingTab extends PluginSettingTab {
   revealLayoutSettings(): void {
     this.layoutOpen = true;
     this.plugin.settings.layoutSettingsOpen = true;
-    void this.plugin.saveSettings();
+    void this.savePreference();
     if (!this.layoutSection) return;
     this.layoutSection.setOpen(true);
     this.layoutSection.groupEl.scrollIntoView({ block: "start" });
@@ -7328,7 +7486,7 @@ class MolBioSettingTab extends PluginSettingTab {
   revealAgentAccessSettings(): void {
     this.advancedOpen = true;
     this.plugin.settings.agentAccessSettingsOpen = true;
-    void this.plugin.saveSettings();
+    void this.savePreference();
     this.advancedSection?.setOpen(true);
     const scrollTarget = () => {
       const row = this.connectAgentRow?.settingEl;
@@ -7411,7 +7569,7 @@ class MolBioSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.molbioTheme)
           .onChange(async (value: string) => {
             this.plugin.settings.molbioTheme = value as "default" | "monotone" | "freshtech";
-            await this.plugin.saveSettings();
+            await this.savePreference();
             applyMolbioTheme(value, this.plugin.app.workspace);
           });
       });
@@ -7422,7 +7580,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.highContrastMode).onChange(async (value) => {
           this.plugin.settings.highContrastMode = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
           applyMolbioHighContrast(value);
         });
       });
@@ -7434,7 +7592,7 @@ class MolBioSettingTab extends PluginSettingTab {
       name: string,
       desc: string,
       cfg: { min: number; max: number; step: number; value: number; unit: string; prefix?: string },
-      apply: (value: number) => void | Promise<void>,
+      apply: (value: number) => void,
       group: SettingGroup = displayGroup,
     ): void => {
       const setting = addSettingRow(group).setName(name).setDesc(desc);
@@ -7519,7 +7677,7 @@ class MolBioSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.wideDataViz)
           .onChange(async (value) => {
             this.plugin.settings.wideDataViz = value;
-            await this.plugin.saveSettings();
+            await this.savePreference();
             applyDisplaySettings(this.plugin.settings);
           });
       });
@@ -7532,7 +7690,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showFeatureHeatmap).onChange(async (value) => {
           this.plugin.settings.showFeatureHeatmap = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
           // live-apply to all open plasmid views and inline codeblocks immediately.
           for (const leaf of this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE_PLASMID)) {
             if (leaf.view instanceof PlasmidView) leaf.view.refreshHeatmap(value);
@@ -7547,7 +7705,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showSourceFeature).onChange(async (value) => {
           this.plugin.settings.showSourceFeature = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -7557,7 +7715,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.keepPlasmidsInLivePreview).onChange(async (value) => {
           this.plugin.settings.keepPlasmidsInLivePreview = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -7567,7 +7725,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.openPlasmidsInOneWorkbenchTab).onChange(async (value) => {
           this.plugin.settings.openPlasmidsInOneWorkbenchTab = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -7577,7 +7735,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showStatusDiagnostics).onChange(async (value) => {
           this.plugin.settings.showStatusDiagnostics = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
           for (const leaf of this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE_MOLECULAR_WORKBENCH)) {
             if (leaf.view instanceof MolecularWorkbenchView) leaf.view.refreshStatusDetails();
           }
@@ -7599,7 +7757,7 @@ class MolBioSettingTab extends PluginSettingTab {
         if (!(current in options)) drop.addOption(current, current);
         drop.setValue(current).onChange(async (value) => {
           (this.plugin.settings as unknown as Record<string, string>)[key] = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
         drop.selectEl.setAttribute("aria-label", name);
       });
@@ -7630,7 +7788,7 @@ class MolBioSettingTab extends PluginSettingTab {
         for (const profile of msaProfiles) drop.addOption(profile.id, profile.label);
         drop.setValue(msaProfiles.find((profile) => profile.id === preferredMsa || profile.moduleId === preferredMsa)?.id ?? "builtin").onChange(async (value) => {
           this.plugin.settings.preferredMsaBackendId = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
         drop.selectEl.setAttribute("aria-label", "MSA aligner");
       })
@@ -7705,10 +7863,13 @@ class MolBioSettingTab extends PluginSettingTab {
         // toggle is ON, we are NOT skipping the prompt.
         toggle
           .setValue(!this.plugin.settings.blastSkipPrivacyPrompt)
-          .onChange(async (alwaysAsk) => {
+          .onChange((alwaysAsk) => {
+            if (!writeDevicePreference(this.app, "blast-skip-privacy", alwaysAsk ? "0" : "1")) {
+              toggle.setValue(!this.plugin.settings.blastSkipPrivacyPrompt);
+              notify.warn("Could not save the privacy prompt preference on this device.");
+              return;
+            }
             this.plugin.settings.blastSkipPrivacyPrompt = !alwaysAsk;
-            writeDevicePreference(this.app, "blast-skip-privacy", alwaysAsk ? "0" : "1");
-            await this.plugin.saveSettings();
           });
       });
 
@@ -7733,7 +7894,7 @@ class MolBioSettingTab extends PluginSettingTab {
       name: "Customize layout",
       desc: "Show, hide, and order sections, tabs, panels, ribbon icons, and commands.",
       open: this.layoutOpen,
-      onToggle: (open) => { this.layoutOpen = open; this.plugin.settings.layoutSettingsOpen = open; void this.plugin.saveSettings(); },
+      onToggle: (open) => { this.layoutOpen = open; this.plugin.settings.layoutSettingsOpen = open; void this.savePreference(); },
       render: (layoutEl) => this.renderLayoutSettings(layoutEl),
     });
 
@@ -7743,7 +7904,7 @@ class MolBioSettingTab extends PluginSettingTab {
       name: "Advanced settings",
       desc: "HTTP bridge, external tools, performance, backup, and reset.",
       open: this.advancedOpen,
-      onToggle: (open) => { this.advancedOpen = open; this.plugin.settings.agentAccessSettingsOpen = open; void this.plugin.saveSettings(); },
+      onToggle: (open) => { this.advancedOpen = open; this.plugin.settings.agentAccessSettingsOpen = open; void this.savePreference(); },
       render: (advancedEl) => this.renderAdvancedSettings(advancedEl),
     });
 
@@ -7792,7 +7953,7 @@ class MolBioSettingTab extends PluginSettingTab {
       const persist = (): void => {
         void this.plugin.saveSettings().then(() => {
           document.dispatchEvent(new Event(LAYOUT_PREFS_CHANGED_EVENT));
-        }).catch((error: unknown) => console.warn("MolBio: layout settings save failed", error));
+        }).catch((error: unknown) => notify.error("Save layout settings", error));
       };
       // A change rebuilds the list, so focus returns to the control the
       // person used (or its row's other arrow once that one is disabled).
@@ -7887,7 +8048,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showAdvancedRibbonIcons).onChange(async (value) => {
           this.plugin.settings.showAdvancedRibbonIcons = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
           notify.warn("Reload Obsidian to update ribbon icons.");
         });
       });
@@ -7900,7 +8061,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showAdvancedCommands).onChange(async (value) => {
           this.plugin.settings.showAdvancedCommands = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
   }
@@ -7921,29 +8082,52 @@ class MolBioSettingTab extends PluginSettingTab {
     httpPortSetting.addText((text) => {
       // Applies the typed port on change (leaving the field, Enter), on hide() and before a redraw;
       // it is stored only while the field holds a typed port, so a reset or import is not undone.
-      const apply = async () => {
+      const displayedPort = () => this.pendingPort?.port ?? this.plugin.settings.httpBridgePort;
+      this.portInput = text.inputEl;
+      const commit = async () => {
         this.bridgePortApply = undefined;
-        const n = Number(text.inputEl.value);
-        if (!Number.isInteger(n) || n < 1024 || n > 65535 || n === this.plugin.settings.httpBridgePort) return;
+        const port = Number(text.inputEl.value);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === displayedPort()) return;
 
-        this.plugin.settings.httpBridgePort = n;
-        await this.plugin.saveSettings();
-
-        // Restart the enabled bridge on the latest port.
-        if (this.plugin.settings.httpBridgeEnabled) {
-          const bridge = await this.plugin.ensureBridge();
-          const oldPort = bridge.lastListeningPort;
-          await bridge.stop();
-          if (this.plugin.settings.httpBridgePort !== n || !this.plugin.settings.httpBridgeEnabled) return;
-          await bridge.start(n);
-          if (bridge.isRunning() && oldPort !== undefined && oldPort !== n) notify.ok(`MolBio HTTP bridge moved from port ${oldPort} to ${n}.`);
+        const edit = { port };
+        this.pendingPort = edit;
+        try {
+          await this.plugin.saveBridgePort(port);
+        } catch (error) {
+          if (this.pendingPort !== edit) return;
+          notify.error("Save HTTP bridge port", error);
+          // A redraw can replace the field during a write. Leave newer typing alone.
+          if (this.portInput && !this.bridgePortApply) this.portInput.value = String(this.plugin.settings.httpBridgePort);
         }
-        // The current drawing's row: a redraw during the restart replaced the old one.
-        this.bridgeStatusUpdate?.();
+        if (this.pendingPort !== edit) return;
+        this.pendingPort = undefined;
+        // If the last edit failed, an earlier edit may still have committed.
+        const saved = this.plugin.settings.httpBridgePort;
+        const current = () => !this.pendingPort && this.plugin.settings.httpBridgeEnabled && this.plugin.settings.httpBridgePort === saved;
+        if (!current()) return;
+        const bridge = await this.plugin.ensureBridge();
+        if (!current() || (bridge.isRunning() && bridge.lastListeningPort === saved)) return;
+        const oldPort = bridge.lastListeningPort;
+        await bridge.stop();
+        if (!current()) return;
+        await bridge.start(saved);
+        if (current() && bridge.isRunning() && oldPort !== undefined && oldPort !== saved) {
+          notify.ok(`MolBio HTTP bridge moved from port ${oldPort} to ${saved}.`);
+        }
+      };
+      const apply = () => {
+        const task = commit().catch((error: unknown) => { notify.error("Update HTTP bridge", error); })
+          .finally(() => {
+            if (this.portTask === task) this.portTask = undefined;
+            this.plugin.refreshBridgeStatus();
+            this.bridgeStatusUpdate?.();
+          });
+        this.portTask = task;
+        return task;
       };
       text
         .setPlaceholder("7474")
-        .setValue(String(this.plugin.settings.httpBridgePort))
+        .setValue(String(displayedPort()))
         .onChange((raw) => {
           this.bridgePortApply = apply;
           const inputEl = text.inputEl;
@@ -7962,7 +8146,7 @@ class MolBioSettingTab extends PluginSettingTab {
             return;
           }
         });
-      text.inputEl.addEventListener("change", apply);
+      text.inputEl.addEventListener("change", () => { void apply(); });
       // Configure as a numeric input with explicit range so the browser shows
       // the spinner + native validation tooltip on out-of-range values.
       text.inputEl.type = "number";
@@ -7975,32 +8159,48 @@ class MolBioSettingTab extends PluginSettingTab {
       text.inputEl.setAttribute("aria-describedby", httpPortSetting.descEl.id);
     });
 
-    // Set below, once the status row exists.
     let addAuthButton: (() => void) | undefined;
+    const refreshAccess: Array<() => void> = [];
+    const accessToggle = (key: keyof BridgeAccess) => (toggle: import("obsidian").ToggleComponent) => {
+      const refresh = () => {
+        toggle.setValue(this.plugin.settings[key]);
+        toggle.setDisabled(key !== "httpBridgeEnabled" && !this.plugin.settings.httpBridgeEnabled);
+      };
+      refreshAccess.push(refresh);
+      refresh();
+      toggle.onChange(async (value) => {
+        try {
+          if (key === "httpBridgeEnabled") {
+            const intent = {};
+            this.accessIntent = intent;
+            if (value && (this.bridgePortApply || this.portTask)) {
+              const session = this.plugin.bridgeAccessSession;
+              const requested = Number(this.portInput?.value);
+              await (this.bridgePortApply?.() ?? this.portTask);
+              if (intent !== this.accessIntent || session !== this.plugin.bridgeAccessSession
+                || requested !== this.plugin.settings.httpBridgePort || this.pendingPort) return;
+            }
+          }
+          const pending = this.plugin.setBridgeAccess(key, value);
+          for (const update of refreshAccess) update();
+          await pending;
+          if (key === "httpBridgeEnabled") {
+            await this.bridgePortApply?.();
+            if (this.plugin.settings.httpBridgeEnabled) addAuthButton?.();
+          }
+        } catch (error) {
+          notify.error("Update HTTP bridge access", error);
+        } finally {
+          for (const update of refreshAccess) update();
+          this.bridgeStatusUpdate?.();
+          this.plugin.refreshBridgeStatus();
+        }
+      });
+    };
     addSettingRow(bridge)
       .setName("Enable HTTP bridge")
-      .setDesc(
-        "Let local agents read this vault. Writes need a separate toggle.",
-      )
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.httpBridgeEnabled).onChange(async (value) => {
-          this.plugin.settings.httpBridgeEnabled = value;
-          await this.plugin.saveSettings();
-          if (value) {
-            const bridge = await this.plugin.ensureBridge();
-            if (this.plugin.settings.httpBridgeEnabled) {
-              await bridge.start(this.plugin.settings.httpBridgePort);
-            }
-          } else {
-            await this.plugin.httpBridge?.stop();
-          }
-          // Update the status row in place: a redraw would drop keyboard focus.
-          // A port typed during the start or stop applies now, as a redraw did.
-          await this.bridgePortApply?.();
-          if (value) addAuthButton?.();
-          this.bridgeStatusUpdate?.();
-        });
-      });
+      .setDesc("Let authenticated local agents read this vault on this device. Turning it off clears the permissions below.")
+      .addToggle(accessToggle("httpBridgeEnabled"));
 
     // The status row exists from the start and shows only while the bridge is
     // on, so switching it on or off updates the row without redrawing the tab.
@@ -8038,8 +8238,12 @@ class MolBioSettingTab extends PluginSettingTab {
     addAuthButton();
     this.bridgeStatusUpdate = () => {
       const enabled = this.plugin.settings.httpBridgeEnabled;
-      bridgeStatusSetting.settingEl.style.display = enabled ? "" : "none";
-      if (!enabled) return;
+      const active = this.plugin.httpBridge?.isRunning?.();
+      bridgeStatusSetting.settingEl.style.display = enabled || active ? "" : "none";
+      if (!enabled) {
+        if (active) bridgeStatusSetting.setDesc(`Still listening on ${bridgeUrl()}. Check that the bridge stops before leaving Settings.`);
+        return;
+      }
       const bridgeError = this.plugin.httpBridge?.lastStartError ?? null;
       bridgeStatusSetting.setDesc(this.plugin.httpBridge?.isRunning?.()
         ? `Listening on ${bridgeUrl()}. Authentication file: ${authTokenPath() ?? "not ready"}.`
@@ -8052,42 +8256,18 @@ class MolBioSettingTab extends PluginSettingTab {
 
     addSettingRow(bridge)
       .setName("Allow write access via HTTP bridge")
-      .setDesc(
-        `Let authenticated local agents modify vault notes. ${defaultStateSuffix("httpBridgeAllowWrites")}.`,
-      )
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.httpBridgeAllowWrites).onChange(async (value) => {
-          this.plugin.settings.httpBridgeAllowWrites = value;
-          await this.plugin.saveSettings();
-          this.plugin.httpBridge?.setAllowWrites(value);
-        });
-      });
+      .setDesc(`Let agents change notes and run your approved external aligner. Connected services may also receive requests. ${defaultStateSuffix("httpBridgeAllowWrites")}.`)
+      .addToggle(accessToggle("httpBridgeAllowWrites"));
 
     addSettingRow(bridge)
       .setName("Allow local module runs via HTTP bridge")
-      .setDesc(
-        `Let local agents run configured modules. ${defaultStateSuffix("httpBridgeAllowLocalModuleRuns")}.`,
-      )
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.httpBridgeAllowLocalModuleRuns).onChange(async (value) => {
-          this.plugin.settings.httpBridgeAllowLocalModuleRuns = value;
-          await this.plugin.saveSettings();
-          this.plugin.httpBridge?.setAllowLocalModuleRuns(value);
-        });
-      });
+      .setDesc(`Let agents run approved programs with your file and network access, even when bridge writes and fetches are off. ${defaultStateSuffix("httpBridgeAllowLocalModuleRuns")}.`)
+      .addToggle(accessToggle("httpBridgeAllowLocalModuleRuns"));
 
     addSettingRow(bridge)
       .setName("Allow outbound network fetches via HTTP bridge")
-      .setDesc(
-        `Let local agents fetch UniProt, AlphaFold, and RCSB data. ${defaultStateSuffix("httpBridgeAllowNetwork")}.`,
-      )
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.httpBridgeAllowNetwork).onChange(async (value) => {
-          this.plugin.settings.httpBridgeAllowNetwork = value;
-          await this.plugin.saveSettings();
-          this.plugin.httpBridge?.setAllowNetwork(value);
-        });
-      });
+      .setDesc(`Let local agents fetch UniProt, AlphaFold, and RCSB data. ${defaultStateSuffix("httpBridgeAllowNetwork")}.`)
+      .addToggle(accessToggle("httpBridgeAllowNetwork"));
 
     // The Operations List modal is reachable from Settings as well as the
     // (advanced-only) palette command. It sits in the HTTP bridge section
@@ -8104,7 +8284,7 @@ class MolBioSettingTab extends PluginSettingTab {
           void (async () => {
             const mod = await this.plugin.lazyOpen(import("./src/view/operations-list-modal"), "Operations list");
             if (!mod) return;
-            mod.openOperationsListModal(this.plugin.app, this.plugin.operationsListModalHost());
+            this.openThenRedraw(new mod.OperationsListModal(this.plugin.app, this.plugin.operationsListModalHost()));
           })();
         }),
       );
@@ -8159,7 +8339,7 @@ class MolBioSettingTab extends PluginSettingTab {
           }
           if (n === this.plugin.settings.chimeraXPort) return;
           this.plugin.settings.chimeraXPort = n;
-          await this.plugin.saveSettings();
+          await this.savePreference();
           this.plugin.httpBridge?.setChimeraXPort(n);
         });
       text.inputEl.type = "number";
@@ -8176,22 +8356,28 @@ class MolBioSettingTab extends PluginSettingTab {
     // A person who never set this up sees one notice row; the toggle and its
     // path and type fields appear only if it is already on, or on request, and
     // switching it on or off shows or hides them without redrawing the tab.
-    const saveAligner = async (): Promise<void> => {
-      const { externalAlignerEnabled: on, externalAlignerBinary: binary, externalAlignerType: type } = this.plugin.settings;
-      writeExternalAlignerPreferences(this.app, this.plugin.settings);
-      await this.plugin.saveSettings();
-      this.plugin.httpBridge?.setExternalAlignerConfig(on, binary, type);
+    const saveAligner = (): boolean => {
+      if (writeExternalAlignerPreferences(this.app, this.plugin.settings)) return true;
+      Object.assign(this.plugin.settings, readExternalAlignerPreferences(this.app));
+      notify.warn("Could not save the external program preferences on this device.");
+      return false;
     };
     const renderLegacyAligner = (): HTMLElement => {
       const detailRows: Setting[] = [];
+      let syncEnabled: () => void;
       const enabledRow = addSettingRow(tools)
         .setName("Legacy external aligner")
         .setDesc(`Runs Clustal Omega or MUSCLE from a binary path for the bridge. Module Manager is the preferred route. ${defaultStateSuffix("externalAlignerEnabled")}.`)
         .addToggle((toggle) => {
-          toggle.setValue(this.plugin.settings.externalAlignerEnabled).onChange(async (value) => {
-            this.plugin.settings.externalAlignerEnabled = value;
+          syncEnabled = () => {
+            const value = this.plugin.settings.externalAlignerEnabled;
+            toggle.setValue(value);
             for (const row of detailRows) row.settingEl.toggle(value);
-            await saveAligner();
+          };
+          toggle.setValue(this.plugin.settings.externalAlignerEnabled).onChange((value) => {
+            this.plugin.settings.externalAlignerEnabled = value;
+            saveAligner();
+            syncEnabled();
           });
         });
       detailRows.push(addSettingRow(tools)
@@ -8203,9 +8389,13 @@ class MolBioSettingTab extends PluginSettingTab {
           text
             .setPlaceholder("/usr/local/bin/clustalo")
             .setValue(this.plugin.settings.externalAlignerBinary)
-            .onChange(async (value) => {
+            .onChange((value) => {
               this.plugin.settings.externalAlignerBinary = value;
-              await saveAligner();
+              if (!saveAligner()) {
+                text.setValue(this.plugin.settings.externalAlignerBinary);
+                syncEnabled();
+                return;
+              }
               if (validateTimer !== null) clearTimeout(validateTimer);
               if (!value.trim()) return;
               validateTimer = setTimeout(() => {
@@ -8231,9 +8421,12 @@ class MolBioSettingTab extends PluginSettingTab {
             .addOption("clustalo", "Clustal Omega (clustalo)")
             .addOption("muscle", "MUSCLE")
             .setValue(this.plugin.settings.externalAlignerType)
-            .onChange(async (value) => {
+            .onChange((value) => {
               this.plugin.settings.externalAlignerType = value as "clustalo" | "muscle";
-              await saveAligner();
+              if (!saveAligner()) {
+                dropdown.setValue(this.plugin.settings.externalAlignerType);
+                syncEnabled();
+              }
             });
         }));
       for (const row of detailRows) row.settingEl.toggle(this.plugin.settings.externalAlignerEnabled);
@@ -8264,7 +8457,7 @@ class MolBioSettingTab extends PluginSettingTab {
         toggle.setValue(this.plugin.settings.useWasmRestriction).onChange(async (value) => {
           this.plugin.settings.useWasmRestriction = value;
           clearRestrictionSiteCache();
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -8276,7 +8469,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.useWasmOrfFinder).onChange(async (value) => {
           this.plugin.settings.useWasmOrfFinder = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -8290,7 +8483,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.useWorkerLayout).onChange(async (value) => {
           this.plugin.settings.useWorkerLayout = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -8302,7 +8495,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.useAutoAnnotateWorker).onChange(async (value) => {
           this.plugin.settings.useAutoAnnotateWorker = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -8314,7 +8507,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.useParserWorker).onChange(async (value) => {
           this.plugin.settings.useParserWorker = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       });
 
@@ -8323,7 +8516,7 @@ class MolBioSettingTab extends PluginSettingTab {
 
     addSettingRow(backup)
       .setName("Settings bundle")
-      .setDesc("Export or import settings and custom libraries. Import turns bridge access off.")
+      .setDesc("Review custom libraries before sharing an export. Import turns bridge access off.")
       .addButton((btn) => {
         btn.setButtonText("Export bundle").onClick(() => {
           void this.plugin.exportSettingsBundle().catch((err) => notify.error("Export MolBio settings bundle", err));
@@ -8385,7 +8578,7 @@ class MolBioSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.useCanvasRenderer).onChange(async (value) => {
           this.plugin.settings.useCanvasRenderer = value;
-          await this.plugin.saveSettings();
+          await this.savePreference();
         });
       }));
 
@@ -8415,7 +8608,7 @@ class SettingsBundleImportModal extends Modal {
     this.titleEl.setText("Import MolBio settings bundle"); // a titled dialog gets its close button on Obsidian 1.15
     contentEl.createEl("p", {
       cls: "molbio-modal-hint",
-      text: "Paste a MolBio settings bundle or raw molbio data.json. Imported bridge access and external aligner access are disabled for safety.",
+      text: "Paste a MolBio settings bundle or raw molbio data.json. Import turns the bridge off. Imported programs require review.",
     });
 
     const activeFile = this.plugin.app.workspace.getActiveFile();
@@ -8458,13 +8651,14 @@ class SettingsBundleImportModal extends Modal {
       text: "Import settings",
       cls: "mod-cta",
     });
-    importBtn.addEventListener("click", async () => {
+    const importBundle = async () => {
+      if (importBtn.disabled) return;
       const text = this.textAreaEl?.value.trim() ?? "";
       if (!text) {
         notify.warn("Paste a settings bundle first.");
         return;
       }
-      importBtn.disabled = true;
+      importBtn.disabled = cancelBtn.disabled = true;
       try {
         const result = await this.plugin.importSettingsBundleText(text);
         const warningCount = result.warnings.length;
@@ -8478,9 +8672,10 @@ class SettingsBundleImportModal extends Modal {
         this.setStatus(err instanceof Error ? err.message : String(err));
         notify.error("Import MolBio settings bundle", err);
       } finally {
-        importBtn.disabled = false;
+        importBtn.disabled = cancelBtn.disabled = false;
       }
-    });
+    };
+    importBtn.addEventListener("click", () => { void importBundle(); });
 
     this.textAreaEl.focus();
   }
@@ -8497,9 +8692,7 @@ class SettingsBundleImportModal extends Modal {
 /**
  * Confirm modal for "Reset MolBio settings". Lists exactly what will be reset
  * and what will be preserved so the user can make an informed choice. On
- * confirm, copies DEFAULT_SETTINGS over the live settings (preserving privacy +
- * user-curated content), saves, applies display + theme, and refreshes the
- * settings tab via the supplied callback.
+ * confirm, refreshes the tab after the new settings have been saved.
  */
 class ResetSettingsConfirmModal extends Modal {
   private readonly plugin: MolBioPlugin;
@@ -8531,54 +8724,23 @@ class ResetSettingsConfirmModal extends Modal {
       text: "Reset to defaults",
       cls: "mod-warning",
     });
-    confirmBtn.addEventListener("click", async () => {
-      // Privacy + user-curated content categories we preserve across resets.
-      const preservedBlastSkip = this.plugin.settings.blastSkipPrivacyPrompt;
-      const preservedCustomFeatures = this.plugin.settings.customFeatures;
-      const preservedEnzymeSets = this.plugin.settings.savedEnzymeSets;
-      const preservedCustomRestrictionEnzymes = this.plugin.settings.customRestrictionEnzymes;
-      const preservedCustomRestrictionEnzymeReviewQueue = this.plugin.settings.customRestrictionEnzymeReviewQueue;
-      const preservedModuleConfigs = this.plugin.settings.moduleConfigs;
-      const preservedNotionSync = this.plugin.settings.notionSync;
-      const preservedFirstRun = this.plugin.settings.firstRunComplete;
-      const preservedLegacyMigration = this.plugin.settings.legacyPluginDataMigratedAt;
-
-      // Deep-copy DEFAULT_SETTINGS to avoid sharing references for any nested
-      // objects we might add to defaults later.
-      const fresh = cloneDefaultSettings();
-      Object.assign(this.plugin.settings, fresh);
-      writeExternalAlignerPreferences(this.app, this.plugin.settings);
-
-      // Restore preserved fields.
-      this.plugin.settings.blastSkipPrivacyPrompt = preservedBlastSkip;
-      this.plugin.settings.customFeatures = preservedCustomFeatures;
-      this.plugin.settings.savedEnzymeSets = preservedEnzymeSets;
-      this.plugin.settings.customRestrictionEnzymes = preservedCustomRestrictionEnzymes;
-      this.plugin.settings.customRestrictionEnzymeReviewQueue = preservedCustomRestrictionEnzymeReviewQueue;
-      this.plugin.settings.moduleConfigs = preservedModuleConfigs;
-      this.plugin.settings.notionSync = preservedNotionSync;
-      this.plugin.settings.firstRunComplete = preservedFirstRun;
-      this.plugin.settings.legacyPluginDataMigratedAt = preservedLegacyMigration;
-
-      await this.plugin.saveSettings();
+    const reset = async () => {
+      await this.plugin.resetSettings();
       applyDisplaySettings(this.plugin.settings);
       applyMolbioHighContrast(this.plugin.settings.highContrastMode);
       applyMolbioTheme(this.plugin.settings.molbioTheme, this.plugin.app.workspace);
-      this.plugin.httpBridge?.setAllowWrites(false);
-      this.plugin.httpBridge?.setAllowLocalModuleRuns(false);
-      this.plugin.httpBridge?.setAllowNetwork(false);
-      this.plugin.httpBridge?.setExternalAlignerConfig(
-        false,
-        this.plugin.settings.externalAlignerBinary,
-        this.plugin.settings.externalAlignerType,
-      );
-      if (!this.plugin.settings.httpBridgeEnabled && this.plugin.httpBridge?.isRunning()) {
-        await this.plugin.httpBridge.stop();
-      }
-
       notify.ok("MolBio settings reset to defaults.");
       this.close();
       this.onReset();
+    };
+    confirmBtn.addEventListener("click", () => {
+      if (confirmBtn.disabled) return;
+      confirmBtn.disabled = cancelBtn.disabled = true;
+      void reset().catch((error: unknown) => {
+        notify.error("Reset MolBio settings", error);
+      }).finally(() => {
+        confirmBtn.disabled = cancelBtn.disabled = false;
+      });
     });
   }
 
@@ -8988,7 +9150,9 @@ function createOperationsListModalHost(
     get settings() { return plugin.settings; },
     get manifest() { return plugin.manifest; },
     get httpBridge() { return plugin.httpBridge; },
-    startHttpBridge: () => plugin.startHttpBridge(),
-    saveSettings: () => plugin.saveSettings(),
+    startHttpBridge: async () => {
+      await plugin.setBridgeAccess("httpBridgeEnabled", true).finally(() => plugin.refreshBridgeStatus());
+      if (!plugin.settings.httpBridgeEnabled || !plugin.httpBridge?.isRunning()) throw new Error("Bridge start cancelled.");
+    },
   };
 }

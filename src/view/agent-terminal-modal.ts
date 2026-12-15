@@ -11,7 +11,7 @@ import { execFile, type ChildProcess } from "child_process";
 import { chmod, mkdtemp, readdir, rm, stat, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { App, setIcon, TFile } from "obsidian";
+import { App, setIcon, setTooltip, TFile } from "obsidian";
 import { getAgentRunService } from "../agent-run-service";
 import { getAgentCommandSession, type AgentCommandSession, type AgentCommandMetadata } from "../agent-command-session";
 import {
@@ -31,6 +31,7 @@ import {
 } from "../agent-launch-context";
 import { notify } from "../util/notify";
 import { MolBioModal } from "./molbio-modal";
+import { confirmDialog } from "./modal-utils";
 import { logActivity } from "./activity-log";
 import { clearObsidianTooltips, createActionButton } from "./ui-utils";
 import { executeWorkbenchCommand } from "./workbench-actions";
@@ -519,12 +520,16 @@ export class AgentTerminalModal extends MolBioModal {
   ): void {
     const section = parent.createDiv({ cls: "molbio-agent-terminal-section molbio-agent-terminal-embedded" });
     this.renderSectionHeader(section, "panel-bottom-open", "In-app command runner");
-    section.createEl("p", {
-      cls: "molbio-agent-terminal-muted",
-      // The field and Run show what it does; the text keeps every safety fact a user can't see, shortened:
-      // no default time limit, runs on after close, Stop or turning MolBio off ends it, saved locally, may be private.
-      text: "A command has no time limit by default. It keeps running after you close this, until it ends, you press Stop, or MolBio is turned off. Commands and output are saved in plugin data and can contain private data.",
-    });
+    const warning = section.createEl("p", { cls: "molbio-agent-terminal-muted" });
+    const service = getAgentRunService(this.app, this.plugin);
+    const describeHistory = () => {
+      const history = service?.archive.settings.saveRunHistory === false
+        ? "New runs stay in memory. Note status and launch files are separate."
+        : "Saved commands and output may sync. Manage history in Agent runs.";
+      warning.textContent = `Run or Enter uses your shell. Commands continue after closing, with no default time limit. Stop or disabling MolBio ends them. ${history} Keep secrets out.`;
+    };
+    describeHistory();
+    if (service) void service.ready.then(describeHistory);
     const output = section.createEl("pre", {
       cls: "molbio-agent-terminal-embedded-output",
       attr: { "aria-live": "polite" },
@@ -572,7 +577,7 @@ export class AgentTerminalModal extends MolBioModal {
       });
     }
     const runBtn = this.actionButton(form, "Run", "play", () => {
-      this.runEmbeddedCommand(context, shell, prompt, json, input.value);
+      void this.submitEmbeddedCommand(context, shell, prompt, json, input.value);
     }, true);
     const stopBtn = this.actionButton(form, "Stop", "square", () => {
       this.stopEmbeddedCommand();
@@ -582,9 +587,10 @@ export class AgentTerminalModal extends MolBioModal {
       void import("../agent-run-navigation").then(({ openAgentRuns }) => openAgentRuns(this.app, this.commandSession.snapshot.runId || undefined));
       this.close();
     });
-    this.actionButton(form, "Clear", "eraser", () => {
+    const clear = this.actionButton(form, "Clear", "eraser", () => {
       this.commandSession.clearOutput();
     });
+    setTooltip(clear, "Clear output. The command and run record remain.");
     input.addEventListener("keydown", (event) => {
       if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         if (this.navigateEmbeddedHistory(input, event.key === "ArrowUp" ? -1 : 1)) {
@@ -594,7 +600,7 @@ export class AgentTerminalModal extends MolBioModal {
       }
       if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
       event.preventDefault();
-      this.runEmbeddedCommand(context, shell, prompt, json, input.value);
+      void this.submitEmbeddedCommand(context, shell, prompt, json, input.value);
     });
 
     const unavailable = !context.vaultPath || typeof process === "undefined" || process.platform === "win32";
@@ -690,6 +696,23 @@ export class AgentTerminalModal extends MolBioModal {
       return;
     }
     notify.copyFailed("no-api");
+  }
+
+  private async submitEmbeddedCommand(
+    context: AgentLaunchContext, shell: string, prompt: string, json: string, command: string,
+  ): Promise<void> {
+    // Confirm at submission, including Enter and history recall. Arbitrary
+    // shell input is user-controlled and cannot be classified by its text.
+    if (command.trim() === buildAgentModelPreviewCommand()) {
+      const generation = this.contextGeneration;
+      const accepted = await confirmDialog(this.app, {
+        title: "Run model preview?",
+        message: "The selected program can send the full sequence and note context to its configured service. Continue only if you trust the program and endpoint.",
+        confirmText: "Run preview",
+      });
+      if (!accepted || generation !== this.contextGeneration || this.context !== context) return;
+    }
+    this.runEmbeddedCommand(context, shell, prompt, json, command);
   }
 
   private runEmbeddedCommand(
@@ -873,7 +896,12 @@ export function agentTerminalSummaryTiles(context: AgentLaunchContext): Array<[l
       "Bridge",
       bridge.running ? "Running" : bridge.enabled ? "Stopped" : "Off",
       bridge.running
-        ? [bridge.url, bridge.writesEnabled ? "writes on" : "read only", bridge.localModuleRunsEnabled ? "modules on" : ""].filter(Boolean).join(", ")
+        ? [
+          bridge.url,
+          bridge.writesEnabled ? "writes on" : bridge.localModuleRunsEnabled || bridge.networkFetchesEnabled ? "writes off" : "read only",
+          bridge.localModuleRunsEnabled ? "programs on" : "",
+          bridge.networkFetchesEnabled ? "fetches on" : "",
+        ].filter(Boolean).join(", ")
         : bridge.enabled ? "" : "Turn it on in Settings.",
     ],
   ];

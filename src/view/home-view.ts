@@ -78,6 +78,7 @@ export interface MolBioHomeHost {
   registerEvent?(event: EventRef): void;
   saveSettings?(): Promise<void>;
   saveSettingsData?(): Promise<void>;
+  saveHomeRecentPaths?(): void;
   activateMolecularWorkbench(file?: TFile | null): Promise<void>;
   activateMolecularWorkbenchCloning(file?: TFile | null): Promise<void>;
   openNotebookEntry?(): void;
@@ -243,6 +244,7 @@ const pendingHomeRecentSaves = new WeakMap<MolBioHomeHost, {
 }>();
 
 async function writeHomeRecentPaths(host: MolBioHomeHost): Promise<void> {
+  if (host.saveHomeRecentPaths) return host.saveHomeRecentPaths();
   if (!host.saveSettingsData && !host.saveSettings) return;
   try {
     await (host.saveSettingsData ? host.saveSettingsData() : host.saveSettings!());
@@ -266,7 +268,7 @@ export async function flushPendingHomeRecentPaths(host: MolBioHomeHost): Promise
 function persistHomeRecentPaths(host: MolBioHomeHost, paths: string[]): void {
   if (!host.settings) return;
   host.settings.homeRecentPaths = recentHomePaths(paths);
-  if (!host.saveSettingsData && !host.saveSettings) return;
+  if (!host.saveHomeRecentPaths && !host.saveSettingsData && !host.saveSettings) return;
   let pending = pendingHomeRecentSaves.get(host);
   if (!pending) {
     pending = { timer: null, dirty: false };

@@ -41,6 +41,7 @@ import {
 import { reverseComplement } from "../plasmid/bio";
 import { computeLogoColumns, renderLogo } from "../plasmid/logo-render";
 import { parseNewick, renderCladogram } from "../plasmid/phylo-render";
+import { restoreSampleMsaSources } from "./msa-sample-sources";
 import { msaSourceRevisionWarnings } from "../plasmid/msa-source-revisions";
 import { getMolBioPlugin } from "../plugin-id";
 import { countLabel } from "../util/i18n";
@@ -55,7 +56,6 @@ import {
   resolveMsaRowVaultPaths,
   type MsaBlockReviewModel,
   type MsaCoordinateGrid,
-  type MsaDisplayRange,
 } from "./molecular-workbench-msa";
 import { extractWorkbenchMsaBlockSlices } from "./molecular-workbench-msa-block-parser";
 import type { MsaInitialEntry } from "./msa-modal";
@@ -76,7 +76,7 @@ import {
   type MsaColorMode,
 } from "./msa-result-overview";
 import { buildMsaAlignmentSvg, renderMsaPdfVisuals } from "./msa-report-visuals";
-import { buildMsaFrameChipStrip, type MsaTranslationFrame } from "./msa-translation-overlay";
+import { msaFrameControls } from "./msa-frame-controls";
 import { saveMsaExportFile } from "./msa-export-file";
 import { findUnusedVaultPath } from "../vault-names";
 
@@ -541,6 +541,8 @@ export class MsaAlignmentView extends ItemView {
       return;
     }
     if (this.grid && this.pendingColumn === null) this.pendingColumn = this.grid.firstVisibleColumn() + 1;
+    await restoreSampleMsaSources(this.app, file, parsed.model);
+    if (generation !== this.loadGeneration) return;
     this.blockBody = block.body;
     const { result, inputAdjustments, displayNames, sourceRevisions, consensusThreshold } = parsed.model;
     this.sourceRevisions = sourceRevisions;
@@ -719,7 +721,7 @@ export class MsaAlignmentView extends ItemView {
     });
     goBaseBtn.addEventListener("click", runGoToBase);
 
-    const rowVaultPaths = resolveMsaRowVaultPaths(this.app, aligned, this.sourceRevisions);
+    const rowVaultPaths = resolveMsaRowVaultPaths(this.app, aligned, this.sourceRevisions, saved.inputNames);
     const hasReference = msaComparisonConsensus(result) === undefined && result.aligned.length > 0;
 
     // Display controls: Color mode, Match dots, Reference coordinate ruler.
@@ -751,82 +753,10 @@ export class MsaAlignmentView extends ItemView {
       refRulerCheckbox.addEventListener("change", () => this.grid?.setShowReferenceRuler(refRulerCheckbox.checked));
     }
 
-    let onShowTranslation: ((row: number, range: MsaDisplayRange) => void) | undefined;
-    let onSelectionChange: ((row: number | null, range: MsaDisplayRange | null) => void) | undefined;
-    if (result.alphabet !== "protein") {
-      const { panel, open, close } = disclosure("Translation", "languages", () => {
-        if (frame !== "off") return;
-        const active = this.grid?.rowSelection();
-        if (!active) { resetRange(); return; }
-        row.value = String(active.row);
-        range = active.range;
-        update();
-      });
-      panel.classList.add("molbio-msa-tab-translation-controls");
-      let frame: MsaTranslationFrame = "off";
-      let range: MsaDisplayRange | undefined;
-      const label = panel.createEl("label", { cls: "molbio-msa-color-mode-label" });
-      label.createSpan({ text: "Row" });
-      const row = label.createEl("select", {
-        cls: "molbio-msa-color-mode-select",
-        attr: { "aria-label": "Sequence to translate" },
-      });
-      row.createEl("option", { attr: { value: "-1" }, text: "Consensus" });
-      result.aligned.forEach((item, idx) => row.createEl("option", { attr: { value: String(idx) }, text: item.name }));
-      const strip = buildMsaFrameChipStrip(el.ownerDocument, frame, next => {
-        frame = next;
-        update();
-      });
-      strip.querySelector(".molbio-msa-translation-frame-label")?.setText("Frame");
-      panel.appendChild(strip);
-      const scope = panel.createDiv({ cls: "molbio-msa-tab-scope" });
-      const caption = scope.createSpan();
-      caption.dataset.passiveHint = "The frame stays relative to the whole row. Only complete codons within the selection are shown.";
-      const whole = scope.createEl("button", { text: "Show full row", attr: { type: "button" } });
-      const update = () => {
-        this.grid?.setTranslation(frame, Number(row.value), range);
-        whole.hidden = !range;
-        caption.textContent = range
-          ? `Columns ${range.start + 1}–${range.end + 1}`
-          : "Whole row";
-      };
-      const resetRange = () => { range = undefined; update(); };
-      row.addEventListener("change", update);
-      // A fresh gesture owns the range, even when the controls are collapsed.
-      // Keep a whole-row display until a row is explicitly selected again.
-      onSelectionChange = (index, selection) => {
-        if (!selection || index === null) {
-          if (!range) return;
-          range = undefined;
-          if (frame !== "off") strip.querySelector<HTMLButtonElement>('[data-frame="off"]')?.click();
-          else update();
-          return;
-        }
-        if (frame === "off" && panel.hidden) return;
-        row.value = String(index);
-        range = selection;
-        update();
-      };
-      whole.addEventListener("click", () => {
-        resetRange();
-        row.focus({ preventScroll: true });
-      });
-      onShowTranslation = (index, selection) => {
-        if (frame !== "off" && Number(row.value) === index && range?.start === selection.start && range.end === selection.end) {
-          strip.querySelector<HTMLButtonElement>('[data-frame="off"]')?.click();
-          if (!panel.hidden) close();
-          this.grid?.viewport.focus({ preventScroll: true });
-          return;
-        }
-        range = selection;
-        row.value = String(index);
-        open();
-        if (frame === "off") strip.querySelector<HTMLButtonElement>('[data-frame="1"]')?.click();
-        else update();
-        panel.scrollIntoView?.({ block: "nearest" });
-      };
-      update();
-    }
+    const translation = result.alphabet === "protein" ? {} : msaFrameControls(
+      el, result, () => this.grid, prepare => disclosure("Translation", "languages", prepare),
+      viewOpts, file.path, this.blockIndex,
+    );
 
     // Reopen the saved alignment in MsaModal pre-populated for editing / re-aligning.
     button("Edit / Re-align…", "pencil", "Edit inputs or re-align in the MSA dialog", () => {
@@ -912,12 +842,11 @@ export class MsaAlignmentView extends ItemView {
       windowed: true,
       rowVaultPaths,
       findTools,
-      onShowTranslation,
-      onSelectionChange,
-      onViewport: (first, visible) => {
+      ...translation,
+      overview,
+      zoomHost: header,
+      onViewport: (first) => {
         if (this.applyPendingColumn()) return;
-        overview.dispatchEvent(new CustomEvent("msa-column-visible", { detail: first }));
-        overview.dispatchEvent(new CustomEvent("msa-window-columns", { detail: visible }));
         if (first === lastColumn || this.pendingColumn !== null) return;
         lastColumn = first;
         this.savedColumn = first + 1;

@@ -383,7 +383,7 @@ export async function writeWithPrivateOwnership(
   payload: { path: string; content: string | ArrayBuffer },
   options: {
     reuseExisting?: boolean;
-    overwrite?: { file: TFile; transform: (current: string) => string };
+    overwrite?: { file: TFile; transform: (current: string) => string; checkRelatedFile?: () => void };
     beforeContent?: () => void | Promise<void>;
     onContentWrite?: () => void;
     onOwnerWritten?: (file: TFile, content: string) => void;
@@ -433,11 +433,11 @@ export async function writeWithPrivateOwnership(
   if (options.overwrite) {
     if (typeof payload.content !== "string") throw new Error("Binary exports cannot overwrite a text file.");
     file = options.overwrite.file;
-    const { transform } = options.overwrite;
+    const { transform, checkRelatedFile } = options.overwrite;
     written = await processEditorSafeText(app, file, payload.path, current => {
       base = current;
       return transform(current);
-    });
+    }, checkRelatedFile);
   } else file = await create(payload.path, payload.content);
   if (typeof written === "string") privacy?.recordWritten(payload.path, written, base);
   return file;

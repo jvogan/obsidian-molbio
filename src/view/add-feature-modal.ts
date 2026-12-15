@@ -164,6 +164,10 @@ export interface FeatureModalOptions {
   defaultStart?: number;
   /** Pre-fill end position (used by draw mode). */
   defaultEnd?: number;
+  /** Direction of the selection on the source plasmid. */
+  defaultStrand?: Strand;
+  /** A selection projected from another note must still refer to the reviewed source at save time. */
+  reviewedSource?: { path: string; validate: (source: string) => void };
 }
 
 export type FeatureSaveValidationField = "name" | FeatureModalCoordinateField;
@@ -184,6 +188,7 @@ export interface FeatureWorkbenchSaveOptions {
   plasmidLength: number;
   topology?: Topology;
   draft: FeatureWorkbenchFormState;
+  reviewedSource?: FeatureModalOptions["reviewedSource"];
   canCommit?: () => boolean;
   /** Recheck the initiating view before beginning the authorized vault write. */
   canStartCommit?: () => boolean;
@@ -262,6 +267,10 @@ export async function saveFeatureWorkbenchMutation(
   const cancelled = new Error("Feature save cancelled");
   const committed = await opts.app.vault.process(opts.file, (source) => {
     if (opts.canCommit?.() === false) throw cancelled;
+    if (opts.reviewedSource) {
+      if (opts.file.path !== opts.reviewedSource.path) throw new Error("The source note moved. Review the selection again.");
+      opts.reviewedSource.validate(source);
+    }
     undoSnapshot = extractPlasmidBlockBody(source);
     let nextSource: string;
     if (opts.editing) {
@@ -379,6 +388,7 @@ export class FeatureModal extends MolBioModal {
   private readonly plasmidLength: number;
   private readonly topology: Topology;
   private readonly onSaved?: (result: FeatureSaveResult) => void;
+  private readonly reviewedSource?: FeatureModalOptions["reviewedSource"];
   private readonly mode: "add" | "edit";
   private readonly editingYamlIndex: number | null;
   private readonly previousFeature: Feature | null;
@@ -406,6 +416,7 @@ export class FeatureModal extends MolBioModal {
     this.plasmidLength = opts.plasmidLength;
     this.topology = opts.topology ?? "circular";
     this.onSaved = opts.onSaved;
+    this.reviewedSource = opts.reviewedSource;
 
     if (opts.editing) {
       this.mode = "edit";
@@ -421,6 +432,7 @@ export class FeatureModal extends MolBioModal {
       this.colorOverride = f.color;
     } else {
       this.mode = "add";
+      this.strand = opts.defaultStrand ?? "+";
       this.editingYamlIndex = null;
       this.previousFeature = null;
     }
@@ -439,7 +451,7 @@ export class FeatureModal extends MolBioModal {
     const hintText =
       this.mode === "edit"
         ? `Editing "${this.name}" in ${this.target.basename}.`
-        : `Add a new feature to ${this.target.basename} (${this.plasmidLength.toLocaleString()} bp plasmid).`;
+        : `Add a new feature to ${this.reviewedSource?.path ?? this.target.basename} (${this.plasmidLength.toLocaleString()} bp plasmid).`;
     const state: FeatureWorkbenchFormState = {
       name: this.name,
       start: this.start,
@@ -544,6 +556,7 @@ export class FeatureModal extends MolBioModal {
       const outcome = await saveFeatureWorkbenchMutation({
         app: this.app,
         file: this.target,
+        reviewedSource: this.reviewedSource,
         plasmidLength: this.plasmidLength,
         topology: this.topology,
         draft: {

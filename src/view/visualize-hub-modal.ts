@@ -75,9 +75,10 @@ import {
   computeStrategyPreview,
   renderStrategyPreviewInto,
   peekRestorablePersistedState,
+  splitListInput,
   type StrategyFormState,
 } from "./strategy-canvas-preview";
-import type { AssemblyMethod } from "../notebook-canvas-strategy";
+import type { AssemblyMethod, PrimerSpec } from "../notebook-canvas-strategy";
 import { recordModalOpen } from "../usage-counts";
 import { findUnusedVaultPath } from "../vault-names";
 import { notify } from "../util/notify";
@@ -115,6 +116,7 @@ export interface HubStrategySeed {
   assemblyMethod?: AssemblyMethod;
   digestEnzymes?: readonly string[];
   insertName?: string;
+  primers?: readonly PrimerSpec[];
 }
 
 export interface HubConnectionsData {
@@ -1796,7 +1798,7 @@ export class VisualizeHubModal extends MolBioModal {
       targetPath: seed.targetPath,
       targetBasename: seed.targetBasename,
       insertName: seed.insertName ?? "",
-      primersRaw: "",
+      primersRaw: seed.primers?.map((p) => p.path || p.name).join("\n") ?? "",
       enzymesRaw: seed.digestEnzymes?.join(", ") ?? "",
       assemblyMethod: defaultMethod,
       outputPath: "",
@@ -1826,6 +1828,11 @@ export class VisualizeHubModal extends MolBioModal {
       const { CloningGraphModal } = await import("./cloning-graph-modal");
       if (!this.isStrategyGraphCurrent(tabState, host, epoch)) return;
       const state = this.buildStrategyFormState(seed);
+      const enzymes = splitListInput(state.enzymesRaw);
+      const primers: readonly PrimerSpec[] = splitListInput(state.primersRaw).map((raw) => {
+        const match = seed.primers?.find((p) => p.path === raw || p.name === raw);
+        return match ?? { name: raw };
+      });
       const modal = new CloningGraphModal(
         this.app,
         {
@@ -1833,7 +1840,8 @@ export class VisualizeHubModal extends MolBioModal {
           targetBasename: seed.targetBasename,
           assemblyMethod: state.assemblyMethod,
           insertName: state.insertName.trim() || "Insert",
-          digestEnzymes: seed.digestEnzymes ?? [],
+          digestEnzymes: enzymes,
+          primers,
         },
         { hubEmbed: true, hubContainer: host },
       );

@@ -2024,13 +2024,32 @@ export function readInventoryOwnershipClaims(frontmatter: Record<string, unknown
   };
 }
 
+type InventoryReadOptions = { allowRepairStub?: boolean; now?: number };
+
 /** Parse an inventory item from the current source bytes, never from a stale caller snapshot. */
 export function parseInventoryItemMarkdown(
   source: string,
   path: string,
-  options: { allowRepairStub?: boolean; now?: number } = {},
+  options: InventoryReadOptions = {},
 ): InventoryItem {
+  return parseInventoryDocument(source, path).readItem(options);
+}
+
+/** Decode one fresh read. Ownership checks inspect the header before item
+ * validation so a damaged item still reserves its known barcode and location. */
+export function parseInventoryDocument(source: string, path: string) {
   const frontmatter = parseInventoryFrontmatterMarkdown(source, path);
+  return {
+    frontmatter,
+    readItem: (options: InventoryReadOptions = {}) =>
+      inventoryItemFromDocument(source, path, frontmatter, options),
+  };
+}
+
+function inventoryItemFromDocument(
+  source: string, path: string, frontmatter: Record<string, unknown>,
+  options: InventoryReadOptions,
+): InventoryItem {
   const kind = frontmatter["molbio-kind"];
   const hasInventoryKind = typeof kind === "string"
     ? kind.trim().toLowerCase() === "inventory"

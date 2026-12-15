@@ -22,18 +22,9 @@ interface CachedOrfScan {
 const orfPrecomputeCache = new Map<string, CachedOrfScan>();
 
 // ── WASM-flag resolver ───────────────────────────────────────────────────────
-// The cache key MUST include the WASM-engine flags. If a user toggles
-// useWasmRestriction / useWasmOrfFinder mid-session, a key that only fingerprints
-// (sequence, enzymes, topology) returns stale results from the previous engine.
-// Wire this up from main.ts so the resolver reads live settings:
-//   setLayoutPrecomputeWasmFlagsResolver(() => ({
-//     useWasmRestriction: !!plugin.settings.useWasmRestriction,
-//     useWasmOrfFinder: !!plugin.settings.useWasmOrfFinder,
-//   }));
-// Default (before wire-up) is { false, false } which matches the pre-fix
-// behavior (key is stable but won't pollute across sessions because the cache
-// is per-process). After wire-up, flipping a flag invalidates only the
-// relevant subset of cached entries because the key changes.
+// Both flags default to false until the plugin supplies its settings.
+// The ORF cache key includes the selected engine so switching engines
+// cannot reuse results from the other implementation.
 export interface WasmFlags {
   useWasmRestriction: boolean;
   useWasmOrfFinder: boolean;

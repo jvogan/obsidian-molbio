@@ -27,7 +27,7 @@ export function inventoryNoteParts(text: string): Parts | null {
   // The writer puts the block's markers on their own lines.
   const from = text.indexOf("\n" + START, fm[0].length - 1) + 1;
   const to = text.indexOf(END, from) + END.length;
-  return { head: fm[1], body: fm[0].length, block: from && to > from + START.length && (text[to] ?? "\n") <= "\r" ? { from, to } : null };
+  return { head: fm[1], body: fm[0].length, block: from && to > from + START.length && (to === text.length || text[to] === "\n" || text[to] === "\r") ? { from, to } : null };
 }
 
 /**

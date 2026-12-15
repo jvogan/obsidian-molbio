@@ -65,6 +65,8 @@ import { attachFuzzySourcePicker } from "./fuzzy-source-picker";
 import { preloadedFragmentToLigationInput } from "./ligation-preload";
 import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import { readSavedDigestFragment } from "../plasmid/digest-handoff";
+import { SchemeVisual, type SchemeLink, type SchemePresentation, type SchemeViewMode } from "./scheme-visual";
+import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
 
 // Form labels carry no trailing colon.
 
@@ -433,6 +435,11 @@ export class LigationModal extends MolBioModal {
   private insertOrientation: "auto" | "forward" | "reverse" = "auto";
   private inputGeneration = 0;
   private createBtn: HTMLButtonElement | null = null;
+  private previewVisual: SchemeVisual | null = null;
+  private previewSequence: MountedSchemeSequence | null = null;
+  private previewViewMode: SchemeViewMode = "Stairs";
+  private previewZoom = 100;
+  private previewSelection?: { type: "item" | "link" | "position"; index: number };
   private stepEls: HTMLButtonElement[] = [];
   private stepFooterRows: Array<HTMLElement | null> = [null, null, null];
   private stepPanels: HTMLElement[] = [];
@@ -620,7 +627,16 @@ export class LigationModal extends MolBioModal {
     super.close();
   }
 
+  private destroyPreviewVisual(): void {
+    this.previewSequence?.destroy();
+    this.previewSequence = null;
+    this.previewVisual?.destroy();
+    this.previewVisual = null;
+  }
+
   onClose(): void {
+    this.destroyPreviewVisual();
+    this.previewSelection = undefined;
     this.inputGeneration = (this.inputGeneration ?? 0) + 1;
     for (const cleanup of this.cleanupCallbacks ?? []) cleanup();
     if (this.cleanupCallbacks) this.cleanupCallbacks.length = 0;
@@ -2354,6 +2370,7 @@ export class LigationModal extends MolBioModal {
     backboneSource: LigationSourceBinding,
     insertSource: LigationSourceBinding,
   ): void {
+    this.destroyPreviewVisual();
     parent.empty();
     this.createBtn = null;
     if (!ligationDigestInputsCurrent(backboneSource, insertSource)) {
@@ -2380,6 +2397,18 @@ export class LigationModal extends MolBioModal {
     const junctionWrap = parent.createDiv({ cls: "molbio-ligation-junctions" });
     const orientationRow = junctionWrap.createDiv({ cls: "molbio-ligation-orientation-toggle" });
     const orientation = dryRun.insertOrientation ?? (this.insertOrientation === "reverse" ? "reverse" : "forward");
+    const applyInsertOrientation = (value: "forward" | "reverse", focusTarget?: "checkbox" | string) => {
+      this.previewSelection = this.previewVisual?.currentSelection;
+      this.inputGeneration++;
+      this.insertOrientation = value;
+      this.stepFooterRows[2]?.remove();
+      this.buildPreviewStep(parent, backbone, backbonePlasmid, insert, insertPlasmid, onBack, backboneSource, insertSource);
+      if (focusTarget === "checkbox") {
+        parent.querySelector<HTMLInputElement>(".molbio-ligation-orientation-toggle input")?.focus();
+      } else if (focusTarget) {
+        parent.querySelector<HTMLElement>(`[data-focus="${focusTarget}"]`)?.focus({ preventScroll: true });
+      }
+    };
     orientationRow.setAttribute("role", "group");
     orientationRow.setAttribute("aria-label", "Insert orientation");
     const reverseLabel = orientationRow.createEl("label");
@@ -2391,12 +2420,7 @@ export class LigationModal extends MolBioModal {
       text: orientation === "reverse" ? "Orientation: Reverse complement (3′→5′)" : "Orientation: Forward (5′→3′)",
     });
     flip.addEventListener("change", () => {
-      this.inputGeneration++;
-      const value: "forward" | "reverse" = flip.checked ? "reverse" : "forward";
-      this.insertOrientation = value;
-      this.stepFooterRows[2]?.remove();
-      this.buildPreviewStep(parent, backbone, backbonePlasmid, insert, insertPlasmid, onBack, backboneSource, insertSource);
-      parent.querySelector<HTMLInputElement>(".molbio-ligation-orientation-toggle input")?.focus();
+      applyInsertOrientation(flip.checked ? "reverse" : "forward", "checkbox");
     });
     if (dryRun.ok) junctionWrap.createDiv({ cls: "molbio-ligation-orientation-note", text: "Both junctions compatible.", attr: { role: "status" } });
 
@@ -2563,6 +2587,184 @@ export class LigationModal extends MolBioModal {
       });
     }
 
+    // Live synced graphical scheme & assembled sequence preview.
+    const backboneEffectiveLen = dryRun.ok
+      ? (dryRun.junctions[0]?.position || backbone.sequence?.length || backbone.length)
+      : backbone.length;
+    const insertEffectiveLen = dryRun.ok && dryRun.plasmid
+      ? Math.max(0, dryRun.plasmid.length - backboneEffectiveLen)
+      : insert.length;
+    const backboneFive = backbone.endEnzymes.fivePrime ?? "blunt";
+    const backboneThree = backbone.endEnzymes.threePrime ?? "blunt";
+    const insertFive = dryRun.junctions[0]?.enzyme5
+      ?? (orientation === "reverse" ? insert.endEnzymes.threePrime : insert.endEnzymes.fivePrime)
+      ?? "blunt";
+    const insertThree = dryRun.junctions[1]?.enzyme3
+      ?? (orientation === "reverse" ? insert.endEnzymes.fivePrime : insert.endEnzymes.threePrime)
+      ?? "blunt";
+    const bothBlunt = dryRun.junctions[0]?.type === "blunt" && dryRun.junctions[1]?.type === "blunt";
+    const schemeLinks: SchemeLink[] = dryRun.junctions.map((j, idx) => {
+      const e3 = j.enzyme3 ?? "blunt";
+      const e5 = j.enzyme5 ?? "blunt";
+      const lost = dryRun.ok && j.type === "compatible" && dryRun.plasmid?.sequence
+        ? lostJunctionSite(dryRun.plasmid.sequence, j.position, j.enzyme3, j.enzyme5)
+        : null;
+      const problem = (dryRun.problems ?? []).find((p) => p.junction === idx + 1);
+      if (j.type === "incompatible") {
+        return {
+          from: idx === 0 ? 0 : 1,
+          to: idx === 0 ? 1 : 0,
+          status: "warning",
+          kind: "restriction",
+          upstreamEnd: e3,
+          downstreamEnd: e5,
+          label: `${e3} ≠ ${e5}`,
+          reason: problem?.message ?? "These restriction ends are incompatible.",
+        };
+      }
+      if (lost) {
+        return {
+          from: idx === 0 ? 0 : 1,
+          to: idx === 0 ? 1 : 0,
+          status: "warning",
+          kind: "restriction",
+          upstreamEnd: e3,
+          downstreamEnd: e5,
+          label: `${e3} / ${e5} (hybrid)`,
+          reason: `Neither ${j.enzyme3} nor ${j.enzyme5} cuts the joined site (${lost}).`,
+        };
+      }
+      if (j.type === "blunt") {
+        return {
+          from: idx === 0 ? 0 : 1,
+          to: idx === 0 ? 1 : 0,
+          status: bothBlunt ? "warning" : "reported",
+          kind: "restriction",
+          upstreamEnd: e3,
+          downstreamEnd: e5,
+          label: "Blunt",
+          ...(bothBlunt ? { reason: "Both junctions are blunt — ligation is non-directional." } : {}),
+        };
+      }
+      return {
+        from: idx === 0 ? 0 : 1,
+        to: idx === 0 ? 1 : 0,
+        status: "reported",
+        kind: "restriction",
+        upstreamEnd: e3,
+        downstreamEnd: e5,
+        label: e3 === e5 ? e3 : `${e3} / ${e5}`,
+        ...(problem?.message ? { reason: problem.message } : {}),
+      };
+    });
+    const schemePresentation: SchemePresentation = {
+      source: "Current list",
+      topology: "circular",
+      summary: dryRun.ok && dryRun.plasmid
+        ? `${dryRun.plasmid.length.toLocaleString()} bp · circular`
+        : (dryRun.error || "Incompatible ends — try flipping insert or changing enzymes"),
+      items: [
+        {
+          id: "backbone",
+          name: backbonePlasmid.name || "Backbone",
+          kind: "backbone",
+          length: backboneEffectiveLen,
+          strand: 1,
+          ...(dryRun.ok && backboneEffectiveLen > 0
+            ? { start: 1, end: backboneEffectiveLen, range: `1–${backboneEffectiveLen.toLocaleString()}` }
+            : {}),
+          ends: { fivePrime: backboneFive, threePrime: backboneThree },
+        },
+        {
+          id: "insert",
+          name: insertPlasmid.name || "Insert",
+          kind: "insert",
+          length: insertEffectiveLen,
+          strand: orientation === "reverse" ? -1 : 1,
+          ...(dryRun.ok && insertEffectiveLen > 0
+            ? {
+                start: backboneEffectiveLen + 1,
+                end: backboneEffectiveLen + insertEffectiveLen,
+                range: `${(backboneEffectiveLen + 1).toLocaleString()}–${(backboneEffectiveLen + insertEffectiveLen).toLocaleString()}`,
+              }
+            : {}),
+          ends: { fivePrime: insertFive, threePrime: insertThree },
+        },
+      ],
+      links: schemeLinks,
+    };
+    const schemeDetails = parent.createEl("details", { cls: "molbio-scheme-mount molbio-ligation-graphical-details" });
+    schemeDetails.open = true;
+    schemeDetails.createEl("summary", {
+      text: dryRun.ok && dryRun.plasmid?.sequence ? "Graphical scheme & sequence" : "Graphical scheme",
+    });
+    const schemeHost = schemeDetails.createDiv({ cls: "molbio-ligation-graphical-host" });
+    const visual = new SchemeVisual(schemeHost, schemePresentation, {
+      canFlipItem: (index) => index === 1,
+      onFlipItem: (index) => {
+        if (index === 1) applyInsertOrientation(orientation === "reverse" ? "forward" : "reverse", "flip-strand");
+      },
+      renderToolbarActions: (bar) => {
+        const flipBtn = bar.createEl("button", {
+          text: orientation === "reverse" ? "Insert: Reverse (Flip)" : "Flip insert",
+          cls: "molbio-scheme-editor-btn",
+          attr: { type: "button", "data-focus": "flip-insert", "aria-description": "Reverse complement the insert fragment and recompute junctions" },
+        });
+        flipBtn.addEventListener("click", () => {
+          applyInsertOrientation(orientation === "reverse" ? "forward" : "reverse", "flip-insert");
+        });
+      },
+      renderLinkControls: (slot) => {
+        const actions = slot.createDiv({ cls: "molbio-scheme-editor-actions" });
+        const flipBtn = actions.createEl("button", {
+          text: "Flip insert orientation",
+          cls: "molbio-scheme-editor-btn",
+          attr: { type: "button", "data-focus": "flip-insert-link" },
+        });
+        flipBtn.addEventListener("click", () => {
+          applyInsertOrientation(orientation === "reverse" ? "forward" : "reverse", "flip-insert-link");
+        });
+      },
+    });
+    visual.onViewChange = (mode) => { this.previewViewMode = mode; };
+    visual.onZoom = (zoom) => { this.previewZoom = zoom; };
+    if (this.previewViewMode && this.previewViewMode !== "Stairs") visual.setView(this.previewViewMode);
+    if (this.previewZoom && this.previewZoom !== 100) visual.setZoom(this.previewZoom);
+    if (this.previewSelection) visual.restoreSelection(this.previewSelection);
+    this.previewVisual = visual;
+    if (dryRun.ok && dryRun.plasmid?.sequence) {
+      const partFeatures: Feature[] = [];
+      if (backboneEffectiveLen > 0) {
+        partFeatures.push({
+          name: backbonePlasmid.name || "Backbone",
+          start: 1,
+          end: backboneEffectiveLen,
+          strand: 1,
+          type: "backbone",
+        });
+      }
+      if (insertEffectiveLen > 0) {
+        partFeatures.push({
+          name: insertPlasmid.name || "Insert",
+          start: backboneEffectiveLen + 1,
+          end: backboneEffectiveLen + insertEffectiveLen,
+          strand: orientation === "reverse" ? -1 : 1,
+          type: "insert",
+        });
+      }
+      this.previewSequence = mountSchemeSequence(
+        visual,
+        `${backbonePlasmid.name || "Backbone"} + ${insertPlasmid.name || "Insert"}`,
+        dryRun.plasmid.sequence,
+        partFeatures,
+        partFeatures.length === 2,
+        {
+          preserveOrder: true,
+          note: "Click Backbone or Insert above to jump directly to its coordinates in the ligated sequence.",
+        },
+      ) ?? null;
+    }
+
     // Name input.
     const nameRow = parent.createDiv({ cls: "molbio-ligation-row" });
     const constructNameId = "molbio-ligation-construct-name";
@@ -2725,6 +2927,57 @@ export class LigationModal extends MolBioModal {
           parentIds = [...new Set(sourceSnapshots.flatMap((snapshot) => snapshot.id ? [snapshot.id] : []))];
           const sourceRevisions = currentSourceRevisions();
           result.plasmid!.name = outputIdentityName(candidateNaming);
+          const usedOrientation = result.insertOrientation ?? (this.insertOrientation === "reverse" ? "reverse" : "forward");
+          const backboneLen = result.junctions[0]?.position || backbone.sequence?.length || backbone.length;
+          const productLen = result.plasmid!.length;
+          const insertLen = Math.max(0, productLen - backboneLen);
+          const insertFive = result.junctions[0]?.enzyme5
+            ?? (usedOrientation === "reverse" ? insert.endEnzymes.threePrime : insert.endEnzymes.fivePrime)
+            ?? "blunt";
+          const insertThree = result.junctions[1]?.enzyme3
+            ?? (usedOrientation === "reverse" ? insert.endEnzymes.fivePrime : insert.endEnzymes.threePrime)
+            ?? "blunt";
+          const assemblyParts = [
+            {
+              id: "backbone",
+              name: backbonePlasmid.name || "Backbone",
+              role: "backbone",
+              length: backboneLen,
+              strand: 1 as const,
+              fivePrime: backbone.endEnzymes.fivePrime ?? "blunt",
+              threePrime: backbone.endEnzymes.threePrime ?? "blunt",
+              ...(backboneLen > 0 ? { productStart: 1, productEnd: backboneLen } : {}),
+              ...(backboneSource.snapshot?.path ? { sourcePath: backboneSource.snapshot.path } : {}),
+            },
+            {
+              id: "insert",
+              name: insertPlasmid.name || "Insert",
+              role: "insert",
+              length: insertLen,
+              strand: (usedOrientation === "reverse" ? -1 : 1) as 1 | -1,
+              fivePrime: insertFive,
+              threePrime: insertThree,
+              ...(insertLen > 0 ? { productStart: backboneLen + 1, productEnd: productLen } : {}),
+              ...(insertSource.snapshot?.path ? { sourcePath: insertSource.snapshot.path } : {}),
+            },
+          ];
+          const bothBlunt = result.junctions[0]?.type === "blunt" && result.junctions[1]?.type === "blunt";
+          const assemblyJunctions = result.junctions.map((j, idx) => {
+            const lost = j.type === "compatible" && result.plasmid?.sequence
+              ? lostJunctionSite(result.plasmid.sequence, j.position, j.enzyme3, j.enzyme5)
+              : null;
+            return {
+              from: idx === 0 ? 0 : 1,
+              to: idx === 0 ? 1 : 0,
+              kind: "restriction" as const,
+              enzyme3: j.enzyme3 ?? "blunt",
+              enzyme5: j.enzyme5 ?? "blunt",
+              type: j.type,
+              ok: j.type !== "incompatible" && !lost && !bothBlunt,
+              ...(lost ? { lostSite: lost } : {}),
+              ...(bothBlunt && j.type === "blunt" ? { reason: "Both junctions are blunt — ligation is non-directional." } : {}),
+            };
+          });
           let noteBody = buildCloningProductNote(result.plasmid!, {
             mode: "created",
             source: `ligation (${backbonePlasmid.name} + ${insertPlasmid.name})`,
@@ -2735,6 +2988,8 @@ export class LigationModal extends MolBioModal {
             extraFrontmatter: plasmidAliasFrontmatter(this.app, candidateNaming.filePath, result.plasmid!.name, {
               "molbio-parent-ids": parentIds,
               "molbio-source-revisions": sourceRevisions,
+              "assembly-parts": assemblyParts,
+              "assembly-junctions": assemblyJunctions,
               ...(detachedInputs.length > 0 ? { "molbio-detached-inputs": detachedInputs } : {}),
             }),
             aboutNotes: [

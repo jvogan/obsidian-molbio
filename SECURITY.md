@@ -31,12 +31,22 @@ Obsidian, you can also install it there.
 
 - The MolBio HTTP bridge binds to `127.0.0.1` only.
 - The bridge is disabled by default. Enable it only when you want local agent,
-  MCP, or scripted access.
+  MCP, or scripted access. The four permissions are stored together in
+  device storage for this vault path. Synced settings cannot turn them on.
+  Reconnect once after upgrading from a release with synced permissions.
+  Turning the bridge off clears the additional grants. Revocation blocks new
+  requests. It cannot undo operations already performed or recall sent data.
 - Every non-preflight request requires a per-start bearer credential containing
   256 bits of randomness. Its runtime-file path defaults to the OS temporary
   directory. On macOS and Linux, the bridge creates the token file with mode
-  `0600`, and MCP rejects group/other permission bits. It rotates the token on
-  every successful restart and removes its own token file when stopped.
+  `0600`, and MCP rejects group/other permission bits. The bridge issues a new
+  token on each start. On a clean shutdown it tries to delete the token file
+  if the file is unchanged. An interruption can leave the file behind.
+  For a custom token location, choose an unused path on a filesystem that
+  supports hard links. MolBio uses an empty hidden `.molbio-bridge-*.owner`
+  file beside the token to recognize it after an interrupted shutdown.
+  A pre-existing unmarked file is left intact. If you encounter one after
+  upgrading, choose a new path for both the bridge and the MCP server.
 - The standalone MCP server derives the default runtime-token path from its
   bridge URL and reads the file for each request, so normal bridge restarts do
   not require storing a token in MCP configuration. Use
@@ -81,8 +91,17 @@ Obsidian, you can also install it there.
   directly, even when bridge writes are off.
 - The Agent terminal runs each command that you type through your login shell
   (`$SHELL -lc`, macOS and Linux only), in the vault folder, with your normal OS
-  permissions, and saves command text, vault paths, selections, and output
-  transcripts under `<configDir>/plugins/molbio/agent-runs/`.
+  permissions. It saves commands, paths, selections and transcripts by default
+  under `<configDir>/plugins/molbio/agent-runs/`. Turn off **Save run history**
+  under **Agent runs → Run settings and storage** to keep future run records
+  in memory. Status entries, temporary launch files and command-created files
+  are separate. Use only trusted commands. The built-in **Model preview**
+  preset asks for confirmation. An edited or pasted shell command can
+  contact services directly.
+- The Team inventory hub keeps plaintext recovery records, including linked
+  Markdown revisions, under `~/.local/state/obsidian-molbio/team-inventory/`.
+  Retired device folders can contain identity material and recovery records.
+  Protect them and any backups with the same care as the live folder.
 - MolBio does not download or install external tools. You install aligners and
   similar programs yourself, outside Obsidian, and Module Manager only detects
   them. Bundled helper scripts (`gc-skew-report` and `ro-crate-packager` plus a

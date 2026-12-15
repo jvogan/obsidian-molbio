@@ -53,7 +53,7 @@ import {
 import { collectFreshNotebookFacts } from "../notebook-graph-facts";
 import type { NotebookNoteFact } from "../notebook-graph";
 import type { ProvenanceEvent } from "../notebook-provenance-timeline";
-import type { AssemblyMethod } from "../notebook-canvas-strategy";
+import type { AssemblyMethod, PrimerSpec } from "../notebook-canvas-strategy";
 import { parsePlasmidBlock } from "../plasmid/parse";
 import { extractFirstPlasmidBlock } from "../vault-utils";
 import { isDefaultScopePath, vaultExportRoots } from "../vault-scope";
@@ -520,9 +520,9 @@ async function buildStrategySeed(
   let fm = app.metadataCache.getFileCache(file)?.frontmatter as
     | Record<string, unknown>
     | undefined;
-  // Golden Gate products record their parts in the body's cloning provenance block, or in
-  // Properties on notes written in the older layout.
-  if (fm && fm["assembly-system"] !== undefined && fm["assembly-parts"] === undefined) {
+  // Golden Gate, Gibson, and Ligation products store assembly-parts and operation metadata
+  // in the body's cloning provenance block, or in Properties on older notes.
+  if (!fm || fm["assembly-parts"] === undefined) {
     try {
       fm = readCloningNoteMetadata(await app.vault.cachedRead(file), fm);
     } catch {
@@ -535,6 +535,7 @@ async function buildStrategySeed(
     assemblyMethod: assemblyMethodFromFrontmatter(fm),
     digestEnzymes: digestEnzymesFromFrontmatter(fm),
     insertName: insertNameFromFrontmatter(fm),
+    primers: primersFromFrontmatter(app, fm, targetPath),
   };
 }
 
@@ -543,17 +544,19 @@ function assemblyMethodFromFrontmatter(fm: Record<string, unknown> | undefined):
     ? fm["assembly-system"]
     : typeof fm?.["assembly-method"] === "string"
       ? fm["assembly-method"]
-      : "";
+      : typeof fm?.["molbio-operation"] === "string"
+        ? fm["molbio-operation"]
+        : "";
   const normalized = raw.trim().toLowerCase();
   if (normalized === "golden gate" || normalized === "goldengate" || normalized === "golden-gate") return "Golden Gate";
-  if (normalized === "gibson") return "Gibson";
-  if (normalized === "ligation" || normalized === "ligate") return "Ligation";
-  if (normalized === "pcr") return "PCR";
+  if (normalized === "gibson" || normalized === "gibson-assembly" || normalized === "gibson assembly") return "Gibson";
+  if (normalized === "ligation" || normalized === "ligate" || normalized === "restriction-ligation") return "Ligation";
+  if (normalized === "pcr" || normalized === "simulate-pcr" || normalized.startsWith("virtual-pcr")) return "PCR";
   return undefined;
 }
 
 function digestEnzymesFromFrontmatter(fm: Record<string, unknown> | undefined): readonly string[] | undefined {
-  const raw = fm?.["assembly-enzyme"] ?? fm?.["digest-enzymes"];
+  const raw = fm?.["assembly-enzyme"] ?? fm?.["digest-enzymes"] ?? fm?.["molbio-digest-enzymes"] ?? fm?.["enzymes"] ?? fm?.["digest"];
   if (typeof raw === "string") {
     const values = raw.split(/[,;\n]/).map((value) => value.trim()).filter(Boolean);
     return values.length > 0 ? values : undefined;
@@ -563,6 +566,32 @@ function digestEnzymesFromFrontmatter(fm: Record<string, unknown> | undefined): 
     return values.length > 0 ? values : undefined;
   }
   return undefined;
+}
+
+function primersFromFrontmatter(
+  app: App,
+  fm: Record<string, unknown> | undefined,
+  fromPath: string,
+): readonly PrimerSpec[] | undefined {
+  if (!fm) return undefined;
+  const rawList = PRIMER_KEYS.flatMap((key) => readStringList(fm[key]));
+  const seen = new Set<string>();
+  const out: PrimerSpec[] = [];
+  for (const raw of rawList) {
+    const name = raw.replace(/^\[\[|\]\]$/g, "").split("|")[0].split("#")[0].trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const dest = app.metadataCache?.getFirstLinkpathDest?.(name, fromPath) ?? app.vault.getAbstractFileByPath(name);
+    if (dest instanceof TFile) {
+      const destFm = app.metadataCache?.getFileCache?.(dest)?.frontmatter;
+      const kind = String(destFm?.["molbio-kind"] ?? destFm?.type ?? "").trim().toLowerCase();
+      if (kind === "primer-library") continue;
+      out.push({ name, path: dest.path });
+    } else {
+      out.push({ name });
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function insertNameFromFrontmatter(fm: Record<string, unknown> | undefined): string | undefined {

@@ -8,6 +8,10 @@ import {
   msaSerializedArtifacts,
   type MsaAlphabet,
 } from "../plasmid/msa";
+import { createMsaZoom, type MsaZoomEdge } from "./msa-zoom";
+import { msaFrameControls } from "./msa-frame-controls";
+import { createMsaAnnotationTracks, type MsaAnnotationControls } from "./msa-annotation-tracks";
+import { restoreSampleMsaSources } from "./msa-sample-sources";
 import { msaSourceRevisionWarnings } from "../plasmid/msa-source-revisions";
 import { renderCodeblockError } from "../plasmid/render";
 import { computeLogoColumns, renderLogo } from "../plasmid/logo-render";
@@ -48,6 +52,7 @@ import {
   msaComparisonConsensus,
   msaConsensusComparisonRow,
   msaConservationIdentity,
+  msaReadConflicts,
   msaReferenceRows,
   msaResidueColorClass,
   msaResidueSpan,
@@ -56,7 +61,7 @@ import {
   msaSourceResidueNumber,
   type MsaColorMode,
 } from "./msa-result-overview";
-import { msaCompareResidues } from "../plasmid/msa-conservation";
+import { msaCompareResidues, msaIsDefiniteResidue } from "../plasmid/msa-conservation";
 import { notify } from "../util/notify";
 import { bindMsaFindShortcut, createMsaFind, paintMsaFindHit } from "./msa-find";
 import {
@@ -79,6 +84,7 @@ interface WorkbenchMsaBlock {
   body: string;
   file: TFile;
   sourcePath: string;
+  msaIndex: number;
   sourceRevision: SangerSourceRevision;
   origin: WorkbenchMsaOrigin;
   lineStart: number;
@@ -165,24 +171,33 @@ export function resolveMsaRowVaultPaths(
   app: App | undefined,
   aligned: readonly { name: string }[],
   sourceRevisions: unknown,
+  inputNames?: readonly string[],
 ): (string | null)[] {
   const out: (string | null)[] = aligned.map(() => null);
   if (!Array.isArray(sourceRevisions) || sourceRevisions.length === 0) return out;
   const entries = sourceRevisions
     .map((entry) => {
       if (!entry || typeof entry !== "object") return null;
-      const rec = entry as { path?: unknown; binary?: unknown };
+      const rec = entry as { path?: unknown; binary?: unknown; rowName?: unknown };
       if (typeof rec.path !== "string" || !rec.path.trim() || rec.binary === true) return null;
       const path = rec.path.trim();
       if (!/\.md$/i.test(path)) return null;
       const exists = !app || app.vault.getAbstractFileByPath(path) instanceof TFile;
       if (!exists) return null;
       const stem = (path.split("/").pop() ?? path).replace(/\.md$/i, "").toLowerCase();
-      return { path, stem };
+      return { path, stem, rowName: typeof rec.rowName === "string" ? rec.rowName : undefined };
     })
-    .filter((entry): entry is { path: string; stem: string } => entry !== null);
+    .filter((entry) => entry !== null);
   if (entries.length === 0) return out;
 
+  // A named source is never a positional fallback for a pasted row, even if
+  // the user chose a different reference or the names share a basename.
+  if (entries.some(entry => entry.rowName !== undefined)) {
+    return aligned.map((row, index) => {
+      const matches = entries.filter(entry => entry.rowName === (inputNames?.[index] ?? row.name));
+      return matches.length === 1 ? matches[0].path : null;
+    });
+  }
   const byStem = new Map<string, string>();
   for (const entry of entries) {
     if (!byStem.has(entry.stem)) byStem.set(entry.stem, entry.path);
@@ -503,6 +518,8 @@ async function renderWorkbenchSingleMsaSurface(
     return;
   }
   const saved = parsed.model;
+  await restoreSampleMsaSources(app, block.file, saved);
+  if (signal.aborted) return;
   const names = msaDisplayNames(saved.result.aligned, saved.inputAdjustments, saved.displayNames);
   const displayNames = new Map(saved.result.aligned.map((row, index) => [row.name, names[index]]));
   const aligned = saved.result.aligned.map((row, index) => {
@@ -593,7 +610,7 @@ async function renderWorkbenchSingleMsaSurface(
   }
 
   const metrics = resolveMsaFontMetrics(app);
-  const rowVaultPaths = resolveMsaRowVaultPaths(app, aligned, saved.sourceRevisions);
+  const rowVaultPaths = resolveMsaRowVaultPaths(app, aligned, saved.sourceRevisions, saved.inputNames);
   const overview = createMsaOverview(
     surface.ownerDocument,
     result.aligned,
@@ -602,17 +619,41 @@ async function renderWorkbenchSingleMsaSurface(
     { windowColumns: 100, perRow: true, consensus: msaComparisonConsensus(result) },
   );
 
-  const grid = renderMsaCoordinateGrid(surface, model, {
+  let grid: MsaCoordinateGrid;
+  const translation = result.alphabet === "protein" ? {} : msaFrameControls(
+    surface, result, () => grid, prepare => {
+      const toggle = controls.createEl("button", {
+        cls: "molbio-msa-tab-button", text: "Translation", attr: { type: "button", "aria-expanded": "false" },
+      });
+      const panel = surface.createDiv({ cls: "molbio-msa-tab-tools" });
+      const close = () => { panel.hidden = true; toggle.setAttribute("aria-expanded", "false"); };
+      const open = () => { panel.hidden = false; toggle.setAttribute("aria-expanded", "true"); };
+      close();
+      toggle.addEventListener("click", () => {
+        if (!panel.hidden) return close();
+        prepare();
+        open();
+      });
+      panel.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          close();
+          toggle.focus({ preventScroll: true });
+        }
+      });
+      return { panel, open, close };
+    }, controls, block.file.path, block.msaIndex,
+  );
+  grid = renderMsaCoordinateGrid(surface, model, {
+    ...translation,
     app,
     copyExport: msaSelectionCopy(app, block.file, saved, names),
     cellPx: metrics.cellPx,
     fontSizePx: metrics.fontSizePx,
     windowed: true,
     rowVaultPaths,
-    onViewport: (first, visible) => {
-      overview.dispatchEvent(new CustomEvent("msa-column-visible", { detail: first }));
-      overview.dispatchEvent(new CustomEvent("msa-window-columns", { detail: visible }));
-    },
+    zoomHost: controls,
+    overview,
   });
   cleanups.push(() => grid.destroy());
 
@@ -1173,11 +1214,14 @@ export interface MsaCoordinateGridOptions {
   translationFrame?: MsaTranslationFrame;
   /** Row index to translate (-1 = consensus, >=0 = aligned row). */
   translationRowIndex?: number;
+  annotationControls?: MsaAnnotationControls;
   /** Offer a shortcut to the saved tab's existing display controls. */
   onShowTranslation?: (rowIndex: number, range: MsaDisplayRange) => void;
   /** Completed gestures only. Layout and display changes do not move the selection. */
   onSelectionChange?: (rowIndex: number | null, range: MsaDisplayRange | null) => void;
   findTools?: { panel: HTMLElement; open(): void };
+  zoomHost?: HTMLElement;
+  overview?: HTMLElement;
   /** First visible column (0-based) and the visible column count, after each scroll or resize. */
   onViewport?: (firstColumn: number, visibleColumns: number) => void;
 }
@@ -1315,6 +1359,8 @@ export function renderMsaCoordinateGrid(
   // the column is uncovered. Runs make `]` skip a whole indel at once. The
   // status counts substitution columns and gap columns apart.
   const isDifference = new Uint8Array(length);
+  const conflicts = msaReadConflicts(aligned, alphabet, reference);
+  const conflictPrefix = new Int32Array(length + 1);
   const substitutionPrefix = new Int32Array(length + 1);
   const gapPrefix = new Int32Array(length + 1);
   const overlaps = aligned.map((row) => comparator ? msaComparedSpan(row, comparator, alphabet) : [0, -1]);
@@ -1329,7 +1375,8 @@ export function renderMsaCoordinateGrid(
       if (rowGap !== refGap) gap |= Number(col >= overlaps[row][0] && col <= overlaps[row][1]);
       else if (!rowGap && msaCompareResidues(ch, ref, alphabet) === false) substitution = 1;
     }
-    isDifference[col] = substitution | gap;
+    isDifference[col] = substitution | gap | conflicts[col];
+    conflictPrefix[col + 1] = conflictPrefix[col] + conflicts[col];
     substitutionPrefix[col + 1] = substitutionPrefix[col] + substitution;
     gapPrefix[col + 1] = gapPrefix[col] + gap;
   }
@@ -1337,10 +1384,12 @@ export function renderMsaCoordinateGrid(
   const differenceText = (start: number, end: number): string => {
     const substitutions = substitutionPrefix[end + 1] - substitutionPrefix[start];
     const gaps = gapPrefix[end + 1] - gapPrefix[start];
+    const disputed = conflictPrefix[end + 1] - conflictPrefix[start];
     // With one row against the reference, a column is one residue.
     return compared.length === 1
       ? formatMsaReferenceDifferences({ substitutions, gaps }, unit)
-      : `${countLabel(substitutions, "column", "columns")} with substitutions, ${countLabel(gaps, "column", "columns")} with gaps`;
+      : `${countLabel(substitutions, "column", "columns")} with substitutions, ${countLabel(gaps, "column", "columns")} with gaps`
+        + (disputed ? " · Rows disagree at " + countLabel(disputed, "ambiguous position", "ambiguous positions") : "");
   };
   // Hover, drag and Reveal ask for source coordinates on every move. Keep a
   // count before each visited 256-column block, local to this alignment.
@@ -1446,7 +1495,13 @@ export function renderMsaCoordinateGrid(
     label.id = `${gridId}-row-${rowIndex}`;
     label.setAttribute("aria-label", `${row.label} · ${row.sublabel}`);
     if (row.compactDetail) label.dataset.compact = row.compactDetail;
-    label.createSpan({ cls: "molbio-msa-tab-rail-name", text: row.label });
+    const name = label.createSpan({ cls: "molbio-msa-tab-rail-name", text: row.label });
+    if (model.rowSources?.[rowAligned[rowIndex]]?.reverse) {
+      name.classList.add("is-rc");
+      const shortName = aligned[rowAligned[rowIndex]].name;
+      name.textContent = shortName;
+      name.createSpan({ text: row.label.slice(shortName.length) }).hidden = true;
+    }
     label.createSpan({ cls: "molbio-msa-tab-rail-sublabel", text: row.sublabel });
     railRows.push(label);
     const line = spacer.createDiv({
@@ -1469,6 +1524,8 @@ export function renderMsaCoordinateGrid(
 
   // Screen order and stable indices let a drag survive horizontal virtualization.
   const laneLetters: TranslatedCodon[][] = [];
+  const laneRows: number[] = [];
+  let annotations: ReturnType<typeof createMsaAnnotationTracks> | undefined;
   const centerOf = (entry: TranslatedCodon) => entry.sourceColumns?.[1] ?? Math.floor((entry.start + entry.end) / 2);
   const nearestLetter = (letters: TranslatedCodon[], column: number): number => {
     let lo = 0;
@@ -1496,7 +1553,7 @@ export function renderMsaCoordinateGrid(
     const start = Math.min(anchor, head);
     const end = Math.max(anchor, head);
     translationRailEls[lane].classList.add("is-linked");
-    const row = rowAligned.indexOf(translationRowIndex);
+    const row = rowAligned.indexOf(laneRows[lane]);
     const source = lines[row]?.firstElementChild?.children;
     const count = end - start + 1;
     const frameName = translationRailEls[lane].firstElementChild!.textContent;
@@ -1533,50 +1590,76 @@ export function renderMsaCoordinateGrid(
     for (const el of translationLineEls) el.remove();
     translationRailEls = [];
     translationLineEls = [];
-    laneLetters.length = 0;
-    activeTranslationFrames = alphabet === "protein" ? [] : resolveActiveFrames(translationFrame);
-    if (activeTranslationFrames.length === 0) {
-      translationCache = null;
-      return;
-    }
-    const sourceSeq = translationRowIndex >= 0 && aligned[translationRowIndex]
-      ? aligned[translationRowIndex].sequence
-      : result.consensus;
-    const sourceLabel = translationRowIndex >= 0 && aligned[translationRowIndex]
-      ? aligned[translationRowIndex].name
-      : "Consensus";
-    translationCache = prepareMsaTranslationCodonCache(
+    laneLetters.length = laneRows.length = 0;
+    const frames = alphabet === "protein" ? [] : resolveActiveFrames(translationFrame);
+    const sourceSeq = aligned[translationRowIndex]?.sequence ?? result.consensus;
+    const range = translationRange;
+    translationCache = frames.length ? prepareMsaTranslationCodonCache(
       translationCache?.alignedConsensus === sourceSeq ? translationCache : createMsaTranslationCodonCache(sourceSeq),
       translationFrame,
-    );
-    const sourceGridRow = rowAligned.indexOf(translationRowIndex);
-    const anchorRail = railRows[sourceGridRow] ?? colRulerRailEl;
-    const anchorLine = lines[sourceGridRow] ?? rulerLine;
-    let prevRail: HTMLElement = anchorRail;
-    let prevLine: HTMLElement = anchorLine;
-    for (const f of activeTranslationFrames) {
-      const frameLabel = f > 0 ? `+${f}` : String(f);
+    ) : null;
+    const preview = frames.map(frame => {
+      const groups = translationCache?.codonsByFrame.get(frame) ?? [];
+      const displayed = range ? groups.filter(c => c.start > range.start && c.end <= range.end + 1) : groups;
+      return { row: translationRowIndex, frame, codons: frame < 0 ? displayed.slice().reverse() : displayed };
+    });
+    annotations?.setPreview({ row: translationRowIndex, start: (range?.start ?? 0) + 1, end: (range?.end ?? length - 1) + 1 },
+      preview.filter(item => item.codons.length).map(item => item.frame));
+    const lanes = [
+      ...preview.map(item => ({ ...item, pinned: null })),
+      ...(annotations?.pinnedLanes() ?? []).map(item => ({ ...item, pinned: item })),
+    ];
+    activeTranslationFrames = lanes.map(lane => lane.frame);
+    const previousRail = [...railRows], previousLine: HTMLElement[] = [...lines];
+    for (const lane of lanes) {
+      const { row, frame: f, codons, pinned } = lane;
+      const sourceGridRow = rowAligned.indexOf(row);
+      const anchorRail = railRows[sourceGridRow];
+      const sourceLabel = aligned[row]?.name ?? "Consensus";
+      const frameLabel = f > 0 ? "+" + f : String(f);
       const railRow = doc.createElement("div");
       railRow.className = "molbio-msa-tab-rail-row is-ruler is-translation";
       railRow.dataset.frame = String(f);
-      const nameSpan = doc.createElement("span");
+      const nameSpan = doc.createElement(pinned ? "button" : "span");
       nameSpan.className = "molbio-msa-tab-rail-name";
-      nameSpan.textContent = `Frame ${frameLabel}`;
+      nameSpan.textContent = (pinned ? "Pinned " : "Frame ") + frameLabel;
       const subSpan = doc.createElement("span");
       subSpan.className = "molbio-msa-tab-rail-sublabel";
-      subSpan.textContent = translationRange ? `Columns ${translationRange.start + 1}–${translationRange.end + 1}` : sourceLabel;
-      const range = translationRange;
-      const groups = translationCache.codonsByFrame.get(f) ?? [];
-      const displayed = range ? groups.filter(c => c.start > range.start && c.end <= range.end + 1) : groups;
-      laneLetters.push(f < 0 ? displayed.slice().reverse() : displayed);
-      if (range && !displayed.length) {
+      subSpan.textContent = pinned?.description ?? (range ? "Columns " + (range.start + 1) + "–" + (range.end + 1) : sourceLabel);
+      laneLetters.push(codons);
+      laneRows.push(row);
+      if (!pinned && range && !codons.length) {
         subSpan.textContent = "No complete codon in range";
-      } else if (range) subSpan.classList.add("is-range");
-      railRow.id = `${gridId}-frame-${f}`;
-      railRow.setAttribute("aria-label", `Frame ${frameLabel} · ${subSpan.textContent}`);
+      } else if (pinned || range) subSpan.classList.add("is-range");
+      railRow.id = gridId + "-lane-" + laneRows.length;
+      const description = sourceLabel + " · " + nameSpan.textContent + " · " + subSpan.textContent;
+      railRow.setAttribute("aria-label", description);
       railRow.append(nameSpan, subSpan);
-      prevRail.after(railRow);
-      prevRail = railRow;
+      if (pinned) {
+        railRow.classList.add("is-pinned");
+        nameSpan.setAttribute("type", "button");
+        nameSpan.setAttribute("aria-label", "Go to " + description);
+        nameSpan.addEventListener("click", () => {
+          const column = centerOf(codons[0]) - 1;
+          reveal(column);
+          viewport.focus({ preventScroll: true });
+        });
+        const remove = railRow.createEl("button", {
+          cls: "molbio-msa-unpin", text: "×", attr: { type: "button", "aria-label": "Unpin " + description },
+        });
+        remove.addEventListener("click", async () => {
+          remove.disabled = true;
+          try {
+            await pinned.remove();
+            viewport.focus({ preventScroll: true });
+          } catch (error) {
+            remove.disabled = false;
+            notify.error("Unpin translation", error);
+          }
+        });
+      }
+      previousRail[sourceGridRow].after(railRow);
+      previousRail[sourceGridRow] = railRow;
       translationRailEls.push(railRow);
 
       const lineRow = doc.createElement("div");
@@ -1590,12 +1673,12 @@ export function renderMsaCoordinateGrid(
         if (previous && previous !== target) previous.tabIndex = -1;
         target.tabIndex = 0;
       });
-      prevLine.after(lineRow);
-      prevLine = lineRow;
+      if (pinned) lineRow.classList.add("is-pinned");
+      previousLine[sourceGridRow].after(lineRow);
+      previousLine[sourceGridRow] = lineRow;
       translationLineEls.push(lineRow);
     }
   };
-  rebuildTranslationLanes();
 
   const statusRow = root.createDiv({ cls: "molbio-msa-tab-status-row" });
   const hint = statusRow.createSpan({
@@ -1608,6 +1691,15 @@ export function renderMsaCoordinateGrid(
   });
   const letterStatus = statusRow.createSpan({ cls: "molbio-msa-tab-status", attr: { role: "status" } });
   letterStatus.hidden = true;
+  const back = statusRow.createEl("button", {
+    cls: "molbio-msa-tab-button molbio-msa-back-to-selection", text: "Back to selection", attr: { type: "button" },
+  });
+  back.addEventListener("click", () => {
+    if (!selection) return;
+    const center = (selection.start + selection.end) / 2;
+    scrollToColumn((selection.end - selection.start >= visibleColumns() ? cursor : center) - visibleColumns() / 2);
+    viewport.focus({ preventScroll: true });
+  });
   const allRows = statusRow.createEl("button", {
     cls: "molbio-msa-tab-button molbio-msa-tab-all-rows",
     text: "All rows",
@@ -1656,7 +1748,7 @@ export function renderMsaCoordinateGrid(
     if (!linked) return;
     const { lane, anchor, head } = linked;
     const displayed = laneLetters[lane].slice(Math.min(anchor, head), Math.max(anchor, head) + 1);
-    copyText(displayed.map(item => item.isStop ? "*" : item.aa).join(""), countLabel(displayed.length, "symbol", "symbols"), translationRowIndex);
+    copyText(displayed.map(item => item.isStop ? "*" : item.aa).join(""), countLabel(displayed.length, "symbol", "symbols"), laneRows[lane]);
   });
 
   const resolveRevealTarget = (col: number, preferredAlignedRow?: number): { path: string; name: string; bp: number } | null => {
@@ -1667,7 +1759,7 @@ export function renderMsaCoordinateGrid(
     }
     if (preferredAlignedRow === undefined) for (let i = 0; i < aligned.length; i++) candidates.push(i);
     for (const idx of candidates) {
-      const path = rowVaultPaths[idx];
+      const path = annotations?.binding(idx)?.path ?? rowVaultPaths[idx];
       if (!path) continue;
       const ch = aligned[idx].sequence[col];
       if (ch === undefined || ch === "-" || ch === ".") continue;
@@ -1726,9 +1818,14 @@ export function renderMsaCoordinateGrid(
   const visibleColumns = (): number => viewport.clientWidth > 0
     ? Math.max(1, Math.floor(viewport.clientWidth / cellPx))
     : MSA_GRID_FALLBACK_VISIBLE_COLUMNS;
-  const firstVisibleColumn = (): number => viewport.clientWidth > 0
-    ? Math.max(0, Math.min(length - 1, Math.floor(viewport.scrollLeft / cellPx)))
-    : lastFirst;
+  const firstVisibleColumn = (): number => {
+    const width = viewport.clientWidth;
+    if (width <= 0) return lastFirst;
+    // At the right stop, the first cell may be a sliver. Count the last
+    // complete window so the overview can reach the final column.
+    if (viewport.scrollLeft + width >= length * cellPx) return Math.max(0, length - visibleColumns());
+    return Math.max(0, Math.floor(viewport.scrollLeft / cellPx));
+  };
 
   const cellClass = (rowIndex: number, ch: string, col: number): string => {
     const gap = ch === "-" || ch === ".";
@@ -1738,7 +1835,9 @@ export function renderMsaCoordinateGrid(
     if (gap) return "molbio-msa-tab-cell is-gap";
     let cls = "molbio-msa-tab-cell";
     if (!isRefOrComparator) {
-      if (rows[rowIndex].lowIdentityRegions?.some(([start, end]) => col >= start && col < end)) {
+      if (conflicts[col] && rowAligned[rowIndex] >= 0 && msaIsDefiniteResidue(ch, alphabet)) {
+        cls += " molbio-msa-read-conflict";
+      } else if (rows[rowIndex].lowIdentityRegions?.some(([start, end]) => col >= start && col < end)) {
         cls += " molbio-msa-low-identity";
       } else if (msaCompareResidues(ch, reference[col] ?? "-", alphabet) === false) {
         cls += " is-mismatch";
@@ -1818,7 +1917,7 @@ export function renderMsaCoordinateGrid(
       refRulerLine.replaceChildren();
     }
 
-    if (translationCache && activeTranslationFrames.length > 0) {
+    if (activeTranslationFrames.length > 0) {
       activeTranslationFrames.forEach((f, idx) => {
         const lineEl = translationLineEls[idx];
         if (!lineEl) return;
@@ -1841,6 +1940,7 @@ export function renderMsaCoordinateGrid(
           letter.className = `molbio-msa-tab-translation-cell ${groupCls}`;
           letter.style.left = `${(col0 - start) * cellPx}px`;
           letter.textContent = codon.isStop ? "*" : codon.aa;
+          if (codon.end - codon.start === 2) letter.classList.add("is-contiguous");
           letter.dataset.center = String(col0 + 1);
           letter.dataset.letter = String(i);
           letter.setAttribute("aria-description", `${codon.codon} · ${aaFull}. Frame ${frameLabel}, highlight columns ${columns.join(", ")}`);
@@ -1937,10 +2037,27 @@ export function renderMsaCoordinateGrid(
       }
     }
     lastFirst = firstVisibleColumn();
-    options.onViewport?.(lastFirst, visibleColumns());
+    updateReturn();
+    const visible = visibleColumns();
+    if (options.overview) {
+      const ViewEvent = options.overview.ownerDocument.defaultView?.CustomEvent ?? CustomEvent;
+      options.overview.dispatchEvent(new ViewEvent("msa-column-visible", { detail: lastFirst }));
+      options.overview.dispatchEvent(new ViewEvent("msa-window-columns", { detail: visible }));
+    }
+    options.onViewport?.(lastFirst, visible);
   };
 
+  const updateReturn = () => {
+    const first = firstVisibleColumn();
+    back.hidden = !selection || (selection.end >= first && selection.start < first + visibleColumns());
+  };
+  const selectionMark = options.overview?.querySelector(".molbio-msa-overview-selection");
   const paint = (): void => {
+    updateReturn();
+    if (selectionMark) {
+      selectionMark.setAttribute("x", String(selection?.start ?? 0));
+      selectionMark.setAttribute("width", String(selection ? selection.end - selection.start + 1 : 0));
+    }
     cursorEl.style.left = `${cursor * cellPx}px`;
     cursorEl.hidden = !!selection;
     hint.hidden = !!selection;
@@ -1981,12 +2098,17 @@ export function renderMsaCoordinateGrid(
         ...(hover.row > 0 || consensus !== undefined ? [residueText(hover.row, hover.column, hover.column)] : [])].join(" · ");
     }
     activeRevealTarget = resolveRevealTarget(selection ? selection.start : cursor, selectedRow === null ? undefined : rowAligned[selectedRow]);
+    if (activeRevealTarget) revealButton.setAttribute("aria-description", activeRevealTarget.path);
+    else revealButton.removeAttribute("aria-description");
     if (activeRevealTarget) {
       revealButton.hidden = false;
       revealButton.textContent = `Reveal in Workbench (${activeRevealTarget.name} bp ${activeRevealTarget.bp.toLocaleString()})`;
     } else {
       revealButton.hidden = true;
     }
+    annotations?.setSelection(selection && selectedRow !== null && !linked ? {
+      row: rowAligned[selectedRow], start: selection.start + 1, end: selection.end + 1,
+    } : null);
     copyButton.disabled = selection === null;
     copyButton.hidden = selection === null;
   };
@@ -2193,7 +2315,7 @@ export function renderMsaCoordinateGrid(
     const line = target.closest<HTMLElement>(".molbio-msa-tab-line");
     const index = line ? lines.indexOf(line as HTMLDivElement) : -1;
     const lane = line ? translationLineEls.indexOf(line) : -1;
-    if (lane >= 0 && target.dataset.letter === undefined) return;
+    if (line?.classList.contains("is-feature") || (lane >= 0 && target.dataset.letter === undefined)) return;
     viewport.classList.add("is-pointer");
     event.preventDefault();
     viewport.focus({ preventScroll: true });
@@ -2278,7 +2400,8 @@ export function renderMsaCoordinateGrid(
     const center = (event.target as HTMLElement).dataset.center;
     const col = center ? Number(center) - 1 : clampColumn(Math.floor((event.clientX - spacer.getBoundingClientRect().left) / cellPx));
     const line = (event.target as Element | null)?.closest?.(".molbio-msa-tab-line");
-    const rowIndex = line?.classList.contains("is-translation") ? rowAligned.indexOf(translationRowIndex)
+    if (line?.classList.contains("is-feature")) return;
+    const rowIndex = line?.classList.contains("is-translation") ? rowAligned.indexOf(laneRows[translationLineEls.indexOf(line as HTMLElement)])
       : line ? lines.indexOf(line as HTMLDivElement) : -1;
     const alignedIndex = rowIndex < 0 ? undefined : rowAligned[rowIndex];
     const target = resolveRevealTarget(col, alignedIndex);
@@ -2290,6 +2413,8 @@ export function renderMsaCoordinateGrid(
     const menu = new Menu();
     if (overLetters) menu.addItem(item => item.setTitle(copyLetters.textContent).setIcon("copy").onClick(() => copyLetters.click()));
     if (overSelection) {
+      const add = annotations?.add;
+      if (add && !add.hidden && !add.disabled) menu.addItem(item => item.setTitle("Add feature").setIcon("tag").onClick(() => add.click()));
       if (showTranslation && !showTranslation.hidden) {
         menu.addItem(item => item.setTitle(showTranslation.textContent).setIcon("languages").onClick(() => showTranslation.click()));
       }
@@ -2355,8 +2480,70 @@ export function renderMsaCoordinateGrid(
     sync();
   });
 
-  sync(true);
-  paint();
+  const refreshAnnotations = () => {
+    if (dragPointer !== null) cancelDrag();
+    annotations?.rebuildFeatures(rowAligned, railRows, lines);
+    rebuildTranslationLanes();
+    sync(true);
+    paint();
+  };
+  if (alphabet !== "protein" && options.app && options.annotationControls) {
+    annotations = createMsaAnnotationTracks(
+      options.app, options.annotationControls,
+      aligned.map((row, i) => ({ ...row, name: model.inputNames?.[i] ?? row.name })),
+      result.consensus, model.sourceRevisions, statusRow,
+      refreshAnnotations, ({ row, start, end }) => {
+        selectRow(rowAligned.indexOf(row));
+        hover = null;
+        anchor = start - 1;
+        cursor = end - 1;
+        selection = { start: anchor, end: cursor };
+        commitSelection();
+        viewport.focus({ preventScroll: true });
+      },
+    );
+    statusRow.insertBefore(annotations.add, showTranslation ?? revealButton);
+  }
+  refreshAnnotations();
+
+  let base = { cellPx, fontSizePx: fontSizePx ?? MSA_DEFAULT_FONT_SIZE_PX };
+  // Remember the unsnapped anchor across consecutive steps. Recalculating
+  // it from rounded scroll offsets would accumulate a column of drift.
+  let zoomAnchor: { left: number; width: number; selected: number; column: number; px: number } | undefined;
+  const zoomTo = (scale: number, pointerX?: number, edge?: MsaZoomEdge) => {
+    const next = Math.round(base.cellPx * scale);
+    const size = Math.round(base.fontSizePx * scale);
+    if (next === cellPx && size === fontSizePx) return;
+    const width = viewport.clientWidth;
+    // Preserve the pinch point, a visible selection, or the window midpoint.
+    // A selection left behind by scrolling must not pull the viewport back.
+    const left = width ? viewport.scrollLeft : lastFirst * cellPx;
+    const selected = linked ? centerOf(laneLetters[linked.lane][linked.head]) - 0.5
+      : selection ? (selection.start + selection.end + 1) / 2 : -1;
+    const offset = selected * cellPx - left;
+    const previous = pointerX === undefined && zoomAnchor?.left === left && zoomAnchor.width === width
+      && zoomAnchor.selected === selected ? zoomAnchor : undefined;
+    const anchorPx = previous?.px ?? (pointerX !== undefined ? Math.max(0, Math.min(width, pointerX - viewport.getBoundingClientRect().left))
+      : offset >= 0 && offset <= width ? offset : left === 0 ? 0 : left + width >= length * cellPx ? width : width / 2);
+    const column = previous?.column ?? (left + anchorPx) / cellPx;
+    cellPx = next;
+    fontSizePx = size;
+    applyMetricsCss();
+    spacer.style.width = String(length * cellPx) + "px";
+    cursorEl.style.width = String(cellPx) + "px";
+    const target = edge
+      ? (edge.fixed - (edge.edge === "left" ? visibleColumns() : 0)) * cellPx
+      : column * cellPx - anchorPx;
+    // The final page can start partway through a cell. Preserve its exact
+    // end so repeated zoom changes never lose the last residue.
+    const snapped = pointerX === undefined && column !== length ? Math.round(target / cellPx) * cellPx : target;
+    viewport.scrollLeft = Math.max(0, Math.min(length * cellPx - width, snapped));
+    zoomAnchor = !edge && pointerX === undefined ? { left: viewport.scrollLeft, width, selected, column, px: anchorPx } : undefined;
+    resizeShift = undefined;
+    sync(true);
+    paint();
+  };
+  const rebase = options.zoomHost && createMsaZoom(options.zoomHost, viewport, base.fontSizePx, zoomTo, options.overview);
 
   return {
     root,
@@ -2415,23 +2602,16 @@ export function renderMsaCoordinateGrid(
       paint();
     },
     setMetrics: (metrics: MsaFontMetrics) => {
-      if (metrics.cellPx === cellPx && metrics.fontSizePx === fontSizePx) return;
-      const first = firstVisibleColumn();
-      cellPx = metrics.cellPx;
-      fontSizePx = metrics.fontSizePx;
-      applyMetricsCss();
-      spacer.style.width = `${length * cellPx}px`;
-      cursorEl.style.width = `${cellPx}px`;
-      viewport.scrollLeft = first * cellPx;
-      lastFirst = first;
-      sync(true);
-      paint();
+      if (metrics.cellPx === base.cellPx && metrics.fontSizePx === base.fontSizePx) return;
+      base = metrics;
+      zoomTo(rebase?.(base.fontSizePx) ?? 1);
     },
     mountedCellCount: () => rows.length * (mountedEnd - mountedStart),
     layout: () => sync(),
     destroy: () => {
       stopDrag();
       offMigration?.();
+      annotations?.dispose();
       unbindFind();
       resizeObserver?.disconnect();
       if (frame) viewWindow?.cancelAnimationFrame(frame);
@@ -2603,8 +2783,10 @@ function extractWorkbenchMsaBlocks(
   const blocks = extractWorkbenchMsaBlockSlices(source);
   if (blocks.length === 0) return [];
   const sourceRevision = captureSangerSourceRevision(file.path, source, file.stat);
+  let msaIndex = 0;
   return blocks.map((block) => ({
     ...block,
+    msaIndex: block.kind === "molbio-msa" ? msaIndex++ : -1,
     file,
     sourcePath: file.path,
     sourceRevision,

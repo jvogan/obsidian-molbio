@@ -1,5 +1,6 @@
 import { StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
+import { trackMarkdownChildren } from "./markdown-child-lifetime";
 import { MarkdownRenderChild, editorInfoField, editorLivePreviewField, type App, type MarkdownPostProcessorContext, type TFile } from "obsidian";
 import { plasmidSetupCardPlace } from "./plasmid-note-setup-card";
 import { parseSourceFrontmatter } from "./util/source-frontmatter";
@@ -15,14 +16,16 @@ export function projectEntriesCardOffset(text: string): number | null {
   return isLinkableProject(frontmatter) ? header.length : null;
 }
 
+export type ProjectCardRenderer = (el: HTMLElement, project: TFile) => () => void;
+
 type ProjectCardEl = HTMLElement & { stop?: () => void };
 
 class ProjectEntriesWidget extends WidgetType {
-  constructor(private readonly app: App, private readonly project: TFile) { super(); }
+  constructor(private readonly render: ProjectCardRenderer, private readonly project: TFile) { super(); }
   eq(other: ProjectEntriesWidget): boolean { return other.project === this.project; }
   toDOM(view: EditorView): ProjectCardEl {
     const el: ProjectCardEl = view.dom.ownerDocument.createElement("div");
-    el.stop = mountProjectEntriesCard(this.app, el, this.project);
+    el.stop = this.render(el, this.project);
     return el;
   }
   destroy(el: ProjectCardEl): void { el.stop?.(); }
@@ -31,27 +34,31 @@ class ProjectEntriesWidget extends WidgetType {
 
 interface ProjectEntriesCardHost {
   app: App;
-  registerEditorExtension(extension: Extension): void;
+  register(callback: () => void): void;
   registerMarkdownPostProcessor(processor: (el: HTMLElement, ctx: MarkdownPostProcessorContext) => void): unknown;
 }
 
-export function registerProjectEntriesCard(host: ProjectEntriesCardHost): void {
-  const { app } = host;
+export function projectEntriesLivePreview(render: ProjectCardRenderer): Extension {
   const decorate = (state: EditorState) => {
     const file = state.field(editorInfoField, false)?.file;
     if (!file || !state.field(editorLivePreviewField, false) || !/^\uFEFF?---/.test(state.doc.sliceString(0, 8))) return Decoration.none;
     const at = projectEntriesCardOffset(state.doc.toString());
     return at === null ? Decoration.none
-      : Decoration.set(Decoration.widget({ widget: new ProjectEntriesWidget(app, file), block: true, side: -1 }).range(at));
+      : Decoration.set(Decoration.widget({ widget: new ProjectEntriesWidget(render, file), block: true, side: -1 }).range(at));
   };
-  host.registerEditorExtension(StateField.define({
+  return StateField.define({
     create: decorate,
     update: (value, tr) => tr.docChanged
       || tr.state.field(editorLivePreviewField, false) !== tr.startState.field(editorLivePreviewField, false)
       || tr.state.field(editorInfoField, false)?.file !== tr.startState.field(editorInfoField, false)?.file
       ? decorate(tr.state) : value,
     provide: (field) => EditorView.decorations.from(field),
-  }));
+  });
+}
+
+export function registerProjectEntriesCard(host: ProjectEntriesCardHost): void {
+  const { app } = host;
+  const attachChild = trackMarkdownChildren(host);
   host.registerMarkdownPostProcessor((el, ctx) => {
     const info = ctx.getSectionInfo(el);
     if (!info) return;
@@ -81,6 +88,6 @@ export function registerProjectEntriesCard(host: ProjectEntriesCardHost): void {
       if (file.path === project.path) sync(isLinkableProject(cache.frontmatter));
     }));
     child.register(() => sync(false));
-    ctx.addChild(child);
+    attachChild(ctx, child);
   });
 }

@@ -6,7 +6,7 @@ MolBio stores plasmids, sequences, and research notebook entries in your Obsidia
 
 MolBio runs on Obsidian desktop, version 1.12.7 or later. It does not run on Obsidian mobile. Install it in one of these ways:
 
-- **Manual install.** Download `obsidian-molbio-0.1.1.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases), extract it, and copy its `molbio/` folder into `<vault>/.obsidian/plugins/` (if you plan to use `mcp-server/` later, keep it outside your vault). In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Click **Reload plugins** (or restart Obsidian), enable **MolBio**, and close Settings.
+- **Manual install.** Download `obsidian-molbio-0.1.2.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases), extract it, and copy its `molbio/` folder into `<vault>/.obsidian/plugins/` (if you plan to use `mcp-server/` later, keep it outside your vault). In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Click **Reload plugins** (or restart Obsidian), enable **MolBio**, and close Settings.
 - **AI agent install.** Copy the request in [Ask your AI agent](../README.md#ask-your-ai-agent) and paste it into your agent. The README gives exact steps to download `main.js`, `manifest.json`, and `styles.css` from the latest GitHub release, verify their SHA-256 hashes and byte sizes against the release checksums file, and copy them into `<vault>/.obsidian/plugins/molbio/`.
 - **BRAT.** If you use the BRAT plugin, add `https://github.com/jvogan/obsidian-molbio` as a beta plugin, and select **Latest version** when BRAT asks for a version. BRAT installs `main.js`, `manifest.json`, and `styles.css` from that release. See [Install with BRAT](../README.md#install-with-brat).
 - **Obsidian Community plugins.** Open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Select **Browse**, and search for **MolBio**. If the search finds MolBio, select **Install**, and select **Enable**.
@@ -81,6 +81,27 @@ MolBio keeps the original GenBank text in the import archive, including unsuppor
 
 An outside edit to the sequence, topology, or join data can make a collection inactive. The same transform restrictions apply to inactive records. To remove the annotations from the current note, delete its `multipart:` field and keep the original-import archive.
 
+## Review and edit graphical cloning diagrams
+
+In a dialog, changes in **Graphical** update your draft. In a saved note, moving cards changes only the layout.
+
+### Edit live in cloning workflows
+
+- **Golden Gate (`Strip | Graphical`):** Drag cards in **Board** (or use **Earlier** / **Later** / Alt+arrow) to reorder assembly parts, flip strands, edit 5′ and 3′ overhangs in the inspector, repair mismatches with **Match →**, **Match ←**, or **Auto-link**, and inspect the live assembled **Sequence**.
+- **Gibson assembly (`List | Graphical`):** Drag cards to reorder fragments, flip strands, edit start and end ranges or choose **Pick feature / region…**, adjust overlap length or target Tm inline, copy the live **Gibson primer set** (with highlighted 5′ homology tails, FASTA, and IDT CSV), and inspect the live assembled **Sequence**.
+- **Restriction ligation (Step 3 `Graphical scheme & sequence`):** Inspect sticky, blunt, or hybrid junctions, click **Flip insert** to invert the insert and recompute junctions, and jump between backbone or insert coordinates in the ligated sequence.
+
+### Review a saved diagram
+
+Open **Cloning → Graphical** on a saved note. **Stairs** shows the saved order. **Board** lets you move cards for comparison. **Map** shows a circular ring for circular plasmids or an open 5′→3′ layout for linear sequences. Select an item or junction to see its details.
+
+**Reset layout** restores the original card order.
+
+- Open **Sequence** to follow the selection between the diagram and the saved text. **Go to** counts from 1, and clicking overlapping features selects the narrower nested feature first.
+- Choose **Expand** for more room. Use **Restore** or **Esc** to return. The zoom buttons, slider and Ctrl-scroll change the scale.
+- **Link to entry…** adds a link to a notebook entry. A private source requires a private entry.
+- **New sequence copy…** shows the destination before saving. The copy keeps the saved sequence, features and diagram details. It links back to the original and records its vault path and revision. Private sources produce private copies.
+
 ## Run construct workflows
 
 Run **MolBio: Digest: Restriction digest…** on a sequence-backed plasmid. Select individual enzymes or a saved enzyme set. Use the gel and fragment table to inspect the result.
@@ -115,7 +136,10 @@ folder menu.
 - Use **Strand** to choose **Auto**, **As supplied**, or **Reverse complement** for each DNA row. **Auto** compares shared sequence segments in both orientations.
 - **Translate** shows the +1 to +3 and −1 to −3 reading frames for each row.
 - Identity leaves out any column where a row has an ambiguous base, and the
-  identity line counts those columns.
+  identity line counts those columns. An N by itself is neither a match nor a
+  substitution. In a saved alignment, orange marks show where definite calls
+  disagree at an ambiguous reference or consensus position. Use **Next
+  difference** to visit these columns along with substitutions and gaps.
 - The table reports **Subs** (substitutions against the reference) and
   **Gap nt** (residues in gaps) in separate columns.
 - **Export .aln** saves Clustal format, and **Export aligned FASTA** saves aligned
@@ -134,6 +158,22 @@ range and include every sequence, choose **All rows**. You can also start a
 drag on the **Column ruler** above the letters. Press **Esc** in the grid to
 clear the selection.
 
+Drag the middle of the shaded window in the overview to scroll the letters.
+Drag either grip inward to zoom in or outward to see more columns. The
+other edge stays in place until the window reaches an end. Press **Esc**
+while resizing to undo the zoom. Click elsewhere on the overview to jump.
+Scrolling the letters moves the window too. **Viewing** shows which
+columns are on screen. A thin mark along the top of the overview tracks
+your selection, even when it is off screen. Choose **Back to selection**
+to return to it.
+
+Use **−** and **+** to zoom the alignment. Click the percentage to reset to
+the configured text size. With the grid or overview focused, you can also
+press `-`, `+` or `0`. Pinch or Ctrl-scroll over the letters to zoom at the
+pointer. On the overview, scroll up or down or pinch to zoom the current
+region. The shaded window shrinks or grows with the number of visible
+columns. Scroll sideways or Shift-scroll to move along the alignment.
+
 In a saved DNA alignment, **Show translation** puts the frame under the
 selected row. Drag a new range in any row, including **Consensus**, and
 the displayed frames follow. A letter sits over the middle base of its
@@ -150,7 +190,26 @@ Esc clears the letter highlight first.
 
 Use **Translation** to change frames. **Show full row** removes the range limit
 until you select another range. Choosing **All rows** or clearing a range
-turns off its translation. These display changes leave the note unchanged.
+turns off the preview.
+
+### Keep translations and add features in a saved DNA alignment
+
+Choose **Pin translation** to keep a frame when you change the selection or
+reopen the alignment. With **all** selected, you can pin every frame that
+has a complete codon. Click a pinned frame's label to jump to its letters.
+Use **×** to unpin it. **Display** lets you hide or show **Features** and
+**Pinned translations** independently without deleting them.
+
+A row linked to a verified plasmid note shares its pinned translations with
+the Workbench. Consensus and rows without a verified source keep their pins
+on this device, scoped to the saved report and alignment.
+
+To annotate a linked row, drag across its bases and choose **Add feature**.
+Check the source note, base numbers and strand in the editor before saving.
+MolBio accounts for gaps and reverse complements. Saving updates the source
+note and the feature track together. Click a feature to select its span.
+If the source DNA changes or the match is ambiguous, the alignment stays
+readable and feature editing is unavailable for that row.
 
 ### Compare trees
 

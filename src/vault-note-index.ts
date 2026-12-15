@@ -161,7 +161,7 @@ export class VaultNoteIndex {
   private readonly pendingPathChanges: VaultNotePathChangeItem[] = [];
   private readonly eventDisposers: Array<() => void> = [];
   private readonly pendingUpdates = new Set<Promise<void>>();
-  private readonly pendingByPath = new Map<string, { next: UpsertRequest | null; promise: Promise<void> }>();
+  private readonly pendingByPath = new Map<string, { file: VaultNoteFile; next: UpsertRequest | null; promise: Promise<void> }>();
   private readonly pathGenerations = new Map<string, number>();
   private readonly dirtyFiles = new Map<string, VaultNoteFile>();
   private exportRoots = new Set<string>();
@@ -246,6 +246,21 @@ export class VaultNoteIndex {
       && this.pendingEvents.length === 0
       && this.pendingUpdates.size === 0
       && this.dirtyFiles.size === 0;
+  }
+
+  /** True when the index is settled apart from an in-flight update for one exact file object. */
+  isSettledExcept(ignoredFile?: VaultNoteFile): boolean {
+    if (!ignoredFile) return this.settledState;
+    if (!this.isReady || this.pendingEvents.length > 0) return false;
+    const ignoredPath = ignoredFile.path;
+    for (const [path, file] of this.dirtyFiles) {
+      if (path !== ignoredPath || file !== ignoredFile) return false;
+    }
+    for (const [path, state] of this.pendingByPath) {
+      if (path !== ignoredPath || state.file !== ignoredFile) return false;
+      if (state.next && state.next.file !== ignoredFile) return false;
+    }
+    return this.pendingUpdates.size === (this.pendingByPath.has(ignoredPath) ? 1 : 0);
   }
 
   getExportRoots(): ReadonlySet<string> {
@@ -758,12 +773,17 @@ export class VaultNoteIndex {
       running.next = request;
       return;
     }
-    const state: { next: UpsertRequest | null; promise: Promise<void> } = { next: request, promise: Promise.resolve() };
+    const state: { file: VaultNoteFile; next: UpsertRequest | null; promise: Promise<void> } = {
+      file: request.file,
+      next: request,
+      promise: Promise.resolve(),
+    };
     this.pendingByPath.set(request.path, state);
     const pending = Promise.resolve().then(async () => {
       while (state.next) {
         const next = state.next;
         state.next = null;
+        state.file = next.file;
         try {
           await this.upsert(next.file, next.force, next.path, next.generation);
         } catch (error) {

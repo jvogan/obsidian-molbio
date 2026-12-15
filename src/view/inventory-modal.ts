@@ -139,6 +139,7 @@ import {
   type InventoryFormFields,
   type ParsedInventoryTransaction,
 } from "./inventory-ui-helpers";
+import { readLotRecords } from "./inventory-lot-history";
 import { InventoryConsumeModal, InventoryDisposeModal, InventoryHistoryModal } from "./inventory-row-modals";
 import { EntryLinkSuggest, loadPlasmidLinkCandidates } from "./notebook-entry-links";
 import { focusedView } from "../util/focused-view";
@@ -522,6 +523,13 @@ export class InventoryModal extends MolBioModal {
    * gets rebuilt at the start of `applyFilters`.
    */
   private cacheBuiltFor: ReadonlyArray<InventoryItem> | null = null;
+  private nameOrder: {
+    locale: string;
+    direction: "asc" | "desc";
+    source: InventoryItem[];
+    names: string[];
+    rows: InventoryItem[];
+  } | null = null;
   private inventoryIdCacheFor: InventoryIndexResult | null = null;
   private inventoryIdCache = new Set<string>();
 
@@ -789,6 +797,7 @@ export class InventoryModal extends MolBioModal {
     this.searchKeyCache.clear();
     this.locationKeyCache.clear();
     this.cacheBuiltFor = null;
+    this.nameOrder = null;
     this.inventoryIdCacheFor = null;
     this.inventoryIdCache.clear();
     this.activeRowEl = null;
@@ -1437,7 +1446,7 @@ export class InventoryModal extends MolBioModal {
     this.cancelInventoryPaginationFocus = null;
     body.empty();
 
-    const rows = sortInventoryItems(this.applyFilters(this.index.items), this.sortKey, this.sortDirection);
+    const rows = this.sortedTableRows();
     this.refreshStats(rows.length);
 
     if (this.index.items.length === 0 && this.pickerMode !== "msa-pick") {
@@ -2536,13 +2545,36 @@ export class InventoryModal extends MolBioModal {
   // Filter / stats
   // ──────────────────────────────────────────────────────────────────────
 
+  private sortedTableRows(): InventoryItem[] {
+    const items = this.index.items;
+    const matches = this.applyFilters(items);
+    if (this.sortKey !== "name" || matches.length < LARGE_INVENTORY_MIN_ITEMS) {
+      return sortInventoryItems(matches, this.sortKey, this.sortDirection);
+    }
+    // Filtering a stable full sort preserves the source order of tied names.
+    // Keep scanning the search keys in index order, including for narrow queries.
+    const locale = new Intl.Collator().resolvedOptions().locale;
+    const order = this.nameOrder;
+    if (order && order.locale === locale && order.direction === this.sortDirection) {
+      if (matches.length === items.length) return order.rows;
+      const selected = new Set(matches);
+      return order.rows.filter(item => selected.has(item));
+    }
+    const rows = sortInventoryItems(matches, this.sortKey, this.sortDirection);
+    if (matches.length === items.length) {
+      this.nameOrder = { locale, direction: this.sortDirection, source: matches, names: matches.map(item => item.name), rows };
+    }
+    return rows;
+  }
+
   private applyFilters(items: ReadonlyArray<InventoryItem>): InventoryItem[] {
     const search = this.search.trim().toLowerCase();
     const location = this.filterLocation.trim().toLowerCase();
-    // Refresh the per-item lowercase haystacks whenever
-    // the underlying items array changes identity (register / update writes a
-    // new `this.index`), rather than rebuilding the string per keystroke.
-    if (this.cacheBuiltFor !== items) {
+    // Normal writes replace the index. Also guard the cached order against an
+    // in-place rename, row replacement or change in the order of equal names.
+    const order = this.nameOrder;
+    if (this.cacheBuiltFor !== items || (order && (order.source.length !== items.length ||
+      items.some((item, i) => order.source[i] !== item || order.names[i] !== item.name)))) {
       this.rebuildSearchCaches(items);
     }
     const out: InventoryItem[] = [];
@@ -2589,6 +2621,7 @@ export class InventoryModal extends MolBioModal {
    * barcode, vendor catalog number and lot identifiers.
    */
   private rebuildSearchCaches(items: ReadonlyArray<InventoryItem>): void {
+    this.nameOrder = null;
     this.searchKeyCache.clear();
     this.locationKeyCache.clear();
     for (const item of items) {
@@ -5871,36 +5904,8 @@ export class InventoryModal extends MolBioModal {
     itemId: string,
     session = this.captureModalSession(),
   ): Promise<ParsedInventoryTransaction[] | null> {
-    if (!this.isModalSessionCurrent(session)) return null;
-    const out: ParsedInventoryTransaction[] = this.recentTransactionRecords
-      .filter((record) => record.itemId === itemId)
-      .slice();
-    const seenPaths = new Set(out.map((record) => record.path).filter((path): path is string => Boolean(path)));
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (!this.isModalSessionCurrent(session)) return null;
-      const cache = this.app.metadataCache.getFileCache(file);
-      const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
-      if (!fm) continue;
-      const kindRaw = fm["molbio-kind"];
-      const isTxn = typeof kindRaw === "string"
-        && kindRaw.trim().toLowerCase() === "inventory-transaction";
-      if (!isTxn) continue;
-      if (seenPaths.has(file.path)) continue;
-      const idRaw = fm["item-id"] ?? fm["itemId"] ?? fm["item_id"];
-      if (typeof idRaw !== "string" || idRaw.trim() !== itemId) continue;
-      try {
-        const content = await this.app.vault.cachedRead(file);
-        if (!this.isModalSessionCurrent(session)) return null;
-        const parsed = parseInventoryTransactionMarkdown(content, file.path);
-        if (parsed) {
-          out.push(parsed);
-          seenPaths.add(file.path);
-        }
-      } catch {
-        /* unreadable note — skip it, history is best-effort */
-      }
-    }
-    return out;
+    const result = await readLotRecords(this.app, itemId, () => this.isModalSessionCurrent(session), this.recentTransactionRecords);
+    return result?.records ?? null;
   }
 
   /**

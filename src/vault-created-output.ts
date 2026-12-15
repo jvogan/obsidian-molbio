@@ -18,6 +18,7 @@ export class CreatedOutputPartialCommitError extends Error {
  */
 export async function deleteUnchangedCreatedOutput(
   app: App, file: TFile, path: string, expected: string | ArrayBuffer,
+  canDelete?: () => boolean,
 ): Promise<boolean> {
   const sameIdentity = () => file.path === path && app.vault.getAbstractFileByPath(path) === file;
   if (!sameIdentity()) return false;
@@ -35,7 +36,7 @@ export async function deleteUnchangedCreatedOutput(
     if (!await matchesBytes() || !sameRevision()) return false;
     // A read may return captured bytes after an external edit. Read again and
     // check identity/size/mtime with no further await before invoking delete.
-    if (!await matchesBytes() || !sameRevision()) return false;
+    if (!await matchesBytes() || !sameRevision() || (canDelete && !canDelete())) return false;
     await app.vault.delete(file);
     return true;
   } catch { return false; }

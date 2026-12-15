@@ -72,6 +72,7 @@ import { MolBioModal } from "./molbio-modal";
 import { anchorModalTop } from "./modal-layout-stability";
 import { compactDisplayName, configuredReportFolder, ensureGeneratedOutputFolder, findUnusedVaultPath, sanitizeVaultSegment } from "../vault-names";
 import { outputIdentityName } from "../vault-names";
+import { CreatedOutputPartialCommitError } from "../vault-created-output";
 import { generatedFolder } from "../molbio-folders";
 import { buildCloningProductNote, cloningProductNamingOptions, openCloningProduct } from "./native-cloning-save";
 import { applyCloningNoteMetadataUpdates } from "../cloning-note-metadata";
@@ -90,7 +91,7 @@ import { DIGEST_GEL_PREVIEW_WELL, fitDigestGelPreview } from "../plasmid/digest-
 import { extractFirstPlasmidBlock } from "../vault-utils";
 import { parsePlasmidBlock } from "../plasmid/parse";
 import { buildDigestExportReportNote, digestResultKey, digestSmallFragmentWarning, type DigestReportArtifact } from "../plasmid/digest-report";
-import { digestMigrationY, positionDigestBands, replaceDigestLadder, GEL_LADDERS, AGAROSE_RANGES, digestResultFileStem, createDigestResult, prepareDigestReportPrivacy, prepareDigestResultGel, rasterizeDigestGelSvg } from "./digest-result-save";
+import { digestMigrationY, positionDigestBands, replaceDigestLadder, GEL_LADDERS, AGAROSE_RANGES, digestResultFileStem, captureDigestOutput, createDigestResult, prepareDigestReportPrivacy, prepareDigestResultGel, rasterizeDigestGelSvg } from "./digest-result-save";
 import { sha256HexFromBytes } from "../notebook-checksum";
 import { readMolBioFrontmatterFromSource } from "../vault-metadata";
 import {
@@ -222,6 +223,13 @@ type DigestSaveSnapshot = Readonly<{
   enzymes: readonly (Enzyme & { siteCount: number })[];
   digest: ReturnType<typeof simulateDigest>;
 }>;
+
+function digestOutputRollback(app: App, file: TFile, path: string, expected: string | ArrayBuffer): () => Promise<void> {
+  const output = captureDigestOutput(app, file, path, expected);
+  return async () => {
+    if (!await output.rollback()) notify.warn(`Could not safely remove "${file.path || path}". Check the file before saving again.`);
+  };
+}
 
 /** Only detached, JSON-like digest inputs/results enter this immutable snapshot. */
 function freezeDigestSnapshot<T>(value: T): T {
@@ -5540,6 +5548,7 @@ export class DigestModal extends MolBioModal {
       await this.readDigestReportSource(snapshot);
       await privacy.assertCurrent();
       const csvFile = await writeWithPrivateOwnership(this.app, { privacy, sourcePaths: [snapshot.sourceRevision.path] }, { path: finalPath, content: csvContent });
+      const rollback = digestOutputRollback(this.app, csvFile, finalPath, csvContent);
       const artifact: DigestReportArtifact = {
         path: finalPath,
         label: "Fragment table (CSV)",
@@ -5551,7 +5560,7 @@ export class DigestModal extends MolBioModal {
       try {
         sourceRecord = await this.saveDigestExportReport(artifact, snapshot, gelBytes);
       } catch (error) {
-        if (this.app.vault.getAbstractFileByPath(finalPath) === csvFile) await this.app.vault.delete(csvFile);
+        await rollback();
         throw error;
       }
       await this.logDigestExport(finalPath, snapshot);
@@ -5578,16 +5587,17 @@ export class DigestModal extends MolBioModal {
       // The exported image is drawn by its own renderer with explicit
       // high-contrast colours, never a clone of the theme-styled preview.
       const artifact = await this.writeDigestGelImage(snapshot);
-      const file = this.app.vault.getAbstractFileByPath(artifact.path);
+      // Only the report metadata belongs in the saved record and image cache.
+      const { rollback, ...image } = artifact;
       let sourceRecord: { path: string; isPrivate: boolean };
       try {
-        sourceRecord = await this.saveDigestExportReport(artifact, snapshot);
+        sourceRecord = await this.saveDigestExportReport(image, snapshot);
       } catch (error) {
-        if (file instanceof TFile && this.app.vault.getAbstractFileByPath(artifact.path) === file) await this.app.vault.delete(file);
-        if (this.digestGelImages.get(snapshot.key) === artifact) this.digestGelImages.delete(snapshot.key);
+        if (this.digestGelImages.get(snapshot.key) === image) this.digestGelImages.delete(snapshot.key);
+        await rollback();
         throw error;
       }
-      if (!this.digestGelImages.has(snapshot.key)) this.digestGelImages.set(snapshot.key, artifact);
+      if (!this.digestGelImages.has(snapshot.key)) this.digestGelImages.set(snapshot.key, image);
       await this.logDigestExport(artifact.path, snapshot);
       this.notifyDigestExport(artifact.path, sourceRecord.path, null);
     } catch (err) {
@@ -5659,7 +5669,9 @@ export class DigestModal extends MolBioModal {
   }
 
   /** Validate immediately before writing the prepared image. */
-  private async writeDigestGelImage(snapshot: DigestSaveSnapshot, prepared?: ArrayBuffer): Promise<DigestReportArtifact> {
+  private async writeDigestGelImage(
+    snapshot: DigestSaveSnapshot, prepared?: ArrayBuffer,
+  ): Promise<DigestReportArtifact & { rollback: () => Promise<void> }> {
     const png = prepared ?? await this.prepareDigestGelImage(snapshot);
     const folder = generatedFolder(this.app, "Exports");
     await ensureGeneratedOutputFolder(this.app, folder);
@@ -5669,27 +5681,17 @@ export class DigestModal extends MolBioModal {
     // reaches the vault until the captured scientific source is current.
     await this.readDigestReportSource(snapshot);
     await privacy.assertCurrent();
-    await writeWithPrivateOwnership(this.app, { privacy, sourcePaths: [snapshot.sourceRevision.path] }, { path: finalPath, content: png });
+    // The vault can retain the supplied buffer. Keep independent bytes for comparison.
+    const expected = png.slice(0);
+    const file = await writeWithPrivateOwnership(this.app, { privacy, sourcePaths: [snapshot.sourceRevision.path] }, { path: finalPath, content: png });
     return {
+      rollback: digestOutputRollback(this.app, file, finalPath, expected),
       path: finalPath,
       label: "Gel image (PNG)",
       kind: "image",
       mime: "image/png",
-      sha256: sha256HexFromBytes(new Uint8Array(png)),
+      sha256: sha256HexFromBytes(new Uint8Array(expected)),
     };
-  }
-
-  /** One gel image per digest identity; regenerated if its file is gone. */
-  private async ensureDigestGelImage(
-    snapshot: DigestSaveSnapshot,
-    prepared?: ArrayBuffer,
-  ): Promise<DigestReportArtifact> {
-    const key = snapshot.key;
-    const existing = this.digestGelImages.get(key);
-    if (existing && this.app.vault.getAbstractFileByPath(existing.path) instanceof TFile) return existing;
-    const artifact = await this.writeDigestGelImage(snapshot, prepared);
-    this.digestGelImages.set(key, artifact);
-    return artifact;
   }
 
   /** Rasterize a standalone SVG at 2x onto an opaque white canvas. */
@@ -5863,6 +5865,12 @@ export class DigestModal extends MolBioModal {
         beforeWrite: () => this.readDigestReportSource(snapshot),
         preparedGel: gel ? undefined : preparedGel ?? await this.prepareDigestGelImage(snapshot), gel,
         artifacts: artifact ? [artifact] : [],
+      }).catch((error) => {
+        if (error instanceof CreatedOutputPartialCommitError && "cause" in error) {
+          notify.warn(error.message);
+          throw error.cause;
+        }
+        throw error;
       });
       this.digestGelImages.set(key, saved.gel);
       this.digestReports.set(key, { path: saved.path, source: saved.note, artifacts: saved.artifacts, createdAt: saved.createdAt });
@@ -5876,9 +5884,15 @@ export class DigestModal extends MolBioModal {
     const artifacts = [...(record?.artifacts ?? [])];
     if (artifact && !artifacts.some((entry) => entry.path === artifact.path)) artifacts.push(artifact);
     const priorGel = this.digestGelImages.get(key);
-    const gel = priorGel && this.app.vault.getAbstractFileByPath(priorGel.path) instanceof TFile
-      ? priorGel : artifact?.kind === "image" ? artifact : await this.ensureDigestGelImage(snapshot, preparedGel);
-    const gelFile = this.app.vault.getAbstractFileByPath(gel.path);
+    let gel = priorGel && this.app.vault.getAbstractFileByPath(priorGel.path) instanceof TFile
+      ? priorGel : artifact?.kind === "image" ? artifact : undefined;
+    let rollbackImage: (() => Promise<void>) | undefined;
+    if (!gel) {
+      const { rollback, ...image } = await this.writeDigestGelImage(snapshot, preparedGel);
+      rollbackImage = rollback;
+      gel = image;
+      this.digestGelImages.set(key, gel);
+    }
     try {
       const reportFolder = configuredReportFolder(this.app);
       await ensureGeneratedOutputFolder(this.app, reportFolder);
@@ -5946,9 +5960,9 @@ export class DigestModal extends MolBioModal {
     } catch (error) {
       // Only compensate an image this action created. Existing report images
       // remain valid evidence for their earlier successful save.
-      if (gel !== priorGel && gel !== artifact) {
-        if (gelFile instanceof TFile && this.app.vault.getAbstractFileByPath(gel.path) === gelFile) await this.app.vault.delete(gelFile);
+      if (rollbackImage) {
         if (this.digestGelImages.get(key) === gel) this.digestGelImages.delete(key);
+        await rollbackImage();
       }
       throw error;
     }

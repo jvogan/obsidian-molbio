@@ -290,6 +290,8 @@ export interface LocalModuleValidationResult {
 export interface LocalModuleRunInput {
   text: string;
   filename?: string;
+  /** Alignment mode chosen in the MSA dialog. Other FASTA callers use auto-detection. */
+  msaAlphabet?: "dna" | "protein";
 }
 
 const MAX_LOCAL_MODULE_DIAGNOSTIC_CHARS = 8_000;
@@ -919,6 +921,7 @@ export function validateLocalModuleConfig(
     }
   }
   for (const arg of normalized.args) {
+    if (arg === "{{msaType}}" && normalized.kind === "msa" && normalized.inputFormat === "fasta") continue;
     const safetyArg = arg.split("{{input}}").join("").split("{{output}}").join("");
     if (!SAFE_ARG_RE.test(arg) || ILLEGAL_PATH_CHARS_RE.test(safetyArg)) {
       errors.push(`Unsafe argument rejected: ${arg}`);
@@ -2276,7 +2279,16 @@ export async function runLocalModuleCommand(
     writeFileSync(inputPath, input.text, "utf8");
 
     const inputPlaceholder = config.inputBinding?.mode === "argument" ? input.text : inputPath;
-    const args = config.args.map((arg) => arg
+    // Kalign defaults to RNA scoring for nucleotides. Resolve only an explicitly
+    // reviewed type argument, leaving other adapters and existing commands intact.
+    let msaType: "dna" | "rna" | "protein" | undefined;
+    if (config.args.includes("{{msaType}}")) {
+      const { resolveMsaConfiguration, formatMsaAlphabetLabel } = await import("../plasmid/msa");
+      const rows = [{ name: "input", sequence: input.text.replace(/^[ \t]*[>;].*$/gm, "") }];
+      const { alphabet } = resolveMsaConfiguration(rows, input.msaAlphabet);
+      msaType = alphabet === "protein" ? "protein" : formatMsaAlphabetLabel(rows, alphabet) === "RNA" ? "rna" : "dna";
+    }
+    const args = config.args.map((arg) => arg === "{{msaType}}" && msaType ? msaType : arg
       .split("{{input}}").join(inputPlaceholder)
       .split("{{output}}").join(outputPath));
     // blastn reads a database path with a space only inside double quotes. Quote it when that database

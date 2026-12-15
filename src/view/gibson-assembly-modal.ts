@@ -1,5 +1,8 @@
-import { copyStandaloneExport } from "../standalone-export-privacy";
+import { copyStandaloneExport, StandaloneExportCancelled } from "../standalone-export-privacy";
+import { assertOpenEditorsCurrent } from "./workbench-sequence-edit-guard";
 import { MULTIPART_TRANSFORM_REFUSAL } from "../plasmid/multipart-guard";
+import { SchemeVisual, schemeSwitch, type SchemeLink, type SchemePresentation } from "./scheme-visual";
+import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { localDate } from "../util/local-date.ts";
 /**
@@ -16,7 +19,7 @@ import { localDate } from "../util/local-date.ts";
  */
 
 import { App, setIcon, TFile } from "obsidian";
-import { computeVaultRevision } from "../vault-revision";
+import { computeVaultRevision, isVaultRevision } from "../vault-revision";
 import { MolBioModal } from "./molbio-modal";
 import { resolveActivePlasmidFile, resolveActiveWorkbenchSelectionContext } from "./active-plasmid-file";
 import {
@@ -218,6 +221,12 @@ export async function appendGibsonPrimers(
  */
 type GibsonSourceReference = Pick<VaultPlasmidSourceSnapshot, "path" | "revision">;
 
+interface GibsonEditedDerivedSource {
+  sourceSnapshot?: GibsonSourceReference;
+  knownPrivate?: boolean;
+  detached?: boolean;
+}
+
 interface GibsonFragmentDraft {
   amplify?: boolean;
   isPcrProduct?: boolean;
@@ -230,6 +239,8 @@ interface GibsonFragmentDraft {
   sourceSnapshot?: GibsonSourceReference;
   sourceRegion?: GibsonFragmentPreviewRegion;
   sourceOrientation?: GibsonFragmentOrientation;
+  /** Retained upstream privacy provenance if derived custom bases are edited. */
+  editedDerivedSource?: GibsonEditedDerivedSource;
   source: string;
   customSeq: string;
   customName: string;
@@ -352,6 +363,8 @@ interface FragmentEntry {
   preloadedFeatures?: Feature[];
   /** Live parent handle; drafts persist its path rather than the TFile. */
   preloadedSourceFile?: TFile;
+  /** Preserved parent path even when the file was renamed or deleted before restore. */
+  preloadedSourcePath?: string;
   /** Immutable source for derived bases or a range chosen from a feature. */
   preloadedSourceSnapshot?: VaultPlasmidSourceSnapshot;
   /** A saved reference becomes a full snapshot only after revision validation. */
@@ -363,6 +376,8 @@ interface FragmentEntry {
   amplify?: boolean;
   preloadedIsPcrProduct?: boolean;
   preloadedIsDigestFragment?: boolean;
+  /** Retained upstream privacy provenance if derived custom bases are edited. */
+  editedDerivedSource?: GibsonEditedDerivedSource;
   assemblyRole?: "backbone" | "insert";
   reverseComplement?: boolean;
 }
@@ -408,6 +423,10 @@ export interface GibsonFragmentSourceBinding {
   /** A preloaded sequence had a source file but no reviewed revision. */
   detached?: true;
   detachedReason?: "custom-sequence-has-no-vault-parent" | "upstream-source-revision-unavailable";
+  /** Retained upstream snapshot checked for privacy and staleness after derived custom edits. */
+  privacySnapshot?: VaultPlasmidSourceSnapshot;
+  /** True when edited derived custom bases came from a private source. */
+  privacyTainted?: true;
 }
 
 export type GibsonFragmentPreviewRegion =
@@ -687,6 +706,7 @@ const GIBSON_ASSEMBLY_ASSUMPTIONS =
 
 export interface GibsonConstructSavePlan {
   readonly validationSnapshots: readonly VaultPlasmidSourceSnapshot[];
+  readonly privacyValidationSnapshots: readonly VaultPlasmidSourceSnapshot[];
   readonly parentPaths: readonly string[];
   readonly parentIds: readonly string[];
   build(naming: GeneratedOutputName): { product: Plasmid; body: string };
@@ -717,6 +737,10 @@ export function prepareGibsonConstructSavePlan(
   recoveredPrimerPairs: readonly GibsonRecoveredPrimerPair[] = [],
   primerLibraryPath = "Primers.md",
   savedPrimers: readonly Pick<LibraryPrimer, "name" | "sequence">[] = [],
+  assemblySummary?: {
+    parts?: readonly Record<string, unknown>[];
+    junctions?: readonly Record<string, unknown>[];
+  },
 ): GibsonConstructSavePlan {
   const sourceBindings = bindings.map((binding) => ({
     ...binding,
@@ -740,6 +764,12 @@ export function prepareGibsonConstructSavePlan(
     ...new Map(snapshotBindings.map((binding) => [
       `${binding.snapshot.path}\u0000${binding.snapshot.revision}`,
       binding.snapshot,
+    ])).values(),
+  ];
+  const privacyValidationSnapshots = [
+    ...new Map(sourceBindings.flatMap((binding) => binding.privacySnapshot ? [binding.privacySnapshot] : []).map((snapshot) => [
+      `${snapshot.path}\u0000${snapshot.revision}`,
+      snapshot,
     ])).values(),
   ];
   const detachedInputs = sourceBindings
@@ -790,6 +820,7 @@ export function prepareGibsonConstructSavePlan(
 
   return {
     validationSnapshots,
+    privacyValidationSnapshots,
     get parentPaths() { return [...new Set(snapshotBindings.map(({ snapshot }) => snapshot.path))]; },
     get parentIds() { return [...new Set(snapshotBindings.map(({ snapshot }) => snapshot.id ?? snapshot.path))]; },
     build(naming) {
@@ -807,7 +838,12 @@ export function prepareGibsonConstructSavePlan(
         timestamp,
         ...(parentPaths[0] ? { sourceNoteName: parentPaths[0] } : {}),
         ...(parentPaths.length > 0 ? { parentNoteNames: parentPaths } : {}),
-        sourcePrivate: snapshotBindings.some(({ snapshot }) => snapshot.isPrivate),
+        sourcePrivate: snapshotBindings.some(({ snapshot }) => snapshot.isPrivate)
+          || sourceBindings.some((binding) => binding.privacySnapshot?.isPrivate === true || binding.privacyTainted === true || (binding.detached && (
+            binding.detachedReason !== "custom-sequence-has-no-vault-parent"
+            || binding.isPcrProduct
+            || binding.isDigestFragment
+          ))),
         extraFrontmatter: {
           "molbio-parent-ids": parentIds,
           "molbio-source-revisions": snapshotBindings.map(({ role, fragmentId, snapshot }) => ({
@@ -826,6 +862,8 @@ export function prepareGibsonConstructSavePlan(
           })) } : {}),
           ...(primerRecords.length > 0 && primerLibraryPath ? { "molbio-primers-used": [primerLibraryPath] } : {}),
           ...(detachedInputs.length > 0 ? { "molbio-detached-inputs": detachedInputs } : {}),
+          ...(assemblySummary?.parts?.length ? { "assembly-parts": assemblySummary.parts.map((part) => ({ ...part })) } : {}),
+          ...(assemblySummary?.junctions?.length ? { "assembly-junctions": assemblySummary.junctions.map((j) => ({ ...j })) } : {}),
         },
         aboutNotes: [
           `Gibson assembly of ${fragmentCount} fragment${fragmentCount === 1 ? "" : "s"}.`,
@@ -896,8 +934,15 @@ export class GibsonAssemblyModal extends MolBioModal {
   private cachedPlasmidByPath: Map<string, VaultPlasmid> | null = null;
   /** Exact role/fragment source records that produced the currently visible preview. */
   private previewSourceBindings: GibsonFragmentSourceBinding[] = [];
+  private previewMissingClipboardSource = false;
   /** PCR pairs used to create the current preview, saved only after confirmation. */
   private previewPcrProducts: GibsonRecoveredPrimerPair[] | null = null;
+  private lastPreviewSummary: {
+    parts: Record<string, unknown>[];
+    junctions: Record<string, unknown>[];
+  } | null = null;
+  private step2GraphicalCleanup: (() => void) | null = null;
+  private refreshStep1Graphical: (() => void) | null = null;
   /**
    * Where each designed PCR product's own bases (the fragment before PCR) start in
    * the product, after the bases of its neighbour that its forward primer adds.
@@ -1027,7 +1072,17 @@ export class GibsonAssemblyModal extends MolBioModal {
     return {
       ...this.draftSnapshot,
       step: 0,
-      fragments: this.draftSnapshot.fragments.map((fragment) => ({ ...fragment })),
+      fragments: this.draftSnapshot.fragments.map((fragment) => ({
+        ...fragment,
+        ...(fragment.editedDerivedSource ? {
+          editedDerivedSource: {
+            ...fragment.editedDerivedSource,
+            ...(fragment.editedDerivedSource.sourceSnapshot
+              ? { sourceSnapshot: { ...fragment.editedDerivedSource.sourceSnapshot } }
+              : {}),
+          },
+        } : {}),
+      })),
     };
   }
 
@@ -1064,6 +1119,7 @@ export class GibsonAssemblyModal extends MolBioModal {
     super.onOpen();
     this.isOpen = true;
     this.previewPcrProducts = null;
+    this.lastPreviewSummary = null;
     const vaultScanGeneration = ++this.vaultScanGeneration;
     this.vaultSourceScanState = "loading";
     const { contentEl } = this;
@@ -1164,6 +1220,9 @@ export class GibsonAssemblyModal extends MolBioModal {
     this.createBtn = null;
     this.nativeSavePlans.clear();
     this.previewPcrProducts = null;
+    this.lastPreviewSummary = null;
+    this.step2GraphicalCleanup?.();
+    this.step2GraphicalCleanup = null;
     this.refreshStep1SourceStates = null;
     this.hydratedSourceSelect = null;
     this.cachedRepeatedNames = null;
@@ -1379,6 +1438,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         step1El.toggleClass("is-hidden", targetIdx !== 0);
         step2El.toggleClass("is-hidden", targetIdx !== 1);
         this.updateStepIndicator(targetIdx);
+        if (targetIdx === 0) this.refreshStep1Graphical?.();
         if (stepChanged) {
           this.focusWorkflowTransition(
             targetIdx === 0 ? step1El : step2El,
@@ -1409,6 +1469,9 @@ export class GibsonAssemblyModal extends MolBioModal {
     this.buildStep1(step1El, (fragments, options) => {
       this.createBtn = null;
       this.previewPcrProducts = null;
+      this.lastPreviewSummary = null;
+      this.step2GraphicalCleanup?.();
+      this.step2GraphicalCleanup = null;
       // Retire the prior preview footer before activating this step. Otherwise
       // docking restores it into the newly rebuilt body and resurrects Create.
       this.stepFooterRows[1]?.remove();
@@ -1425,9 +1488,13 @@ export class GibsonAssemblyModal extends MolBioModal {
       this.buildStep2(step2El, fragments, options, () => {
         this.createBtn = null;
         this.previewPcrProducts = null;
+        this.lastPreviewSummary = null;
+        this.step2GraphicalCleanup?.();
+        this.step2GraphicalCleanup = null;
         step2El.addClass("is-hidden");
         step1El.removeClass("is-hidden");
         this.updateStepIndicator(0);
+        this.refreshStep1Graphical?.();
         this.draftSnapshot.step = 0;
         this.draftWritten = this.draftStorage.save(this.draftSnapshot);
         this.focusWorkflowTransition(step1El, [
@@ -1720,8 +1787,30 @@ export class GibsonAssemblyModal extends MolBioModal {
       refreshPreviewBtnState();
     });
 
-    // ── Fragment list ────────────────────────────────────────────────────────
-    parent.createEl("h4", { text: "Assembly order", cls: "molbio-ligation-section-label" });
+    // ── Fragment list & synced Graphical scheme ──────────────────────────────
+    const orderHeader = parent.createDiv({ cls: "molbio-scheme-top" });
+    orderHeader.createEl("h4", { text: "Assembly order", cls: "molbio-ligation-section-label" });
+    const graphicalHost = parent.createDiv({ cls: "molbio-scheme-mount" });
+    graphicalHost.hidden = true;
+    const graphicalPrimersHost = graphicalHost.createDiv({ cls: "molbio-scheme-live-primers" });
+    graphicalPrimersHost.hidden = true;
+    let step1Visual: SchemeVisual | undefined;
+    let step1Sequence: MountedSchemeSequence | undefined;
+    let step1SequenceOpen = false;
+    let step1GraphicalActive = false;
+    let refreshGraphicalScheme = (): void => {};
+    schemeSwitch(orderHeader, "List", (graphical) => {
+      step1GraphicalActive = graphical;
+      graphicalHost.hidden = !graphical;
+      if (graphical) refreshGraphicalScheme();
+    });
+    (this.stepCleanupCallbacks ??= []).push(() => {
+      this.refreshStep1Graphical = null;
+      step1Sequence?.destroy();
+      step1Sequence = undefined;
+      step1Visual?.destroy();
+      step1Visual = undefined;
+    });
 
     const fragmentListEl = parent.createDiv({ cls: "molbio-gibson-fragment-list" });
 
@@ -1756,34 +1845,64 @@ export class GibsonAssemblyModal extends MolBioModal {
       assemblyRole: entry.assemblyRole,
       reverseComplement: entry.reverseComplement,
       features: entry.preloadedFeatures,
-      sourcePath: entry.preloadedSourceSnapshot?.path ?? entry.restoredSource?.path ?? entry.preloadedSourceFile?.path,
+      sourcePath: entry.preloadedSourceSnapshot?.path ?? entry.restoredSource?.path ?? entry.preloadedSourceFile?.path ?? entry.preloadedSourcePath,
       sourceSnapshot: entry.preloadedSourceSnapshot
         ? { path: entry.preloadedSourceSnapshot.path, revision: entry.preloadedSourceSnapshot.revision }
         : entry.restoredSource,
       sourceRegion: entry.preloadedSourceRegion,
       sourceOrientation: entry.preloadedSourceOrientation,
+      ...(entry.editedDerivedSource ? {
+        editedDerivedSource: {
+          ...(entry.editedDerivedSource.sourceSnapshot
+            ? { sourceSnapshot: { ...entry.editedDerivedSource.sourceSnapshot } }
+            : {}),
+          ...(entry.editedDerivedSource.knownPrivate ? { knownPrivate: true } : {}),
+          ...(entry.editedDerivedSource.detached ? { detached: true } : {}),
+        },
+      } : {}),
     });
 
     const entries: FragmentEntry[] = restored && restored.fragments.length > 0
-      ? restored.fragments.map((f) => ({
-          id: createGibsonFragmentSourceId(),
-          source: f.source,
-          customSeq: f.customSeq,
-          customName: f.customName,
-          rangeStart: f.rangeStart,
-          rangeEnd: f.rangeEnd,
-          amplify: f.amplify,
-          preloadedIsPcrProduct: f.isPcrProduct,
-          preloadedIsDigestFragment: f.isDigestFragment,
-          assemblyRole: f.assemblyRole,
-          reverseComplement: f.reverseComplement,
-          preloadedFeatures: f.features,
-          preloadedSourceFile: f.sourcePath ? this.app.vault.getAbstractFileByPath(f.sourcePath) as TFile | undefined : undefined,
-          restoredSource: f.sourceSnapshot,
-          // Older vault drafts also recorded manual preview ranges with an orientation.
-          preloadedSourceRegion: f.source === "custom" || !f.sourceOrientation ? f.sourceRegion : undefined,
-          preloadedSourceOrientation: f.sourceOrientation,
-        }))
+      ? restored.fragments.map((f) => {
+          const resolvedSourceFile = f.sourcePath ? this.app.vault.getAbstractFileByPath(f.sourcePath) : null;
+          return {
+            id: createGibsonFragmentSourceId(),
+            source: f.source,
+            customSeq: f.customSeq,
+            customName: f.customName,
+            rangeStart: f.rangeStart,
+            rangeEnd: f.rangeEnd,
+            amplify: f.amplify,
+            preloadedIsPcrProduct: f.isPcrProduct,
+            preloadedIsDigestFragment: f.isDigestFragment,
+            assemblyRole: f.assemblyRole,
+            reverseComplement: f.reverseComplement,
+            preloadedFeatures: f.features,
+            preloadedSourceFile: resolvedSourceFile instanceof TFile ? resolvedSourceFile : undefined,
+            preloadedSourcePath: f.sourcePath || undefined,
+            restoredSource: f.sourceSnapshot,
+            // Older vault drafts also recorded manual preview ranges with an orientation.
+            preloadedSourceRegion: f.source === "custom" || !f.sourceOrientation ? f.sourceRegion : undefined,
+            preloadedSourceOrientation: f.sourceOrientation,
+            editedDerivedSource: f.editedDerivedSource && typeof f.editedDerivedSource === "object"
+              ? {
+                  ...(f.editedDerivedSource.sourceSnapshot
+                    && typeof f.editedDerivedSource.sourceSnapshot.path === "string"
+                    && f.editedDerivedSource.sourceSnapshot.path.length > 0
+                    && isVaultRevision(f.editedDerivedSource.sourceSnapshot.revision)
+                    ? {
+                        sourceSnapshot: {
+                          path: f.editedDerivedSource.sourceSnapshot.path,
+                          revision: f.editedDerivedSource.sourceSnapshot.revision,
+                        },
+                      }
+                    : { detached: true }),
+                  ...(f.editedDerivedSource.knownPrivate ? { knownPrivate: true } : {}),
+                  ...(f.editedDerivedSource.detached ? { detached: true } : {}),
+                }
+              : undefined,
+          };
+        })
       : this.preloadedFragments && this.preloadedFragments.length > 0
         ? this.preloadedFragments.map((pf) => ({
             id: createGibsonFragmentSourceId(),
@@ -1794,6 +1913,7 @@ export class GibsonAssemblyModal extends MolBioModal {
             rangeEnd: 0,
             preloadedFeatures: pf.features?.map((feature) => ({ ...feature })),
             preloadedSourceFile: pf.sourceFile,
+            preloadedSourcePath: pf.sourceFile?.path,
             preloadedSourceSnapshot: pf.sourceSnapshot,
             preloadedSourceRegion: pf.sourceRegion,
             preloadedSourceOrientation: pf.sourceOrientation,
@@ -1869,7 +1989,7 @@ export class GibsonAssemblyModal extends MolBioModal {
     const staleSources = new Map<string, string>();
     const sourceStateFor = (entry: FragmentEntry) => getGibsonFragmentSourceState(
       entry.source, entry.customSeq, this.availablePlasmids, this.vaultSourceScanState,
-      entry.preloadedSourceFile?.path ?? entry.preloadedSourceSnapshot?.path ?? entry.restoredSource?.path,
+      entry.preloadedSourceFile?.path ?? entry.preloadedSourcePath ?? entry.preloadedSourceSnapshot?.path ?? entry.restoredSource?.path,
     );
 
     // Sync the live `entries[]` into the draft snapshot and schedule a
@@ -1941,6 +2061,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         );
       }
       setButtonDisabledReason(this.previewBtn, blocked, reason || "Preview the assembly.", previewHint);
+      if (step1GraphicalActive) refreshGraphicalScheme();
     };
 
     const persistEntries = () => {
@@ -2420,6 +2541,8 @@ export class GibsonAssemblyModal extends MolBioModal {
           sourcePicker.button.focus({ preventScroll: true });
         } catch {
           if (generation === this.previewGeneration) notify.warn("Could not reload the source. Choose its current note in Source.");
+        } finally {
+          if (generation === this.previewGeneration && entryEl.isConnected) this.refreshStep1Graphical?.();
         }
       });
 
@@ -2434,21 +2557,40 @@ export class GibsonAssemblyModal extends MolBioModal {
         featurePickerGeneration++;
         const i = currentIdx(); if (i >= 0) {
           if (i === 0) this.canPrefillActivePlasmid = false;
-          if (entries[i].source.startsWith("vault:") && entries[i].preloadedSourceRegion?.kind === "range") {
-            entries[i].rangeStart = entries[i].rangeEnd = 0;
-            rangeStartInput.value = rangeEndInput.value = "";
-            entries[i].reverseComplement = direction.checked = false;
+          if (srcSelect.value !== entries[i].source) {
+            const hadDerivedCustomParent = entries[i].source === "custom" && Boolean(
+              entries[i].preloadedSourceFile
+              || entries[i].preloadedSourcePath
+              || entries[i].preloadedSourceSnapshot
+              || entries[i].restoredSource
+              || entries[i].preloadedIsPcrProduct
+              || entries[i].preloadedIsDigestFragment
+              || entries[i].editedDerivedSource,
+            );
+            if (entries[i].source.startsWith("vault:") && entries[i].preloadedSourceRegion?.kind === "range") {
+              entries[i].rangeStart = entries[i].rangeEnd = 0;
+              rangeStartInput.value = rangeEndInput.value = "";
+              entries[i].reverseComplement = direction.checked = false;
+            }
+            if (hadDerivedCustomParent) {
+              entries[i].customSeq = "";
+              customSeqInput.value = "";
+              entries[i].customName = "";
+              customNameInput.value = "";
+            }
+            staleSources.delete(entries[i].id);
+            entries[i].preloadedFeatures = undefined;
+            entries[i].preloadedSourceFile = undefined;
+            entries[i].preloadedSourcePath = undefined;
+            entries[i].preloadedSourceSnapshot = undefined;
+            entries[i].restoredSource = undefined;
+            entries[i].preloadedSourceRegion = undefined;
+            entries[i].preloadedSourceOrientation = undefined;
+            entries[i].preloadedIsPcrProduct = undefined;
+            entries[i].editedDerivedSource = undefined;
+            if (entries[i].amplify === undefined) prep.value = "pcr";
+            entries[i].preloadedIsDigestFragment = undefined;
           }
-          staleSources.delete(entries[i].id);
-          entries[i].preloadedFeatures = undefined;
-          entries[i].preloadedSourceFile = undefined;
-          entries[i].preloadedSourceSnapshot = undefined;
-          entries[i].restoredSource = undefined;
-          entries[i].preloadedSourceRegion = undefined;
-          entries[i].preloadedSourceOrientation = undefined;
-          entries[i].preloadedIsPcrProduct = undefined;
-          if (entries[i].amplify === undefined) prep.value = "pcr";
-          entries[i].preloadedIsDigestFragment = undefined;
         }
         updateVisibility();
         refreshSourceReadiness();
@@ -2483,15 +2625,39 @@ export class GibsonAssemblyModal extends MolBioModal {
       })();
       customSeqInput.addEventListener("input", () => {
         const i = currentIdx(); if (i >= 0) {
+          const prevNormalized = entries[i].customSeq.replace(/\s+/g, "").toUpperCase();
+          const nextNormalized = customSeqInput.value.replace(/\s+/g, "").toUpperCase();
           entries[i].customSeq = customSeqInput.value;
-          entries[i].preloadedFeatures = undefined;
-          entries[i].preloadedSourceFile = undefined;
-          entries[i].preloadedSourceSnapshot = undefined;
-          entries[i].restoredSource = undefined;
-          entries[i].preloadedSourceRegion = undefined;
-          entries[i].preloadedSourceOrientation = undefined;
-          entries[i].preloadedIsPcrProduct = undefined;
-          entries[i].preloadedIsDigestFragment = undefined;
+          if (nextNormalized !== prevNormalized) {
+            const reviewed = entries[i].preloadedSourceSnapshot ?? entries[i].restoredSource;
+            const hadDetachedParent = Boolean(
+              entries[i].preloadedSourceFile
+              || entries[i].preloadedSourcePath
+              || entries[i].preloadedIsPcrProduct
+              || entries[i].preloadedIsDigestFragment,
+            );
+            if (reviewed || hadDetachedParent) {
+              const prev = entries[i].editedDerivedSource;
+              entries[i].editedDerivedSource = {
+                ...(prev?.sourceSnapshot
+                  ? { sourceSnapshot: prev.sourceSnapshot }
+                  : reviewed
+                    ? { sourceSnapshot: { path: reviewed.path, revision: reviewed.revision } }
+                    : {}),
+                ...(prev?.knownPrivate || entries[i].preloadedSourceSnapshot?.isPrivate ? { knownPrivate: true } : {}),
+                ...(prev?.detached || (!reviewed && hadDetachedParent) ? { detached: true } : {}),
+              };
+            }
+            entries[i].preloadedFeatures = undefined;
+            entries[i].preloadedSourceFile = undefined;
+            entries[i].preloadedSourcePath = undefined;
+            entries[i].preloadedSourceSnapshot = undefined;
+            entries[i].restoredSource = undefined;
+            entries[i].preloadedSourceRegion = undefined;
+            entries[i].preloadedSourceOrientation = undefined;
+            entries[i].preloadedIsPcrProduct = undefined;
+            entries[i].preloadedIsDigestFragment = undefined;
+          }
         }
         debouncedRefreshSourceReadiness();
         persistEntries();
@@ -2636,11 +2802,8 @@ export class GibsonAssemblyModal extends MolBioModal {
       });
     };
 
-    moveFragmentEntry = (entryEl: HTMLElement, delta: -1 | 1): void => {
-      const from = entryEls.indexOf(entryEl);
-      const to = from + delta;
-      if (from < 0 || to < 0 || to >= entryEls.length) return;
-
+    const moveFragmentEntryTo = (from: number, to: number, focusArrow = false): void => {
+      if (from === to || from < 0 || to < 0 || from >= entries.length || to >= entries.length) return;
       const [entry] = entries.splice(from, 1);
       entries.splice(to, 0, entry);
       const [entryNode] = entryEls.splice(from, 1);
@@ -2654,17 +2817,454 @@ export class GibsonAssemblyModal extends MolBioModal {
       updateFragmentControlState();
       persistEntries();
       this.announce(`Fragment moved to position ${to + 1} of ${entries.length}.`);
-      // Reparenting the row makes Chromium drop focus from the clicked arrow.
-      // Put focus on the reciprocal action so keyboard users can immediately
-      // undo the move and still know which physical fragment they moved.
-      const undoControl = entryNode.querySelector<HTMLButtonElement>(
-        delta < 0 ? ".molbio-gibson-move-down-btn" : ".molbio-gibson-move-up-btn",
-      );
-      window.requestAnimationFrame(() => {
-        if (undoControl?.isConnected && !undoControl.disabled) {
-          undoControl.focus({ preventScroll: true });
+      if (focusArrow) {
+        const undoControl = entryNode.querySelector<HTMLButtonElement>(
+          to < from ? ".molbio-gibson-move-down-btn" : ".molbio-gibson-move-up-btn",
+        );
+        window.requestAnimationFrame(() => {
+          if (undoControl?.isConnected && !undoControl.disabled) {
+            undoControl.focus({ preventScroll: true });
+          }
+        });
+      }
+    };
+
+    moveFragmentEntry = (entryEl: HTMLElement, delta: -1 | 1): void => {
+      const from = entryEls.indexOf(entryEl);
+      moveFragmentEntryTo(from, from + delta, true);
+    };
+
+    const resolveLightFragment = (entry: FragmentEntry, index: number): {
+      name: string;
+      role: string;
+      sequence: string;
+      length?: number;
+      rangeText?: string;
+      strand: 1 | -1;
+      amplify: boolean;
+    } => {
+      const role = entry.assemblyRole ?? (index === 0 ? "backbone" : "insert");
+      const strand: 1 | -1 = entry.reverseComplement ? -1 : 1;
+      const amplify = entry.amplify ?? !entry.preloadedIsDigestFragment;
+      if (entry.source === "custom") {
+        const cleaned = entry.customSeq.replace(/\s+/g, "").toUpperCase();
+        const valid = cleaned.length > 0 && /^[ACGTNRYSWKMBDHV]+$/.test(cleaned);
+        return {
+          name: entry.customName.trim() || `Fragment ${index + 1}`,
+          role,
+          sequence: valid ? cleaned : "",
+          length: valid ? cleaned.length : undefined,
+          strand,
+          amplify,
+        };
+      }
+      if (entry.source.startsWith("vault:")) {
+        const path = entry.source.slice("vault:".length);
+        const vp = this.availablePlasmids.find((candidate) => candidate.path === path);
+        const plasmid = entry.preloadedSourceSnapshot?.plasmid ?? vp?.plasmid;
+        const baseName = plasmid?.name ?? path.split("/").pop()?.replace(/\.md$/i, "") ?? `Fragment ${index + 1}`;
+        if (!plasmid?.sequence || plasmid.multipart) {
+          return { name: baseName, role, sequence: "", length: plasmid?.length || undefined, strand, amplify };
         }
-      });
+        const resolved = resolveGibsonFragmentRange(entry, plasmid);
+        if (!resolved.ok) {
+          return { name: baseName, role, sequence: "", length: plasmid.length || undefined, strand, amplify };
+        }
+        const { start, end, length } = resolved.range;
+        const rawSeq = plasmid.sequence.toUpperCase();
+        const sliced = start <= end
+          ? rawSeq.slice(start - 1, end)
+          : rawSeq.slice(start - 1) + rawSeq.slice(0, end);
+        const isPartial = !(start === 1 && end === plasmid.length);
+        return {
+          name: baseName,
+          role,
+          sequence: sliced,
+          length,
+          rangeText: isPartial ? `${start.toLocaleString()}–${end.toLocaleString()}` : undefined,
+          strand,
+          amplify,
+        };
+      }
+      return { name: `Fragment ${index + 1}`, role, sequence: "", strand, amplify };
+    };
+
+    const readLiveOverlap = (): number =>
+      Number.isFinite(targetOverlap.valueAsNumber)
+        ? Math.max(2, Math.min(200, targetOverlap.valueAsNumber))
+        : defaultOverlap;
+    const readLiveTm = (): number =>
+      Number.isFinite(targetTm.valueAsNumber)
+        ? Math.max(1, Math.min(100, targetTm.valueAsNumber))
+        : 60;
+
+    const step1Editor = {
+      onReorder: (fromIdx: number, toIdx: number) => moveFragmentEntryTo(fromIdx, toIdx, false),
+      onFlipItem: (idx: number) => {
+        const rowEl = entryEls[idx];
+        const checkbox = rowEl?.querySelector<HTMLInputElement>("input[data-gibson-reverse-complement]");
+        if (checkbox) {
+          checkbox.checked = !checkbox.checked;
+          checkbox.dispatchEvent(new Event("change"));
+        } else if (entries[idx]) {
+          entries[idx].reverseComplement = !entries[idx].reverseComplement;
+          persistEntries();
+        }
+      },
+      onEditItem: (idx: number) => {
+        const rowEl = entryEls[idx];
+        rowEl?.scrollIntoView?.({ block: "nearest" });
+        rowEl?.querySelector<HTMLElement>("button[data-molbio-fragment-source='picker'], input")?.focus();
+      },
+      renderItemControls: (host: HTMLElement, idx: number) => {
+        const entry = entries[idx];
+        const rowEl = entryEls[idx];
+        if (!entry || !rowEl) return;
+        if (entry.source.startsWith("vault:")) {
+          const startRow = host.createDiv({ cls: "molbio-scheme-editor-row" });
+          const startId = `molbio-gib-scheme-start-${idx}`;
+          startRow.createEl("label", { text: "Start bp", attr: { for: startId } });
+          const startInp = startRow.createEl("input", {
+            cls: "molbio-scheme-num-input",
+            attr: { id: startId, type: "number", min: "1", placeholder: "1", "data-focus": "gib-start" },
+          }) as HTMLInputElement;
+          startInp.value = entry.rangeStart > 0 ? String(entry.rangeStart) : "";
+          const endRow = host.createDiv({ cls: "molbio-scheme-editor-row" });
+          const endId = `molbio-gib-scheme-end-${idx}`;
+          endRow.createEl("label", { text: "End bp", attr: { for: endId } });
+          const endInp = endRow.createEl("input", {
+            cls: "molbio-scheme-num-input",
+            attr: { id: endId, type: "number", min: "1", placeholder: "Full", "data-focus": "gib-end" },
+          }) as HTMLInputElement;
+          endInp.value = entry.rangeEnd > 0 ? String(entry.rangeEnd) : "";
+          startInp.addEventListener("change", () => {
+            const rowStart = rowEl.querySelector<HTMLInputElement>(`input[name$="-range-start"]`);
+            if (rowStart) {
+              rowStart.value = startInp.value;
+              rowStart.dispatchEvent(new Event("input"));
+            }
+          });
+          endInp.addEventListener("change", () => {
+            const rowEnd = rowEl.querySelector<HTMLInputElement>(`input[name$="-range-end"]`);
+            if (rowEnd) {
+              rowEnd.value = endInp.value;
+              rowEnd.dispatchEvent(new Event("input"));
+            }
+          });
+
+          const actions = host.createDiv({ cls: "molbio-scheme-editor-actions" });
+          const rowFeatureBtn = rowEl.querySelector<HTMLButtonElement>("button[id$='-range-feature']");
+          if (rowFeatureBtn && !rowFeatureBtn.disabled) {
+            const pickFeature = actions.createEl("button", {
+              cls: "molbio-scheme-editor-btn is-fix",
+              text: "Pick feature / region…",
+              attr: { type: "button", "data-focus": "gib-pick-feature" },
+            });
+            pickFeature.addEventListener("click", () => rowFeatureBtn.click());
+          }
+        }
+      },
+      renderLinkControls: (host: HTMLElement) => {
+        const ovRow = host.createDiv({ cls: "molbio-scheme-editor-row" });
+        const ovId = "molbio-gib-scheme-overlap";
+        ovRow.createEl("label", { text: "Overlap (bp)", attr: { for: ovId } });
+        const ovInp = ovRow.createEl("input", {
+          cls: "molbio-scheme-num-input",
+          attr: { id: ovId, type: "number", min: "2", max: "200", "data-focus": "gib-overlap" },
+        }) as HTMLInputElement;
+        ovInp.value = String(readLiveOverlap());
+        ovInp.addEventListener("change", () => {
+          if (targetOverlap.value === ovInp.value) return;
+          targetOverlap.value = ovInp.value;
+          targetOverlap.dispatchEvent(new Event("input"));
+        });
+
+        const tmRow = host.createDiv({ cls: "molbio-scheme-editor-row" });
+        const tmId = "molbio-gib-scheme-tm";
+        tmRow.createEl("label", { text: "Target Tm (°C)", attr: { for: tmId } });
+        const tmInp = tmRow.createEl("input", {
+          cls: "molbio-scheme-num-input",
+          attr: { id: tmId, type: "number", min: "1", max: "100", "data-focus": "gib-tm" },
+        }) as HTMLInputElement;
+        tmInp.value = String(readLiveTm());
+        tmInp.addEventListener("change", () => {
+          if (targetTm.value === tmInp.value) return;
+          targetTm.value = tmInp.value;
+          targetTm.dispatchEvent(new Event("input"));
+        });
+
+        if (!auto.checked) {
+          const actions = host.createDiv({ cls: "molbio-scheme-editor-actions" });
+          const enableAuto = actions.createEl("button", {
+            cls: "molbio-scheme-editor-btn is-fix",
+            text: "Enable auto-overlap primers",
+            attr: { type: "button", "data-focus": "gib-enable-auto" },
+          });
+          enableAuto.addEventListener("click", () => {
+            auto.checked = true;
+            auto.dispatchEvent(new Event("change"));
+          });
+        }
+      },
+    };
+
+    refreshGraphicalScheme = (): void => {
+      if (!step1GraphicalActive) return;
+      const light = entries.map((entry, i) => resolveLightFragment(entry, i));
+      const allSequenced = light.length >= 2 && light.every((frag) => frag.sequence.length > 0);
+      const minOv = parseInt(minOverlapInput.value, 10) || 15;
+      const maxOv = parseInt(maxOverlapInput.value, 10) || 50;
+      const tOv = readLiveOverlap();
+      const tTm = readLiveTm();
+
+      let liveResult: AssemblyResult | null = null;
+      let livePlans: GibsonOverlapPrimerPlan[] = [];
+      let liveSequence = "";
+      let livePartSpans: Array<{ name: string; start: number; end: number }> = [];
+      let links: SchemeLink[] = [];
+
+      if (allSequenced) {
+        const asmFrags: AssemblyFragment[] = light.map((f) => ({
+          name: f.name,
+          sequence: f.sequence,
+          reverseComplement: f.strand === -1,
+        }));
+        const direct = assembleFragments(asmFrags, { mode: "gibson", minOverlap: minOv, maxOverlap: maxOv });
+        if (direct.ok && direct.plasmid?.sequence) {
+          liveResult = direct;
+          liveSequence = direct.plasmid.sequence;
+          const preview = buildGibsonConstructPreview(asmFrags, direct, light.map((f) => f.name), maxOv);
+          livePartSpans = preview.fragments
+            .filter((cell): cell is typeof cell & { start: number; end: number } => cell.start !== undefined && cell.end !== undefined)
+            .map((cell) => ({ name: cell.name, start: cell.start, end: cell.end }));
+          links = direct.junctions.map((j, i) => {
+            const next = (i + 1) % light.length;
+            const tmStr = typeof j.tm === "number" && Number.isFinite(j.tm) ? `${j.tm.toFixed(1)} °C` : "";
+            return {
+              from: i,
+              to: next,
+              status: "reported",
+              label: tmStr ? `${j.overlapLength} bp · ${tmStr}` : `${j.overlapLength} bp`,
+              reason: `Direct overlap: ${j.overlapLength} bp${tmStr ? ` · Tm ${tmStr}` : ""}${j.overlapSequence ? ` (${j.overlapSequence.slice(0, 32)}${j.overlapSequence.length > 32 ? "…" : ""})` : ""}`,
+              kind: "overlap",
+            };
+          });
+        } else {
+          const amplifyFlags = light.map((f) => f.amplify);
+          const existingOverlaps = direct.junctions.map((j) => j.overlapSequence);
+          if (auto.checked && !direct.junctions.some((j) => j.detectedOverlapLength)) {
+            livePlans = designGibsonAssemblyPrimerPlan(asmFrags, designGibsonOverlapPrimers, {
+              minOverlap: minOv,
+              maxOverlap: maxOv,
+              targetOverlap: tOv,
+              targetTm: tTm,
+              amplify: amplifyFlags,
+              existingOverlaps,
+            });
+          }
+          if (livePlans.length === asmFrags.length) {
+            const pcrFrags: AssemblyFragment[] = livePlans.map((plan, i) =>
+              amplifyFlags[i]
+                ? { name: plan.downstreamName, sequence: plan.expectedPcrProduct }
+                : orientAssemblyFragment(asmFrags[i]),
+            );
+            const liveOwnBases = pcrFrags.map((prodFrag, i) => {
+              const own = orientAssemblyFragment(asmFrags[i]).sequence.toUpperCase();
+              const prod = prodFrag.sequence.toUpperCase();
+              const at = prod.indexOf(own);
+              return at >= 0 && prod.indexOf(own, at + 1) < 0 ? { at, length: own.length } : undefined;
+            });
+            const liveOrigin = liveOwnBases[0]?.at
+              ? { fragment: 0, base: liveOwnBases[0].at + 1 }
+              : undefined;
+            const recovered = assembleFragments(pcrFrags, {
+              mode: "gibson",
+              minOverlap: minOv,
+              maxOverlap: Math.max(maxOv, tOv),
+              ...(liveOrigin ? { origin: liveOrigin } : {}),
+            });
+            if (recovered.ok && recovered.plasmid?.sequence) {
+              liveResult = recovered;
+              liveSequence = recovered.plasmid.sequence;
+              const preview = buildGibsonConstructPreview(pcrFrags, recovered, light.map((f) => f.name), Math.max(maxOv, tOv));
+              const total = preview.totalLength;
+              preview.fragments.forEach((cell, i) => {
+                const own = liveOwnBases[i];
+                if (!own || cell.start === undefined || total <= 0) return;
+                cell.start = (cell.start - 1 + own.at) % total + 1;
+                cell.end = (cell.start + own.length - 2) % total + 1;
+              });
+              livePartSpans = preview.fragments
+                .filter((cell): cell is typeof cell & { start: number; end: number } => cell.start !== undefined && cell.end !== undefined)
+                .map((cell) => ({ name: cell.name, start: cell.start, end: cell.end }));
+              links = recovered.junctions.map((j, i) => {
+                const next = (i + 1) % light.length;
+                const tmStr = typeof j.tm === "number" && Number.isFinite(j.tm) ? `${j.tm.toFixed(1)} °C` : "";
+                return {
+                  from: i,
+                  to: next,
+                  status: "reported",
+                  label: tmStr ? `Primer ${j.overlapLength} bp · ${tmStr}` : `Primer ${j.overlapLength} bp`,
+                  reason: `Overlap added by Gibson primers: ${j.overlapLength} bp${tmStr ? ` · Tm ${tmStr}` : ""}${j.overlapSequence ? ` (${j.overlapSequence.slice(0, 32)}${j.overlapSequence.length > 32 ? "…" : ""})` : ""}`,
+                  kind: "overlap",
+                };
+              });
+            } else {
+              livePlans = [];
+            }
+          }
+          if (!links.length) {
+            links = light.map((_, i) => {
+              const next = (i + 1) % light.length;
+              const j = direct.junctions[i];
+              const ok = Boolean(j && j.overlapLength > 0);
+              const oversized = j?.detectedOverlapLength;
+              return {
+                from: i,
+                to: next,
+                status: ok ? "reported" : "warning",
+                label: ok
+                  ? `${j.overlapLength} bp`
+                  : oversized
+                    ? `Oversized (${oversized} bp)`
+                    : "No overlap",
+                reason: ok
+                  ? `${j.overlapLength} bp overlap${typeof j.tm === "number" && Number.isFinite(j.tm) ? ` · Tm ${j.tm.toFixed(1)} °C` : ""}`
+                  : oversized
+                    ? `Detected ${oversized} bp overlap exceeds Max overlap (${maxOv} bp).`
+                    : auto.checked
+                      ? "Could not auto-design overlap primers for this junction. Check fragment length or amplification setting."
+                      : "Ends do not overlap. Enable auto-overlap primers below to generate a Gibson primer set.",
+                kind: "overlap",
+              };
+            });
+          }
+        }
+      } else if (light.length >= 2) {
+        links = light.map((_, i) => ({
+          from: i,
+          to: (i + 1) % light.length,
+          status: "unknown",
+          label: "Pending source",
+          reason: "Choose sources and valid ranges for adjacent fragments to compute overlaps and primers.",
+          kind: "overlap",
+        }));
+      }
+
+      const presentation: SchemePresentation = {
+        source: "Current list",
+        topology: "circular",
+        summary: liveResult?.plasmid
+          ? `${liveResult.plasmid.length.toLocaleString()} bp circular${livePlans.length ? ` · ${livePlans.filter((_, i) => light[i]?.amplify).length * 2} primers` : ""}`
+          : allSequenced ? "Needs overlap primers" : "Select fragment sources",
+        items: light.map((f, i) => ({
+          id: entries[i].id,
+          name: f.name,
+          kind: f.role,
+          length: f.length,
+          range: f.rangeText,
+          strand: f.strand,
+          ...(livePartSpans[i] ? { start: livePartSpans[i].start, end: livePartSpans[i].end } : {}),
+        })),
+        links,
+      };
+
+      if (!step1Visual) {
+        step1Visual = new SchemeVisual(graphicalHost, presentation, step1Editor);
+        graphicalHost.appendChild(graphicalPrimersHost);
+      } else {
+        step1Visual.update(presentation);
+      }
+
+      // Live synced Gibson primer set output right beneath the graphical scheme.
+      graphicalPrimersHost.empty();
+      const activePrimerPlans = livePlans
+        .map((plan, idx) => ({ plan, idx }))
+        .filter(({ idx }) => light[idx]?.amplify);
+      if (activePrimerPlans.length > 0) {
+        const copyLiveText = this.clipboardWriter(entries);
+        graphicalPrimersHost.hidden = false;
+        const head = graphicalPrimersHost.createDiv({ cls: "molbio-scheme-live-primers-head" });
+        head.createSpan({
+          cls: "molbio-scheme-live-primers-title",
+          text: `Live Gibson primer set (${activePrimerPlans.length * 2} primers · ${tOv} bp overlap · ${tTm} °C target Tm)`,
+        });
+        const exportRow = head.createDiv({ cls: "molbio-scheme-editor-actions" });
+        const exportPrimers = activePrimerPlans.flatMap(({ plan, idx }) => [
+          {
+            name: `F${idx + 1}_${plan.downstreamName.replace(/[^a-zA-Z0-9_-]+/g, "_")}_Fwd`,
+            sequence: plan.forwardPrimer,
+            tm: plan.forwardAnnealingTm,
+          },
+          {
+            name: `F${idx + 1}_${plan.downstreamName.replace(/[^a-zA-Z0-9_-]+/g, "_")}_Rev`,
+            sequence: plan.reversePrimer,
+            tm: plan.reverseAnnealingTm,
+          },
+        ]);
+        for (const [label, fmtKind] of [["Copy FASTA", "fasta"], ["Copy IDT CSV", "idt"]] as const) {
+          const btn = exportRow.createEl("button", { cls: "molbio-scheme-editor-btn", text: label, attr: { type: "button" } });
+          btn.addEventListener("click", () => {
+            const text = fmtKind === "fasta"
+              ? exportPrimers.map((p) => `>${p.name}\n${p.sequence}`).join("\n")
+              : "Name,Sequence,Scale,Purification\n" + exportPrimers.map((p) => `${p.name},${p.sequence},25nm,STD`).join("\n");
+            void copyLiveText(text, `Gibson primers (${fmtKind.toUpperCase()})`);
+          });
+        }
+        const grid = graphicalPrimersHost.createDiv({ cls: "molbio-scheme-live-primer-list" });
+        for (const { plan, idx } of activePrimerPlans) {
+          const card = grid.createDiv({ cls: "molbio-scheme-live-primer-card" });
+          card.createEl("h5", { text: `F${idx + 1} · ${plan.downstreamName}` });
+          const pairs: Array<[string, string, number, number | undefined]> = [
+            ["Fwd", plan.forwardPrimer, plan.forwardTailLength, plan.forwardAnnealingTm],
+            ["Rev", plan.reversePrimer, plan.reverseTailLength, plan.reverseAnnealingTm],
+          ];
+          for (const [dir, seq, tailLen, tm] of pairs) {
+            const row = card.createDiv({ cls: "molbio-scheme-live-primer-row" });
+            const meta = row.createDiv({ cls: "molbio-scheme-live-primer-meta" });
+            const safeTail = Math.max(0, Math.min(seq.length, tailLen));
+            meta.createSpan({
+              text: `${dir} · ${safeTail} nt tail + ${seq.length - safeTail} nt anneal${typeof tm === "number" && Number.isFinite(tm) ? ` · Tm ${tm.toFixed(1)} °C` : ""}`,
+            });
+            const copyBtn = meta.createEl("button", { cls: "molbio-scheme-editor-btn", text: "Copy", attr: { type: "button" } });
+            copyBtn.addEventListener("click", () => void copyLiveText(seq, `F${idx + 1} ${dir} primer`));
+            const seqEl = row.createEl("code", { cls: "molbio-scheme-live-primer-seq" });
+            if (safeTail > 0 && safeTail < seq.length) {
+              seqEl.createSpan({ cls: "is-tail", text: seq.slice(0, safeTail) });
+              seqEl.createSpan({ text: seq.slice(safeTail) });
+            } else {
+              seqEl.setText(seq);
+            }
+          }
+        }
+      } else {
+        graphicalPrimersHost.hidden = true;
+      }
+
+      // Live synced assembled sequence preview beneath the diagram.
+      if (step1Sequence?.root.isConnected) step1SequenceOpen = step1Sequence.root.open;
+      step1Sequence?.destroy();
+      step1Sequence = undefined;
+      if (liveSequence.length > 0 && step1Visual) {
+        step1Sequence = mountSchemeSequence(
+          step1Visual,
+          "Gibson live construct",
+          liveSequence,
+          livePartSpans,
+          livePartSpans.length === light.length,
+          {
+            preserveOrder: true,
+            initiallyOpen: step1SequenceOpen,
+            note: "Live assembled construct sequence · updates automatically when you drag parts, flip strands, change regions, or adjust overlap/Tm.",
+          },
+        );
+        step1Sequence?.root.addEventListener("toggle", () => {
+          if (step1Sequence) step1SequenceOpen = step1Sequence.root.open;
+        });
+      }
+    };
+    this.refreshStep1Graphical = () => {
+      if (step1GraphicalActive) refreshGraphicalScheme();
     };
 
     // Render initial entries (may be pre-seeded from preloadedFragments).
@@ -2732,11 +3332,14 @@ export class GibsonAssemblyModal extends MolBioModal {
     preview.addEventListener("click", () => {
       const generation = this.previewGeneration = (this.previewGeneration ?? 0) + 1;
       void withBusyButton(preview, "Previewing…", async () => {
+        let enteredStep2 = false;
+        try {
         // Resolve fragments from entries.
         const resolvedFragments: AssemblyFragment[] = [];
         const sourceBindings: GibsonFragmentSourceBinding[] = [];
         const snapshotsByPath = new Map<string, VaultPlasmidSourceSnapshot>();
         const freshByPath = new Map<string, VaultPlasmid>();
+        const resolvedSnapshots: Array<[FragmentEntry, VaultPlasmidSourceSnapshot, boolean]> = [];
 
         for (let i = 0; i < entries.length; i++) {
           const entry = entries[i];
@@ -2750,6 +3353,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           // Feature picks, drafts and upstream handoffs retain the exact reviewed source.
           // Re-capture only to validate it and refresh file stats, never to bind
           // old fragment bases to a changed source note.
+          let activeSnapshot = entry.preloadedSourceSnapshot;
           const reviewed = entry.preloadedSourceSnapshot ?? entry.restoredSource;
           if (reviewed) {
             const reviewedPath = reviewed.path;
@@ -2767,8 +3371,8 @@ export class GibsonAssemblyModal extends MolBioModal {
               if (current.revision !== reviewed.revision) {
                 throw new VaultPlasmidSourceChangedError(reviewed.path, reviewed.revision, current.revision);
               }
-              entry.preloadedSourceSnapshot = current;
-              entry.restoredSource = undefined;
+              activeSnapshot = current;
+              resolvedSnapshots.push([entry, current, true]);
             } catch {
               if (generation === this.previewGeneration) reportStaleSource(entry, reviewedPath);
               return;
@@ -2776,7 +3380,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           }
 
           if (entry.source === "custom") {
-          if (entry.preloadedSourceSnapshot?.plasmid.multipart) { notify.warn(MULTIPART_TRANSFORM_REFUSAL); return; }
+          if (activeSnapshot?.plasmid.multipart) { notify.warn(MULTIPART_TRANSFORM_REFUSAL); return; }
           const seq = entry.customSeq.replace(/\s+/g, "").toUpperCase();
           if (!seq) {
             notify.warn(`Fragment ${num}: Custom sequence is empty.`);
@@ -2791,11 +3395,11 @@ export class GibsonAssemblyModal extends MolBioModal {
               ? { features: entry.preloadedFeatures.map((feature) => ({ ...feature })) }
               : {}),
           });
-          if (entry.preloadedSourceSnapshot) {
+          if (activeSnapshot) {
             sourceBindings.push({
               role: `fragment-${i + 1}`,
               fragmentId: entry.id,
-              snapshot: entry.preloadedSourceSnapshot,
+              snapshot: activeSnapshot,
               isPcrProduct: entry.preloadedIsPcrProduct,
               isDigestFragment: entry.preloadedIsDigestFragment,
               assemblyRole: entry.assemblyRole,
@@ -2808,6 +3412,42 @@ export class GibsonAssemblyModal extends MolBioModal {
             // reviewed full-note revision. Do not re-label those derived bases
             // by rereading the parent note. A hand-typed custom sequence is
             // likewise explicit: it has no vault parent to validate.
+            const editedDerived = entry.editedDerivedSource;
+            let editedPrivacySnapshot: VaultPlasmidSourceSnapshot | undefined;
+            let editedPrivacyTainted = false;
+            let editedPrivacyUnavailable = Boolean(editedDerived?.detached);
+            if (!editedPrivacyUnavailable && editedDerived) {
+              editedPrivacyTainted = editedDerived.knownPrivate === true;
+              const ref = editedDerived.sourceSnapshot;
+              if (ref && ref.path && isVaultRevision(ref.revision)) {
+                try {
+                  let current = snapshotsByPath.get(ref.path);
+                  if (!current) {
+                    current = await captureVaultPlasmidSource(this.app, ref.path);
+                    if (generation !== this.previewGeneration) return;
+                    snapshotsByPath.set(ref.path, current);
+                  }
+                  if (current.revision !== ref.revision) {
+                    editedPrivacyUnavailable = true;
+                  } else {
+                    editedPrivacySnapshot = current;
+                    editedPrivacyTainted ||= current.isPrivate === true;
+                  }
+                } catch {
+                  if (generation !== this.previewGeneration) return;
+                  editedPrivacyUnavailable = true;
+                }
+              } else {
+                editedPrivacyUnavailable = true;
+              }
+            }
+            const hasPreloadedParent = Boolean(
+              entry.preloadedSourceFile
+              || entry.preloadedSourcePath
+              || entry.preloadedIsPcrProduct
+              || entry.preloadedIsDigestFragment
+              || editedPrivacyUnavailable,
+            );
             sourceBindings.push({
               role: `fragment-${i + 1}`,
               fragmentId: entry.id,
@@ -2815,12 +3455,14 @@ export class GibsonAssemblyModal extends MolBioModal {
               isDigestFragment: entry.preloadedIsDigestFragment,
               assemblyRole: entry.assemblyRole,
               reverseComplement: entry.reverseComplement,
-              selectedRegion: entry.preloadedSourceFile ? { kind: "derived" } : { kind: "custom" },
-              orientation: entry.reverseComplement ? "reverse-complement" : entry.preloadedSourceFile ? "derived" : "custom",
+              selectedRegion: hasPreloadedParent ? { kind: "derived" } : { kind: "custom" },
+              orientation: entry.reverseComplement ? "reverse-complement" : hasPreloadedParent ? "derived" : "custom",
               detached: true,
-              detachedReason: entry.preloadedSourceFile
+              detachedReason: hasPreloadedParent
                 ? "upstream-source-revision-unavailable"
                 : "custom-sequence-has-no-vault-parent",
+              ...(editedPrivacySnapshot ? { privacySnapshot: editedPrivacySnapshot } : {}),
+              ...(editedPrivacyTainted ? { privacyTainted: true } : {}),
             });
           }
         } else {
@@ -2912,7 +3554,7 @@ export class GibsonAssemblyModal extends MolBioModal {
             reverseComplement: entry.reverseComplement,
             ...(features ? { features } : {}),
           });
-          entry.preloadedSourceSnapshot = sourceSnapshot;
+          resolvedSnapshots.push([entry, sourceSnapshot, false]);
           sourceBindings.push({
             role: `fragment-${i + 1}`,
             fragmentId: entry.id,
@@ -2971,15 +3613,29 @@ export class GibsonAssemblyModal extends MolBioModal {
 
         try {
           const guarded = normalizeBridgeAssemblyInput(resolvedFragments, opts as Record<string, unknown>);
+          for (const [entry, snapshot, clearRestored] of resolvedSnapshots) {
+            entry.preloadedSourceSnapshot = snapshot;
+            if (clearRestored) entry.restoredSource = undefined;
+          }
           this.nativeSavePlans.clear();
           this.previewSourceBindings = sourceBindings;
+          this.previewMissingClipboardSource = entries.some(entry =>
+            entry.source === "custom"
+            && (entry.preloadedSourceFile !== undefined || Boolean(entry.preloadedSourcePath))
+            && !entry.preloadedSourceSnapshot);
           persistEntries();
           this.designSettings = { targetTm: targetTm.valueAsNumber, targetOverlap: targetOverlap.valueAsNumber };
           this.autoDesign = auto.checked;
           this.amplifyFragments = entries.map((entry) => entry.amplify ?? !entry.preloadedIsDigestFragment);
+          enteredStep2 = true;
           onNext(guarded.fragments, guarded.options);
         } catch (err) {
           notify.error("Validate fragments", err);
+        }
+        } finally {
+          if (!enteredStep2 && generation === this.previewGeneration && parent.isConnected) {
+            this.refreshStep1Graphical?.();
+          }
         }
       });
     });
@@ -2990,6 +3646,88 @@ export class GibsonAssemblyModal extends MolBioModal {
   // ──────────────────────────────────────────────────────────────────────────
   // Step 2 — Preview & Create
   // ──────────────────────────────────────────────────────────────────────────
+
+  /** Bind copy actions to the displayed inputs, including parents of restored and preloaded data. */
+  private clipboardWriter(entries?: readonly FragmentEntry[]) {
+    const assertInputsCurrent = captureCloningInputGuard(() => this.previewGeneration);
+    const expected = new Map<string, GibsonSourceReference["revision"]>();
+    let knownPrivate = false;
+    let unavailable = entries ? !entries.length : !this.previewSourceBindings.length || this.previewMissingClipboardSource;
+    const include = (path: string, revision: unknown, isPrivate?: boolean) => {
+      if (!path || !isVaultRevision(revision) || (expected.has(path) && expected.get(path) !== revision)) {
+        unavailable = true;
+        return;
+      }
+      expected.set(path, revision);
+      knownPrivate ||= isPrivate === true;
+    };
+    if (entries) {
+      for (const entry of entries) {
+        const reviewed = entry.preloadedSourceSnapshot ?? entry.restoredSource;
+        if (reviewed) include(reviewed.path, reviewed.revision, entry.preloadedSourceSnapshot?.isPrivate);
+        if (entry.source.startsWith("vault:")) {
+          const path = entry.source.slice("vault:".length);
+          if (reviewed && path !== reviewed.path) unavailable = true;
+          if (!entry.preloadedSourceSnapshot) {
+            const selected = this.getPlasmidByPath().get(path);
+            include(path, selected?.sourceRevision, selected?.isPrivate);
+          }
+        } else if (entry.source !== "custom" || (!reviewed &&
+          (entry.preloadedSourceFile !== undefined || Boolean(entry.preloadedSourcePath) || entry.preloadedIsPcrProduct || entry.preloadedIsDigestFragment))) {
+          unavailable = true;
+        } else if (entry.editedDerivedSource) {
+          const edited = entry.editedDerivedSource;
+          if (edited.detached || !edited.sourceSnapshot) unavailable = true;
+          else include(edited.sourceSnapshot.path, edited.sourceSnapshot.revision, edited.knownPrivate);
+        }
+      }
+    } else {
+      for (const binding of this.previewSourceBindings) {
+        const source = binding.snapshot;
+        if (source) include(source.path, source.revision, source.isPrivate);
+        else if (binding.detachedReason !== "custom-sequence-has-no-vault-parent" || binding.isPcrProduct || binding.isDigestFragment) {
+          unavailable = true;
+        } else if (binding.privacySnapshot) {
+          include(binding.privacySnapshot.path, binding.privacySnapshot.revision, binding.privacySnapshot.isPrivate || binding.privacyTainted);
+        } else if (binding.privacyTainted) {
+          unavailable = true;
+        }
+      }
+    }
+    return async (text: string, label: string): Promise<void> => {
+      if (!navigator.clipboard?.writeText) {
+        notify.copyFailed("no-api");
+        return;
+      }
+      try {
+        assertInputsCurrent();
+        if (unavailable) throw new Error("Copy unavailable");
+        const snapshots: VaultPlasmidSourceSnapshot[] = [];
+        for (const [path, revision] of expected) {
+          const source = await captureVaultPlasmidSource(this.app, path);
+          if (source.revision !== revision) throw new VaultPlasmidSourceChangedError(path, revision, source.revision);
+          snapshots.push(source);
+        }
+        const checkEditors = () => {
+          for (const source of snapshots) {
+            const file = this.app.vault.getAbstractFileByPath(source.path);
+            if (!(file instanceof TFile)) throw new VaultPlasmidSourceChangedError(source.path, source.revision);
+            assertOpenEditorsCurrent(this.app, file, source.source);
+          }
+          assertInputsCurrent();
+        };
+        checkEditors();
+        await copyStandaloneExport(this.app, text, [...expected.keys()], knownPrivate || snapshots.some(s => s.isPrivate),
+          undefined, undefined, async () => {
+            await assertVaultPlasmidSourcesCurrent(this.app, snapshots, true);
+            checkEditors();
+          });
+        notify.copied(label);
+      } catch (error) {
+        if (!(error instanceof StandaloneExportCancelled)) notify.warn("Nothing copied. Check the source notes and refresh.");
+      }
+    };
+  }
 
   /** Show designed oligos and let the user preview their simulated products. */
   private renderOverlapPrimerRecovery(
@@ -3031,15 +3769,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         text: `${numbers.length === 1 ? "Fragment" : "Fragments"} ${numbers.join(", ")}: ${warning}`,
       });
     }
-    const copyText = (text: string, label: string) => {
-      if (!navigator.clipboard?.writeText) {
-        notify.copyFailed("no-api");
-        return;
-      }
-      void navigator.clipboard.writeText(text)
-        .then(() => notify.copied(label))
-        .catch(() => notify.copyFailed("manual"));
-    };
+    const copyText = this.clipboardWriter();
     plans.forEach((plan, idx) => {
       const card = design.createDiv({ cls: "molbio-gibson-overlap-primer-pair" });
       card.createEl("h5", { text: `Fragment ${idx + 1} · ${plan.downstreamName}` });
@@ -3063,7 +3793,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           text: "Copy",
           attr: { type: "button", "aria-label": `Copy ${primer.label.toLowerCase()} primer for ${plan.downstreamName}` },
         });
-        copy.addEventListener("click", () => copyText(primer.seq, `${primer.label} primer for ${plan.downstreamName}`));
+        copy.addEventListener("click", () => void copyText(primer.seq, `${primer.label} primer for ${plan.downstreamName}`));
       }
       card.createDiv({
         cls: "molbio-gibson-overlap-primer-facts",
@@ -3078,7 +3808,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         text: "Copy product sequence",
         attr: { type: "button" },
       });
-      copyProduct.addEventListener("click", () => copyText(plan.expectedPcrProduct, `PCR product for ${plan.downstreamName}`));
+      copyProduct.addEventListener("click", () => void copyText(plan.expectedPcrProduct, `PCR product for ${plan.downstreamName}`));
     });
     const recoverBtn = design.createEl("button", {
       text: "Preview construct…",
@@ -3191,6 +3921,7 @@ export class GibsonAssemblyModal extends MolBioModal {
    * Reuses the Golden Gate preview classes so both modals read alike.
    */
   private renderPrimerExports(parent: HTMLElement, pairs: readonly GibsonRecoveredPrimerPair[]): void {
+    const copyText = this.clipboardWriter();
     const primers = buildGibsonPrimerLibraryBatch(pairs, this.previewSourceBindings, undefined, pairs[0]?.overlapLength);
     const review = parent.createEl("details", { cls: "molbio-gibson-overlap-design" });
     review.open = primers.length > 0;
@@ -3220,10 +3951,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         const tmText = typeof tm === "number" && Number.isFinite(tm) ? ` · Tm ${tm.toFixed(1)} °C` : "";
         line.createSpan({ cls: "molbio-gibson-overlap-primer-label", text: `${name}${partsMeta}${tmText}` });
         const copyBtn = line.createEl("button", { text: "Copy", attr: { type: "button", "aria-label": `Copy F${pair.fragmentIndex + 1} ${name} primer` } });
-        copyBtn.addEventListener("click", () => {
-          if (!navigator.clipboard?.writeText) return notify.copyFailed("no-api");
-          void navigator.clipboard.writeText(seq).then(() => notify.copied(`${name} primer`)).catch(() => notify.copyFailed("manual"));
-        });
+        copyBtn.addEventListener("click", () => void copyText(seq, `${name} primer`));
         const code = line.createEl("code", { cls: "molbio-gibson-overlap-primer-seq" });
         if (safeTail > 0 && safeTail < seq.length) {
           // The label above already reads "N nt tail + M nt anneal"; the colour marks where the tail ends.
@@ -3238,10 +3966,7 @@ export class GibsonAssemblyModal extends MolBioModal {
     for (const [label, format] of [["Copy all primers (FASTA)", "fasta"], ["Copy IDT CSV", "idt"]] as const) {
       const button = row.createEl("button", { text: label, attr: { type: "button" } });
       button.addEventListener("click", () => {
-        if (!navigator.clipboard?.writeText) return notify.copyFailed("no-api");
-        const sourcePaths = this.previewSourceBindings.flatMap(binding => binding.snapshot ? [binding.snapshot.path] : []);
-        void copyStandaloneExport(this.app, formatAssemblyPrimerExport(primers, format), sourcePaths)
-          .then(() => notify.copied("Assembly primers")).catch(() => notify.copyFailed("manual"));
+        void copyText(formatAssemblyPrimerExport(primers, format), "Assembly primers");
       });
     }
   }
@@ -3318,6 +4043,8 @@ export class GibsonAssemblyModal extends MolBioModal {
   ): void {
     // The previous preview footer may be docked outside parent. Retire it
     // before rebuilding after Back or PCR recovery, so only one Back remains.
+    this.step2GraphicalCleanup?.();
+    this.step2GraphicalCleanup = null;
     this.stepFooterRows[1]?.remove();
     this.stepFooterRows[1] = null;
     parent.empty();
@@ -3363,7 +4090,14 @@ export class GibsonAssemblyModal extends MolBioModal {
       isPcrProduct: binding.isPcrProduct === true,
       assemblyRole: binding.assemblyRole,
       wholeSource: binding.selectedRegion.kind === "full-note",
-      sourcePrivate: binding.snapshot?.isPrivate === true,
+      sourcePrivate: binding.snapshot?.isPrivate === true
+        || binding.privacySnapshot?.isPrivate === true
+        || binding.privacyTainted === true
+        || Boolean(binding.detached && (
+          binding.detachedReason !== "custom-sequence-has-no-vault-parent"
+          || binding.isPcrProduct
+          || binding.isDigestFragment
+        )),
       sourceSequence: binding.snapshot?.plasmid.sequence,
       region: binding.selectedRegion,
       orientation: binding.orientation,
@@ -3442,13 +4176,94 @@ export class GibsonAssemblyModal extends MolBioModal {
     // saved construct.
     constructPreview.fragments.forEach((cell, i) => {
       const own = ownBases[i];
-      if (!own?.at || cell.start === undefined) return;
+      if (!own || cell.start === undefined) return;
       const total = constructPreview.totalLength;
-      cell.start = (cell.start - 1 + own.at) % total + 1;
+      if (own.at > 0) cell.start = (cell.start - 1 + own.at) % total + 1;
       cell.end = (cell.start + own.length - 2) % total + 1;
     });
+    // Record part coordinates and junction overlaps/Tm for Construct save & saved Graphical view.
+    this.lastPreviewSummary = result.ok ? {
+      parts: guardedFragments.map((fragment, index) => {
+        const binding = previewSources[index];
+        const cell = constructPreview.fragments[index];
+        const ownLen = ownBases[index]?.length;
+        const strand: 1 | -1 = binding?.orientation === "reverse-complement" ? -1 : 1;
+        return {
+          id: binding?.fragmentId ?? `F${index + 1}`,
+          name: fragment.name,
+          role: binding?.assemblyRole ?? (index === 0 ? "backbone" : "insert"),
+          length: ownLen ?? cell?.length ?? fragment.sequence.length,
+          strand,
+          ...(cell?.start !== undefined && cell?.end !== undefined ? { productStart: cell.start, productEnd: cell.end } : {}),
+          ...(binding?.snapshot?.path ? { sourcePath: binding.snapshot.path } : {}),
+        };
+      }),
+      junctions: result.junctions.map((j, index) => ({
+        from: index,
+        to: (index + 1) % guardedFragments.length,
+        overlap: j.overlapSequence,
+        overlapLength: j.overlapLength,
+        ...(typeof j.tm === "number" && Number.isFinite(j.tm) ? { tm: Number(j.tm.toFixed(1)) } : {}),
+        ok: j.overlapLength > 0,
+        kind: "overlap",
+      })),
+    } : null;
     // The product leads when it can form; a blocker leads when it cannot.
-    if (result.ok) this.renderConstructPreview(parent, constructPreview);
+    if (result.ok) {
+      this.renderConstructPreview(parent, constructPreview);
+      if (result.plasmid?.sequence) {
+        const schemeDetails = parent.createEl("details", { cls: "molbio-scheme-mount" });
+        schemeDetails.createEl("summary", { text: "Graphical scheme & assembled sequence" });
+        let step2Visual: SchemeVisual | undefined;
+        let step2Seq: MountedSchemeSequence | undefined;
+        schemeDetails.addEventListener("toggle", () => {
+          if (!schemeDetails.open || step2Visual) return;
+          const step2Pres: SchemePresentation = {
+            source: "Recorded parts",
+            topology: "circular",
+            summary: `${result.plasmid!.length.toLocaleString()} bp circular`,
+            items: guardedFragments.map((fragment, index) => {
+              const binding = previewSources[index];
+              const cell = constructPreview.fragments[index];
+              return {
+                id: binding?.fragmentId ?? `F${index + 1}`,
+                name: fragment.name,
+                kind: binding?.assemblyRole ?? (index === 0 ? "backbone" : "insert"),
+                length: ownBases[index]?.length ?? cell?.length ?? fragment.sequence.length,
+                strand: binding?.orientation === "reverse-complement" ? -1 : 1,
+                ...(cell?.start !== undefined && cell?.end !== undefined
+                  ? { start: cell.start, end: cell.end, range: `${cell.start.toLocaleString()}–${cell.end.toLocaleString()}` }
+                  : {}),
+              };
+            }),
+            links: result.junctions.map((j, index) => ({
+              from: index,
+              to: (index + 1) % guardedFragments.length,
+              status: j.overlapLength > 0 ? "reported" : "warning",
+              label: j.overlapLength > 0
+                ? `${j.overlapLength} bp${typeof j.tm === "number" && Number.isFinite(j.tm) ? ` · ${j.tm.toFixed(1)} °C` : ""}`
+                : "No overlap",
+              reason: j.overlapLength > 0
+                ? `${j.overlapLength} bp overlap${typeof j.tm === "number" && Number.isFinite(j.tm) ? ` · Tm ${j.tm.toFixed(1)} °C` : ""} (${j.overlapSequence.slice(0, 32)}${j.overlapSequence.length > 32 ? "…" : ""})`
+                : "No compatible overlap found.",
+              kind: "overlap",
+            })),
+          };
+          step2Visual = new SchemeVisual(schemeDetails, step2Pres);
+          const spans = constructPreview.fragments
+            .filter((cell): cell is typeof cell & { start: number; end: number } => cell.start !== undefined && cell.end !== undefined)
+            .map((cell) => ({ name: cell.name, start: cell.start, end: cell.end }));
+          step2Seq = mountSchemeSequence(step2Visual, result.plasmid!.name || "Gibson construct", result.plasmid!.sequence!, spans, spans.length === guardedFragments.length, {
+            preserveOrder: true,
+            initiallyOpen: true,
+          });
+          this.step2GraphicalCleanup = () => {
+            step2Seq?.destroy();
+            step2Visual?.destroy();
+          };
+        });
+      }
+    }
     if (result.ok && this.previewPcrProducts?.length) {
       parent.createDiv({
         cls: "molbio-gibson-pcr-preview-summary",
@@ -3750,6 +4565,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       recoveredPrimerPairs,
       primerLibraryPath,
       destination?.primers,
+      this.lastPreviewSummary ?? undefined,
     );
     try {
       let savedProduct: Plasmid | null = null;
@@ -3776,6 +4592,9 @@ export class GibsonAssemblyModal extends MolBioModal {
           },
         );
         plans.set(nativeRun.runId, savePlan);
+      }
+      if (gibsonSavePlan.privacyValidationSnapshots.length > 0) {
+        await assertVaultPlasmidSourcesCurrent(this.app, gibsonSavePlan.privacyValidationSnapshots);
       }
       if (destination) await assertGibsonPrimerDestinationCurrent(this.app, destination);
       const { file: createdFile, naming, reused } = await createOrReuseNativeCloningOutput(this.app, savePlan, assertInputsCurrent);

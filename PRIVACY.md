@@ -8,16 +8,23 @@ MolBio counts how often you open some dialogs, and whether you opened each from 
 
 The 3Dmol structure viewer is embedded in `main.js`. The plugin does not fetch or execute viewer JavaScript from a CDN or a vault cache at runtime.
 
-Commands, vault paths, selections, and transcripts from the **Agent terminal** command runner are stored locally in `<configDir>/plugins/molbio/agent-runs/` inside the vault's plugin folder (which syncs if you sync `.obsidian/plugins/`). On-demand CRISPR genome indexes and *E. coli* regulatory data are cached under `<configDir>/plugins/molbio/assets/`.
+By default **Agent terminal** saves commands, vault paths, selections and output in `<configDir>/plugins/molbio/agent-runs/`. These files can sync with your plugin folder. To keep new runs in memory, open **Agent runs → Run settings and storage**, turn off **Save run history** and select **Save**. This leaves past and active runs unchanged. Source notes still record status. Temporary launch files and files written by a command have their own lifetimes.
+
+MolBio keeps up to 50 recently opened Markdown paths in device storage for Home. An upgrade moves the existing list there. Settings bundles omit this history, the vault name, local program configurations and device permissions. They include your custom libraries, which can contain names, sequences and other private text. Review bundles before sharing, especially ones created with an older version.
+
+On-demand CRISPR genome indexes and *E. coli* regulatory data are cached under `<configDir>/plugins/molbio/assets/`.
 
 MolBio also writes some files outside your vault: the bridge token, temporary folders, helper programs and per-computer team inventory state. The README lists each location under "Files MolBio reads or writes outside your vault".
+
+**Team inventory** stores device state outside the vault. The hub also keeps recovery records that can contain complete plaintext Markdown revisions of stocks and linked notes. Closing or leaving a team retains a local archive, including device identity and any hub records on that computer. Protect it like the vault. See the [Team inventory guide](docs/team-inventory-workflow.md) for details.
 
 ## Local agent access
 
 The HTTP bridge listens on loopback only, and the MCP server connects to loopback by default:
 
 - The bridge binds to `127.0.0.1`.
-- The bridge is disabled by default.
+- The bridge starts off. Each vault on this device has its own access settings. After upgrading from an older release with synced permissions, enable the bridge again on each device you trust. Turning it off, resetting settings or importing a settings bundle clears bridge permissions for this vault on this device.
+- The bridge switches govern requests to MolBio. Programs you allow can use their own file and network access, even with bridge writes and fetches turned off.
 - Reads are available to authenticated local clients when the bridge is enabled.
 - Writes, local module runs, and outbound network fetches are disabled by default and each requires its own opt-in (**Allow write access via HTTP bridge**, **Allow local module runs via HTTP bridge**, and **Allow outbound network fetches via HTTP bridge**). **Allow write access via HTTP bridge** gates note and report writes, configured external aligner runs, bridge-triggered Notion actions (with a team token), and (together with **Allow outbound network fetches via HTTP bridge**) local ChimeraX opens. **Allow outbound network fetches via HTTP bridge** gates protein and structure lookups and (together with write access) ChimeraX opens.
 - The bridge requires a rotating bearer token. Its runtime-file path defaults

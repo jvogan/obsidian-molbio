@@ -142,9 +142,8 @@ const FEATURE_HUE_PALETTE = Array.from(
  * two of the first 12 collide), unlike a hash.  An explicit YAML `color:`
  * override still wins downstream via `colorOverride`.
  *
- * NOTE (tradeoff): colour is keyed on PARSE POSITION, so inserting a feature
- * mid-list shifts the colours after it.  Acceptable for now; a stable+distinct
- * assignment (greedy by start, or persisted per feature) is the follow-up.
+ * Colours follow parse order, so inserting a feature shifts the colours
+ * of subsequent features.
  */
 export function colorVarForFeature(yamlIndex: number): string {
   const n = FEATURE_HUE_COUNT;

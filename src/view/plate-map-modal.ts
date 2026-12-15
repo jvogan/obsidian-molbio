@@ -63,10 +63,8 @@ export class PlateMapModal extends MolBioModal {
   private detachFileDrop: (() => void) | null = null;
   /**
    * Debounce rapid `input` events on the plateId/CSV fields.
-   * Pre-fix each keystroke re-parsed the CSV, rebuilt up to 384 grid cells,
-   * and recomputed Opentrons + LabOP protocol previews (sliced to 1200 chars
-   * but still O(rows*cols*reagents)). At 384-well format on a slow box this
-   * was a noticeable typing lag.
+   * Each render parses the CSV, rebuilds up to 384 grid cells and
+   * recomputes the Opentrons and LabOP protocol previews.
    */
   private renderTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly RENDER_DEBOUNCE_MS = 60;
@@ -184,8 +182,7 @@ export class PlateMapModal extends MolBioModal {
       // on screen when parsing fails.
       this.csv = textarea.value;
       this.supersedeSource();
-      // Debounce — table re-parse + grid rebuild + protocol
-      // previews per keystroke was a measurable lag at 384-well format.
+      // Batch rapid keystrokes into a single preview update.
       this.scheduleRender();
     });
     textarea.addEventListener("paste", (event) => {

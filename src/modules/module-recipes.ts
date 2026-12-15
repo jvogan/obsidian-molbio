@@ -141,7 +141,7 @@ const BUILTIN_MODULE_RECIPE_DEFINITIONS: readonly ModuleRecipeDefinition[] = [
     kind: "msa",
     toolClass: "msa",
     commandPath: "/usr/local/bin/kalign",
-    args: ["-i", "{{input}}", "-o", "{{output}}", "--format", "fasta"],
+    args: ["-i", "{{input}}", "-o", "{{output}}", "--format", "fasta", "--type", "{{msaType}}"],
     inputFormat: "fasta",
     outputFormat: "aligned-fasta",
     outputMode: "file",

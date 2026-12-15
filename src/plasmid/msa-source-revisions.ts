@@ -1,28 +1,21 @@
 import type { TFile, Vault } from "obsidian";
 import { extractPlasmidBlockBody } from "./feature-yaml";
 import { parsePlasmidBlock } from "./parse";
-import type { Plasmid } from "./types";
+import { msaSourceInputRevision } from "./msa-row-annotations";
 import { computeVaultBinaryRevision, computeVaultRevision, isVaultRevision, type VaultRevision } from "../vault-revision";
+
+export { msaSourceInputRevision };
 
 /** Exact source revision used by an alignment. */
 export interface MsaSourceRevision {
   path: string;
   revision: VaultRevision;
   binary?: true;
+  /** Exact input label, including any region, before FASTA identifier formatting. */
+  rowName?: string;
   /** Biology selected for this run; absent on older saved reports. */
   inputRevision?: VaultRevision;
   range?: { start: number; end: number };
-}
-
-export function msaSourceInputRevision(
-  plasmid: Pick<Plasmid, "sequence" | "topology">,
-  range?: { start: number; end: number },
-): VaultRevision {
-  return computeVaultRevision(JSON.stringify([
-    (plasmid.sequence ?? "").replace(/\s/g, "").toUpperCase(),
-    plasmid.topology,
-    range ? [range.start, range.end] : null,
-  ]));
 }
 
 /** Legacy detached alignments have no source claims. Saved claims fail closed. */

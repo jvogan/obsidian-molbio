@@ -1,5 +1,5 @@
 import { parseYaml } from "obsidian";
-import { buildMsaResultFromAligned, msaExportRows, parseAlignedFasta, savedConsensusThreshold, type MsaResult, type MsaConsensusThreshold } from "../plasmid/msa";
+import { buildMsaResultFromAligned, msaDisplayNames, msaExportRows, parseAlignedFasta, savedConsensusThreshold, type MsaResult, type MsaConsensusThreshold } from "../plasmid/msa";
 import { msaSavedDirectComparisons } from "../plasmid/msa-reference-stats";
 import type { MsaComparison, MsaRowSource } from "./msa-result-overview";
 
@@ -12,6 +12,8 @@ export interface MsaBlockReviewModel {
   treeSource: string;
   /** Per aligned row: how its residue numbers map back to the source. */
   rowSources?: (MsaRowSource | undefined)[];
+  /** Labels from the recorded inputs, before any display-only renames. */
+  inputNames?: string[];
   /** Raw YAML provenance retained for tab/workbench jump-back and re-alignment. */
   sourceRevisions?: unknown;
   inputAdjustments?: unknown;
@@ -92,6 +94,7 @@ export function parseMsaBlockReviewModel(source: string): { ok: true; model: Msa
         consensusThreshold,
         treeMethod,
         treeSource,
+        inputNames: msaDisplayNames(parsedFasta.aligned, yaml.inputAdjustments),
         rowSources: msaBlockRowSources(parsedFasta.aligned, yaml.inputAdjustments, yaml.sourceRevisions),
         sourceRevisions: yaml.sourceRevisions,
         inputAdjustments: yaml.inputAdjustments,
@@ -121,7 +124,9 @@ function msaBlockRowSources(rows: readonly { name: string }[], adjustments: unkn
     const adjustment = byName.get(row.name);
     if (!adjustment) return undefined;
     const suffix = adjustment.name.match(/\((\d+)(?:\.\.|[:-])(\d+)\)$/);
-    const range = suffix ? ranges.find((r) => r.start === Number(suffix[1]) && r.end === Number(suffix[2])) : undefined;
+    const named = Array.isArray(revisions) ? revisions.find(revision => revision?.rowName === adjustment.name) : undefined;
+    const range = named ? ranges.find(r => r === named.range)
+      : suffix ? ranges.find((r) => r.start === Number(suffix[1]) && r.end === Number(suffix[2])) : undefined;
     return { ...(range ? { range } : {}), reverse: adjustment.orientation === "reverse-complement", rotation: adjustment.rotation ?? 0,
       ...(adjustment.circular === true ? { circular: true } : {}) };
   });

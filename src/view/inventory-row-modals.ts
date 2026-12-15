@@ -9,6 +9,7 @@
  */
 import { App, setIcon } from "obsidian";
 import { MolBioModal } from "./molbio-modal";
+import { KIND_LABELS, formatTimestamp } from "./inventory-lot-history";
 import { createActionButton } from "./ui-utils";
 import {
   inventoryAmountLabel,
@@ -261,26 +262,6 @@ export class InventoryDisposeModal extends MolBioModal {
   }
 }
 
-const KIND_LABELS: Record<InventoryTransactionKind, string> = {
-  created: "Created",
-  restocked: "Restocked",
-  adjusted: "Adjusted",
-  reconciled: "Reconciled",
-  merged: "Merged",
-  "freeze-cycle": "Freeze cycle",
-  transferred: "Transferred",
-  moved: "Moved",
-  reserved: "Reserved",
-  released: "Released",
-  aliquoted: "Aliquoted",
-  used: "Used",
-  depleted: "Depleted",
-  disposed: "Disposed",
-  thawed: "Thawed",
-  "status-change": "Status change",
-  note: "Note",
-};
-
 export class InventoryHistoryModal extends MolBioModal {
   private readonly item: InventoryItem;
   private readonly records: ReadonlyArray<ParsedInventoryTransaction>;
@@ -390,14 +371,4 @@ export class InventoryHistoryModal extends MolBioModal {
       row.createDiv({ cls: "molbio-inventory-history-meta", text: meta.join(" · ") });
     }
   }
-}
-
-function formatTimestamp(ts: string | undefined): string {
-  if (!ts) return "(no timestamp)";
-  const parsed = Date.parse(ts);
-  if (!Number.isFinite(parsed)) return ts;
-  const d = new Date(parsed);
-  // Local, compact: 2026-05-24 14:32
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

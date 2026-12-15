@@ -1,3 +1,6 @@
+import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
+import { SchemeVisual, schemeSwitch, type SchemeViewMode } from "./scheme-visual";
+import { cloningRecordView } from "./cloning-record-view";
 import { resolveDisplayedFeatureIndex } from "../plasmid/feature-display-identity";
 import { readMolBioFrontmatterFromSource } from "../vault-metadata";
 import { getVaultNoteIndex } from "../vault-note-index";
@@ -1705,6 +1708,9 @@ export class MolecularWorkbenchView extends ItemView {
     this.mapDisplayListenersOff?.();
     this.mapDisplayListenersOff = null;
     this.endDigestPreviewWatch();
+    this.activeCloningCleanup?.();
+    this.activeCloningCleanup = null;
+    this.cloningSchemeState = null;
     this.tabOverflowObserver?.disconnect();
     this.tabOverflowObserver = null;
     if (this.tabOverflowRaf !== 0) window.cancelAnimationFrame(this.tabOverflowRaf);
@@ -2379,6 +2385,9 @@ export class MolecularWorkbenchView extends ItemView {
     if (previousFilePath !== nextFilePath) this.pendingDescriptionDraft = null;
     this.currentFile = target;
     if (previousFilePath !== nextFilePath) {
+      this.cloningSchemeState = null;
+      this.activeCloningCleanup?.();
+      this.activeCloningCleanup = null;
       this.headerMenu?.hide();
       this.closeStatusDiagnostics();
       this.cancelPendingFirstPaint();
@@ -3504,6 +3513,10 @@ export class MolecularWorkbenchView extends ItemView {
     this.disposeCircularMapsIn(panel);
     this.disposeLinearSchematicsIn(panel);
     this.disposeWorkspaceSplitLifecyclesIn(panel);
+    if (tab === "cloning") {
+      this.activeCloningCleanup?.();
+      this.activeCloningCleanup = null;
+    }
     panel.empty();
     this.renderTabPanel(panel, tab, snapshot);
     this.mountedTabSourceGenerations.set(tab, sourceGeneration);
@@ -3573,7 +3586,7 @@ export class MolecularWorkbenchView extends ItemView {
     this.refreshWorkbenchTabStrip(false);
     // Measure tab overflow and fit status details after the tab switch.
     const sequenceFocusChanged = (previousTab === "sequence") !== (tab === "sequence");
-    this.tabStatusNeedsRefresh ||= sequenceFocusChanged;
+    this.tabStatusNeedsRefresh ||= sequenceFocusChanged || (previousTab === "cloning") !== (tab === "cloning");
     // The rendered rail narrows beside the companion map on the Sequence tab
     // only. The workspace keeps its outer width, so its observer reports no
     // resize; re-derive the rail in the next frame instead of reading layout here.
@@ -3813,6 +3826,10 @@ export class MolecularWorkbenchView extends ItemView {
     this.disposeCircularMapsIn(panel);
     this.disposeLinearSchematicsIn(panel);
     this.disposeWorkspaceSplitLifecyclesIn(panel);
+    if (tab === "cloning") {
+      this.activeCloningCleanup?.();
+      this.activeCloningCleanup = null;
+    }
     panel.empty();
     panel.removeAttribute("data-workbench-mounted-source-generation");
     this.mountedTabSourceGenerations.delete(tab);
@@ -3916,9 +3933,20 @@ export class MolecularWorkbenchView extends ItemView {
     }).open();
   }
 
+  private readonly cloningSourceUpdates = new WeakMap<HTMLElement, (source: string) => void>();
+  private cloningSchemeState: {
+    filePath: string | null;
+    graphical: boolean;
+    view: SchemeViewMode;
+    zoom: number;
+  } | null = null;
+  private activeCloningCleanup: (() => void) | null = null;
+
   /** Cloning tab — surface the cloning operations in one place with
    *  plain-language descriptions, instead of hunting the command palette. */
   private renderCloningPanel(parent: HTMLElement, snapshot: WorkbenchSnapshot): void {
+    this.activeCloningCleanup?.();
+    if (this.activeCloningCleanup !== undefined) this.activeCloningCleanup = null;
     const plasmid = snapshot.plasmid;
     const plasmidName = plasmid?.name ?? "No active plasmid";
     // A length-only map has no bases: one strip says so, and the methods that
@@ -3927,10 +3955,130 @@ export class MolecularWorkbenchView extends ItemView {
     const plasmidMeta = plasmid ? `${plasmid.length.toLocaleString()} bp · ${plasmid.topology}` : "";
     const wrap = parent.createDiv({ cls: "molbio-workbench-cloning" });
     const header = wrap.createDiv({ cls: "molbio-workbench-cloning-header" });
-    header.createEl("h2", {
+    const top = header.createDiv({ cls: "molbio-scheme-top" });
+    const title = top.createEl("h2", {
       cls: "molbio-workbench-cloning-heading",
       text: "Build a construct",
     });
+    if (plasmid) {
+      const activeFilePath = snapshot.file?.path ?? null;
+      const savedSchemeState = this.cloningSchemeState?.filePath === activeFilePath
+        ? this.cloningSchemeState
+        : null;
+      const updateSchemeState = (patch: Partial<{ graphical: boolean; view: SchemeViewMode; zoom: number }>) => {
+        if (this.cloningSchemeState === undefined) return;
+        const prev = this.cloningSchemeState?.filePath === activeFilePath
+          ? this.cloningSchemeState
+          : { filePath: activeFilePath, graphical: false, view: "Stairs" as SchemeViewMode, zoom: 100 };
+        this.cloningSchemeState = { ...prev, ...patch };
+      };
+      let visual: SchemeVisual | undefined;
+      let seqMount: MountedSchemeSequence | undefined;
+      let source = snapshot.source;
+      let presentation: ReturnType<typeof cloningRecordView> | undefined;
+      let lastSeqKey = "";
+      const cleanup = () => {
+        seqMount?.destroy();
+        seqMount = undefined;
+        visual?.destroy();
+        visual = undefined;
+      };
+      if (this.activeCloningCleanup !== undefined) this.activeCloningCleanup = cleanup;
+      const review = () => {
+        const next = cloningRecordView(source, plasmid);
+        const mappedRecordedParts = next.source === "Recorded parts"
+          && next.items.length > 0
+          && next.items.every((item) => typeof item.start === "number" && typeof item.end === "number");
+        const linkedSequence = next.source === "Feature overview" || mappedRecordedParts;
+        const seqKey = JSON.stringify({
+          source: next.source,
+          linked: linkedSequence,
+          spans: mappedRecordedParts ? next.items.map((item) => [item.name, item.start, item.end, item.strand]) : null,
+        });
+        if (!visual) {
+          visual = new SchemeVisual(wrap, next);
+          visual.onViewChange = (view) => updateSchemeState({ view });
+          visual.onZoom = (zoom) => updateSchemeState({ zoom });
+          if (savedSchemeState?.view && savedSchemeState.view !== "Stairs") visual.setView(savedSchemeState.view);
+          if (savedSchemeState?.zoom && savedSchemeState.zoom !== 100) visual.setZoom(savedSchemeState.zoom);
+        } else if (JSON.stringify(next) !== JSON.stringify(presentation)) {
+          visual.update(next);
+        }
+        if (seqKey !== lastSeqKey && plasmid.sequence) {
+          seqMount?.destroy();
+          visual.root.querySelector(".molbio-scheme-sequence")?.remove();
+          const seqFeatures = mappedRecordedParts
+            ? next.items.map((item) => ({
+                ...(item.id ? { id: item.id } : {}),
+                name: item.name,
+                start: item.start!,
+                end: item.end!,
+                strand: item.strand ?? 1,
+                type: item.kind || "part",
+              }))
+            : plasmid.features;
+          seqMount = mountSchemeSequence(visual, plasmidName, plasmid.sequence, seqFeatures, linkedSequence, {
+            preserveOrder: mappedRecordedParts,
+          });
+          lastSeqKey = seqKey;
+        }
+        presentation = next;
+      };
+      this.cloningSourceUpdates?.set(wrap, updated => {
+        source = updated;
+        if (visual) review();
+      });
+      const actions = top.createDiv({ cls: "molbio-scheme-actions" });
+      const file = snapshot.file;
+      if (file) {
+        const link = actions.createEl("button", {
+          text: "Link to entry…", attr: { type: "button" },
+        });
+        link.addEventListener("click", async () => {
+          if (link.disabled) return;
+          link.disabled = true;
+          try {
+            const { chooseSchemeEntry } = await import("./scheme-entry-link");
+            if (link.isConnected) await chooseSchemeEntry(this.app, file);
+          } catch (err) { notify.error("Link to entry", err); }
+          finally { link.disabled = false; }
+        });
+        if (plasmid.sequence && !plasmid.multipart) {
+          const copy = actions.createEl("button", {
+            text: "New sequence copy…", attr: { type: "button" },
+          });
+          copy.addEventListener("click", async () => {
+            if (copy.disabled) return;
+            copy.disabled = true;
+            try {
+              const { copySchemeRecord, schemeCopyPath } = await import("./scheme-note-copy");
+              if (!copy.isConnected) return;
+              const reviewed = source;
+              const path = schemeCopyPath(this.app, file);
+              if (!await confirmDialog(this.app, {
+                title: "Copy saved sequence?",
+                message: "Create " + path + " from " + file.path + ". The copy keeps the saved sequence, features and diagram details, plus the source path and revision. Private notes stay private. Board positions stay in this view.",
+                confirmText: "Create copy",
+              })) return;
+              const created = await copySchemeRecord(this.app, file, reviewed, plasmid, path);
+              try {
+                await openMolecularWorkbenchFile(this.app, created, "sequence", undefined, true);
+              } catch (err) {
+                notify.error("Saved " + created.path + " but could not open its tab", err);
+              }
+            } catch (err) { notify.error("Copy saved sequence", err); }
+            finally { copy.disabled = false; }
+          });
+        }
+      }
+      schemeSwitch(top, "Tools", graphical => {
+        updateSchemeState({ graphical });
+        if (graphical && !visual) review();
+        wrap.classList.toggle("is-graphical", graphical);
+        if (visual) visual.root.hidden = !graphical;
+        title.textContent = graphical ? "Cloning scheme" : "Build a construct";
+      }, Boolean(savedSchemeState?.graphical));
+    }
     const context = header.createDiv({
       cls: "molbio-workbench-cloning-context",
       attr: { role: "note", "aria-label": `Starting plasmid: ${plasmidName}${plasmidMeta ? `, ${plasmidMeta}` : ""}` },
@@ -13500,6 +13648,8 @@ export class MolecularWorkbenchView extends ItemView {
 
   private refreshNoteDerivedSurfaces(snapshot: WorkbenchSnapshot): void {
     this.refreshStaleProductBanner(snapshot);
+    const cloning = this.contentEl.querySelector<HTMLElement>(".molbio-workbench-cloning");
+    if (cloning) this.cloningSourceUpdates?.get(cloning)?.(snapshot.source);
     this.contentEl
       .querySelectorAll<HTMLElement>('.molbio-molecular-workbench-rail[data-molbio-workbench-rail="tabbed"]')
       .forEach((rail) => {
@@ -13516,8 +13666,8 @@ export class MolecularWorkbenchView extends ItemView {
     this.updateStatusStrip(snapshot);
     // Source-derived tab mains go stale when the note changes outside the
     // block (a prose/description/metadata edit, or a new wikilink). Re-mount
-    // just the active tab when it is one of those; sequence/map/features/
-    // cloning mains render the (identical) plasmid object and stay mounted.
+    // just the active tab when it is one of those. Cloning refreshes the
+    // recorded labels in place so a prose save does not reset its board.
     // Inactive tabs are empty shells that mount lazily with this.snapshot on
     // their next visit, so they self-heal without work here.
     if (
@@ -15517,6 +15667,7 @@ export class MolecularWorkbenchView extends ItemView {
         this.activityReads.delete(snapshot);
       });
     }
+    const noSourceSelection = !selected && !selectedRange && (!metrics.selectedText || metrics.selectedText === "none");
     const chips = buildMolecularWorkbenchStatusChips({
       filePath: snapshot.file?.path ?? null,
       parseErrors: snapshot.parseErrors,
@@ -15525,13 +15676,15 @@ export class MolecularWorkbenchView extends ItemView {
       metrics: effectiveMetrics,
       selectedText,
       cursorActive: selectedRange?.kind === "cursor",
-      nothingSelected: !selected && !selectedRange && (!metrics.selectedText || metrics.selectedText === "none"),
+      nothingSelected: noSourceSelection,
       tmCelsius: selectionMetrics?.tmCelsius ?? null,
       selectionActive: selectionMetrics != null,
       runtime,
       lastActivity,
     });
-    const allChips: WorkbenchStatusChip[] = [...chips];
+    // Diagram focus is independent of the sequence editor selection.
+    const allChips: WorkbenchStatusChip[] = this.activeTab === "cloning" && noSourceSelection
+      ? chips.filter(chip => chip.id !== "selected") : [...chips];
     const header = this.contentEl.querySelector<HTMLElement>(".molbio-molecular-workbench-header");
     const headerPath = header?.querySelector<HTMLElement>(".molbio-molecular-workbench-subtitle span") ?? null;
     let headerPathVisible: boolean;
@@ -15800,6 +15953,8 @@ export class MolecularWorkbenchView extends ItemView {
   }
 
   private resetWorkbenchTabMounts(): void {
+    this.activeCloningCleanup?.();
+    this.activeCloningCleanup = null;
     this.tabPanelEls.clear();
     this.mountedTabSourceGenerations.clear();
   }

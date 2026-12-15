@@ -43,7 +43,13 @@ The MUSCLE recipe uses MUSCLE 5 options and writes the alignment to a file. The 
 
 ### Kalign, ARIES, and crisprScore presets
 
-Kalign aligns DNA, RNA, and proteins locally and writes aligned FASTA to the run’s output file. Kalign 3.4 and earlier use [GPL-3.0](https://github.com/TimoLassmann/kalign/blob/v3.4.0/COPYING); 3.5 and later use [Apache-2.0](https://github.com/TimoLassmann/kalign/blob/main/COPYING). Check the license of the version you install. MolBio runs Kalign with `-i`, `-o`, and `--format fasta`, which Kalign 3.3 to 4.0 document. On Linux, the ARIES recipe uses an environment with Python 3.10 or later, ARIES, Clustal Omega, and cached model weights. Choose that environment’s `python3` and set `--cache-dir` to the existing cache. The ARIES wrapper runs offline and limits inputs to 1,022 residues per sequence by default.
+Kalign writes aligned FASTA to the run’s output file. The preset uses `-i`, `-o`, `--format fasta`, and `--type {{msaType}}` so DNA inputs use DNA scoring. MolBio substitutes `protein` in protein mode, `rna` for nucleotide inputs containing U but no T, and `dna` for other nucleotide inputs.
+
+**Updating an existing Kalign setup** is optional. MolBio keeps your approved arguments unchanged. To adopt automatic scoring, open **Module Manager → Installed → Kalign → Edit**. Under **Advanced**, add `--type` and `{{msaType}}` as separate arguments, replacing any existing `--type` pair. Clear **Enable after save** and save the module. Run **Probe**, then **Test Adapter**. After both pass, select **Approve**.
+
+Kalign 3.4 and earlier use [GPL-3.0](https://github.com/TimoLassmann/kalign/blob/v3.4.0/COPYING). Versions 3.5 and later use [Apache-2.0](https://github.com/TimoLassmann/kalign/blob/main/COPYING). Check the license of the version you install.
+
+On Linux, the ARIES recipe uses an environment with Python 3.10 or later, ARIES, Clustal Omega, and cached model weights. Choose that environment’s `python3` and set `--cache-dir` to the existing cache. The ARIES wrapper runs offline and limits inputs to 1,022 residues per sequence by default.
 
 The external crisprScore preset runs CRISPRater through `Rscript` on Linux. Choose the executable from an environment that contains crisprScore. In **Find CRISPR guides**, the built-in **CRISPRater (crisprScore-compatible)** option under **Ranking** runs locally without R.
 

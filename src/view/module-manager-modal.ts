@@ -1791,7 +1791,10 @@ export class ModuleManagerModal extends MolBioModal {
       this.detail(meta, "Timeout", `${config.timeoutMs} ms`);
       this.detail(meta, "Probe result", review.probeResult
         ? `${review.probeResult.ok ? "Passed" : "Failed"} · ${review.probeResult.message}`
-        : "Not run. Approve runs the probe and fixture check.");
+        : "Not run.");
+      if (review.status === "pending") {
+        this.detail(meta, "Approval", "Runs the program now with a test input and your file and network access. Passing both checks enables it for agents.");
+      }
       if (review.fixtureTestResult) {
         this.detail(meta, "Fixture test", `${review.fixtureTestResult.ok ? "Passed" : "Failed"} · ${review.fixtureTestResult.message}`);
       }
@@ -2833,6 +2836,23 @@ function usesModuleHelper(config: LocalModuleConfig | undefined, path: string, i
   return !!config && config.args.includes(path) && config.commandPath === interpreter;
 }
 
+function parseArgumentList(text: string): { values: string[]; error: null } | { error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { error: "Invalid JSON — check brackets and quotes." };
+  }
+  if (!Array.isArray(parsed) || !parsed.every((entry: unknown): entry is string => typeof entry === "string")) {
+    return { error: 'Expected a JSON array of strings, e.g. ["arg1", "arg2"].' };
+  }
+  // Text inputs silently strip line breaks, which would change an imported argument.
+  if (parsed.some((entry) => /[\r\n]/.test(entry))) {
+    return { error: "Each argument must fit on one line." };
+  }
+  return { values: parsed, error: null };
+}
+
 class ModuleConfigModal extends MolBioModal {
   private readonly plugin: ModuleManagerPlugin;
   private readonly initial: LocalModuleConfig | null;
@@ -3258,7 +3278,8 @@ class ModuleConfigModal extends MolBioModal {
       render();
       emit();
     });
-    toolbar.createEl("button", { text: "Import", attr: { type: "button" } }).addEventListener("click", async () => {
+    const importValues = async () => {
+      const session = this.captureModalSession();
       const raw = await promptDialog(this.app, {
         title: `Import ${labelText}`,
         message: `Paste a JSON array of strings for ${labelText}.`,
@@ -3268,31 +3289,28 @@ class ModuleConfigModal extends MolBioModal {
         multiline: true,
         monospace: true,
         rows: 10,
-        validate: (val) => {
-          try {
-            const parsed = JSON.parse(val);
-            if (!Array.isArray(parsed) || !parsed.every((entry) => typeof entry === "string")) {
-              return 'Expected a JSON array of strings, e.g. ["arg1", "arg2"].';
-            }
-            return null;
-          } catch {
-            return "Invalid JSON — check brackets and quotes.";
-          }
-        },
+        validate: (val) => parseArgumentList(val).error,
       });
-      if (raw == null) return;
-      try {
-        const parsed = JSON.parse(raw) as string[];
-        values = parsed.length > 0 ? parsed : [""];
-        render();
-        emit();
-      } catch (err) {
-        notify.error("Import JSON", err);
+      if (raw == null || !this.isModalSessionCurrent(session)) return;
+      const parsed = parseArgumentList(raw);
+      if (parsed.error !== null) throw new Error(parsed.error);
+      values = parsed.values.length > 0 ? parsed.values : [""];
+      render();
+      emit();
+    };
+    const copyValues = async () => {
+      if (!navigator.clipboard?.writeText) {
+        notify.copyFailed("no-api");
+        return;
       }
+      await navigator.clipboard.writeText(JSON.stringify(currentValues(), null, 2));
+      notify.copied(`${labelText} JSON`);
+    };
+    toolbar.createEl("button", { text: "Import", attr: { type: "button" } }).addEventListener("click", () => {
+      void importValues().catch((error: unknown) => notify.error("Import JSON", error));
     });
     toolbar.createEl("button", { text: "Copy", attr: { type: "button" } }).addEventListener("click", () => {
-      void navigator.clipboard.writeText(JSON.stringify(currentValues(), null, 2));
-      notify.copied(`${labelText} JSON`);
+      void copyValues().catch(() => notify.copyFailed("manual"));
     });
     render();
     return {

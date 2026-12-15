@@ -1,3 +1,4 @@
+import { createMsaZoom } from "./msa-zoom";
 import { writeWithPrivateOwnership, MSA_VAULT_SAVE_PRIVATE_PROMPT, prepareStandaloneExport, prepareStandaloneReportSave, captureStandaloneExportPrivacy, copyStandaloneExport, StandaloneExportCancelled, StandaloneExportPrivacy } from "../standalone-export-privacy";
 import { prepareMsaInputs, applyMsaInputAdjustments, suggestMsaOrientation, type MsaInputAdjustment, type MsaSequenceInput, type MsaOrientation } from "../plasmid/msa-input-preparation";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
@@ -108,8 +109,8 @@ import { searchMsaVaultSources } from "./msa-source-options";
 import { alignmentSearchDna, bindAlignmentOption, createAlignmentSearch, renderPastedAlignmentOption, suggestionItems } from "./alignment-row-picker";
 import { bindMsaFindShortcut, createMsaFind, paintMsaFindHit } from "./msa-find";
 import { clearObsidianTooltips } from "./tooltip-utils";
-import { createMsaActionMenu, createMsaOverviewYielding, formatMsaBaseIdentity, formatMsaLowIdentity, formatMsaNoComparison, formatMsaPercent, formatMsaReferenceDifferences, formatMsaRowIdentity, formatMsaUncomparedOverhang, MSA_CONSENSUS_COMPARISON_NOTE, MSA_ROW_COVERAGE_NOTE, MSA_ROW_IDENTITY_NOTE, MSA_ROW_IDENTITY_WITH_GAPS_NOTE, msaAgreement, msaBaseIdentityFraction, msaComparisonConsensus, msaComparisonNote, msaConsensusComparisonRow, msaConservationIdentity, msaConsensusWording, msaNoReferenceOrder, msaOppositeOverhangs, msaReferenceRows, msaResidueColorClass, msaResiduesThrough, msaResidueUnit, msaRowBaseIdentity, msaSourceResidueNumber, renderMsaIdentityMatrixPanel, requestMsaAlignmentTab, msaDirectComparison, type MsaColorMode, type MsaComparison, type MsaRowSource } from "./msa-result-overview";
-import { formatAmbiguousPositions, msaCompareResidues } from "../plasmid/msa-conservation";
+import { createMsaActionMenu, createMsaOverviewYielding, formatMsaBaseIdentity, formatMsaLowIdentity, formatMsaNoComparison, formatMsaPercent, formatMsaReferenceDifferences, formatMsaRowIdentity, formatMsaUncomparedOverhang, MSA_CONSENSUS_COMPARISON_NOTE, MSA_ROW_COVERAGE_NOTE, MSA_ROW_IDENTITY_NOTE, MSA_ROW_IDENTITY_WITH_GAPS_NOTE, msaAgreement, msaReadConflicts, msaBaseIdentityFraction, msaComparisonConsensus, msaComparisonNote, msaConsensusComparisonRow, msaConservationIdentity, msaConsensusWording, msaNoReferenceOrder, msaOppositeOverhangs, msaReferenceRows, msaResidueColorClass, msaResiduesThrough, msaResidueUnit, msaRowBaseIdentity, msaSourceResidueNumber, renderMsaIdentityMatrixPanel, requestMsaAlignmentTab, msaDirectComparison, type MsaColorMode, type MsaComparison, type MsaRowSource } from "./msa-result-overview";
+import { formatAmbiguousPositions, msaCompareResidues, msaIsDefiniteResidue } from "../plasmid/msa-conservation";
 import {
   computeMsaColumnPage,
   MSA_MODAL_DOM_CELL_BUDGET,
@@ -427,6 +428,7 @@ export class MsaModal extends MolBioModal {
   private selectedSourceCodon: MsaSourceCodonSelection | null = null;
   /** Invalidates a yielded translation rebuild when the frame or results change. */
   private translationRebuildGeneration = 0;
+  private cancelOverviewGesture?: () => void;
   private sourcePickerScope: Scope | null = null;
   private sourcePickerScopeActive = false;
   private suppressedSourceFocusInput: HTMLInputElement | null = null;
@@ -489,6 +491,12 @@ export class MsaModal extends MolBioModal {
     const ScopeCtor = this.scope.constructor as new (parent?: Scope) => Scope;
     this.sourcePickerScope = new ScopeCtor(this.scope);
     this.sourcePickerScope.register([], "Escape", (ev) => {
+      if (this.cancelOverviewGesture) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.cancelOverviewGesture();
+        return false;
+      }
       const active = document.activeElement;
       const focusedEntry = active instanceof HTMLElement
         ? this.entries.find((candidate) => candidate.rowEl.contains(active))
@@ -1507,7 +1515,10 @@ export class MsaModal extends MolBioModal {
       }
       captured?.assertCurrent();
       const consensusThreshold = this.consensusThreshold ?? "plurality";
-      const result = this.applyImportedTree(buildMsaResultFromAligned(parsed.aligned, { deriveTree: !this.importedTreeNewick, consensusThreshold }));
+      const result = this.applyImportedTree(buildMsaResultFromAligned(parsed.aligned, {
+        deriveTree: !this.importedTreeNewick, consensusThreshold,
+        alphabet: this.forcedMode === "dna" || this.forcedMode === "protein" ? this.forcedMode : undefined,
+      }));
       this.appliedReplacement = generation;
       this.abortController?.abort();
       const controller = this.abortController = new AbortController();
@@ -2178,11 +2189,12 @@ export class MsaModal extends MolBioModal {
   }
 
   private syncSourcePickerScope(): void {
-    const pickerOpen = this.entries.some((entry) => (
+    if (!this.sourcePickerScope) return;
+    const pickerOpen = !!this.cancelOverviewGesture || this.entries.some((entry) => (
       entry.suggestionsEl.style.display !== "none"
       || entry.recoveryEl.style.display !== "none"
     ));
-    if (pickerOpen && !this.sourcePickerScopeActive && this.sourcePickerScope) {
+    if (pickerOpen && !this.sourcePickerScopeActive) {
       this.app.keymap?.pushScope(this.sourcePickerScope);
       this.sourcePickerScopeActive = true;
     } else if (!pickerOpen) {
@@ -2606,11 +2618,11 @@ export class MsaModal extends MolBioModal {
     const importedSources = [...new Set(this.entries.flatMap(entry =>
       entry.sourceMode === "manual" && entry.vaultFileSource ? [entry.vaultFileSource] : []))];
     const sourceRevisions = importedSources.map(source => source.revision);
-    for (const entry of this.entries) {
+    for (const [rowName, entry] of this.runEntries) {
       if (entry.sourceMode !== "plasmid" || !entry.selectedVaultPlasmid) continue;
       const selected = entry.selectedVaultPlasmid;
       const range = this.parseAlignmentRegion(entry.regionInput.value) ?? undefined;
-      sourceRevisions.push({ path: selected.path, revision: selected.sourceRevision!,
+      sourceRevisions.push({ path: selected.path, revision: selected.sourceRevision!, rowName,
         inputRevision: msaSourceInputRevision(selected.plasmid, range), range });
     }
     const consensusThreshold = this.consensusThreshold ?? "plurality";
@@ -2897,6 +2909,7 @@ export class MsaModal extends MolBioModal {
     await nextFrame();
     await yieldRender();
     const rowStats = msaReferenceRows(aligned, alphabet, comparisonConsensus);
+    const conflicts = msaReadConflicts(aligned, alphabet, comparator.sequence);
     // Each row base against base, once, not once per column page.
     const baseIdentities = aligned.map((row) => msaRowBaseIdentity(row.sequence, comparator.sequence, alphabet));
 
@@ -3090,10 +3103,37 @@ export class MsaModal extends MolBioModal {
     names.createEl("pre", { text: aligned.map((row) => row.name + (row.orientation === "reverse-complement" ? " (reverse complement)" : "")).join("\n") });
     const overviewLabel = resultsEl.createDiv({ cls: "molbio-msa-overview-label", text: "Overview · substitutions above, gaps below" });
     overviewLabel.setAttribute("aria-description", "Click or use arrow keys to choose a column");
+    const visibleText = overviewLabel.createSpan({ cls: "molbio-msa-overview-visible" });
     if (rowStats.some(row => row.lowIdentityRegions?.length)) overviewLabel.append(" · shaded spans: low identity");
     await yieldRender();
-    const overview = await createMsaOverviewYielding(yieldRender, document, aligned, (column) => { void revealColumn(column); }, alphabet,
+    let overviewWidth = 0;
+    let previewColumn: number | null = null;
+    const overview = await createMsaOverviewYielding(yieldRender, document, aligned, (column) => {
+      const end = Number(gridEl.dataset.columnEnd);
+      if (overviewWidth) visibleText.textContent = "Viewing " + (column + 1).toLocaleString() + "–" + (column + overviewWidth).toLocaleString();
+      if (overviewWidth && overview.classList.contains("is-dragging")
+        && (previewColumn !== null || column < Number(gridEl.dataset.columnStart) - 1 || column + overviewWidth > end)) {
+        // A single movement may cross dozens of pages. Render just the
+        // visible letters until release, then restore a scrollable page.
+        previewColumn = column;
+        void renderGridPage(column, false, true);
+        return;
+      }
+      void revealColumn(column);
+    }, alphabet,
       comparisonConsensus === undefined ? {} : { consensus: comparisonConsensus });
+    overview.addEventListener("msa-overview-grab", event => {
+      this.cancelOverviewGesture = (event as CustomEvent<() => void>).detail;
+      this.syncSourcePickerScope();
+    });
+    overview.addEventListener("msa-overview-release", () => {
+      this.cancelOverviewGesture = undefined;
+      this.syncSourcePickerScope();
+      if (previewColumn === null || isAborted()) return;
+      const column = previewColumn;
+      previewColumn = null;
+      void revealColumn(column, true);
+    });
     resultsEl.appendChild(overview);
     const gridEl = resultsEl.createDiv({ cls: "molbio-msa-grid molbio-msa-horizontal" });
     gridEl.dataset.msaColorMode = activeColorMode;
@@ -3129,7 +3169,6 @@ export class MsaModal extends MolBioModal {
       lowIdentityRegions?: [number, number][],
       isReferenceOrConsensus = false,
     ): Promise<void> => {
-      pitchRow ??= target;
       let frag = document.createDocumentFragment();
       for (let col = colStart; col < colEnd; col++) {
         const ch = source[col] ?? "-";
@@ -3148,6 +3187,7 @@ export class MsaModal extends MolBioModal {
         } else {
           cls = getCharClass(lowIdentity ? "" : consCls, baseCls);
         }
+        if (!isReferenceOrConsensus && conflicts[col] && msaIsDefiniteResidue(ch, alphabet)) cls += " molbio-msa-read-conflict";
         const asDot = activeMatchDots && !isReferenceOrConsensus && !isGap && comparison === true;
         if (asDot) {
           cls += " is-match-dot";
@@ -3177,23 +3217,45 @@ export class MsaModal extends MolBioModal {
     let msaFind: ReturnType<typeof createMsaFind> | null = null;
     let requestedColumnStart = 0;
     let gridRenderGeneration = 0;
+    // Keep full-size pages for short alignments. Long imports need a smaller
+    // render window to keep up with large jumps across the overview.
+    const pageBudget = alignLen > 20_000
+      ? Math.min(MSA_MODAL_DOM_CELL_BUDGET, Math.max(8_000, renderedRowCount * 400))
+      : MSA_MODAL_DOM_CELL_BUDGET;
 
-    const buildGridPage = async (requestedStart: number): Promise<void> => {
+    const buildGridPage = async (requestedStart: number, previewOnly: boolean): Promise<void> => {
       const generation = ++gridRenderGeneration;
       const page = computeMsaColumnPage(
         renderedRowCount,
         alignLen,
         requestedStart,
-        MSA_MODAL_DOM_CELL_BUDGET,
+        pageBudget,
         pageChunk,
       );
-      requestedColumnStart = page.start;
+      if (previewOnly) {
+        sliceStarted = performance.now();
+        page.start = Math.floor(requestedStart / CHUNK) * CHUNK;
+        page.end = Math.min(alignLen, requestedStart + overviewWidth + CHUNK);
+      } else if (page.end < alignLen && requestedStart + overviewWidth > page.end) {
+        // Overlap the next page so one step at a boundary still moves one
+        // column. Leave some room for continued scrolling in both directions.
+        const extra = Math.max(overviewWidth, Math.floor(page.columnsPerPage / 4));
+        page.end = Math.min(alignLen, page.end + extra);
+        const capacity = Math.floor(MSA_MODAL_DOM_CELL_BUDGET / renderedRowCount / pageChunk) * pageChunk;
+        if (capacity > 0) {
+          const start = Math.ceil((page.end - capacity) / pageChunk) * pageChunk;
+          page.start = Math.max(page.start, Math.min(start, Math.floor(requestedStart / pageChunk) * pageChunk));
+        }
+      }
+      page.end = Math.min(page.end, page.start + Math.floor(MSA_MODAL_DOM_CELL_BUDGET / renderedRowCount));
+      page.estimatedCells = (page.end - page.start) * renderedRowCount;
+      requestedColumnStart = requestedStart;
       previousColumnsBtn.disabled = true;
       nextColumnsBtn.disabled = true;
       gridEl.setAttribute("aria-busy", "true");
-      pitchRow = undefined;
-      gridEl.replaceChildren();
-      const pageGrid = gridEl;
+      // Keep the previous page visible until its replacement is complete.
+      // Appending thousands of spans on screen forces repeated grid layout.
+      const pageGrid = gridEl.ownerDocument.createElement("div");
 
       for (let chunk = page.start; chunk < page.end; chunk = page.end) {
         if (isAborted() || generation !== gridRenderGeneration) return;
@@ -3266,7 +3328,7 @@ export class MsaModal extends MolBioModal {
 
           const seqEl = rowEl.createEl("span", { cls: "molbio-msa-seq-chars" });
           await appendChars(seqEl, seq.sequence, chunk, chunkEnd, stats.lowIdentityRegions, isReference);
-          await yieldRender();
+          if (performance.now() - sliceStarted >= 6) await yieldRender();
         }
 
         if (isAborted() || generation !== gridRenderGeneration) return;
@@ -3278,7 +3340,7 @@ export class MsaModal extends MolBioModal {
         });
         const consensusSeqEl = consensusRow.createEl("span", { cls: "molbio-msa-seq-chars" });
         await appendChars(consensusSeqEl, consensus, chunk, chunkEnd, undefined, true);
-        await yieldRender();
+        if (performance.now() - sliceStarted >= 6) await yieldRender();
 
         blockEl.dataset.chunkStart = String(chunk);
         blockEl.dataset.chunkEnd = String(chunkEnd);
@@ -3316,14 +3378,17 @@ export class MsaModal extends MolBioModal {
           }
         }
         barEl.appendChild(barFrag);
-        await yieldRender();
+        if (!previewOnly) await yieldRender();
       }
 
+      if (isAborted() || generation !== gridRenderGeneration) return;
+      pitchRow = pageGrid.querySelector<HTMLElement>(".molbio-msa-data-row .molbio-msa-seq-chars") ?? undefined;
+      gridEl.replaceChildren(...Array.from(pageGrid.childNodes));
       gridEl.dataset.columnStart = String(page.start + 1);
       gridEl.dataset.columnEnd = String(page.end);
       gridEl.dataset.estimatedDomCells = String(page.estimatedCells);
-      gridEl.scrollLeft = 0;
       refreshCharPitch();
+      gridEl.scrollLeft = previewOnly ? (requestedStart - page.start) * cachedCharPitch : 0;
       if (alphabet === "dna" && this.selectedSourceCodon) {
         const selectionResult = applyMsaSourceCodonSelection(gridEl, this.selectedSourceCodon);
         if (selectionResult.selectedAaCount < 1) {
@@ -3352,7 +3417,10 @@ export class MsaModal extends MolBioModal {
       cachedCharPitch = w > 0 ? w : 8;
     };
     const pitchResizeObserver = typeof ResizeObserver !== "undefined"
-      ? new ResizeObserver(() => refreshCharPitch())
+      ? new ResizeObserver(() => {
+          refreshCharPitch();
+          if (!pendingGridRender) emitVisibleColumn();
+        })
       : null;
     pitchResizeObserver?.observe(gridEl);
     let scrollRafId: number | null = null;
@@ -3363,14 +3431,16 @@ export class MsaModal extends MolBioModal {
       scrollRafId = null;
     };
     this.cleanupResultListeners = () => {
+      this.cancelOverviewGesture?.();
       pitchResizeObserver?.disconnect();
       cancelScheduledScroll();
     };
     signal?.addEventListener("abort", () => this.cleanupResultListeners?.(), { once: true });
 
     let pendingGridRender: Promise<void> | null = null;
-    const renderGridPage = async (requestedStart: number): Promise<void> => {
-      const pending = buildGridPage(requestedStart);
+    const renderGridPage = async (requestedStart: number, restoreScroll = false, previewOnly = false): Promise<void> => {
+      const left = gridEl.scrollLeft;
+      const pending = buildGridPage(requestedStart, previewOnly);
       pendingGridRender = pending;
       try {
         await pending;
@@ -3380,33 +3450,37 @@ export class MsaModal extends MolBioModal {
         if (pendingGridRender === pending) {
           pendingGridRender = null;
           gridEl.removeAttribute("aria-busy");
+          if (restoreScroll) gridEl.scrollLeft = left;
+          emitVisibleColumn();
         }
       }
     };
 
     let navigationGeneration = 0;
-    const revealColumn = async (column: number): Promise<void> => {
+    const revealColumn = async (column: number, restorePage = false): Promise<void> => {
       const generation = ++navigationGeneration;
       // A pending mount can reset scrolling even when the target is on the current page.
       while (pendingGridRender) await pendingGridRender;
       if (generation !== navigationGeneration || isAborted()) return;
       const start = Number(gridEl.dataset.columnStart) - 1;
       const end = Number(gridEl.dataset.columnEnd);
-      if (column < start || column >= end) await renderGridPage(column);
+      const crossesPage = end < alignLen && column + overviewWidth > end;
+      if (restorePage || column < start || column >= end || crossesPage) await renderGridPage(column);
       if (generation !== navigationGeneration || isAborted()) return;
       const pageStart = Number(gridEl.dataset.columnStart) - 1;
       gridEl.scrollLeft = Math.max(0, (column - pageStart) * cachedCharPitch);
+      emitVisibleColumn();
     };
     colorSelect.addEventListener("change", () => {
       activeColorMode = colorSelect.value as MsaColorMode;
       this.colorMode = activeColorMode;
       gridEl.dataset.msaColorMode = activeColorMode;
-      void renderGridPage(requestedColumnStart);
+      void renderGridPage(requestedColumnStart, true);
     });
     dotsCheckbox.addEventListener("change", () => {
       activeMatchDots = dotsCheckbox.checked;
       this.showMatchDots = activeMatchDots;
-      void renderGridPage(requestedColumnStart);
+      void renderGridPage(requestedColumnStart, true);
     });
 
     let findGeneration = 0;
@@ -3430,12 +3504,50 @@ export class MsaModal extends MolBioModal {
     } : undefined);
     pagingControls.before(msaFind.root);
     bindMsaFindShortcut(resultsEl, msaFind, this.app, this.scope);
-    const emitVisibleColumn = (): void => {
+    // Inspect only the visible ruler cells and a label's worth of overscan.
+    // A long final label may need the space of the preceding decade.
+    function fitRulerLabels(gutter: number, available: number): void {
+      const left = gridEl.getBoundingClientRect().left + gridEl.clientLeft + gutter;
+      const from = Math.max(0, Math.floor(gridEl.scrollLeft / cachedCharPitch) - 12);
+      const through = Math.ceil((gridEl.scrollLeft + available) / cachedCharPitch) + 12;
+      for (const ruler of Array.from(gridEl.querySelectorAll<HTMLElement>(".molbio-msa-ruler"))) {
+        let limit = left + available + 0.5;
+        for (let i = Math.min(through, ruler.children.length - 1); i >= from; i--) {
+          const label = ruler.children[i].firstElementChild as HTMLElement | null;
+          if (!label) continue;
+          const rect = label.getBoundingClientRect();
+          const fits = rect.left >= left - 0.5 && rect.right <= limit;
+          label.style.visibility = fits ? "" : "hidden";
+          if (fits) limit = rect.left - 4;
+        }
+      }
+    }
+    function gridBounds() {
+      const gutter = pitchRow?.previousElementSibling?.getBoundingClientRect().width ?? 0;
+      const padding = parseFloat(gridEl.ownerDocument.defaultView!.getComputedStyle(gridEl).paddingRight) || 0;
+      return { gutter, available: Math.max(0, gridEl.clientWidth - gutter - padding) };
+    }
+    function emitVisibleColumn(): void {
       scrollRafId = null;
-      if (isAborted()) return;
-      const column = Number(gridEl.dataset.columnStart) - 1 + Math.round(gridEl.scrollLeft / Math.max(1, cachedCharPitch));
-      overview.dispatchEvent(new CustomEvent("msa-column-visible", { detail: column }));
-    };
+      if (isAborted() || pendingGridRender || !gridEl.dataset.columnStart) return;
+      const first = Number(gridEl.dataset.columnStart) - 1;
+      const end = Number(gridEl.dataset.columnEnd);
+      const ViewEvent = gridEl.ownerDocument.defaultView?.CustomEvent ?? CustomEvent;
+      if (gridEl.clientWidth && pitchRow) {
+        // The sticky label and right padding are not alignment columns.
+        const { gutter, available } = gridBounds();
+        fitRulerLabels(gutter, available);
+        if (previewColumn !== null) return;
+        const visible = Math.max(1, Math.floor(available / cachedCharPitch));
+        overviewWidth = Math.min(visible, end - first);
+        overview.dispatchEvent(new ViewEvent("msa-window-columns", { detail: overviewWidth }));
+      }
+      const rightStop = gridEl.clientWidth > 0 && gridEl.scrollLeft > 0 &&
+        gridEl.scrollLeft + gridEl.clientWidth >= gridEl.scrollWidth - 1;
+      const column = rightStop ? end - overviewWidth : first + Math.round(gridEl.scrollLeft / Math.max(1, cachedCharPitch));
+      overview.dispatchEvent(new ViewEvent("msa-column-visible", { detail: column }));
+      if (overviewWidth) visibleText.textContent = "Viewing " + (column + 1).toLocaleString() + "–" + Math.min(end, column + overviewWidth).toLocaleString();
+    }
     gridEl.addEventListener("scroll", () => {
       if (scrollRafId !== null) return;
       scrollRafId = typeof requestAnimationFrame === "function"
@@ -3448,7 +3560,7 @@ export class MsaModal extends MolBioModal {
         renderedRowCount,
         alignLen,
         requestedColumnStart,
-        MSA_MODAL_DOM_CELL_BUDGET,
+        pageBudget,
         pageChunk,
       );
       this.selectedSourceCodon = null;
@@ -3459,7 +3571,7 @@ export class MsaModal extends MolBioModal {
         renderedRowCount,
         alignLen,
         requestedColumnStart,
-        MSA_MODAL_DOM_CELL_BUDGET,
+        pageBudget,
         pageChunk,
       );
       this.selectedSourceCodon = null;
@@ -3472,6 +3584,27 @@ export class MsaModal extends MolBioModal {
     await renderGridPage(0);
 
     if (isAborted()) return;
+    const gridStyle = gridEl.ownerDocument.defaultView?.getComputedStyle(gridEl);
+    const configuredSize = Math.max(11, parseFloat(gridStyle?.getPropertyValue("--molbio-msa-font-size") ?? "") || 13);
+    createMsaZoom(legendEl, gridEl, configuredSize, (scale, pointerX, edge) => {
+      const { gutter, available } = gridBounds();
+      const atEnd = pointerX === undefined && gridEl.scrollLeft > 0
+        && gridEl.scrollLeft + gridEl.clientWidth >= gridEl.scrollWidth - 1;
+      const anchor = pointerX === undefined ? (gridEl.scrollLeft === 0 ? 0 : available / 2)
+        : Math.max(0, Math.min(available, pointerX - gridEl.getBoundingClientRect().left - gridEl.clientLeft - gutter));
+      const column = (gridEl.scrollLeft + anchor) / cachedCharPitch;
+      gridEl.style.setProperty("--msa-grid-size", String(Math.round(configuredSize * scale)) + "px");
+      refreshCharPitch();
+      if (edge) {
+        // The new window may extend outside the mounted page.
+        overviewWidth = Math.min(alignLen, Math.max(1, Math.floor(gridBounds().available / cachedCharPitch)));
+        const first = edge.fixed - (edge.edge === "left" ? overviewWidth : 0);
+        void revealColumn(Math.max(0, Math.min(alignLen - overviewWidth, first)));
+        return;
+      }
+      gridEl.scrollLeft = atEnd ? gridEl.scrollWidth - gridEl.clientWidth : Math.max(0, column * cachedCharPitch - anchor);
+      emitVisibleColumn();
+    }, overview);
     preview.remove();
 
     // ── Collapsible pairwise identity matrix ──────────────────────────────
@@ -4178,7 +4311,9 @@ export class MsaModal extends MolBioModal {
     // The limits matter before the first run; once a result shows, only a reason does.
     const hasResult = !!this.resultsEl?.querySelector?.(".molbio-msa-result-content");
     const hint = reason
-      ? `${reason} ${kind === "builtin" ? "Choose an external backend or reduce the input." : "Reduce the input before aligning."}`
+      ? hasResult && kind === "builtin"
+        ? "You can explore and save this alignment. To realign these rows, choose an external backend or shorten the input. " + reason
+        : `${reason} ${kind === "builtin" ? "Choose an external backend or reduce the input." : "Reduce the input before aligning."}`
       : hasResult ? ""
       // Name the backend only when the user chose an external one.
       : `${kind === "builtin" ? "Up" : `${backend.label}: up`} to 50 sequences, ${(limits.maxLength / 1000).toLocaleString()} kb each, ${(limits.maxTotal / 1000).toLocaleString()} kb in total.`;
@@ -4308,7 +4443,7 @@ export class MsaModal extends MolBioModal {
     }
     const exportRows = msaExportRows(sequences, true);
     const fasta = exportRows.map((seq) => `>${seq.name}\n${seq.sequence}`).join("\n") + "\n";
-    const run = await runLocalModuleCommand(config, { text: fasta, filename: "input.fasta" }, { requireLocalApproval: true, vaultRoot, signal });
+    const run = await runLocalModuleCommand(config, { text: fasta, filename: "input.fasta", msaAlphabet: alphabet }, { requireLocalApproval: true, vaultRoot, signal });
     if (!run.ok) {
       // Surface stderr in failure messages so users can see the
       // actual tool diagnostic (e.g. "No such file or directory",

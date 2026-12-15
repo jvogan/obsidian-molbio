@@ -236,7 +236,7 @@ function cleanTarget(value: string): string {
     .split("|")[0]
     .trim()
     // Obsidian heading/block fragments are link metadata, not filesystem
-    // names. Leaving them here used to create `Sample#Results.md` stubs.
+    // names. Strip them before constructing the stub path.
     .replace(/[\#\^].*$/, "")
     .trim();
 }

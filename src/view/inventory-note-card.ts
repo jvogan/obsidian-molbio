@@ -1,6 +1,8 @@
 import type { App, TFile } from "obsidian";
 import { type InventoryItem, parseInventoryAmount, parseInventoryItemMarkdown } from "../notebook-inventory";
 import { inventoryCardFacts, timeZoneLabel } from "../inventory-note-view";
+import { buildLotHistory, type ParsedInventoryTransaction } from "./inventory-ui-helpers";
+import { KIND_LABELS, formatTimestamp, readLotRecords } from "./inventory-lot-history";
 import { activatePersistentPageView } from "./page-view-navigation";
 import { isNotebookEntryFrontmatter } from "../notebook-templates";
 import { isRepairStubFrontmatter } from "../notebook-repair-policy";
@@ -29,11 +31,39 @@ function parentStockNote(app: App, item: InventoryItem): TFile | null {
   }) ?? app.metadataCache.getFirstLinkpathDest(ref, item.path);
 }
 
+let nextCardId = 0;
+
+function addHistoryRow(list: HTMLElement, record: ParsedInventoryTransaction) {
+  const row = list.createDiv({ attr: { role: "listitem" } });
+  row.createSpan({ cls: "molbio-inventory-history-meta", text: formatTimestamp(record.timestamp) });
+  const changes: string[] = [];
+  const change = (before?: string, after?: string, label = "") => {
+    if (before !== after) changes.push(label + (before ?? "—") + " → " + (after ?? "—"));
+  };
+  change(record.beforeAmount, record.afterAmount);
+  if (!changes.length && record.amountDelta) changes.push(record.amountDelta);
+  change(record.beforeStatus, record.afterStatus);
+  change(record.fromLocation, record.toLocation);
+  change(record.beforeFreezeThaw, record.afterFreezeThaw, "Freeze cycles ");
+  const kind = record.kind ? KIND_LABELS[record.kind] : "Transaction";
+  // Inline text keeps a wrapped name with its transaction even in a narrow pane.
+  row.append("\u2002", kind);
+  if (changes.length) row.append(" ", changes.join(" · "));
+  if (record.actor) {
+    row.append("\u2002");
+    row.createSpan({ cls: "molbio-inventory-history-meta", text: record.actor });
+  }
+}
+
 function drawCard(app: App, el: HTMLElement, item: InventoryItem) {
   el.empty();
   el.className = "molbio-inventory-history-row molbio-inventory-note-card";
   const head = el.createDiv({ cls: "molbio-inventory-history-row-head" });
   const name = head.createEl("strong", { text: item.name || item.id });
+  const id = "molbio-stock-" + (++nextCardId);
+  name.id = id;
+  el.setAttribute("role", "group");
+  el.setAttribute("aria-labelledby", name.id);
   const state = head.createSpan({ cls: "molbio-inventory-note-card-state" });
   const label = item.status.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase());
   // The status reads as the Inventory list's does (amber for Low, green for In stock); its word carries the status too.
@@ -77,15 +107,17 @@ function drawCard(app: App, el: HTMLElement, item: InventoryItem) {
   }
   // The card's quiet type size keeps the entry links level with their label and the row as tall with links as without.
   const usedIn = el.createDiv({ cls: "molbio-inventory-history-detail molbio-inventory-note-card-quiet molbio-print-screen" });
+  type NotebookHost = { settings?: { notebookTemplatesFolder?: string } };
+  const registry = (app as App & { plugins?: { plugins?: Record<string, NotebookHost> } }).plugins?.plugins;
+  const templates = () => getMolBioPlugin(registry)?.settings?.notebookTemplatesFolder;
   let previous: string[] | undefined;
   const refreshEntries = (deletedPath?: string) => {
-    const backlinks = Object.entries(app.metadataCache.resolvedLinks)
-      .filter(([path, targets]) => targets[item.path] && path !== item.path && path !== deletedPath && /\.md$/i.test(path))
-      .map(([path]) => ({ path }));
-    type NotebookHost = { settings?: { notebookTemplatesFolder?: string } };
-    const registry = (app as App & { plugins?: { plugins?: Record<string, NotebookHost> } }).plugins?.plugins;
+    const links = app.metadataCache.resolvedLinks;
+    const backlinks = Object.keys(links)
+      .filter(path => links[path][item.path] && path !== item.path && path !== deletedPath && /\.md$/i.test(path))
+      .map(path => ({ path }));
     const scope = {
-      notebookTemplatesFolder: getMolBioPlugin(registry)?.settings?.notebookTemplatesFolder,
+      notebookTemplatesFolder: templates(),
       exportRoots: vaultExportRoots(app, backlinks),
       excludeShareExports: true,
     };
@@ -122,8 +154,73 @@ function drawCard(app: App, el: HTMLElement, item: InventoryItem) {
     const button = actions.createEl("button", { text, cls: action === "useStock" ? "mod-cta" : "", attr: { type: "button" } });
     button.addEventListener("click", () => void openInInventory(app, item, action));
   }
+  const toggle = actions.createEl("button", {
+    text: "Lot history",
+    attr: { type: "button", "aria-expanded": "false" },
+  });
+  let panel: HTMLElement | undefined;
+  const paths = new Set<string>();
+  const close = () => {
+    panel?.remove();
+    panel = undefined;
+    paths.clear();
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.removeAttribute("aria-controls");
+  };
+  const open = async () => {
+    close();
+    const host = el.createDiv({
+      cls: "molbio-inventory-history-wrap molbio-print-screen",
+      attr: { id: id + "-history" },
+    });
+    panel = host;
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-controls", host.id);
+    const status = host.createDiv({ cls: "molbio-inventory-history-meta", attr: { role: "status" }, text: "Loading history…" });
+    const current = () => panel === host;
+    try {
+      const notebookTemplatesFolder = templates();
+      if (!isDefaultScopePath(item.path, { notebookTemplatesFolder, excludeShareExports: true, exportRoots: vaultExportRoots(app, [item]) })) {
+        status.textContent = "Open the original stock note to see its history.";
+        return;
+      }
+      const result = await readLotRecords(app, item.id, current, [], notebookTemplatesFolder, paths);
+      if (!current() || !result) return;
+      const records = buildLotHistory(result.records, item.id);
+      if (result.unreadable) status.textContent = "Some records could not be read. Reopen history to retry.";
+      else if (!records.length) status.textContent = "No recorded transactions.";
+      else status.remove();
+      if (!records.length) return;
+      const list = host.createDiv({ cls: "molbio-inventory-history-list", attr: { role: "list" } });
+      let shown = 0;
+      const more = host.createEl("button", { text: "Show more", attr: { type: "button" } });
+      const next = () => {
+        const start = shown;
+        const end = Math.min(records.length, start + 5);
+        for (; shown < end; shown++) addHistoryRow(list, records[shown]);
+        if (start > 0) list.children[start]?.scrollIntoView?.({ block: "nearest" });
+        if (shown === records.length) {
+          if (more.ownerDocument.activeElement === more) toggle.focus({ preventScroll: true });
+          more.remove();
+        }
+      };
+      more.addEventListener("click", next);
+      next();
+    } catch {
+      if (current()) status.textContent = "Could not load lot history. Reopen it to retry.";
+    }
+  };
+  toggle.addEventListener("click", () => panel ? close() : void open());
+  const refreshHistory = (path: string, fm?: Record<string, unknown>) => {
+    const changedId = fm?.["item-id"] ?? fm?.itemId ?? fm?.item_id;
+    const previousPanel = panel;
+    if (previousPanel && (paths.has(path) || (typeof changedId === "string" && changedId.trim() === item.id))) {
+      // Several transactions can reach the cache in the same turn.
+      queueMicrotask(() => { if (previousPanel === panel) void open(); });
+    }
+  };
   refreshEntries();
-  return { name, refreshEntries };
+  return { name, refreshEntries, refreshHistory, close, toggle, itemId: item.id };
 }
 
 /**
@@ -160,23 +257,39 @@ export function mountInventoryCard(app: App, el: HTMLElement, path: string, sour
   };
   const draw = (text: string) => {
     try {
-      card = drawCard(app, el, parseInventoryItemMarkdown(text, path));
+      const item = parseInventoryItemMarkdown(text, path);
+      const reopen = card?.itemId === item.id && card.toggle.getAttribute("aria-expanded") === "true";
+      const focused = card && card.toggle === el.ownerDocument.activeElement;
+      card?.close();
+      card = drawCard(app, el, item);
       syncName();
+      if (reopen) card.toggle.click();
+      if (focused) card.toggle.focus({ preventScroll: true });
     } catch {
-      // A note the parser refuses keeps its own text; the card stays out of the way.
+      // Do not leave actions or history for a previous version of an unreadable note.
+      card?.close();
+      card = undefined;
+      el.empty();
+      el.removeAttribute("aria-labelledby");
+      el.removeAttribute("role");
     }
   };
-  const ref = app.metadataCache.on("changed", (file, data) => {
+  const ref = app.metadataCache.on("changed", (file, data, cache) => {
     if (file.path === path) draw(data);
+    else card?.refreshHistory(file.path, cache?.frontmatter);
   });
   const linksRef = app.metadataCache.on("resolved", () => card?.refreshEntries());
-  const deletedRef = app.metadataCache.on("deleted", file => card?.refreshEntries(file.path));
+  const deletedRef = app.metadataCache.on("deleted", file => {
+    card?.refreshEntries(file.path);
+    card?.refreshHistory(file.path);
+  });
   draw(source);
   // Live Preview creates the widget before inserting it beneath the note title.
   const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleSyncName);
   observer?.observe(el);
   return () => {
     disposed = true;
+    card?.close();
     const cancel = view?.cancelAnimationFrame ?? (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null);
     if (syncRaf && cancel) cancel(syncRaf);
     syncRaf = 0;

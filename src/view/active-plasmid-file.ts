@@ -13,13 +13,9 @@ import { workbenchLeavesByRecency } from "./molecular-workbench-navigation";
 /**
  * Resolve the plasmid-bearing markdown file the user is currently working with.
  *
- * Reading `app.workspace.getActiveFile()` directly silently breaks inside
- * the Molecular Workbench leaf: the workbench
- * is a fileless `ItemView`, so `getActiveFile()` returns null when it is
- * focused — which is exactly where the workbench's own Cloning / Features
- * surfaces dispatch commands AND where the Gibson / PCR / Gateway modals are
- * opened from. The result was dead commands (fixed in main.ts) and modals that
- * opened but failed to prefill the focused plasmid.
+ * The Molecular Workbench is a fileless `ItemView`. When it has focus,
+ * `app.workspace.getActiveFile()` can return null even when the Workbench
+ * is displaying a plasmid.
  *
  * This resolver returns the active Molecular Workbench file when the workbench
  * owns focus, otherwise the active markdown file, otherwise a visible

@@ -25,7 +25,7 @@ import { BLOSUM62 } from "./blosum62";
 import { dnaIupacBaseMask } from "./iupac-match";
 import { msaCompareResidues, msaColumnHasAmbiguity, msaConservationFraction, msaColumnConservationSymbol, msaIsDefiniteResidue } from "./msa-conservation";
 import { consolidateReplacedResult, withAlignedRows } from "./replaced-spans";
-import { msaDirectComparison, type MsaDirectComparison } from "./msa-reference-stats";
+import { formatMsaPercent, msaDirectComparison, type MsaDirectComparison } from "./msa-reference-stats";
 import type { LocalModuleRunScope } from "../modules/local-modules";
 export { msaConservationFraction, msaColumnConservationSymbol } from "./msa-conservation";
 export { consolidateReplacedSpans, consolidateReplacedResult } from "./replaced-spans";
@@ -1834,7 +1834,7 @@ export function computeMsaConsensus(
   alphabet: MsaAlphabet,
   threshold: MsaConsensusThreshold = "plurality",
 ): string {
-  const seqs = aligned.map((a) => a.sequence);
+  const seqs = aligned.map((a) => a.sequence.toUpperCase());
   const len = seqs[0]?.length ?? 0;
   const nSeqs = seqs.length;
   if (nSeqs === 0 || len === 0) return "";
@@ -2109,7 +2109,7 @@ export function computeMsaPairwiseIdentityMatrix(
   return { names, identities };
 }
 
-/** Serialize an N×N pairwise identity matrix as RFC-4180 CSV (percentages, 1 decimal). */
+/** Serialize the same percentages shown in the matrix, with empty cells for unavailable comparisons. */
 export function formatMsaIdentityMatrixCsv(
   names: readonly string[],
   identities: readonly (readonly (number | null)[])[],
@@ -2122,7 +2122,7 @@ export function formatMsaIdentityMatrixCsv(
       csvCell(names[i]),
       ...names.map((_, j) => {
         const value = identities[i]?.[j];
-        return value === null || value === undefined ? "" : (value * 100).toFixed(1);
+        return value === null || value === undefined ? "" : formatMsaPercent(value).slice(0, -1);
       }),
     ];
     lines.push(row.join(","));
@@ -2215,6 +2215,45 @@ export interface ClustalAlnParseResult {
   warnings: string[];
 }
 
+/** Missing chunks can cancel out across blocks, leaving equal final lengths but unrelated columns. */
+function interleavedMsaRows(format: "Clustal" | "Stockholm", errors: string[]) {
+  const rows = new Map<string, string>();
+  const blockNames = new Set<string>();
+  let start = 0;
+  let width = 0;
+  let continued = false;
+  let blockError: string | undefined;
+  return {
+    nextBlock() {
+      start += width;
+      width = 0;
+      blockNames.clear();
+    },
+    append(name: string, chunk: string, line: number) {
+      if (blockNames.has(name)) {
+        errors.push(`Duplicate ${format} sequence name "${name}" in block at line ${line}`);
+        return;
+      }
+      const previous = rows.get(name) ?? "";
+      if (previous) continued = true;
+      if (previous.length !== start) {
+        blockError ??= `${format} sequence "${name}" at line ${line} is missing columns from an earlier block.`;
+      }
+      if (!blockNames.size) width = chunk.length;
+      else if (chunk.length !== width) {
+        blockError ??= `${format} block has different lengths at line ${line}: expected ${width} columns for "${name}", found ${chunk.length}`;
+      }
+      blockNames.add(name);
+      rows.set(name, previous + chunk);
+    },
+    aligned() {
+      // Stockholm annotations may separate complete, unwrapped rows with blank lines.
+      if (blockError && (continued || format === "Clustal")) errors.push(blockError);
+      return Array.from(rows, ([name, sequence]) => ({ name, sequence }));
+    },
+  };
+}
+
 /**
  * Parse a ClustalW .aln format file.
  * Format: header line ("CLUSTAL W..." or "CLUSTAL O..."), blank line, then
@@ -2249,10 +2288,7 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
   }
   lineIdx++; // skip header
 
-  // Accumulate sequences per name
-  const seqMap = new Map<string, string>();
-  const nameOrder: string[] = [];
-  const blockNames = new Set<string>();
+  const rows = interleavedMsaRows("Clustal", errors);
 
   // Sequence line detection: at least 2 tokens where the second token is an
   // alignment chunk. `*` is a valid protein stop symbol and is also accepted
@@ -2274,7 +2310,7 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
   for (; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx];
     const trimmed = line.trim();
-    if (!trimmed) { blockNames.clear(); continue; } // blank line between blocks
+    if (!trimmed) { rows.nextBlock(); continue; }
     if (isConservationLine(line)) continue; // skip conservation lines
     // Kalign's Clustal output keeps the entire FASTA definition before the
     // aligned chunk. Match the final chunk and retain the FASTA identifier.
@@ -2285,23 +2321,7 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
         errors.push(`Malformed Clustal sequence row at line ${lineIdx + 1}`);
         continue;
       }
-      const name = tokens[0];
-      if (blockNames.has(name)) {
-        errors.push(`Duplicate Clustal sequence name "${name}" in block at line ${lineIdx + 1}`);
-        continue;
-      }
-      blockNames.add(name);
-      let chunk = tokens[1];
-      // Strip trailing position number (e.g., "ATCG-- 120" → "ATCG--")
-      // tokens[2] if it's all digits is the position counter
-      if (tokens.length >= 3 && /^\d+$/.test(tokens[tokens.length - 1])) {
-        chunk = tokens[1];
-      }
-      if (!seqMap.has(name)) {
-        seqMap.set(name, "");
-        nameOrder.push(name);
-      }
-      seqMap.set(name, (seqMap.get(name) ?? "") + chunk.toUpperCase());
+      rows.append(tokens[0], tokens[1].toUpperCase(), lineIdx + 1);
     } else {
       // Ignoring a malformed chunk in a later block can leave all rows the
       // same (truncated) length and falsely report a successful alignment.
@@ -2309,23 +2329,13 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
     }
   }
 
-  if (nameOrder.length === 0) {
-    return { ok: false, aligned: [], errors: ["No sequence lines found"], warnings };
+  const aligned = rows.aligned();
+  if (aligned.length === 0) {
+    return { ok: false, aligned, errors: ["No sequence lines found"], warnings };
   }
-
-  if (nameOrder.length < 2) {
-    return {
-      ok: false,
-      aligned: nameOrder.map((name) => ({ name, sequence: seqMap.get(name) ?? "" })),
-      errors: [`Clustal alignment requires at least 2 sequences; found ${nameOrder.length}`],
-      warnings,
-    };
+  if (aligned.length < 2) {
+    return { ok: false, aligned, errors: [`Clustal alignment requires at least 2 sequences; found ${aligned.length}`], warnings };
   }
-
-  const aligned = nameOrder.map((name) => ({
-    name,
-    sequence: seqMap.get(name) ?? "",
-  }));
 
   if (errors.length > 0) {
     return { ok: false, aligned, errors, warnings };
@@ -2677,9 +2687,7 @@ export function parseStockholm(source: string): AlignedFastaParseResult {
     return { ok: false, aligned: [], errors: ["Empty input"], warnings };
   }
 
-  const seqMap = new Map<string, string>();
-  const order: string[] = [];
-  const blockNames = new Set<string>();
+  const rows = interleavedMsaRows("Stockholm", errors);
   const lines = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
   const header = lines.find((line) => line.trim());
   if (header && !header.trim().startsWith("# STOCKHOLM")) {
@@ -2689,7 +2697,7 @@ export function parseStockholm(source: string): AlignedFastaParseResult {
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const line = lines[lineIndex];
     const trimmed = line.trim();
-    if (!trimmed) { blockNames.clear(); continue; }
+    if (!trimmed) { rows.nextBlock(); continue; }
     // Preserve the existing trailing-prose tolerance but never drop a second
     // alignment record silently.
     if (trimmed === "//") {
@@ -2703,25 +2711,15 @@ export function parseStockholm(source: string): AlignedFastaParseResult {
       errors.push(`Malformed Stockholm sequence row at line ${lineIndex + 1}`);
       continue;
     }
-    const name = tokens[0];
-    if (blockNames.has(name)) {
-      errors.push(`Duplicate Stockholm sequence name "${name}" in block at line ${lineIndex + 1}`);
-      continue;
-    }
-    blockNames.add(name);
-    const chunk = tokens[1];
+    const [name, chunk] = tokens;
     if (!/^[A-Za-z.\-*]+$/.test(chunk)) {
       errors.push(`Stockholm sequence "${name}" contains unsupported alignment characters at line ${lineIndex + 1}`);
       continue;
     }
-    if (!seqMap.has(name)) {
-      seqMap.set(name, "");
-      order.push(name);
-    }
-    seqMap.set(name, (seqMap.get(name) ?? "") + chunk.toUpperCase().replace(/\./g, "-"));
+    rows.append(name, chunk.toUpperCase().replace(/\./g, "-"), lineIndex + 1);
   }
 
-  const aligned = order.map((name) => ({ name, sequence: seqMap.get(name) ?? "" }));
+  const aligned = rows.aligned();
   if (errors.length > 0) {
     return { ok: false, aligned, errors, warnings };
   }

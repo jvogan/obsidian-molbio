@@ -1725,8 +1725,7 @@ function serializeYamlArrayItem(value: unknown, indent: number): string[] {
     const firstValue = (value as Record<string, unknown>)[firstKey];
     // Keep the compact inline form for a scalar first field (existing
     // activity YAML and human-authored notes rely on this shape), but switch
-    // to block form whenever that first value is nested. The old code always
-    // used the scalar serializer, corrupting nested arrays/objects.
+    // to block form whenever that first value is nested.
     const lines = isPlainObject(firstValue) || Array.isArray(firstValue)
       ? [`${pad}-`]
       : [`${pad}- ${serializeYamlKey(firstKey)}: ${serializeYamlScalar(firstValue)}`];

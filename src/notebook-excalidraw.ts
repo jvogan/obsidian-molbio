@@ -10,9 +10,7 @@
  *  - DETERMINISTIC: identical input → identical output. Sequential
  *    `${prefix}-${index}` ids; constant `seed`/`version`/`versionNonce`.
  *  - PROGRESSIVE: each emitter takes a self-contained input shape.
- *  - LAYOUT-RIGHT-NOT-PERFECT: feature-arc placement is polar-mid-angle
- *    approximation (no per-feature tangent rotation). "Looks right in
- *    Excalidraw" is the bar.
+ *  - Circular maps place each feature marker at its midpoint angle.
  */
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -300,7 +298,7 @@ function line(o: LineOpts): ExLine {
   };
 }
 
-// ── Polish: source-link + annotations group ────────────────────────────────
+// ── Source-link + annotations group ────────────────────────────────────────
 
 /**
  * Build a top-right source-link text element. Empty/missing path produces

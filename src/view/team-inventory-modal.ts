@@ -537,6 +537,8 @@ function vaultStatusSentence(status: string | null, message: string): string {
 
 const AWAY_SENTENCE = "The team hub's disk is not connected. Moved this vault here? Reconnect as the team hub. A copy? Connect the original's disk first.";
 const TEAM_OFF = "This vault's team was turned off, so there is nothing to request.";
+const HUB_ARCHIVE = "MolBio removes team token files. The local archive keeps the hub's signing secret, request history and full note copies outside the vault.";
+const MEMBER_ARCHIVE = "MolBio removes local team token files, the request key and the list of sent requests. Settings and drafts stay on this computer.";
 const PAUSED_POINTER = "Requests are paused. The status above says why.";
 const REPAIRED = "Records repaired. Requests can be applied again.";
 /** The team hub's turn-off record is in this vault (the status box offers Leave the team): every sentence says the team was turned off. */
@@ -1487,8 +1489,9 @@ export class TeamInventoryModal extends MolBioModal {
       moved.addClass("has-action");
       this.button(moved, "Join the new team…", "open-access-join", () => { this.tab = "access"; this.focusTarget = "join-team-name"; this.render(); }, { cta: true });
     } else if (view.staleMarker) {
-      const old = problemRow(message, "warn", view.problem
-        ?? `This vault has an old team file for ${view.team ?? "a team"}, which was turned off. Remove the old team file to keep using this vault on its own.`);
+      const problem = view.problem
+        ?? `This vault has an old team file for ${view.team ?? "a team"}, which was turned off. Remove the old team file to keep using this vault on its own.`;
+      const old = problemRow(message, "warn", view.configured && !view.leaveNeedsTeamName ? `${problem} ${MEMBER_ARCHIVE}` : problem);
       old.addClass("has-action");
       // Settings still held for the old team are left first; a team hub types the team name in the Access tab.
       if (!view.configured) this.button(old, "Remove the old team file", "remove-stale-marker", () => void this.removeStaleMarker(), { cta: true });
@@ -1504,7 +1507,7 @@ export class TeamInventoryModal extends MolBioModal {
       }
     } else if (teamTurnedOff(view)) {
       // The team was turned off: say when, and leave from here (the runtime's "Leave the team in Team inventory" is the button).
-      const closed = problemRow(message, "warn", `${(view.problem ?? "").replace(/\s*Leave the team in Team inventory to use this vault on its own\.$/, "")} Leaving keeps your stock notes as they are.`);
+      const closed = problemRow(message, "warn", `${(view.problem ?? "").replace(/\s*Leave the team in Team inventory to use this vault on its own\.$/, "")} Leaving keeps your stock notes as they are. ${MEMBER_ARCHIVE}`);
       closed.addClass("has-action");
       this.button(closed, "Leave the team", "leave-team-status", () => void this.leaveTeam(false), { cta: true });
     } else if (view.markerMissing) {
@@ -1574,8 +1577,8 @@ export class TeamInventoryModal extends MolBioModal {
   private renderFirstRun(root: HTMLElement, view: View): void {
     if (this.farewell) note(root, this.farewell, "molbio-ti-farewell").setAttribute("role", "status");
     const intro = section(root, "Share one inventory across your team's computers");
-    note(intro, "One computer, the team hub, records every stock change. Other computers send requests; someone at the hub applies each one.");
-    note(intro, "Stock notes stay plain text files in this vault. Nothing changes until setup finishes.");
+    note(intro, "One computer, the team hub, records every stock change. Other computers send requests for the hub to review.");
+    note(intro, "Stock notes stay in this vault as plain text. Your sync service shares them with other computers.");
     this.renderEnable(root, view);
     const strip = root.createDiv({ cls: "molbio-ti-first-activity" });
     this.renderActivity(strip, view);
@@ -1719,9 +1722,9 @@ export class TeamInventoryModal extends MolBioModal {
       if (again && !this.vaultName && member.lastName) this.vaultName = member.lastName.slice(0, 60);
       // The status box already says refused or removed; the banner says only how to ask again.
       if (again) banner(box, "info", VAULT_ASK_AGAIN);
-      else note(box, "This computer can send stock requests to the team hub through the shared folder. The person who runs the team hub approves it once.");
+      else note(box, "After approval, this computer sends requests through the shared folder and keeps a local list. The hub keeps request history and full note copies even after you leave.");
       this.textInput(box, "Name for this computer", "vault-name", this.vaultName, value => { this.vaultName = value; },
-        { placeholder: "Workstation Mac", desc: "The team hub sees this name. 1 to 60 characters." });
+        { placeholder: "Workstation Mac", desc: "Anyone with folder access can read this name and your requests. Use 1 to 60 characters." });
       const actions = box.createDiv({ cls: "molbio-ti-actions" });
       this.button(actions, again ? "Ask again" : "Ask to join", "vault-join", () => void this.askToJoin(again), { cta: true,
         gate: () => { const name = this.vaultName.trim(); return !name ? "Enter a name for this computer." : name.length > 60 ? "Use at most 60 characters." : false; } });
@@ -1944,7 +1947,7 @@ export class TeamInventoryModal extends MolBioModal {
 
   private renderEnable(panel: HTMLElement, view: View): void {
     const box = section(panel, "Turn on team inventory",
-      "This computer becomes the team hub. Each stock note enters the team record as it is now.");
+      "This computer becomes the team hub. It saves full Markdown copies of stock and linked plasmid notes. These stay in plain text outside the vault after the team closes.");
     banner(box, "warn", "Before you start", "Back up the vault and fix every Inventory Health issue. An unfinished inventory change stops setup.");
     note(box, "Joining someone else's team? Do not turn it on here. Wait for the shared folder to sync, then reopen Team inventory.");
     this.textInput(box, "Team inventory name", "enable-name", this.enableName, value => { this.enableName = value; },
@@ -3733,7 +3736,8 @@ export class TeamInventoryModal extends MolBioModal {
     const leaving = view.markerMissing || view.staleMarker && view.configured;
     if (leaving && (view.leaveNeedsTeamName || this.leaveNeedsName)) {
       const box = section(panel, "Stop using team inventory");
-      note(box, view.staleMarker ? "Leaving now lets this computer change stock on its own." : "Leaving now lets this computer change stock on its own. If the team is still running, those changes will appear on the team hub as changed outside Team inventory.");
+      const warning = view.staleMarker ? "" : " If the team is still running, those changes will appear on the team hub as changed outside Team inventory.";
+      note(box, `Leaving now lets this computer change stock on its own.${warning} ${view.role === "admin" ? HUB_ARCHIVE : MEMBER_ARCHIVE}`);
       this.textInput(box, typeLabel(view.team, "to leave"), "leave-name", this.stopName, value => { this.stopName = value; });
       const actions = box.createDiv({ cls: "molbio-ti-actions" });
       this.button(actions, "Leave anyway", "leave-team", () => void this.leaveTeam(true), {
@@ -3743,7 +3747,7 @@ export class TeamInventoryModal extends MolBioModal {
     }
     if (leaving) {
       const box = section(panel, "Stop using team inventory",
-        "Leaving forgets this computer's team connection. Stock notes stay as they are, and you change stock on this computer directly again.");
+        `Leaving keeps stock notes unchanged and lets you edit them here again. ${MEMBER_ARCHIVE}`);
       const actions = box.createDiv({ cls: "molbio-ti-actions" });
       this.button(actions, "Leave team inventory on this computer", "leave-team", () => void this.leaveTeam(false), { danger: true });
       return;
@@ -3767,9 +3771,9 @@ export class TeamInventoryModal extends MolBioModal {
     details.addEventListener("toggle", () => { this.lostHubOpen = details.open; });
     details.createEl("summary", { text: "The team hub's computer is gone for good" });
     const body = details.createDiv({ cls: "molbio-ti-section" });
-    note(body, "This ends the team from this computer: it removes the team file from the vault, and this computer can change stock on its own. "
-      + "Each other computer then shows that the team file is missing and can leave the team. The old team's history stays on the lost computer. "
-      + "If the team hub is in fact still running, it can put the team file back, and this computer then joins the team again.");
+    note(body, "This removes the shared team file. You can edit stock here, and other computers can leave the team. "
+      + `${MEMBER_ARCHIVE} This cannot erase the lost hub's credentials, history or full note copies. `
+      + "If the hub is still running, it can put the team file back and this computer will rejoin.");
     this.textInput(body, typeLabel(view.team, "to end it"), "end-lost-name", this.stopName, value => { this.stopName = value; });
     const actions = body.createDiv({ cls: "molbio-ti-actions" });
     this.button(actions, "End this team from this computer", "end-lost-team", () => void this.endLostTeam(), {
@@ -3780,9 +3784,8 @@ export class TeamInventoryModal extends MolBioModal {
   /** A member whose team was set up again joins the new team, after typing its name. */
   private renderJoinReplaced(panel: HTMLElement, team: { name: string; previous: string; formerHub: boolean }): void {
     const box = section(panel, "Join the new team");
-    // Everything one click removes, and who to ask first; a former hub gets its own sentence.
-    if (team.formerHub) note(box, `Joining ends this computer's work as the team hub for ${team.previous}. Its team record and history stay on this computer's disk, and Team inventory no longer shows them. Requests still waiting here are not answered. Your stock notes are unchanged. Do this only if your team set up team inventory again on another computer: anyone who can write to the shared folder can change the team file.`);
-    else note(box, `Joining removes this computer's settings for ${team.previous}, its join code, its list of sent requests and any request the old team hub has not picked up. Your stock notes are unchanged. Ask the person who runs the team hub first: anyone who can write to the shared folder can change the team file.`);
+    if (team.formerHub) note(box, `Joining ends this computer's work as the team hub for ${team.previous}. ${HUB_ARCHIVE} Pending requests here go unanswered. Stock notes stay unchanged. Confirm that your team set up a new hub first. Anyone who can write to the shared folder can change the team file.`);
+    else note(box, `Joining disconnects this computer from ${team.previous}. ${MEMBER_ARCHIVE} MolBio tries to remove your pending requests and answers from the shared folder. Stock notes stay unchanged. Check with the hub admin first. Anyone who can write to the shared folder can change the team file.`);
     this.textInput(box, typeLabel(team.name, "to join it"), "join-team-name", this.stopName, value => { this.stopName = value; });
     const actions = box.createDiv({ cls: "molbio-ti-actions" });
     this.button(actions, `Join ${team.name}`, "join-team", () => void this.joinReplaced(team.name), {
@@ -3810,7 +3813,7 @@ export class TeamInventoryModal extends MolBioModal {
   private renderTurnOff(panel: HTMLElement, view: View, allowed: boolean): void {
     const team = view.team ?? "this team";
     const box = section(panel, "Stop using team inventory",
-      "Turning it off declines every waiting request and leaves every computer's stock notes as they are. This computer keeps the team record on disk.");
+      `Turning it off declines every waiting request and leaves stock notes unchanged. ${HUB_ARCHIVE}`);
     note(box, "Afterwards, each member must open Team inventory and choose Leave before it can change stock again.");
     this.textInput(box, typeLabel(view.team, "to confirm"), "close-name", this.stopName, value => { this.stopName = value; });
     const actions = box.createDiv({ cls: "molbio-ti-actions" });

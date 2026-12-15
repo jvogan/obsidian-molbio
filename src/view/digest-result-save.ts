@@ -1,7 +1,8 @@
 import { writeWithPrivateOwnership, captureStandaloneExportPrivacy, prepareStandaloneReportSave, type StandaloneExportPrivacy } from "../standalone-export-privacy";
 /** Shared digest Save writer: the UI and bridge persist identical report/PNG artifacts. */
 import { CreatedOutputPartialCommitError, deleteUnchangedCreatedOutput } from "../vault-created-output";
-import { TFile, type App } from "obsidian";
+import { vaultPathLockKey, withVaultPathLocks } from "../vault-write-lock";
+import type { App, TFile } from "obsidian";
 import { configuredReportFolder, ensureGeneratedOutputFolder, findUnusedVaultPath, sanitizeVaultSegment } from "../vault-names";
 import { generatedFolder } from "../molbio-folders";
 import { buildDigestExportReportNote, type DigestReportArtifact } from "../plasmid/digest-report";
@@ -167,12 +168,33 @@ export async function prepareDigestResultGel(snapshot: DigestResultSaveSnapshot,
   return rasterize(svg, image.width, image.height);
 }
 
-/** New results never overwrite; any failed report or post-save step removes this action's files. */
+/** Capture the create result before a later save step can yield to another writer.
+ * Binary callers keep an independent copy of the bytes supplied to the vault.
+ */
+export function captureDigestOutput(
+  app: App, file: TFile, path: string, expected: string | ArrayBuffer, outputPathsLocked = false,
+) {
+  const size = file.stat?.size;
+  const mtime = file.stat?.mtime;
+  const remove = async () => {
+    if (file.stat?.size !== size || file.stat?.mtime !== mtime) return false;
+    return deleteUnchangedCreatedOutput(app, file, path, expected);
+  };
+  return {
+    file,
+    rollback: () => (outputPathsLocked ? remove() : withVaultPathLocks(app.vault, [vaultPathLockKey(path)], remove))
+      .catch(() => false),
+  };
+}
+
+/** New results never overwrite. A failed save can remove only its own unchanged files. */
 export async function createDigestResult(app: App, snapshot: DigestResultSaveSnapshot, options: {
   by?: string;
   privacy?: StandaloneExportPrivacy;
   beforeWrite: () => Promise<{ isPrivate: boolean }>;
   paths?: { reportPath: string; gelPath: string };
+  /** The bridge holds both non-reentrant output path locks through cleanup. */
+  outputPathsLocked?: boolean;
   preparedGel?: ArrayBuffer;
   gel?: DigestReportArtifact;
   artifacts?: DigestReportArtifact[];
@@ -189,9 +211,13 @@ export async function createDigestResult(app: App, snapshot: DigestResultSaveSna
   await ensureGeneratedOutputFolder(app, paths.reportPath.split("/").slice(0, -1).join("/"));
   if (!options.gel) await ensureGeneratedOutputFolder(app, paths.gelPath.split("/").slice(0, -1).join("/"));
   const metadata = await options.beforeWrite();
-  let imageFile: TFile | undefined;
-  let reportFile: TFile | undefined;
-  let note: string | undefined;
+  let image: ReturnType<typeof captureDigestOutput> | undefined;
+  let report: ReturnType<typeof captureDigestOutput> | undefined;
+  const writeReport = async (content: string) => {
+    const output = { path: paths.reportPath, content };
+    const file = await writeWithPrivateOwnership(app, { privacy, file: output }, output);
+    return captureDigestOutput(app, file, output.path, content, options.outputPathsLocked);
+  };
   try {
     const gel = options.gel ?? {
       path: paths.gelPath, label: "Gel image (PNG)", kind: "image", mime: "image/png",
@@ -217,39 +243,38 @@ export async function createDigestResult(app: App, snapshot: DigestResultSaveSna
       return privacy.text(report, ">");
     };
     // Agent writers cannot answer a modal; refuse before creating any payload.
-    note = reportNote();
+    let note = reportNote();
     // The full report owns private payloads before any binary can reach the vault.
     if (privacy.isPrivate) {
-      reportFile = await writeWithPrivateOwnership(app, { privacy, file: { path: paths.reportPath, content: note } }, { path: paths.reportPath, content: note });
+      report = await writeReport(note);
       privacy.recordWritten(paths.reportPath, note);
     }
     await privacy.assertCurrent();
-    if (!options.gel) imageFile = await writeWithPrivateOwnership(app,
-      { privacy, file: privacy.isPrivate ? { path: paths.reportPath, content: note } : undefined },
-      { path: gel.path, content: png! }, { reuseExisting: true });
+    if (!options.gel) {
+      const expected = png!.slice(0);
+      const file = await writeWithPrivateOwnership(app,
+        { privacy, file: privacy.isPrivate ? { path: paths.reportPath, content: note } : undefined },
+        { path: gel.path, content: png! }, { reuseExisting: true });
+      image = captureDigestOutput(app, file, gel.path, expected, options.outputPathsLocked);
+    }
     // Binary writes may yield to an external source edit.
     current = await options.beforeWrite();
     await privacy.assertCurrent();
-    if (!reportFile) {
+    if (!report) {
       note = reportNote();
-      reportFile = await writeWithPrivateOwnership(app, { privacy, file: { path: paths.reportPath, content: note } }, { path: paths.reportPath, content: note });
+      report = await writeReport(note);
       privacy.recordWritten(paths.reportPath, note);
     }
-    await options.afterCreate?.(reportFile, gel);
-    return { path: paths.reportPath, isPrivate: privacy.isPrivate || current.isPrivate || metadata.isPrivate, created: true, gel, note: note!, artifacts, createdAt };
+    await options.afterCreate?.(report.file, gel);
+    return { path: paths.reportPath, isPrivate: privacy.isPrivate || current.isPrivate || metadata.isPrivate, created: true, gel, note, artifacts, createdAt };
   } catch (error) {
     // Keep ownership if a later payload or post-save step fails (as for MSA).
-    if (privacy.isPrivate && reportFile) throw error;
+    if (privacy.isPrivate && report) throw error;
     const surviving: string[] = [];
-    const reportRemoved = !reportFile || (note !== undefined && await deleteUnchangedCreatedOutput(app, reportFile, paths.reportPath, note));
-    if (!reportRemoved) surviving.push(reportFile!.path);
-    // A retained report still links to its gel. Keep that dependency even if
-    // its own bytes are unchanged, rather than breaking the scientist's note.
-    if (imageFile && png) {
-      const imageRemoved = reportRemoved && await deleteUnchangedCreatedOutput(app, imageFile, paths.gelPath, png);
-      if (!imageRemoved) surviving.push(imageFile.path);
-    }
-    if (surviving.length) throw new CreatedOutputPartialCommitError(surviving);
+    if (report && !await report.rollback()) surviving.push(report.file.path);
+    // A retained report still links to its image.
+    if (image && (surviving.length || !await image.rollback())) surviving.push(image.file.path);
+    if (surviving.length) throw Object.assign(new CreatedOutputPartialCommitError(surviving), { cause: error });
     throw error;
   }
 }

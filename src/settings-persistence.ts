@@ -110,12 +110,42 @@ export function cloneSettingsDefaults<T extends Record<string, unknown>>(default
   return cloned as T;
 }
 
+/** A draft may have no executable yet, but must identify a module. Never
+ * coerce a damaged argument or list item into a different command. */
+export function isStoredModuleDefinition(raw: unknown): raw is Record<string, unknown> {
+  const record = settingsRecord(raw);
+  if (![record.id, record.label].some(name => typeof name === "string" && name.trim())) return false;
+  for (const key of ["id", "label", "commandPath", "reportKind", "createdBy", "updatedAt"]) {
+    if (Object.hasOwn(record, key) && typeof record[key] !== "string") return false;
+  }
+  for (const key of ["args", "probeArgs", "requiredOutputHeaders", "acceptedArtifactTypes",
+    "outputArtifactTypes", "permissions", "environmentAllowlist", "capabilities"]) {
+    const list = record[key];
+    if (list !== undefined && (!Array.isArray(list) || !list.every(item => typeof item === "string"))) return false;
+  }
+  for (const key of ["inputBinding", "outputBinding"]) {
+    const binding = record[key];
+    if (binding === undefined) continue;
+    if (!binding || typeof binding !== "object" || Array.isArray(binding)) return false;
+    const { mode, filename } = binding as Record<string, unknown>;
+    if ((mode !== undefined && typeof mode !== "string")
+      || (filename !== undefined && typeof filename !== "string")) return false;
+  }
+  return true;
+}
+
 export function disableExecutableModuleConfigs(raw: unknown): unknown {
   if (!Array.isArray(raw)) return raw;
   return raw.map((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    // Neither an import nor a migration can attest a command on this device.
+    const definition = { ...settingsRecord(entry) };
+    delete definition.approval;
+    delete definition.agentDraft;
+    delete definition.lastHealthCheck;
+    delete definition.lastRun;
     return {
-      ...(entry as Record<string, unknown>),
+      ...definition,
       enabled: false,
       agentEnabled: false,
     };

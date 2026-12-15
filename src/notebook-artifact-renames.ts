@@ -1,15 +1,11 @@
 import { TFile, type App, type TAbstractFile } from "obsidian";
-import { privateArtifactReferences } from "./notebook-export-linked-artifacts";
+import { normalizeLinkedArtifactPath, privateArtifactReferences } from "./notebook-export-linked-artifacts";
 import { isMap, isScalar, parseDocument, stringify } from "./plasmid/yaml-browser";
 import { notify } from "./util/notify";
 import { parseSourceFrontmatter } from "./util/source-frontmatter";
 import { assertOpenEditorsCurrent } from "./view/workbench-sequence-edit-guard";
 
 const ARTIFACT_LIST_KEYS = ["artifacts", "molbio-artifacts"] as const;
-
-function canonicalArtifactPath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/{2,}/g, "/");
-}
 
 /** Obsidian updates Markdown links. Keep the corresponding Properties in sync. */
 export function registerNotebookArtifactRenames(app: App): () => void {
@@ -40,10 +36,10 @@ export function registerNotebookArtifactRenames(app: App): () => void {
       // Notes being indexed can already contain a newly saved artifact.
       if (!cache || pendingMetadata.has(note)) return true;
       return privateArtifactReferences(cache.frontmatter ?? {}, note.path)
-        .some(ref => ref.path && moved.has(canonicalArtifactPath(ref.path)));
+        .some(ref => ref.path && moved.has(normalizeLinkedArtifactPath(ref.path)));
     });
     const rename = (path: string): string => {
-      const prior = canonicalArtifactPath(path);
+      const prior = normalizeLinkedArtifactPath(path);
       const target = moved.get(prior);
       if (!target || target.path === prior) return path;
       const earlierOccupant = vault.getAbstractFileByPath(prior);
@@ -163,7 +159,7 @@ function rewriteArtifactPaths(source: string, rename: (path: string) => string):
     const newName = newPath.slice(newPath.lastIndexOf("/") + 1);
     const updated = { ...record, [pathKey]: patchScalar([...path, pathKey], oldPath, newPath) };
     if (pathKey === "path" && typeof record.href === "string"
-      && canonicalArtifactPath(record.href) === canonicalArtifactPath(oldPath)) {
+      && normalizeLinkedArtifactPath(record.href) === normalizeLinkedArtifactPath(oldPath)) {
       updated.href = patchScalar([...path, "href"], record.href, newPath);
     }
     for (const key of ["name", "filename"]) {

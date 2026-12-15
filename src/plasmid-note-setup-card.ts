@@ -7,7 +7,8 @@
  */
 import { type EditorState, type Extension, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
-import { MarkdownRenderChild, TFile, editorInfoField, editorLivePreviewField, type App, type MarkdownPostProcessorContext } from "obsidian";
+import { trackMarkdownChildren } from "./markdown-child-lifetime";
+import { MarkdownRenderChild, TFile, type App, type MarkdownPostProcessorContext } from "obsidian";
 import { plasmidNoteNeedsSequence } from "./plasmid-note-setup";
 import { plasmidBlockRanges } from "./plasmid/feature-yaml";
 import { notify } from "./util/notify";
@@ -108,25 +109,27 @@ export function drawLengthOnlyPlasmidSetupCard(
   }, "length-only");
 }
 
+export function setupCardOpener(app: App, open: (file: TFile) => void) {
+  return (path: string | undefined) => {
+    const file = path ? app.vault.getAbstractFileByPath(path) : null;
+    if (file instanceof TFile) open(file);
+  };
+}
+
 interface SetupCardHost {
   app: App;
-  registerEditorExtension(extension: Extension): void;
+  register(callback: () => void): void;
   registerMarkdownPostProcessor(processor: (el: HTMLElement, ctx: MarkdownPostProcessorContext) => void): unknown;
 }
 
 /**
- * Mounts the card in Live Preview and Reading view. `openAddSequence` gets
+ * Mounts the card in Reading view. `openAddSequence` gets
  * the note the card was clicked in, resolved on the click so a renamed note
  * still gets its own dialog.
  */
 export function registerPlasmidSetupCard(host: SetupCardHost, openAddSequence: (file: TFile) => void): void {
-  const open = (path: string | undefined) => {
-    const file = path ? host.app.vault.getAbstractFileByPath(path) : null;
-    if (file instanceof TFile) openAddSequence(file);
-  };
-  host.registerEditorExtension(plasmidSetupLivePreview(editorLivePreviewField, (el, view) => {
-    drawPlasmidSetupCard(el, () => open(view.state.field(editorInfoField, false)?.file?.path));
-  }));
+  const open = setupCardOpener(host.app, openAddSequence);
+  const attachChild = trackMarkdownChildren(host);
   host.registerMarkdownPostProcessor((el, ctx) => {
     const info = ctx.getSectionInfo(el);
     const place = info ? plasmidSetupCardPlace(info.text, info.lineStart) : null;
@@ -146,6 +149,7 @@ export function registerPlasmidSetupCard(host: SetupCardHost, openAddSequence: (
     child.registerEvent(host.app.metadataCache.on("changed", (file, data) => {
       if (file.path === ctx.sourcePath) sync(data);
     }));
-    ctx.addChild(child);
+    child.register(() => card.remove());
+    attachChild(ctx, child);
   });
 }

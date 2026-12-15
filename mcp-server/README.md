@@ -751,8 +751,8 @@ MSA templates, and the full review checklist.
 
 ### "Cannot read the MolBio bridge token file" or HTTP 401
 
-- Start or restart the bridge in Obsidian; the token file exists only while the
-  bridge is running.
+- Start or restart the bridge in Obsidian to issue a fresh token. A token file
+  can remain after an interrupted shutdown.
 - Confirm `MOLBIO_BRIDGE_URL` uses the same port as Obsidian.
 - If the processes have different temporary directories, set the same absolute
   `MOLBIO_BRIDGE_TOKEN_FILE` when launching Obsidian and the MCP server.

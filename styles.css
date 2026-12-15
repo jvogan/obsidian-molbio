@@ -14814,29 +14814,35 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   color: var(--text-muted);
   font-size: 0.9em;
 }
-.molbio-cloning-graph-method-select {
+.molbio-cloning-graph-method-wrap select.molbio-cloning-graph-method-select {
   appearance: none;
-  padding: 4px 28px 4px 8px;
+  box-shadow: none;
+  padding: 4px 1.9em 4px 8px;
   border-radius: var(--molbio-r-btn, 6px);
   border: 1px solid var(--background-modifier-border);
-  background: var(--background-primary);
+  background: var(--background-primary) var(--molbio-chev) right .5em center / 1em auto no-repeat;
   color: var(--text-normal);
 }
 .molbio-cloning-graph-actions {
   display: inline-flex;
-  gap: 4px;
+  gap: 2px;
 }
-.molbio-cloning-graph-btn {
-  min-width: 32px;
-  height: 32px;
-  border-radius: var(--molbio-r-btn, 6px);
-  border: 1px solid var(--background-modifier-border);
-  background: var(--background-primary);
+.molbio-cloning-graph-actions button.molbio-cloning-graph-btn {
+  min-width: 30px;
+  padding: 4px 7px;
+  height: 30px;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  background: var(--background-secondary);
   color: var(--text-normal);
   cursor: pointer;
-  font-weight: 600;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-.molbio-cloning-graph-btn:hover {
+.molbio-cloning-graph-actions button.molbio-cloning-graph-percent { min-width: 51px; }
+.molbio-cloning-graph-actions button.molbio-cloning-graph-btn:disabled { opacity: .45; cursor: default; }
+.molbio-cloning-graph-actions button.molbio-cloning-graph-btn:not(:disabled):hover {
   background: var(--interactive-hover);
 }
 .molbio-cloning-graph-btn:focus-visible {
@@ -14853,11 +14859,19 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
 }
 @container molbio-cloning-graph (max-width: 900px) {
   .molbio-cloning-graph-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(188px, 1fr) minmax(110px, auto);
   }
+  .molbio-cloning-graph-detail { min-height: 150px; max-height: min(38vh, 280px); }
+  .molbio-cloning-graph-toolbar { gap: 8px; }
+  .molbio-cloning-graph-title { flex-basis: 100%; }
+  .molbio-cloning-graph-actions { flex-wrap: wrap; }
 }
+.molbio-cloning-graph-canvas.is-panning { cursor: grabbing; }
 .molbio-cloning-graph-canvas {
   position: relative;
+  user-select: none;
+  cursor: grab;
   overflow: auto;
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -14865,6 +14879,10 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   --molbio-cg-zoom: 1;
 }
 .molbio-cloning-graph-inner {
+  position: relative;
+  overflow: clip;
+}
+.molbio-cloning-graph-stage {
   position: relative;
   transform: scale(var(--molbio-cg-zoom, 1));
   transform-origin: top left;
@@ -14930,95 +14948,114 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   stroke: var(--background-primary, #1e1e1e);
   stroke-width: 1.5;
 }
-.molbio-cloning-graph-edge-marker.is-muted circle {
-  fill: color-mix(in srgb, var(--molbio-color-cloning-graph-marker, #d6a03a) 50%, var(--background-secondary));
-  opacity: 0.6;
-}
 .molbio-cloning-graph-edge-marker-text {
-  fill: var(--background-primary, #1e1e1e);
-  font-size: var(--molbio-fs-sm);
+  fill: #222;
+  font-size: 12px;
   font-weight: 700;
-  font-family: var(--font-interface, -apple-system, "Segoe UI", system-ui, sans-serif);
   pointer-events: none;
 }
 .molbio-cloning-graph-edge-label {
-  font-size: var(--molbio-fs-xs);
-  font-family: var(--font-interface, -apple-system, "Segoe UI", system-ui, sans-serif);
+  font-size: 12px;
+  font-weight: 500;
+  fill: var(--text-normal);
+  paint-order: stroke;
+  stroke: var(--background-secondary);
+  stroke-width: 4px;
+  stroke-linejoin: round;
   pointer-events: none;
 }
-.molbio-cloning-graph-edge-label.is-active {
-  fill: var(--text-muted);
-}
-.molbio-cloning-graph-edge-label.is-muted {
-  fill: color-mix(in srgb, var(--text-muted) 50%, transparent);
-}
 
-.molbio-cloning-graph-node {
+.molbio-cloning-graph-node--inserts { --graph-tint: #e2aa54; }
+.molbio-cloning-graph-node--primers { --graph-tint: #cf8cb0; }
+.molbio-cloning-graph-node--steps { --graph-tint: #a58cd8; }
+.molbio-cloning-graph-node--assembly { --graph-tint: #779ee4; }
+.molbio-cloning-graph-node--qc { --graph-tint: #65a9a2; }
+.molbio-cloning-graph-node--final { --graph-tint: #8db86c; }
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node {
   position: absolute;
   z-index: 1;
-  padding: 10px 14px;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--molbio-r-card, 8px);
-  box-shadow: var(--molbio-shadow-sm);
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   justify-content: center;
   gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  white-space: normal;
+  text-align: center;
   cursor: pointer;
-  box-sizing: border-box;
-  transition:
-    transform var(--molbio-t-base),
-    box-shadow var(--molbio-t-base),
-    border-color var(--molbio-t-base),
-    opacity var(--molbio-t-base);
-}
-.molbio-cloning-graph-node:hover {
-  box-shadow: var(--molbio-shadow-md);
-  border-color: var(--text-accent, var(--interactive-accent));
-}
-.molbio-cloning-graph-node:focus-visible {
-  outline: var(--molbio-focus-ring-width, 2px) solid var(--molbio-focus-ring-color, var(--interactive-accent));
-  outline-offset: var(--molbio-focus-ring-offset, 2px);
-}
-.molbio-cloning-graph-node.is-active {
-  border-color: color-mix(in srgb, var(--text-accent, var(--interactive-accent)) 55%, var(--background-modifier-border));
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--text-accent, var(--interactive-accent)) 18%, transparent);
-}
-.molbio-cloning-graph-node.is-muted {
-  border-color: color-mix(in srgb, var(--background-modifier-border) 74%, transparent);
-  color: var(--text-muted);
+  color: var(--text-normal);
+  background: color-mix(in srgb, var(--graph-tint, #7c8ca5) var(--graph-strength, 16%), var(--background-primary));
+  border: 1px solid color-mix(in srgb, var(--graph-tint, #7c8ca5) 36%, var(--background-modifier-border));
+  border-radius: 0;
   box-shadow: none;
 }
-.molbio-cloning-graph-node.is-muted .molbio-cloning-graph-node-title {
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-active {
+  --graph-strength: 18%;
+  border-color: color-mix(in srgb, var(--graph-tint, #7c8ca5) 54%, var(--background-modifier-border));
+}
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-muted {
+  --graph-strength: 8%;
+  border-color: color-mix(in srgb, var(--graph-tint, #7c8ca5) 22%, var(--background-modifier-border));
   color: var(--text-muted);
 }
-.molbio-cloning-graph-node.is-muted .molbio-cloning-graph-node-subtitle {
-  color: var(--text-faint);
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-muted .molbio-cloning-graph-node-subtitle {
+  color: var(--text-muted);
 }
-.molbio-cloning-graph-node.is-selected {
-  border-color: var(--text-accent, var(--interactive-accent));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text-accent, var(--interactive-accent)) 30%, transparent);
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-unconfigured {
+  --graph-strength: 7%;
+  border-style: dashed;
+  border-color: var(--background-modifier-border);
+}
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-unconfigured .molbio-cloning-graph-node-subtitle {
+  font-style: italic;
+  color: var(--text-muted);
+}
+.molbio-cloning-graph-edge-marker.is-muted circle {
+  opacity: 0.78;
+}
+.molbio-cloning-graph-edge-label.is-muted {
+  fill: var(--text-muted);
+}
+.molbio-cloning-graph-inner .molbio-cloning-graph-node:hover { --graph-strength: 23%; }
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node.is-selected {
+  --graph-strength: 31%;
+  border-color: color-mix(in srgb, var(--graph-tint, #7c8ca5) 74%, var(--text-normal));
+}
+.molbio-cloning-graph-inner button.molbio-cloning-graph-node:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+.molbio-cloning-graph-node-title,
+.molbio-cloning-graph-node-subtitle {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-normal);
 }
 .molbio-cloning-graph-node-title {
   font-weight: 600;
-  color: var(--text-normal);
-  font-size: 0.95em;
-  line-height: 1.2;
-  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .molbio-cloning-graph-node-subtitle {
-  color: var(--text-muted);
-  font-size: var(--molbio-fs-rel-sm-narrow);
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .molbio-cloning-graph-detail {
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--molbio-r-chip, 4px);
@@ -15078,6 +15115,9 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   gap: 4px;
 }
 .molbio-cloning-graph-detail-list li {
+  display: flex;
+  gap: 4px;
+  align-items: flex-start;
   font-size: 0.9em;
   color: var(--text-normal);
   line-height: 1.4;
@@ -15090,7 +15130,7 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   text-align: center;
   border-radius: 50%;
   background: var(--molbio-color-cloning-graph-marker, #f5b400);
-  color: var(--background-primary, #1e1e1e);
+  color: #222;
   font-weight: 700;
   font-size: var(--molbio-fs-rel-sm-narrow);
 }
@@ -15099,17 +15139,19 @@ body.theme-dark.molbio-theme-mono .molbio-seq-error {
   display: flex;
   gap: 6px;
 }
-.molbio-cloning-graph-detail-btn {
+.molbio-cloning-graph-detail-actions button.molbio-cloning-graph-detail-btn {
   padding: 6px 12px;
-  border-radius: var(--molbio-r-btn, 6px);
-  font-size: 0.9em;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
-  border: 1px solid var(--interactive-accent);
-  background: var(--interactive-accent);
-  color: var(--text-on-accent, #fff);
+  background: color-mix(in srgb, var(--interactive-accent) 16%, var(--background-primary));
+  color: var(--text-normal);
 }
-.molbio-cloning-graph-detail-btn:hover {
-  opacity: 0.88;
+.molbio-cloning-graph-detail-actions button.molbio-cloning-graph-detail-btn:hover {
+  background: color-mix(in srgb, var(--interactive-accent) 24%, var(--background-primary));
 }
 
 body.molbio-theme-mono .molbio-cloning-graph-edge-marker circle {
@@ -15122,9 +15164,8 @@ body.molbio-theme-mono .molbio-cloning-graph-detail-edge-num {
   background: var(--text-accent, var(--text-normal));
   color: var(--background-primary);
 }
-body.molbio-theme-freshtech .molbio-cloning-graph-edge-marker circle {
-  fill: var(--molbio-color-cloning-graph-marker, #f0a830);
-}
+body.molbio-theme-freshtech .molbio-cloning-graph-edge-marker circle { fill: #f0c557; }
+body.molbio-theme-freshtech .molbio-cloning-graph-detail-edge-num { background: #f0c557; }
 
 .molbio-align-stats {
   -webkit-user-select: text;
@@ -61139,6 +61180,10 @@ body:not(.molbio-high-contrast) .molbio-seq-feature-box--track.molbio-feature-sh
 .molbio-msa-result-content .molbio-msa-tree-host svg { min-width: 720px; max-width: none; }
 .molbio-msa-result-content .molbio-msa-tree-host text { font-size: 11px; }
 .molbio-msa-overview-label {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
   margin-top: 8px;
   font-size: 11px;
   color: var(--text-muted);
@@ -61147,7 +61192,7 @@ body:not(.molbio-high-contrast) .molbio-seq-feature-box--track.molbio-feature-sh
   height: 28px;
   margin: 4px 0 10px;
   border: 1px solid var(--background-modifier-border);
-  border-radius: var(--molbio-r-chip, 3px);
+  border-radius: 0;
   background: var(--background-secondary);
   cursor: crosshair;
 }
@@ -61157,11 +61202,69 @@ body:not(.molbio-high-contrast) .molbio-seq-feature-box--track.molbio-feature-sh
 .molbio-msa-low-identity { color: var(--text-muted); text-decoration: underline dotted var(--text-warning); }
 .molbio-msa-overview [data-kind="mismatch"] { fill: var(--text-error); stroke: var(--text-error); stroke-width: 1px; }
 .molbio-msa-overview [data-kind="gap"] { fill: var(--text-muted); stroke: var(--text-muted); stroke-width: 1px; }
-.molbio-msa-overview-cursor { fill: var(--interactive-accent); }
-.molbio-msa-overview:focus-visible,
+.molbio-msa-overview:not(.is-per-row),
+.molbio-msa-overview-plot,
+.molbio-msa-overview-axis {
+  user-select: none;
+  touch-action: none;
+}
+.molbio-msa-overview-cursor {
+  cursor: grab;
+  vector-effect: non-scaling-stroke;
+  stroke: color-mix(in srgb, var(--interactive-accent) 65%, var(--text-normal));
+  stroke-width: 1.75px;
+  fill: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+}
+.molbio-msa-overview-selection {
+  fill: var(--interactive-accent);
+  stroke: var(--interactive-accent);
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+.molbio-msa-overview.is-dragging,
+.molbio-msa-overview.is-dragging * { cursor: grabbing; }
+/* Grip hit areas stay apart even when the actual window is narrower than a pixel. */
+.molbio-msa-overview:not(.is-per-row),
+.molbio-msa-overview-plot {
+  position: relative;
+  overflow: clip;
+  /* Leave the true position draggable at both ends of a long alignment. */
+  --msa-window-center: clamp(26px, (var(--msa-window-start) + var(--msa-window-end)) / 2, 100% - 26px);
+}
+.molbio-msa-overview-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 14px;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  cursor: ew-resize;
+}
+.molbio-msa-overview-grip[data-msa-edge="left"] {
+  left: min(max(11px, var(--msa-window-start)), var(--msa-window-center) - 15px);
+}
+.molbio-msa-overview-grip[data-msa-edge="right"] {
+  left: max(min(100% - 11px, var(--msa-window-end)), var(--msa-window-center) + 15px);
+}
+.molbio-msa-overview-grip::before {
+  content: "";
+  width: 3px;
+  height: min(14px, 65%);
+  background: color-mix(in srgb, var(--interactive-accent) 72%, var(--text-normal));
+  outline: 1px solid var(--background-primary);
+}
+.molbio-msa-overview-grip:hover::before,
+.molbio-msa-overview.is-resizing .molbio-msa-overview-grip::before {
+  background: var(--text-normal);
+}
+.molbio-msa-overview.is-resizing, .molbio-msa-overview.is-resizing * { cursor: ew-resize; }
+.molbio-msa-overview.is-pointer:focus { outline: none; box-shadow: none; }
+.molbio-msa-overview:not(.is-pointer):focus-visible,
 .molbio-msa-horizontal:focus-visible {
   outline: 2px solid var(--interactive-accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
+  box-shadow: none;
 }
 /* The name column holds about 22 characters where there is room, so a record's name
    reads whole beside its numbers. */
@@ -61211,7 +61314,7 @@ body:not(.molbio-high-contrast) .molbio-seq-feature-box--track.molbio-feature-sh
 }
 .molbio-msa-horizontal .molbio-msa-row-stats {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 46px 34px 44px 54px 54px;
+  grid-template-columns: minmax(0, 1fr) 49px 34px 44px 80px 54px;
   gap: 8px;
   font-size: 11px;
   text-align: right;
@@ -61246,7 +61349,48 @@ body:not(.molbio-high-contrast) .molbio-seq-feature-box--track.molbio-feature-sh
   line-height: 1.15;
   white-space: normal;
 }
-.molbio-msa-horizontal .molbio-msa-seq-chars { flex: 0 0 auto; }
+.molbio-msa-horizontal .molbio-msa-seq-row > .molbio-msa-seq-label {
+  align-self: stretch;
+  align-content: center;
+}
+.molbio-msa-horizontal .molbio-msa-seq-chars {
+  flex: 0 0 auto;
+  font-size: var(--msa-grid-size, inherit);
+}
+/* All 1ch cells must use the same font metrics at every zoom level. */
+.molbio-msa-horizontal :is(.molbio-msa-translation-char, .molbio-msa-bar-char) { font-size: inherit; }
+.molbio-msa-horizontal .molbio-msa-ruler { overflow: clip; }
+.molbio-msa-horizontal .molbio-msa-ruler > .molbio-msa-char:last-child .molbio-msa-ruler-tick {
+  left: auto;
+  right: 0;
+}
+.molbio-msa-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}
+.molbio-msa-zoom button {
+  background: transparent;
+  color: var(--text-normal);
+  height: 26px;
+  padding-inline: 6px;
+  min-width: 26px;
+  border: 0;
+  box-shadow: none;
+  font-size: 15px;
+  cursor: pointer;
+}
+.molbio-msa-zoom button:nth-child(2) {
+  min-width: 48px;
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+.molbio-msa-zoom button:hover:not(:disabled) { background: var(--background-modifier-hover); }
+.molbio-msa-zoom button:disabled { color: var(--text-faint); cursor: default; }
+.molbio-msa-zoom button:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -2px; }
 .molbio-msa-ruler { height: 24px; padding-top: 2px; }
 .molbio-msa-ruler .molbio-msa-char { position: relative; height: 20px; }
 .molbio-msa-ruler-tick { position: absolute; left: 0; font-size: 11px; }
@@ -65851,7 +65995,7 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   grid-template-columns: var(--molbio-msa-tab-rail, 120px) minmax(0, 1fr);
   height: auto;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: 0;
   background: var(--background-primary);
 }
 .molbio-msa-overview-gutter,
@@ -65904,9 +66048,11 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   white-space: nowrap;
   transform: translateX(-50%);
 }
-.molbio-msa-tab-overview .molbio-msa-overview-cursor {
-  fill: color-mix(in srgb, var(--interactive-accent) 22%, transparent);
-  stroke: var(--interactive-accent);
+.molbio-msa-overview-visible {
+  float: inline-end;
+  padding-inline-start: 8px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
 }
 .molbio-msa-tab-body {
   display: flex;
@@ -65960,12 +66106,18 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   overflow-x: auto;
   overflow-y: hidden;
 }
-.molbio-msa-tab-viewport:focus-visible:not(.is-pointer) {
+/* Paint the keyboard ring above the scrolling rows, including opaque feature tracks. */
+.molbio-msa-tab-body { position: relative; }
+.molbio-msa-tab-viewport:focus { outline: none; box-shadow: none; }
+.molbio-msa-tab-body:has(> .molbio-msa-tab-viewport:focus-visible:not(.is-pointer))::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 var(--molbio-msa-tab-rail);
+  z-index: 3;
+  pointer-events: none;
   outline: 2px solid var(--interactive-accent);
   outline-offset: -2px;
-  isolation: isolate;
 }
-.molbio-msa-tab-viewport.is-pointer:focus { outline: none; box-shadow: none; }
 .molbio-msa-tab-spacer {
   position: relative;
   cursor: text;
@@ -65990,6 +66142,16 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   font-size: 12px;
   line-height: 20px;
   text-align: center;
+}
+.molbio-msa-overview.is-per-row [data-kind="conflict"] {
+  fill: var(--color-orange);
+  stroke: var(--color-orange);
+  stroke-width: 1px;
+}
+.molbio-msa-tab-cell.molbio-msa-read-conflict,
+.molbio-msa-char.molbio-msa-read-conflict {
+  box-shadow: inset 0 -2px var(--color-orange);
+  font-weight: 700;
 }
 .molbio-msa-tab-cell.is-mismatch {
   background: color-mix(in srgb, var(--color-red) 28%, transparent);
@@ -66042,12 +66204,101 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
 }
 .molbio-msa-tab-grid [hidden],
 .molbio-msa-tab-scope button[hidden] { display: none; }
-.molbio-msa-tab-line.is-ruler:not(.is-translation) { cursor: col-resize; }
-.molbio-msa-tab-line.is-ruler:not(.is-translation):hover {
+.molbio-msa-tab-line.is-ruler:not(.is-translation, .is-feature) { cursor: col-resize; }
+.molbio-msa-tab-line.is-ruler:not(.is-translation, .is-feature):hover {
   background: color-mix(in srgb, var(--interactive-accent) 9%, transparent);
 }
 .molbio-msa-tab-line.is-translation { cursor: default; }
-.molbio-msa-tab-grid.is-selecting-range .is-translation { visibility: hidden; }
+.molbio-msa-tab-grid.is-selecting-range .is-translation:not(.is-pinned) { visibility: hidden; }
+.molbio-msa-tab-rail-row.is-feature {
+  padding-inline-start: 18px;
+  color: var(--text-muted);
+}
+.molbio-msa-tab-grid .molbio-msa-tab-line.is-feature {
+  background: var(--background-primary);
+  cursor: default;
+}
+.molbio-msa-tab-line button.molbio-msa-feature {
+  position: absolute;
+  display: block;
+  inset-block-start: 1px;
+  height: 20px;
+  min-width: 0;
+  padding: 0;
+  overflow: clip;
+  white-space: nowrap;
+  border: 0;
+  appearance: none;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--text-normal);
+  background: color-mix(in srgb, var(--msa-feature-color) 24%, var(--background-primary));
+  cursor: pointer;
+  text-align: start;
+  font-size: var(--font-ui-smaller);
+}
+.molbio-msa-tab-line button.molbio-msa-feature:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--msa-feature-color) 40%, var(--background-primary));
+  box-shadow: none;
+}
+.molbio-msa-tab-line button.molbio-msa-feature:focus-visible {
+  outline: 1px solid var(--text-normal);
+  outline-offset: -1px;
+}
+.molbio-msa-feature > span {
+  position: sticky;
+  left: 0;
+  display: inline-block;
+  max-width: 100%;
+  padding-inline: 5px;
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-msa-feature[data-strand="1"] > span::after { content: " →"; }
+.molbio-msa-feature[data-strand="-1"] > span::before { content: "← "; }
+.molbio-msa-tab-grid .molbio-msa-tab-rail-row.is-pinned {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-inline: 10px 4px;
+}
+.molbio-msa-tab-rail-row.is-pinned .molbio-msa-tab-rail-name { font-size: var(--font-ui-smaller); }
+.molbio-msa-tab-rail-row button.molbio-msa-tab-rail-name {
+  height: 24px;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-normal);
+  cursor: pointer;
+}
+.molbio-msa-tab-rail-row button.molbio-msa-tab-rail-name:hover { text-decoration: underline; }
+.molbio-msa-tab-rail-name.is-rc::before { content: "← "; }
+.molbio-msa-tab-rail-row button.molbio-msa-unpin {
+  flex: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  height: 22px;
+  width: 22px;
+  padding: 0;
+  font-size: 16px;
+}
+.molbio-msa-tab-rail-row button.molbio-msa-unpin:hover { background: var(--background-modifier-hover); }
+.molbio-msa-tab-translation-controls[hidden],
+.molbio-msa-tab-grid.has-linked-letters .molbio-msa-add-feature { display: none; }
+.molbio-msa-tab-translation-controls,
+.molbio-msa-tab-translation-controls .molbio-msa-translation-frame-selector { flex-wrap: wrap; }
+.molbio-msa-tab-translation-controls .molbio-msa-color-mode-label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.molbio-msa-tab-translation-controls .molbio-msa-color-mode-select { min-width: 0; max-width: 21ch; }
+.molbio-msa-tab-status-row > button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-msa-tab-line.is-ruler { overflow: clip; }
+.molbio-msa-tab-viewport { scroll-behavior: auto; overscroll-behavior-x: contain; }
 .molbio-msa-tab-cursor { box-shadow: inset 0 0 0 1px var(--interactive-accent); }
 .molbio-msa-tab-viewport:not(:focus) .molbio-msa-tab-cursor { opacity: 0; }
 .molbio-msa-tab-status-row {
@@ -66098,6 +66349,9 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
 }
 .molbio-msa-tab .molbio-msa-tab-cell { font-size: var(--molbio-msa-tab-font-size, 13px); }
 .molbio-msa-tab .molbio-msa-tab-status { flex: 1 1 240px; overflow-wrap: anywhere; }
+@container (max-width: 930px) {
+  .molbio-msa-tab .molbio-msa-tab-status-row:has(.molbio-msa-add-feature:not([hidden])) .molbio-msa-tab-status { flex-basis: 100%; }
+}
 @container (max-width: 620px) {
   .molbio-msa-tab .molbio-msa-tab-status { flex-basis: 100%; }
 }
@@ -66136,7 +66390,7 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
 .molbio-msa-tab .molbio-msa-tab-panels > details > summary h4 { display: inline; margin: 0; font: inherit; }
 .molbio-msa-tab-toolbar .molbio-msa-tab-translation-controls { gap: 6px 16px; padding-block: 6px; }
 /* Keep the active scope next to its controls instead of repeating it per lane. */
-.molbio-msa-tab .molbio-msa-tab-rail-sublabel.is-range {
+.molbio-msa-tab-grid .molbio-msa-tab-rail-sublabel.is-range {
   display: none;
 }
 .molbio-msa-tab:has(.is-selecting-range) .molbio-msa-tab-scope { visibility: hidden; }
@@ -66163,8 +66417,8 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
 .molbio-msa-tab-translation-cell.molbio-msa-translation-charged-pos { --molbio-msa-group: var(--color-blue); }
 .molbio-msa-tab-translation-cell.molbio-msa-translation-charged-neg,
 .molbio-msa-tab-translation-cell.molbio-msa-translation-stop { --molbio-msa-group: var(--color-red); }
-.molbio-msa-tab .molbio-msa-tab-rail-row.is-translation,
-.molbio-msa-tab .molbio-msa-tab-line.is-translation {
+.molbio-msa-tab-grid .molbio-msa-tab-rail-row.is-translation,
+.molbio-msa-tab-grid .molbio-msa-tab-line.is-translation {
   height: max(30px, var(--molbio-msa-tab-font-size, 13px) + 14px);
 }
 .molbio-msa-tab .molbio-msa-tab-rail-row.is-translation {
@@ -66177,8 +66431,8 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   position: absolute;
   top: 50%;
   width: calc(3 * var(--molbio-msa-tab-cell));
-  height: 24px;
-  line-height: 24px;
+  height: max(24px, var(--molbio-msa-tab-font-size, 13px) + 6px);
+  line-height: max(24px, var(--molbio-msa-tab-font-size, 13px) + 6px);
   text-align: center;
   transform: translate(calc(-1 * var(--molbio-msa-tab-cell)), -50%);
   cursor: text;
@@ -66188,6 +66442,15 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   font-weight: 600;
   color: color-mix(in srgb, var(--text-normal) 40%, var(--molbio-msa-group, var(--text-muted)));
 }
+.molbio-msa-tab-line.is-pinned button.molbio-msa-tab-translation-cell.is-contiguous::before {
+  content: "";
+  position: absolute;
+  inset: 2px 0;
+  z-index: -1;
+  background: color-mix(in srgb, var(--molbio-msa-group, var(--text-muted)) 17%, transparent);
+  clip-path: polygon(0 0, 86% 0, 100% 50%, 86% 100%, 0 100%, 14% 50%);
+}
+.molbio-msa-tab-line.is-pinned.is-reverse button.molbio-msa-tab-translation-cell::before { transform: scaleX(-1); }
 .molbio-msa-tab-line button.molbio-msa-tab-translation-cell:hover {
   background: var(--background-modifier-hover);
 }
@@ -66199,7 +66462,7 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   outline: 2px solid var(--interactive-accent);
   outline-offset: -2px;
 }
-.molbio-msa-tab .molbio-msa-tab-line .molbio-msa-tab-cell.is-linked-base {
+.molbio-msa-tab-grid .molbio-msa-tab-line .molbio-msa-tab-cell.is-linked-base {
   position: relative;
   z-index: 1;
   line-height: max(26px, var(--molbio-msa-tab-font-size, 13px) + 8px);
@@ -66225,7 +66488,13 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   .molbio-msa-tab .molbio-msa-tab-rail-row[data-compact]::after { font-variant-numeric: proportional-nums; }
 }
 @container (max-width: 530px) {
-  .molbio-msa-tab-header { flex-wrap: nowrap; gap: 6px; }
+  .molbio-msa-tab-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 6px;
+  }
+  .molbio-msa-tab-heading { display: contents; }
+  .molbio-msa-tab-summary { grid-column: 1 / -1; grid-row: 2; overflow-wrap: anywhere; }
   .molbio-msa-tab-actions > button.molbio-msa-tab-button .molbio-msa-tab-button-icon + span { display: none; }
   .molbio-msa-tab-actions > button.molbio-msa-tab-button { min-width: 28px; justify-content: center; }
   .molbio-msa-tab-toolbar .molbio-msa-tab-scope { gap: 4px; }
@@ -66234,6 +66503,8 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   .molbio-msa-tab .molbio-msa-tab-status-row button { padding-inline: 7px; }
 }
 @container (max-width: 380px) {
+  .molbio-msa-tab-header .molbio-msa-tab-title { grid-column: 1 / -1; }
+  .molbio-msa-tab-header .molbio-msa-tab-button { grid-column: 2; }
   .molbio-msa-tab-translation-controls .molbio-msa-translation-frame-label { display: none; }
   .molbio-msa-tab-translation-controls .molbio-msa-color-mode-label { max-width: 100%; }
   .molbio-msa-tab .molbio-msa-tab-grid { --molbio-msa-tab-rail: clamp(92px, 32cqi, 120px); }
@@ -68005,7 +68276,6 @@ button.molbio-workbench-cloning-tool-link{color:var(--text-muted);text-decoratio
 .molbio-sdm-live:empty{display:none}.molbio-sdm-live{min-height:1lh;margin:0}.molbio-sdm-live--warn{color:var(--text-warning)}.molbio-sdm-subpanel{display:grid;gap:var(--molbio-space-2)}
 .molbio-sdm-window{display:grid;gap:2px;margin:var(--molbio-space-2) 0;padding:6px 8px;border-radius:var(--molbio-r-chip);background:var(--background-secondary);font:var(--molbio-fs-xs) var(--font-monospace)}
 .molbio-sdm-window :is(.molbio-sdm-window-dna,.molbio-sdm-window-protein){display:block;padding:0;background:none;white-space:pre;overflow-x:auto}.molbio-sdm-window-label{display:inline-block;min-width:5ch;color:var(--text-muted)}.molbio-sdm-mutated{padding:0 1px;border-radius:2px;background:color-mix(in srgb,var(--interactive-accent) 20%,transparent);color:inherit}.molbio-sdm-mutated.is-deleted{text-decoration:line-through}
-button.molbio-cloning-graph-node{font:inherit;color:var(--text-normal);text-align:start;line-height:1.3}button.molbio-cloning-graph-node.is-unconfigured{border-style:dashed;color:var(--text-muted)}
 .molbio-ligation-orientation-choice[aria-pressed="true"]{background:var(--molbio-selected-bg);border-color:var(--molbio-selected-border);color:var(--molbio-selected-text)}
 .molbio-msa-color-mode-label,.molbio-msa-dots-toggle{display:inline-flex;align-items:center;gap:6px;color:var(--text-muted);font-size:var(--molbio-fs-sm)}.molbio-msa-scoring-row{display:flex;flex-wrap:wrap;gap:var(--molbio-space-2) var(--molbio-space-3)}.molbio-msa-matrix-scroll{max-width:100%;overflow-x:auto}.molbio-msa-matrix-table{border-collapse:collapse;font-variant-numeric:tabular-nums}.molbio-msa-matrix-cell{padding:2px 6px;border:1px solid var(--background-modifier-border);text-align:center}
 .molbio-msa-matrix-cell.is-id-high{background:color-mix(in srgb,var(--text-success) 25%,transparent)}.molbio-msa-matrix-cell.is-id-med{background:color-mix(in srgb,var(--text-warning) 20%,transparent)}.molbio-msa-matrix-cell.is-id-low{background:color-mix(in srgb,var(--text-error) 16%,transparent)}
@@ -71015,4 +71285,899 @@ button.molbio-view-workbench-owned-link:focus-visible {
   .molbio-home .molbio-home-cards {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* Graphical review of the current list or the active note. */
+.molbio-scheme-top, .molbio-scheme-toolbar, .molbio-scheme-footer,
+.molbio-scheme-row, .molbio-scheme-moves, .molbio-scheme-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.molbio-scheme-top > h3 { margin: 0; }
+.molbio-workbench-cloning.is-graphical > :is(.molbio-workbench-cloning-section, .molbio-workbench-cloning-tools, .molbio-workbench-cloning-strip),
+.molbio-scheme-visual[hidden], .molbio-scheme-mount[hidden], .molbio-golden-gate-live-flow[hidden] { display: none; }
+.molbio-scheme-mount { margin-block: 8px 14px; }
+.molbio-scheme-tabs, .molbio-scheme-zoom {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--background-primary);
+}
+.molbio-scheme-visual,
+.molbio-scheme-live-primers {
+  --scheme-line: var(--background-modifier-border);
+  --scheme-paper: var(--background-primary);
+  --scheme-ink: var(--text-normal);
+  --scheme-dim: var(--text-muted);
+  --scheme-selection: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary));
+}
+.molbio-scheme-visual {
+  container: scheme / inline-size;
+  background: var(--scheme-paper);
+  border: 1px solid var(--scheme-line);
+  font-size: var(--molbio-fs-s, 13px);
+  color: var(--scheme-ink);
+  text-align: start;
+  min-width: 0;
+}
+.molbio-scheme-visual [data-tint="0"] { --scheme-color: #7c8ca5; }
+.molbio-scheme-visual [data-tint="1"] { --scheme-color: #e2aa54; }
+.molbio-scheme-visual [data-tint="2"] { --scheme-color: #65a9a2; }
+.molbio-scheme-visual [data-tint="3"] { --scheme-color: #779ee4; }
+.molbio-scheme-visual [data-tint="4"] { --scheme-color: #dc817d; }
+.molbio-scheme-visual [data-tint="5"] { --scheme-color: #a58cd8; }
+.molbio-scheme-visual [data-tint="6"] { --scheme-color: #8db86c; }
+.molbio-scheme-visual [data-tint="7"] { --scheme-color: #cf8cb0; }
+.molbio-scheme-visual button:not(.mod-cta), .molbio-scheme-tabs > button.molbio-scheme-tab {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  margin: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-normal);
+  line-height: 1.35;
+  font-size: 12px;
+  cursor: pointer;
+}
+.molbio-scheme-visual button:not(:disabled):hover, .molbio-scheme-tabs > button.molbio-scheme-tab:hover {
+  background: var(--background-modifier-hover);
+}
+.molbio-scheme-visual button:focus-visible, .molbio-scheme-tabs > button:focus-visible,
+.molbio-scheme-viewport:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+.molbio-scheme-visual button[aria-pressed="true"], .molbio-scheme-tabs > button.molbio-scheme-tab[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+  color: var(--text-accent);
+  font-weight: 600;
+}
+.molbio-scheme-visual button:disabled { opacity: .5; cursor: default; }
+.molbio-scheme-toolbar, .molbio-scheme-footer { padding: 9px 12px; }
+.molbio-scheme-toolbar { border-bottom: 1px solid var(--scheme-line); }
+.molbio-scheme-zoom { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.molbio-scheme-zoom button.molbio-scheme-percent { min-width: 48px; }
+.molbio-scheme-zoom input.molbio-scheme-slider {
+  appearance: none;
+  width: clamp(78px, 12cqi, 128px);
+  height: 26px;
+  margin: 0 3px;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  box-shadow: none;
+}
+.molbio-scheme-zoom input.molbio-scheme-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  background: linear-gradient(to right, var(--interactive-accent) var(--scheme-slider-fill), var(--scheme-line) 0);
+}
+.molbio-scheme-zoom input.molbio-scheme-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 1.5px;
+  border: none;
+  border-radius: 50%;
+  box-shadow: none;
+  background: var(--interactive-accent);
+}
+.molbio-scheme-zoom input.molbio-scheme-slider:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+.molbio-scheme-zoom button.molbio-scheme-expand {
+  min-width: 67px;
+  border-inline-start: 1px solid var(--scheme-line);
+}
+.molbio-scheme-zoom button.molbio-scheme-expand[aria-expanded="true"] {
+  color: var(--text-accent);
+  background: var(--scheme-selection);
+}
+.molbio-scheme-visual button.molbio-scheme-warnings,
+.molbio-scheme-visual button[data-status="warning"] { color: var(--text-error); font-weight: 600; }
+.molbio-scheme-body { display: grid; grid-template-columns: minmax(0, 1fr) clamp(175px, 23cqi, 236px); }
+.molbio-scheme-viewport {
+  container-type: inline-size;
+  min-width: 0;
+  min-height: 200px;
+  max-height: max(340px, 55vh);
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  cursor: grab;
+  user-select: none;
+}
+.molbio-scheme-surface {
+  zoom: var(--scheme-zoom, 1);
+  width: max(100%, calc(100% * var(--scheme-zoom, 1)));
+  box-sizing: border-box;
+  --scheme-gutter: 18px;
+  padding: 20px var(--scheme-gutter);
+}
+.molbio-scheme-viewport.is-moving, .molbio-scheme-viewport.is-moving * { cursor: grabbing; }
+.molbio-scheme-name, .molbio-scheme-meta, .molbio-scheme-measure {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: start;
+}
+.molbio-scheme-index {
+  min-width: 20px;
+  line-height: 22px;
+  color: var(--text-normal);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--scheme-color) 30%, var(--scheme-paper));
+  text-align: center;
+}
+.molbio-scheme-step { position: relative; padding-block: 3px; }
+.molbio-scheme-step:has(.molbio-scheme-join):not(:has(.molbio-scheme-step-link.is-multi)) { padding-block: 0 34px; }
+.molbio-scheme-step button.molbio-scheme-tread {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 68%;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 0;
+}
+.molbio-scheme-step-label { display: contents; }
+.molbio-scheme-track { position: relative; height: 24px; }
+.molbio-scheme-track::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  border-block-start: 1px solid var(--scheme-line);
+  opacity: .5;
+}
+.molbio-scheme-bar {
+  display: block;
+  position: absolute;
+  height: 100%;
+  min-width: 2px;
+  background: var(--scheme-color);
+}
+.molbio-scheme-step button.molbio-scheme-tread:has(.molbio-scheme-measure) {
+  grid-template-columns: 24px minmax(0, 1fr) 80px 58%;
+}
+.molbio-scheme-measure {
+  display: block;
+  padding-right: 6px;
+  font-size: 12px;
+  color: var(--scheme-ink);
+  text-align: end;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.molbio-scheme-step:has(.molbio-scheme-measure) .molbio-scheme-step-link { width: 58%; }
+.molbio-scheme-step-link { position: relative; width: 68%; margin-inline-start: auto; }
+.molbio-scheme-visual button.molbio-scheme-join {
+  white-space: nowrap;
+  padding: 1px 5px;
+  min-height: 26px;
+  font-size: 12px;
+  color: var(--scheme-ink);
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--scheme-line);
+}
+.molbio-scheme-visual button.molbio-scheme-join[data-status="warning"] {
+  border-color: var(--text-error);
+  color: var(--text-error);
+}
+.molbio-scheme-visual button.molbio-scheme-join[aria-pressed=true] {
+  border-color: var(--interactive-accent);
+}
+.molbio-scheme-step-link button.molbio-scheme-join {
+  position: absolute;
+  top: 4px;
+  left: var(--scheme-end);
+  transform: translateX(calc(-1 * var(--scheme-end)));
+  max-width: min(100%, 260px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-scheme-step-link.is-multi {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 4px;
+}
+.molbio-scheme-step-link.is-multi button.molbio-scheme-join {
+  position: static;
+  transform: none;
+}
+.molbio-scheme-name-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.molbio-scheme-strand {
+  font-size: 9px;
+  line-height: 1;
+  color: var(--scheme-dim);
+  flex-shrink: 0;
+}
+.molbio-scheme-ends {
+  grid-column: 1 / 3;
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  color: var(--scheme-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-scheme-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.molbio-scheme-visual .molbio-scheme-toolbar-actions > button:not(.mod-cta) {
+  border: 1px solid var(--scheme-line);
+  border-radius: 4px;
+  padding: 3px 9px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+  font-size: 12px;
+  cursor: pointer;
+}
+.molbio-scheme-visual .molbio-scheme-toolbar-actions > button:not(.mod-cta):not(:disabled):hover {
+  background: var(--interactive-hover);
+}
+.molbio-scheme-map.is-linear {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.molbio-scheme-linear {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.molbio-scheme-linear svg {
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+}
+.molbio-scheme-linear path {
+  stroke: var(--scheme-color);
+  stroke-width: 16;
+  stroke-linecap: butt;
+  fill: none;
+  cursor: pointer;
+}
+.molbio-scheme-linear path:is(.is-selected, :hover) { stroke-width: 22; }
+.molbio-scheme-linear circle {
+  stroke: var(--scheme-ink);
+  stroke-width: 1.5;
+  fill: var(--scheme-paper);
+  cursor: pointer;
+}
+.molbio-scheme-linear circle[data-status="unknown"] { stroke-dasharray: 3 2; }
+.molbio-scheme-linear circle[data-status="warning"] { fill: var(--text-error); }
+.molbio-scheme-linear circle:is(.is-selected, :hover) { stroke-width: 3.5; }
+.molbio-scheme-linear-end {
+  fill: var(--scheme-dim);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  font-weight: 600;
+}
+.molbio-scheme-linear-number {
+  fill: var(--scheme-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.molbio-scheme-linear-number.is-selected { fill: var(--text-accent); }
+.molbio-scheme-linear-caption {
+  font-size: 12px;
+  color: var(--scheme-dim);
+}
+.molbio-scheme-reason {
+  margin-block: 8px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--scheme-line);
+  background: color-mix(in srgb, var(--background-secondary) 55%, var(--scheme-paper));
+  color: var(--scheme-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.molbio-scheme-reason[data-status="warning"] {
+  border-left-color: var(--text-error);
+  background: color-mix(in srgb, var(--text-error) 10%, var(--scheme-paper));
+  color: var(--text-error);
+}
+.molbio-scheme-editor-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-block: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--scheme-line);
+}
+.molbio-scheme-editor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.molbio-scheme-editor-row label {
+  font-size: 12px;
+  color: var(--scheme-dim);
+  white-space: nowrap;
+}
+.molbio-scheme-editor-row input.molbio-scheme-overhang-input {
+  width: 78px;
+  padding: 3px 6px;
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: var(--scheme-paper);
+  border: 1px solid var(--scheme-line);
+  border-radius: 3px;
+  color: var(--scheme-ink);
+}
+.molbio-scheme-editor-row input.molbio-scheme-num-input {
+  width: 68px;
+  padding: 3px 6px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  background: var(--scheme-paper);
+  border: 1px solid var(--scheme-line);
+  border-radius: 3px;
+  color: var(--scheme-ink);
+}
+.molbio-scheme-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.molbio-scheme-editor-actions button.molbio-scheme-editor-btn,
+.molbio-scheme-live-primer-meta button.molbio-scheme-editor-btn {
+  border: 1px solid var(--scheme-line);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+  cursor: pointer;
+}
+.molbio-scheme-editor-actions button.molbio-scheme-editor-btn:hover,
+.molbio-scheme-live-primer-meta button.molbio-scheme-editor-btn:hover {
+  background: var(--interactive-hover);
+}
+.molbio-scheme-editor-actions button.molbio-scheme-editor-btn.is-fix {
+  border-color: var(--interactive-accent);
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--scheme-paper));
+}
+.molbio-scheme-mount {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.molbio-scheme-live-primers {
+  border-top: 1px solid var(--scheme-line);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--background-secondary) 28%, var(--scheme-paper));
+}
+.molbio-scheme-live-primers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.molbio-scheme-live-primers-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--scheme-ink);
+}
+.molbio-scheme-live-primer-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 8px;
+}
+.molbio-scheme-live-primer-card {
+  border: 1px solid var(--scheme-line);
+  background: var(--scheme-paper);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+}
+.molbio-scheme-live-primer-card h5 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--scheme-ink);
+}
+.molbio-scheme-live-primer-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.molbio-scheme-live-primer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--scheme-dim);
+  font-size: 11px;
+}
+.molbio-scheme-live-primer-seq {
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  word-break: break-all;
+  padding: 3px 5px;
+  background: color-mix(in srgb, var(--background-secondary) 45%, var(--scheme-paper));
+  border-radius: 2px;
+  user-select: text;
+}
+.molbio-scheme-live-primer-seq .is-tail {
+  color: var(--text-accent);
+  font-weight: 600;
+}
+/* Wrap cards to the pane as text grows. Keep the drag handle within reach. */
+.molbio-scheme-surface:has(> .molbio-scheme-board) { width: 100%; }
+.molbio-scheme-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: 21px 16px;
+}
+.molbio-scheme-tile { min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.molbio-scheme-tile button.molbio-scheme-card {
+  position: relative;
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 16px;
+  gap: 5px;
+  align-items: center;
+  padding: 13px 9px;
+  background: color-mix(in srgb, var(--scheme-color) 16%, var(--scheme-paper));
+  border: 1px solid transparent;
+  cursor: grab;
+}
+.molbio-scheme-visual button[data-tint]:not(:disabled):hover {
+  background: color-mix(in srgb, var(--scheme-color) 23%, var(--scheme-paper));
+}
+.molbio-scheme-visual button[data-tint][aria-pressed=true] {
+  background: color-mix(in srgb, var(--scheme-color) 30%, var(--scheme-paper));
+  color: var(--scheme-ink);
+}
+.molbio-scheme-tile button.molbio-scheme-card[aria-pressed=true] {
+  border-color: color-mix(in srgb, var(--scheme-color) 74%, var(--scheme-ink));
+}
+.molbio-scheme-meta { grid-column: 1 / 3; color: var(--scheme-ink); font-size: 12px; }
+.molbio-scheme-grip { grid-column: 3; grid-row: 1 / 3; touch-action: none; color: var(--scheme-dim); font-size: 18px; }
+@container scheme (max-width: 535px) {
+  .molbio-scheme-surface.is-magnified .molbio-scheme-tile button.molbio-scheme-card {
+    padding: 9px 5px;
+    grid-template-columns: auto minmax(0, 1fr) 12px;
+  }
+  .molbio-scheme-surface.is-magnified .molbio-scheme-card .molbio-scheme-name-row {
+    grid-column: 1 / 3;
+  }
+  .molbio-scheme-surface.is-magnified .molbio-scheme-card .molbio-scheme-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .molbio-scheme-surface.is-magnified .molbio-scheme-grip { grid-row: 1 / 4; }
+}
+.molbio-scheme-tile:only-child button.molbio-scheme-card { cursor: pointer; }
+.molbio-scheme-tile .molbio-scheme-card.is-moving { pointer-events: none; z-index: 3; opacity: .82; }
+.molbio-scheme-tile.is-drop { outline: 2px dashed var(--interactive-accent); outline-offset: 3px; }
+.molbio-scheme-map { display: grid; grid-template-columns: 54% minmax(0, 1fr); align-items: center; gap: 12px; }
+.molbio-scheme-ring { position: relative; width: 100%; max-width: clamp(292px, 55vh - 44px, 440px); margin: auto; aspect-ratio: 1; }
+.molbio-scheme-ring svg { display: block; width: 100%; height: 100%; }
+.molbio-scheme-ring path { stroke: var(--scheme-color); stroke-width: 13; fill: none; cursor: pointer; }
+.molbio-scheme-ring path:is(.is-selected, :hover) { stroke-width: 20; }
+.molbio-scheme-ring circle { stroke: var(--scheme-ink); stroke-width: 1.5; fill: var(--scheme-paper); cursor: pointer; }
+.molbio-scheme-ring circle[data-status="unknown"] { stroke-dasharray: 3 2; }
+.molbio-scheme-ring circle[data-status="warning"] { fill: var(--text-error); }
+.molbio-scheme-ring circle:is(.is-selected, :hover) { stroke-width: 4; }
+.molbio-scheme-arc-number, .molbio-scheme-center {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  color: var(--scheme-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.molbio-scheme-center {
+  left: 50%;
+  top: 50%;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 400;
+  pointer-events: none;
+}
+.molbio-scheme-count { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+.molbio-scheme-key { min-width: 0; max-height: 310px; overflow: auto; }
+.molbio-scheme-key-row { display: flex; align-items: center; gap: 4px; }
+.molbio-scheme-key button.molbio-scheme-key-item {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 4px;
+  flex: 1;
+}
+.molbio-scheme-inspector {
+  padding: 18px 14px;
+  color: var(--scheme-ink);
+  border-inline-start: 1px solid var(--scheme-line);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.molbio-scheme-label { font-weight: 600; color: var(--scheme-dim); }
+.molbio-scheme-inspector h3.molbio-scheme-title {
+  color: var(--scheme-ink);
+  font-size: 15px;
+  line-height: 1.35;
+  margin: 6px 0 11px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--scheme-line);
+}
+.molbio-scheme-row { align-items: baseline; margin-block: 8px; }
+.molbio-scheme-row + .molbio-scheme-label, .molbio-scheme-moves + .molbio-scheme-label { margin-top: 18px; }
+.molbio-scheme-field, .molbio-scheme-hint, .molbio-scheme-empty { color: var(--scheme-dim); }
+.molbio-scheme-inspector button.molbio-scheme-jump {
+  display: block;
+  width: 100%;
+  white-space: normal;
+  text-align: start;
+  color: var(--text-accent);
+  padding: 6px 0;
+}
+.molbio-scheme-inspector button.molbio-scheme-jump[data-status="warning"] {
+  color: var(--text-error);
+  font-weight: 600;
+}
+.molbio-scheme-moves { justify-content: flex-start; gap: 6px; }
+.molbio-scheme-moves button.molbio-scheme-move, .molbio-scheme-footer button.molbio-scheme-reset {
+  border: 1px solid var(--scheme-line);
+}
+.molbio-scheme-footer { font-size: 12px; border-top: 1px solid var(--scheme-line); }
+@container scheme (max-width: 750px) {
+  .molbio-scheme-body { grid-template-columns: minmax(0, 1fr); }
+  .molbio-scheme-inspector { border-inline-start: 0; border-top: 1px solid var(--scheme-line); padding: 12px; }
+  .molbio-scheme-viewport { min-height: 160px; max-height: 330px; }
+  .molbio-scheme-ring { max-width: 288px; }
+  .molbio-scheme-inspector h3.molbio-scheme-title { margin: 4px 0; padding-bottom: 5px; }
+  .molbio-scheme-row { display: inline-flex; justify-content: start; margin: 5px 14px 5px 0; }
+}
+@container scheme (max-width: 535px) {
+  .molbio-scheme-map { grid-template-columns: minmax(0, 1fr); }
+  .molbio-scheme-ring { max-width: 235px; }
+  .molbio-scheme-key { max-height: none; }
+  .molbio-scheme-step button.molbio-scheme-tread { grid-template-columns: 20px minmax(0, 1fr) 53%; }
+  .molbio-scheme-step button.molbio-scheme-tread:has(.molbio-scheme-measure) {
+    grid-template-columns: 20px minmax(0, 1fr) 50%;
+    row-gap: 1px;
+  }
+  .molbio-scheme-step:has(.molbio-scheme-measure) .molbio-scheme-index,
+  .molbio-scheme-step:has(.molbio-scheme-measure) .molbio-scheme-track { grid-row: 1 / 3; }
+  .molbio-scheme-step:has(.molbio-scheme-measure) .molbio-scheme-track { grid-column: 3; }
+  .molbio-scheme-measure { grid-column: 2; text-align: start; padding: 0; }
+  .molbio-scheme-step-link { width: 53%; }
+  .molbio-scheme-step:has(.molbio-scheme-measure) .molbio-scheme-step-link { width: 50%; }
+  .molbio-scheme-surface { --scheme-gutter: 8px; padding-block: 12px; }
+  .molbio-scheme-surface.is-magnified .molbio-scheme-step .molbio-scheme-step-label {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    row-gap: 1px;
+  }
+  .molbio-scheme-surface.is-magnified .molbio-scheme-step .molbio-scheme-measure {
+    margin-inline-start: 0;
+  }
+  .molbio-scheme-toolbar { gap: 6px; padding: 6px; }
+}
+
+@container scheme (max-width: 490px) {
+  .molbio-scheme-toolbar:has(.molbio-scheme-expand) > :is(.molbio-scheme-tabs, .molbio-scheme-zoom) {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .molbio-scheme-toolbar:has(.molbio-scheme-expand) .molbio-scheme-tab { flex: 1; }
+  .molbio-scheme-zoom input.molbio-scheme-slider { flex: 1 1 78px; min-width: 32px; }
+}
+@container scheme (max-width: 240px) {
+  .molbio-scheme-zoom input.molbio-scheme-slider:not(:focus) { display: none; }
+  .molbio-scheme-zoom button:is(.molbio-scheme-less, .molbio-scheme-percent, .molbio-scheme-more) {
+    padding-inline: 4px;
+  }
+}
+
+/* Let the saved diagram use the pane's width and keep the inspector and
+   sequence in the same scroll flow as the diagram. */
+.molbio-workbench-cloning.is-graphical:has(> .molbio-scheme-visual.is-expanded) {
+  padding: 10px 8px 16px;
+  container-type: size;
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-body {
+  /* Leave room for the toolbar inside the active split pane, even when
+     its controls wrap onto a second row. */
+  --scheme-expanded-height: clamp(144px, 100cqh - 56px, max(390px, 70vh));
+  grid-template-columns: minmax(0, 1fr);
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-viewport {
+  min-height: min(clamp(260px, 36vh, 380px), var(--scheme-expanded-height));
+  max-height: var(--scheme-expanded-height);
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-ring {
+  max-width: calc(var(--scheme-expanded-height) - 44px);
+}
+/* Use the wider board for longer labels. Let short boards end at the
+   last card so the selection and sequence stay close to the diagram. */
+@container scheme (min-width: 751px) {
+  .molbio-scheme-visual.is-expanded .molbio-scheme-viewport:has(.molbio-scheme-board) {
+    min-height: min(260px, var(--scheme-expanded-height));
+    align-content: safe center;
+  }
+  .molbio-scheme-visual.is-expanded .molbio-scheme-board {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(220px, 27cqi, 320px)), 1fr));
+    gap: 16px;
+  }
+  .molbio-scheme-visual.is-expanded button.molbio-scheme-card {
+    padding: 21px 14px;
+    gap: 8px 9px;
+    font-size: 14px;
+  }
+  .molbio-scheme-visual.is-expanded .molbio-scheme-meta {
+    grid-column: 2;
+    font-size: 13px;
+  }
+}
+@container scheme (min-width: 536px) {
+  .molbio-scheme-visual.is-expanded .molbio-scheme-key { max-height: calc(var(--scheme-expanded-height) - 44px); }
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-inspector {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+  padding: 8px 12px;
+  border-inline-start: 0;
+  border-top: 1px solid var(--scheme-line);
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-inspector h3.molbio-scheme-title {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 14px;
+}
+.molbio-scheme-visual.is-expanded .molbio-scheme-row { margin: 0; gap: 5px; }
+.molbio-scheme-visual.is-expanded .molbio-scheme-moves { margin-inline-start: auto; }
+
+/* Keep each label in view while a magnified track pans beneath it. */
+.molbio-scheme-surface.is-magnified .molbio-scheme-step button.molbio-scheme-tread {
+  display: block;
+}
+.molbio-scheme-surface.is-magnified .molbio-scheme-step-label {
+  position: sticky;
+  left: var(--scheme-gutter);
+  display: flex;
+  width: calc(100cqi / var(--scheme-zoom) - 2 * var(--scheme-gutter));
+  gap: 6px;
+  align-items: center;
+}
+.molbio-scheme-surface.is-magnified .molbio-scheme-measure {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
+.molbio-scheme-surface.is-magnified .molbio-scheme-track {
+  display: block;
+  margin-top: 4px;
+}
+.molbio-scheme-surface.is-magnified .molbio-scheme-step .molbio-scheme-step-link { width: 100%; }
+
+.molbio-cloning-graph-detail-list button.molbio-cloning-graph-neighbor {
+  min-width: 0;
+  display: inline;
+  height: auto;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  background: none;
+  color: var(--text-accent);
+  box-shadow: none;
+  border: 0;
+  padding: 2px 3px;
+  cursor: pointer;
+}
+.molbio-cloning-graph-detail-list button.molbio-cloning-graph-neighbor:hover { text-decoration: underline; }
+
+.molbio-workbench-cloning:not(.is-graphical) .molbio-scheme-actions { display: none; }
+.molbio-workbench-cloning-header { container: scheme-header / inline-size; }
+@container scheme-header (max-width: 620px) {
+  .molbio-scheme-top .molbio-scheme-actions { order: 3; margin: 0; width: 100%; }
+  .molbio-scheme-actions > button:not(.mod-cta) { padding-inline: 0 8px; }
+}
+.molbio-scheme-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+.molbio-scheme-actions > button:not(.mod-cta) {
+  color: var(--text-accent);
+  background: transparent;
+  padding: 3px 6px;
+  height: auto;
+  min-height: 28px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 13px;
+}
+.molbio-scheme-actions > button:not(:disabled):hover { text-decoration: underline; }
+.molbio-scheme-sequence { border-top: 1px solid var(--scheme-line); }
+.molbio-scheme-sequence summary.molbio-scheme-seq-heading {
+  padding: 9px 14px;
+  color: var(--scheme-ink);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.molbio-scheme-seq-range {
+  float: right;
+  max-width: calc(100% - 102px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--scheme-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+.molbio-scheme-inspector button.molbio-scheme-jump-sequence,
+.molbio-scheme-seq-go button.molbio-scheme-jump-diagram {
+  display: inline-flex;
+  color: var(--text-accent);
+  padding: 2px 4px;
+}
+.molbio-scheme-seq-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 13px 5px;
+}
+.molbio-scheme-seq-id {
+  font-family: var(--font-monospace);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--scheme-dim);
+}
+.molbio-scheme-seq-note { font-size: 12px; color: var(--scheme-dim); padding: 0 14px 5px; }
+.molbio-scheme-seq-field, .molbio-scheme-seq-go { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 12px; }
+.molbio-scheme-seq-go input.molbio-scheme-seq-position,
+.molbio-scheme-seq-go button.molbio-scheme-seq-submit {
+  font-size: 12px;
+  height: 26px;
+  padding: 3px 6px;
+  background: var(--scheme-paper);
+  border-radius: 2px;
+  box-shadow: none;
+  border: 1px solid var(--scheme-line);
+}
+.molbio-scheme-seq-go input.molbio-scheme-seq-position { width: 84px; }
+.molbio-scheme-seq-labels:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 12px 7px;
+  overflow-x: auto;
+}
+.molbio-scheme-seq-labels button.molbio-scheme-seq-tag {
+  flex: 0 0 auto;
+  min-height: 28px;
+  color: var(--scheme-ink);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 4px 9px;
+  background: color-mix(in srgb, var(--scheme-color) 13%, var(--scheme-paper));
+}
+.molbio-scheme-seq-labels button.molbio-scheme-seq-tag[aria-pressed=true] {
+  background: color-mix(in srgb, var(--scheme-color) 30%, var(--scheme-paper));
+  color: var(--scheme-ink);
+}
+.molbio-scheme-seq-pane {
+  --scheme-line-height: 1.75em;
+  position: relative;
+  font-family: var(--font-monospace);
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  font-size: var(--scheme-text-size, 14px);
+  line-height: var(--scheme-line-height);
+  border-block-start: 1px solid var(--scheme-line);
+  background: color-mix(in srgb, var(--background-secondary) 32%, var(--scheme-paper));
+  height: calc(6 * var(--scheme-line-height) + 1px);
+  min-height: 94px;
+  max-height: 64vh;
+  resize: vertical;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+  user-select: text;
+}
+.molbio-scheme-seq-pane:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -2px; }
+.molbio-scheme-seq-measure { position: absolute; visibility: hidden; white-space: nowrap; width: max-content; }
+/* Old virtual rows must not extend the scrollbar while the line width changes. */
+.molbio-scheme-seq-sheet { position: relative; overflow: clip; }
+.molbio-scheme-seq-lines { position: absolute; inset: 0 0 0 10px; }
+.molbio-scheme-seq-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  white-space: pre;
+  height: var(--scheme-line-height);
+}
+.molbio-scheme-seq-address {
+  display: inline-block;
+  width: var(--scheme-digits);
+  color: var(--scheme-dim);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.molbio-scheme-seq-run[data-tint] { background: color-mix(in srgb, var(--scheme-color) 21%, transparent); cursor: pointer; }
+.molbio-scheme-seq-run[data-tint]:is(.is-current, :hover) {
+  background: color-mix(in srgb, var(--scheme-color) 38%, transparent);
+}
+.molbio-scheme-seq-run.is-position { outline: 2px solid var(--interactive-accent); }
+@container scheme (max-width: 394px) {
+  .molbio-scheme-seq-range { display: block; max-width: 100%; float: none; margin-top: 4px; }
+  .molbio-scheme-seq-header { padding-inline: 9px; gap: 5px; }
 }

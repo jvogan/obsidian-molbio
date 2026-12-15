@@ -2,7 +2,7 @@ import { isAgentLedgerPath, agentLedgerWarnings, readAgentWrites, type AgentWrit
 import { join } from "path";
 import { TFile, type App, type TAbstractFile } from "obsidian";
 import { getAgentCommandSession, type AgentCommandSession, type AgentCommandSnapshot } from "./agent-command-session";
-import { AgentRunArchive, observeRunFile, recordFromSnapshot } from "./agent-run-record";
+import { AgentRunArchive, observeRunFile, recordFromSnapshot, type AgentRunSettings } from "./agent-run-record";
 import { agentRunBookkeepingPaths, logActivity } from "./view/activity-log";
 import type { AgentTerminalPlugin } from "./agent-launch-context";
 
@@ -19,13 +19,17 @@ export class AgentRunService {
   private listeners = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private dirty = new Set<string>();
+  private pendingFlush: Promise<void> = Promise.resolve();
   private cleanup: Array<() => void> = [];
   private disposed = false;
   private archiveUnavailable = false;
-  private observedRunIds = new Set<string>();
-  constructor(readonly app: App, owner: object, directory: string) {
-    this.archive = new AgentRunArchive(directory);
+  private readonly historyByRun = new Map<string, boolean>();
+  constructor(readonly app: App, owner: object, directory: string, vaultRoot?: string) {
+    this.archive = new AgentRunArchive(directory, vaultRoot);
     this.ready = this.archive.load().then(async (interrupted) => {
+      // Synchronous starts may have emitted snapshots before the saved preference was available.
+      this.archiveUnavailable = this.archive.settingsUnavailable;
+      for (const id of this.historyByRun.keys()) this.historyByRun.set(id, this.archive.settings.saveRunHistory);
       for (const record of interrupted) {
         const file = record.source.notePath ? app.vault.getAbstractFileByPath(record.source.notePath) : null;
         if (file instanceof TFile) await logActivity(app, file, "agent-terminal", "In-app command interrupted", record.actor, {
@@ -41,6 +45,16 @@ export class AgentRunService {
       beforeLaunch: async (snapshot) => {
         await this.ready;
         if (this.archiveUnavailable) throw new Error("Run archive unavailable");
+        if (!this.savesRunHistory(snapshot.runId)) {
+          try { await this.archive.checkSessionAccess(); }
+          catch (error) {
+            this.archiveUnavailable = true;
+            this.error = "Run storage changed or is unavailable. Check the plugin folder and reload MolBio.";
+            this.emit();
+            throw error;
+          }
+          return;
+        }
         const record = this.archive.records.get(snapshot.runId) ?? recordFromSnapshot(snapshot);
         await this.archive.save(record);
       },
@@ -52,7 +66,7 @@ export class AgentRunService {
       // Filesystem watcher delivery can lag process exit. Use the file mtime to
       // match the run window, including completed runs from this plugin lifetime.
       const at = new Date(file.stat.mtime || Date.now()).toISOString();
-      for (const id of this.observedRunIds) {
+      for (const id of this.historyByRun.keys()) {
         const record = this.archive.records.get(id);
         if (record && observeRunFile(record, file.path, change, at, app.vault.configDir)) {
           this.dirty.add(record.id); this.schedule(); this.emit();
@@ -87,9 +101,18 @@ export class AgentRunService {
 
   subscribe(listener: () => void): () => void { this.listeners.add(listener); listener(); return () => { this.listeners.delete(listener); }; }
   private emit(): void { for (const listener of this.listeners) { try { listener(); } catch { /* view may have detached */ } } }
+  async saveSettings(settings: AgentRunSettings): Promise<void> {
+    await this.ready;
+    if (this.archiveUnavailable) throw new Error("Run archive unavailable");
+    await this.archive.saveSettings(settings);
+    this.emit();
+  }
+  savesRunHistory(runId: string): boolean {
+    return this.historyByRun.get(runId) ?? (this.archive.records.has(runId) || this.archive.settings.saveRunHistory);
+  }
   private capture(snapshot: Readonly<AgentCommandSnapshot>): void {
     if (!snapshot.runId) return;
-    this.observedRunIds.add(snapshot.runId);
+    if (!this.historyByRun.has(snapshot.runId)) this.historyByRun.set(snapshot.runId, this.archive.settings.saveRunHistory);
     const record = recordFromSnapshot(snapshot, this.archive.records.get(snapshot.runId));
     this.archive.records.set(record.id, record);
     this.dirty.add(record.id);
@@ -100,18 +123,30 @@ export class AgentRunService {
   private schedule(): void {
     if (!this.timer && !this.disposed) this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, 250);
   }
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
+    // A caller waiting for completion must also wait for earlier batches still visiting their records.
+    const next = this.pendingFlush.then(() => this.flushDirty());
+    this.pendingFlush = next.catch(() => undefined);
+    return next;
+  }
+  private async flushDirty(): Promise<void> {
     await this.ready;
+    if (this.archiveUnavailable) return;
     const ids = [...this.dirty]; this.dirty.clear();
-    try {
-      for (const id of ids) { const record = this.archive.records.get(id); if (record) await this.archive.save(record); }
-      await this.archive.flush();
-      if (!this.archiveUnavailable && this.error) { this.error = null; this.emit(); }
-    } catch {
-      for (const id of ids) this.dirty.add(id);
-      this.error = "Run changes could not be saved. Live output remains available; check plugin-folder permissions and disk space.";
-      this.emit();
+    let failed = false;
+    for (const id of ids) {
+      const record = this.archive.records.get(id);
+      if (!record || !this.historyByRun.get(id)) continue;
+      try { await this.archive.save(record); }
+      catch { failed = true; this.dirty.add(id); }
     }
+    try { await this.archive.flush(); }
+    catch { failed = true; }
+    if (this.archiveUnavailable) return;
+    if (failed) {
+      this.error = "Some run changes could not be saved. Live output remains available. Check for edits, folder permissions and disk space.";
+      this.emit();
+    } else if (!this.dirty.size && this.error) { this.error = null; this.emit(); }
   }
   dispose(): void {
     if (this.disposed) return;
@@ -139,7 +174,7 @@ export function getAgentRunService(app: App, plugin?: AgentTerminalPlugin): Agen
   const base = adapter?.getBasePath?.();
   // Lightweight preview/test hosts retain the session without touching disk.
   if (!base || !plugin?.manifest?.id || !plugin.register || typeof app.vault.on !== "function") return null;
-  const service = new AgentRunService(app, plugin, join(base, app.vault.configDir, "plugins", plugin.manifest.id, "agent-runs"));
+  const service = new AgentRunService(app, plugin, join(base, app.vault.configDir, "plugins", plugin.manifest.id, "agent-runs"), base);
   services.set(app, service);
   plugin.register(() => { service.dispose(); services.delete(app); });
   return service;

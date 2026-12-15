@@ -64,22 +64,11 @@ export interface OperationsListModalPlugin {
     id?: string;
   };
   httpBridge?: {
+    isRunning?: () => boolean;
     getAuthTokenFilePath?: () => string | null;
   };
-  ensureBridge?: () => { start(port: number): Promise<void>; isRunning(): boolean };
-  /**
-   * Optional method to flip the bridge ON from the Bridge-OFF
-   * banner CTA. The modal calls it via `plugin.startHttpBridge?.()` so
-   * builds remain green even when the host plugin doesn't expose
-   * the method.
-   */
+  /** The host persists device consent and checks that the listener started. */
   startHttpBridge?: () => void | Promise<void>;
-  /**
-   * Provided by the host plugin so the banner CTA can persist the
-   * `httpBridgeEnabled = true` flip alongside the bridge start. Called
-   * via `?.()` so missing-method environments don't break.
-   */
-  saveSettings?: () => void | Promise<void>;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -335,7 +324,7 @@ export class OperationsListModal extends MolBioModal {
     // connection-helpers panel + neutralize the per-row curl buttons so
     // the visible body matches the bridge-OFF banner's warning instead
     // of contradicting it.
-    const bridgeOff = this.plugin?.settings?.httpBridgeEnabled === false;
+    const bridgeOff = this.bridgeUnavailable();
     if (bridgeOff) {
       contentEl.addClass("is-bridge-off");
     }
@@ -419,18 +408,13 @@ export class OperationsListModal extends MolBioModal {
 
   // ── Section renderers ────────────────────────────────────────────────────
 
-  /**
-   * When the HTTP bridge is disabled in settings, render a
-   * top-of-modal banner explaining that the curl rows below won't connect.
-   * Includes an "Enable bridge" CTA that flips the flag, persists settings,
-   * and starts the bridge.
-   *
-   * The banner is a no-op when `httpBridgeEnabled` is true OR the modal was
-   * constructed without a plugin reference (test harness).
-   */
+  private bridgeUnavailable(): boolean {
+    return this.plugin?.settings?.httpBridgeEnabled === false || this.plugin?.httpBridge?.isRunning?.() === false;
+  }
+
   private renderBridgeOffBanner(parent: HTMLElement): void {
-    const enabled = this.plugin?.settings?.httpBridgeEnabled;
-    if (enabled !== false) return;
+    if (!this.bridgeUnavailable()) return;
+    const stopped = this.plugin?.settings?.httpBridgeEnabled === true;
 
     const banner = parent.createDiv({
       cls: "molbio-modal-info-banner molbio-operations-bridge-off-banner",
@@ -444,15 +428,16 @@ export class OperationsListModal extends MolBioModal {
 
     const messages = banner.createDiv({ cls: "molbio-operations-bridge-messages" });
     const textWrap = messages.createDiv({ cls: "molbio-operations-bridge-off-text" });
-    textWrap.createEl("div", { text: "The HTTP bridge is off." });
-    textWrap.createEl("div", {
-      // shorter; says what the bridge is for.
-      text: "Turn it on so local agents such as Claude Code can call these.",
+    textWrap.createDiv({ text: stopped ? "The HTTP bridge is not running." : "The HTTP bridge is off." });
+    textWrap.createDiv({
+      text: stopped
+        ? "Check the port and permissions in Settings. Retrying uses your existing permissions."
+        : "Turn on read access for authenticated local agents on this device. Manage other permissions in Settings.",
     });
     const enabledText = messages.createDiv({ cls: "molbio-operations-bridge-off-text molbio-operations-bridge-on-text" });
-    enabledText.createEl("div", { text: "HTTP bridge enabled." });
+    enabledText.createDiv({ text: "HTTP bridge enabled." });
     // the next step to connect an agent, not a pointer to the curl buttons.
-    enabledText.createEl("div", { text: "Copy the MCP snippet into your agent's config." });
+    enabledText.createDiv({ text: "Copy the MCP snippet into your agent's config." });
 
     // No `mod-cta` (violet accent) here: this is a warning-state CTA.
     // Style inline with `--text-warning` (the established amber/saffron
@@ -487,11 +472,6 @@ export class OperationsListModal extends MolBioModal {
     });
   }
 
-  /**
-   * Shared click handler for the Enable-bridge CTA. Flips the
-   * `httpBridgeEnabled` flag, persists settings, and starts the bridge
-   * through the host plugin.
-   */
   private async handleEnableBridge(
     banner: HTMLElement,
     btn: HTMLButtonElement,
@@ -504,21 +484,9 @@ export class OperationsListModal extends MolBioModal {
     if (btn.getAttribute("aria-disabled") === "true") return;
     btn.setAttribute("aria-disabled", "true");
     btn.setAttribute("aria-busy", "true");
-    let saved = false;
     try {
-      if (plugin.settings) {
-        plugin.settings.httpBridgeEnabled = true;
-      }
-      await plugin.saveSettings?.();
-      saved = true;
-      if (plugin.startHttpBridge) {
-        await plugin.startHttpBridge();
-      } else {
-        const bridge = plugin.ensureBridge?.();
-        if (!bridge) throw new Error("Bridge startup unavailable");
-        await bridge.start(plugin.settings?.httpBridgePort ?? 7474);
-        if (!bridge.isRunning()) throw new Error("Bridge startup failed");
-      }
+      if (!plugin.startHttpBridge) throw new Error("Bridge startup unavailable");
+      await plugin.startHttpBridge();
       notify.copied("Bridge enabled");
       if (!banner.isConnected) return;
       this.contentEl.removeClass("is-bridge-off");
@@ -526,12 +494,6 @@ export class OperationsListModal extends MolBioModal {
       this.positionRowHelp();
       this.announce("HTTP bridge enabled.");
     } catch {
-      if (plugin.settings) {
-        plugin.settings.httpBridgeEnabled = false;
-        if (saved) {
-          try { await plugin.saveSettings?.(); } catch { /* Keep the startup failure visible. */ }
-        }
-      }
       notify.warn("Could not enable the bridge. Open Settings → MolBio → HTTP bridge.");
       btn.removeAttribute("aria-disabled");
     } finally {

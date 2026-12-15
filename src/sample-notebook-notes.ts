@@ -100,15 +100,20 @@ export interface SampleMsaInput {
 // The pMB1 origin region (pUC19 1916..2504) in each public vector, written in
 // pUC19's orientation: pBR322 2534..3122 and pET-28a(+) 3285..3873, both on
 // the complementary strand.
-function originRegionRows(): { name: string; sequence: string }[] {
-  const puc19 = PUC19_SAMPLE.sequence.slice(1915, 2504);
-  const pbr322 = reverseComplement(PBR322_SAMPLE.sequence.slice(2533, 3122));
-  const pet28a = reverseComplement(PET28A_SAMPLE.sequence.slice(3284, 3873));
+export function originRegionRows() {
   return [
-    { name: "pUC19 1916..2504", sequence: puc19 },
-    { name: "pBR322 complement(2534..3122)", sequence: pbr322 },
-    { name: "pET-28a(+) complement(3285..3873)", sequence: pet28a },
-  ];
+    { plasmid: PUC19_SAMPLE, range: { start: 1916, end: 2504 }, reverse: false },
+    { plasmid: PBR322_SAMPLE, range: { start: 2534, end: 3122 }, reverse: true },
+    { plasmid: PET28A_SAMPLE, range: { start: 3285, end: 3873 }, reverse: true },
+  ].map(({ plasmid, range, reverse }) => {
+    const span = `${range.start}..${range.end}`;
+    const sequence = plasmid.sequence.slice(range.start - 1, range.end);
+    return {
+      plasmid, range, reverse,
+      name: `${plasmid.name} ${reverse ? `complement(${span})` : span}`,
+      sequence: reverse ? reverseComplement(sequence) : sequence,
+    };
+  });
 }
 
 /** A multiple sequence alignment note: the same origin of replication in three public vectors. */

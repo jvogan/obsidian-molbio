@@ -26,7 +26,7 @@ Your Obsidian vault is a plain folder, so a team shares projects and inventory b
 
 ## Install
 
-**MolBio 0.1.1 is an alpha release.** Try it in a new vault before using it with existing notes.
+**MolBio 0.1.2 is an alpha release.** Try it in a new vault before using it with existing notes.
 
 **Using Obsidian Sync Standard?** Install MolBio on each computer. The plugin’s `main.js` exceeds the [5 MB per-file limit](https://obsidian.md/help/sync/faq). You can still sync your Markdown notes.
 
@@ -36,9 +36,11 @@ Install MolBio from the release zip, with your AI agent, or with BRAT. You can a
 
 ### Manual install
 
+**Updating an existing install?** Keep your plugin folder and settings in `data.json`. Replace only `main.js`, `manifest.json` and `styles.css` from the same release, then restart Obsidian.
+
 To install from the release zip, which also holds an offline copy of the reference data and the optional [MCP server](#working-with-ai-agents):
 
-1. Download `obsidian-molbio-0.1.1.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
+1. Download `obsidian-molbio-0.1.2.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
 2. Extract the zip file. It contains two folders: `molbio/` (the plugin, licenses, CRISPR reference indexes, and *E. coli* regulatory data) and `mcp-server/` (the optional MCP server).
 3. Open your vault folder and find its `.obsidian/` folder. If you cannot see it, show hidden files: in Finder, press Command-Shift-Period; in Windows 11 File Explorer, select **View → Show → Hidden items**. If `.obsidian/` has no `plugins/` folder, create one.
 4. Copy the `molbio/` folder into `<vault>/.obsidian/plugins/`. If you plan to use `mcp-server/` later, keep it outside your vault.
@@ -64,7 +66,7 @@ After your agent copies the files, open **Settings → Community plugins** in Ob
 If you are an AI agent installing MolBio from the latest GitHub release, follow these steps in sequence:
 
 1. Confirm the user's vault folder. An Obsidian vault is a folder that contains a `.obsidian/` subfolder. If the given path does not contain `.obsidian/`, ask the user for the vault path and stop.
-2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.1`). Release tags use bare version numbers with no `v` prefix.
+2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.2`). Release tags use bare version numbers with no `v` prefix.
 3. Replace `<version>` with that version string and download four files from `https://github.com/jvogan/obsidian-molbio/releases/download/<version>/` (following HTTP redirects) into the same temporary folder: `main.js`, `manifest.json`, `styles.css`, and `obsidian-molbio-<version>-checksums.txt`.
 4. Check `main.js`, `manifest.json`, and `styles.css` against `obsidian-molbio-<version>-checksums.txt`:
    1. Ignore blank lines and lines starting with `#`. Each remaining line has three fields separated by two spaces: `<64-hex SHA-256>  <path>  <bytes>`. Use the three lines whose `<path>` is `main.js`, `manifest.json`, or `styles.css`, and ignore the lines for other release files. Do not pass the checksums file straight to `sha256sum -c`, because it includes the byte-size column.
@@ -231,7 +233,7 @@ Four switches under **Settings → MolBio → Advanced → HTTP bridge** (click 
 | Allow local module runs via HTTP bridge | Programs run the modules you marked as visible to agents. |
 | Allow outbound network fetches via HTTP bridge | Programs request UniProt, AlphaFold, and RCSB data through MolBio, or (when write access is also enabled) open an AlphaFold or RCSB URL in local ChimeraX. |
 
-Every API call to the bridge needs a bearer token. MolBio creates a 256-bit token each time the bridge starts, writes it to a token file that only your operating-system user can read (macOS and Linux), and deletes the file when the bridge stops. The MCP server reads that token file automatically.
+The bridge creates a new 256-bit bearer token at each start. On macOS and Linux, only your operating-system user can read the token file. The MCP server reads it automatically. On a clean shutdown, the bridge tries to remove its unchanged token file. An interruption can leave the file behind.
 
 On Windows, Node.js mode and owner checks do not validate ACLs, so MolBio cannot check who can read the token file. The bridge and Team inventory are unsupported in a shared or untrusted multi-user Windows installation. [SECURITY.md](SECURITY.md) describes the security model.
 
@@ -260,7 +262,7 @@ A module is a command-line program that you configure and review in **MolBio: Se
 
 The Agent terminal is an advanced command. To show it, open **Settings → MolBio → Layout** and click **Show** beside **Customize layout**. Under **Ribbon and command palette**, turn on **Show all commands in the command palette**. Then run **MolBio: Help: Agent terminal and launch context** (macOS and Linux); it opens a command runner in the vault folder.
 
-Each command you run in the Agent terminal receives a context file with the vault path, the open note, and the bridge state, giving any agent you launch there its working context. MolBio stores commands, vault paths, selections, and transcripts locally under `<configDir>/plugins/molbio/agent-runs/` inside the vault plugin folder (`<configDir>` is `.obsidian` by default, so it syncs if you sync `.obsidian/plugins/`).
+Each command you run in the Agent terminal receives a context file with the vault path, the open note, and the bridge state, giving any agent you launch there its working context. With **Save run history** on (the default), MolBio stores commands, vault paths, selections, and transcripts under `<configDir>/plugins/molbio/agent-runs/` inside the vault plugin folder (`<configDir>` is `.obsidian` by default, so it syncs if you sync `.obsidian/plugins/`).
 
 ## Documentation
 
@@ -309,22 +311,24 @@ Links to NCBI, UniProt, AlphaFold DB, QuickGO, the MolBio GitHub repository, the
 
 The optional ChimeraX integration connects to a service on your own computer. The MCP server contacts the bridge on your own computer unless you explicitly allow a remote HTTPS bridge, as [SECURITY.md](SECURITY.md) describes. The 3D viewer and WebAssembly engines are bundled in `main.js`; MolBio downloads no viewer code.
 
+The HTTP bridge starts off. If you used it before upgrading, reconnect once in **Settings → MolBio** on each trusted device. Turning it off clears the extra permissions for this vault. Approved programs can access files and the network independently of those switches.
+
 For a fully offline setup, do not run network commands, and leave the HTTP bridge and its switches off. [PRIVACY.md](PRIVACY.md) has full details, including what the Share privacy check compares.
 
 ### Files MolBio reads or writes outside your vault
 
 | Where | What |
 | --- | --- |
-| The operating system's temporary folder (or `MOLBIO_BRIDGE_TOKEN_FILE`) | The bridge token, in `obsidian-molbio-<user id>/bridge-<port>.token` on macOS and Linux (or `obsidian-molbio-user/bridge-<port>.token` on Windows), while the bridge runs. If `MOLBIO_BRIDGE_TOKEN_FILE` is set to an explicit absolute path, the bridge writes and removes the token there and the MCP server reads it from that path. Folders named `molbio-module-*`, `molbio-module-probe-*`, and `molbio-ext-align-*` hold a module's or an external aligner's input and output during a run. |
+| The operating system's temporary folder (or `MOLBIO_BRIDGE_TOKEN_FILE`) | The bridge token, in `obsidian-molbio-<user id>/bridge-<port>.token` on macOS and Linux (or `obsidian-molbio-user/bridge-<port>.token` on Windows), while the bridge runs. If `MOLBIO_BRIDGE_TOKEN_FILE` is set to an explicit absolute path, choose an unused location. The bridge creates a token and an empty hidden ownership marker beside it. The MCP server reads the token. Folders named `molbio-module-*`, `molbio-module-probe-*`, and `molbio-ext-align-*` hold a module's or an external aligner's input and output during a run. |
 | The same temporary folder | A `molbio-agent-terminal-*` folder for each Agent terminal command, holding the context file, the prompt, a setup script, and a Terminal launcher. MolBio deletes folders older than 72 hours the next time it creates one. |
 | `~/Library/Application Support/obsidian-molbio/module-helpers/` on macOS, `$XDG_DATA_HOME/obsidian-molbio/module-helpers/` (default `~/.local/share/…`) on Linux, `%APPDATA%\obsidian-molbio\module-helpers\` on Windows | Bundled helper scripts (`gc-skew-report`, `ro-crate-packager`, and a manifest when you click their install buttons in Module Manager on macOS or Linux; plus on Linux, the `aries-protein` Python and `crisprscore-crisprater` R wrappers when you add those recipe drafts in Module Manager or the CRISPR guide dialog). To remove them, delete the `module-helpers` folder. |
-| `~/.local/state/obsidian-molbio/team-inventory/` (and optional `MOLBIO_TEAM_TOKEN_FILE`) | Per-computer state and credentials for Team inventory, one folder for each vault. When `MOLBIO_TEAM_TOKEN_FILE` is set to an explicit absolute path, the standalone MCP server reads that credential file and sends its token on `/team-inventory/` bridge requests. |
+| `~/.local/state/obsidian-molbio/team-inventory/` (and optional `MOLBIO_TEAM_TOKEN_FILE`) | Per-vault device state and credentials. The hub keeps plaintext recovery copies of stocks and linked notes. [Local archives](docs/team-inventory-workflow.md) remain after you close or leave a team. When `MOLBIO_TEAM_TOKEN_FILE` is set to an explicit absolute path, the standalone MCP server reads that credential file and sends its token on `/team-inventory/` bridge requests. |
 | A folder you choose | Pages that **MolBio: Team memory: Preview and write GBrain pages…** writes after you review them, with a manifest and a writer lock. The folder must be outside the vault. |
 | `~/blastdb/molbio` and `~/.cache/huggingface` | Default locations that the BLAST+ and ARIES module recipes read. MolBio does not write to them. Module review also reads and hashes configured programs, scripts, and `package.json`, `.js`, or `.node` files inside fixed module folder arguments, and GuideScan2 reads the index files you supply. |
 | Standard command-line tool directories (including Homebrew, system, snap, Linuxbrew, and conda locations) and `~/.conda/environments.txt` | MolBio checks these directories and reads `~/.conda/environments.txt` on macOS and Linux to detect installed tools such as Kalign, MUSCLE, and `blastn`. |
 | Files and paths you select | Device files attached to a notebook entry draft (re-read when restoring the draft), plus existence checks on Team memory setup paths and any configured external aligner path. |
 
-Inside the vault plugin folder (`<configDir>/plugins/molbio/`, where `<configDir>` is `.obsidian` by default), MolBio stores Agent terminal runs under `agent-runs/` and caches downloaded CRISPR genome indexes and *E. coli* regulatory data under `assets/`.
+Inside the vault plugin folder (`<configDir>/plugins/molbio/`, where `<configDir>` is `.obsidian` by default), MolBio stores Agent terminal runs under `agent-runs/` by default. Turn off **Save run history** in **Agent runs → Run settings and storage** to keep new runs in memory. MolBio caches downloaded CRISPR genome indexes and *E. coli* regulatory data under `assets/`.
 
 MolBio runs these local programs when you run the features that use them:
 
@@ -406,7 +410,7 @@ To support ongoing development, you can sponsor Jacob Vogan on [GitHub Sponsors]
 
 MolBio is free under the MIT License. Citing it is a request, not a license condition. If MolBio helps your research, please cite it using the metadata in [CITATION.cff](CITATION.cff) or the GitHub **Cite this repository** button:
 
-> Vogan, J. (2026). *MolBio* (Version 0.1.1) [Computer software]. https://github.com/jvogan/obsidian-molbio
+> Vogan, J. (2026). *MolBio* (Version 0.1.2) [Computer software]. https://github.com/jvogan/obsidian-molbio
 
 ## Third-party notices
 

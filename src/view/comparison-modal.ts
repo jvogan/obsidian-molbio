@@ -613,8 +613,7 @@ export class ComparisonModal extends MolBioModal {
 
     // ── "Use active note" helper row ─────────────────────────────────────────
     // Lets the user jump from an open plasmid into the comparison flow with
-    // a single click instead of typing the plasmid's name. WORKFLOW-COHERENCE
-    // #6 fix: previously the modal expected the user to remember both names.
+    // a single click instead of typing the plasmid's name.
     if (!compareWithActive) this.buildActiveNoteShortcuts(contentEl, pickerA.selectVp, pickerB.selectVp);
 
     const active = this.selectedA ?? prefilledA ?? this.resolveActivePlasmid();

@@ -5,6 +5,7 @@ export { msaConsensusComparisonRow, msaResidueSpan, msaComparedSpan, msaOpposite
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { formatAmbiguousPositions, msaCompareResidues, msaIdentityStats, msaIsDefiniteResidue, type MsaConservationAlphabet } from '../plasmid/msa-conservation.ts';
 import type { App, TFile } from 'obsidian';
+import type { MsaZoomOverview } from './msa-zoom';
 
 /**
  * The full-width alignment tab registers its opener here, so the dialog, the
@@ -254,7 +255,7 @@ export function renderMsaIdentityMatrixPanel(
           const pct = value * 100;
           const tier = pct >= 95 ? "is-id-high" : pct >= 75 ? "is-id-med" : "is-id-low";
           td.className = `molbio-msa-matrix-cell ${tier}`;
-          td.textContent = `${pct.toFixed(1)}%`;
+          td.textContent = formatMsaPercent(value);
         }
         tr.appendChild(td);
       });
@@ -374,6 +375,29 @@ function msaGapRunPlace(run: { first: number; last: number }, holder: MsaAgreeme
   return `${holder.name} ${from === to ? from.toLocaleString() : `${from.toLocaleString()}..${to.toLocaleString()}`}`;
 }
 
+/** When the comparator is ambiguous, disagreeing definite calls can still
+ * be explored. Neither call is a known substitution against the comparator. */
+export function msaReadConflicts(
+  rows: readonly { sequence: string }[], alphabet: MsaConservationAlphabet, comparator: string,
+): Uint8Array {
+  const conflicts = new Uint8Array(comparator.length);
+  for (let col = 0; col < comparator.length; col++) {
+    const ref = comparator[col];
+    if (ref === '-' || ref === '.' || msaIsDefiniteResidue(ref, alphabet)) continue;
+    let first: string | undefined;
+    for (const row of rows) {
+      const ch = row.sequence[col];
+      if (!ch || !msaIsDefiniteResidue(ch, alphabet)) continue;
+      if (first && msaCompareResidues(first, ch, alphabet) === false) {
+        conflicts[col] = 1;
+        break;
+      }
+      first = ch;
+    }
+  }
+  return conflicts;
+}
+
 export function msaAgreement(
   result: { aligned: readonly MsaAgreementRow[]; alphabet: MsaConservationAlphabet; consensus: string; identity: number; conservation?: readonly number[]; ambiguousPositions?: number } & MsaComparison,
   rowStats: readonly MsaReferenceRowStats[] = msaReferenceRows(result.aligned, result.alphabet, msaComparisonConsensus(result)),
@@ -386,6 +410,29 @@ export function msaAgreement(
     ? result.conservation.some(score => score > 0)
     : msaIdentityStats(aligned.map(row => row.sequence), alphabet).informativePositions > 0;
   if (aligned.length < 2 || aligned.every((row) => !/[-.]/.test(row.sequence) && row.sequence.length >= length)) {
+    // Identity excludes ambiguous columns. Report definite disagreements in
+    // those columns even when every remaining column agrees.
+    if (aligned.length >= 3 && result.comparedWith !== 'consensus') {
+      const conflicts = msaReadConflicts(aligned, alphabet, aligned[0].sequence);
+      const col = conflicts.indexOf(1);
+      if (col >= 0) {
+        const calls = aligned.filter(row => msaIsDefiniteResidue(row.sequence[col], alphabet));
+        const other = calls.find(row => msaCompareResidues(row.sequence[col], calls[0].sequence[col], alphabet) === false)!;
+        const count = conflicts.reduce((total, value) => total + value, 0);
+        const more = count > 1 ? ' · ' + count.toLocaleString() + ' conflicting columns in total' : '';
+        const detail = calls[0].name + ' and ' + other.name + ' differ at column ' + (col + 1).toLocaleString()
+          + ' where ' + aligned[0].name + ' is ambiguous' + more;
+        const identity = hasEvidence() ? formatMsaPercent(result.identity) + ' of unambiguous columns match' : 'No fully resolved columns';
+        return { conserved: false, text: detail + ' · ' + identity + formatAmbiguousPositions(result.ambiguousPositions) };
+      }
+    }
+    // A masked third row can exclude a definite reference substitution from
+    // the all-row fraction. Keep the comparison visible beside that fraction.
+    if (result.ambiguousPositions && result.identity === 1) {
+      const changes = rowStats.reduce((total, row) => total + row.substitutions, 0);
+      if (changes) return { conserved: false, text: changes.toLocaleString() + (changes === 1 ? ' substitution' : ' substitutions')
+        + ' in partially resolved columns · All unambiguous columns match' + formatAmbiguousPositions(result.ambiguousPositions) };
+    }
     return hasEvidence() ? { conserved: true, text: `${formatMsaPercent(result.identity)} of columns match in every row${formatAmbiguousPositions(result.ambiguousPositions)}` } : unavailable();
   }
   const consensus = msaComparisonConsensus(result);
@@ -412,7 +459,7 @@ export function msaAgreement(
       : `${substitutions.toLocaleString()} substitutions across ${substituted.length} rows`];
   // Where the comparator has no definite residue, two rows can still differ; no row's substitutions count it.
   const definite = (char: string | undefined): boolean => !isGap(char) && msaIsDefiniteResidue(alphabet === 'dna' && char!.toUpperCase() === 'U' ? 'T' : char!, alphabet);
-  const pairs = new Map<string, { names: string[]; columns: number[] }>();
+  const pairs = new Map<number, { names: string[]; count: number; columns: number[] }>();
   let ambiguousComparator = false;
   for (let col = 0; col < length; col++) {
     const at = comparator.sequence[col];
@@ -421,17 +468,22 @@ export function msaAgreement(
       if (!definite(compared[a].sequence[col])) continue;
       for (let b = a + 1; b < compared.length; b++) {
         if (!definite(compared[b].sequence[col]) || msaCompareResidues(compared[a].sequence[col], compared[b].sequence[col], alphabet) !== false) continue;
-        const pair = pairs.get(`${a}:${b}`) ?? { names: [compared[a].name, compared[b].name], columns: [] };
-        pair.columns.push(col + 1);
-        pairs.set(`${a}:${b}`, pair);
+        const key = a * compared.length + b;
+        let pair = pairs.get(key);
+        if (!pair) {
+          pair = { names: [compared[a].name, compared[b].name], count: 0, columns: [] };
+          pairs.set(key, pair);
+        }
+        pair.count++;
+        if (pair.columns.length < 3) pair.columns.push(col + 1);
         if (!isGap(at)) ambiguousComparator = true;
       }
     }
   }
   if (pairs.size) {
-    const named = [...pairs.values()].slice(0, 2).map(({ names, columns }) => `${names[0]} and ${names[1]} differ at ${columns.length === 1
+    const named = [...pairs.values()].slice(0, 2).map(({ names, count, columns }) => `${names[0]} and ${names[1]} differ at ${count === 1
       ? `column ${columns[0].toLocaleString()}`
-      : `${columns.length.toLocaleString()} columns (${columns.slice(0, 3).map((column) => column.toLocaleString()).join(', ')}${columns.length > 3 ? ', …' : ''})`}`);
+      : `${count.toLocaleString()} columns (${columns.map((column) => column.toLocaleString()).join(', ')}${count > 3 ? ', …' : ''})`}`);
     if (pairs.size > 2) named.push(`${(pairs.size - 2).toLocaleString()} more row pairs differ`);
     parts.push(`${named.join('; ')}, where ${comparatorName} has no ${ambiguousComparator ? 'definite ' : ''}${residue}`);
   }
@@ -599,6 +651,7 @@ export interface MsaOverviewTrack {
   coverage: [number, number][];
   /** Runs of columns, as [start, end), where a row's residue differs from the reference's residue (or the consensus's). */
   differences: [number, number][];
+  conflicts?: [number, number][];
   lowIdentityRegions?: [number, number][];
 }
 
@@ -614,6 +667,7 @@ export function msaOverviewTracks(
 ): MsaOverviewTrack[] {
   const reference = consensus === undefined ? rows[0] : msaConsensusComparisonRow(rows, consensus);
   const compared = (index: number): boolean => consensus !== undefined || index > 0;
+  const unresolved = msaReadConflicts(rows, alphabet, reference?.sequence ?? "");
   const length = Math.max(0, ...rows.map(row => row.sequence.length));
   const isGap = (symbol: string) => symbol === '-' || symbol === '.';
   const groups = rows.length > maxTracks
@@ -634,6 +688,7 @@ export function msaOverviewTracks(
     let first = -1, last = -1;
     const covered = new Uint8Array(length);
     const differs = new Uint8Array(length);
+    const disputed = new Uint8Array(length);
     const lowIdentity = new Uint8Array(length);
     for (const index of members) {
       const { sequence, circular } = rows[index];
@@ -647,13 +702,16 @@ export function msaOverviewTracks(
         if (first < 0 || col < first) first = col;
         last = Math.max(last, col);
         // A gap is not a substitution: it shows as a break in the grey track.
+        if (unresolved[col] && msaIsDefiniteResidue(sequence[col], alphabet)) disputed[col] = 1;
         const ref = reference?.sequence[col] ?? '-';
         if (compared(index) && !isGap(ref) && msaCompareResidues(sequence[col], ref, alphabet) === false) differs[col] = 1;
       }
     }
     const label = members[0] >= maxTracks ? `+${members.length} rows` : rows[members[0]].name ?? `Row ${members[0] + 1}`;
     const lowIdentityRegions = runs(lowIdentity);
+    const conflicts = runs(disputed);
     return { label, rows: members, first, last, coverage: runs(covered), differences: runs(differs),
+      ...(conflicts.length ? { conflicts } : {}),
       ...(lowIdentityRegions.length ? { lowIdentityRegions } : {}) };
   });
 }
@@ -690,8 +748,7 @@ function* buildMsaOverview(
     ? `Alignment overview: one track per sequence, with its differences from the ${consensus === undefined ? 'reference' : 'consensus'} marked. Choose a column.`
     : 'Alignment overview: substitutions above, gaps below. Choose a column.');
   host.setAttribute('aria-valuemin', '1');
-  host.setAttribute('aria-valuemax', String(Math.max(1, length)));
-  host.setAttribute('aria-valuenow', '1');
+  host.setAttribute('aria-description', 'Drag the visible region to pan. Use arrow keys, Page Up, Page Down, Home or End to scroll.');
   const ns = 'http://www.w3.org/2000/svg';
   const svg = doc.createElementNS(ns, 'svg');
   svg.setAttribute('preserveAspectRatio', 'none');
@@ -729,6 +786,7 @@ function* buildMsaOverview(
       group.dataset.overviewRow = String(index);
       for (const [start, end] of track.coverage) group.appendChild(mark('track', start, end - start, y, TRACK_PX));
       for (const [start, end] of track.differences) group.appendChild(mark('difference', start, end - start, y, TRACK_PX));
+      for (const [start, end] of track.conflicts ?? []) group.appendChild(mark('conflict', start, end - start, y, TRACK_PX));
       for (const [start, end] of track.lowIdentityRegions ?? []) group.appendChild(mark('low-identity', start, end - start, y, TRACK_PX));
     });
     const caption = host.appendChild(doc.createElement('div'));
@@ -761,6 +819,7 @@ function* buildMsaOverview(
     legend.className = 'molbio-msa-overview-legend';
     const hasLowIdentity = tracks.some((track) => (track.lowIdentityRegions?.length ?? 0) > 0);
     legend.textContent = `Gray: aligned sequence · Red: substitution · Break: gap${hasLowIdentity ? " · Shaded: low identity" : ""}`;
+    if (tracks.some(track => track.conflicts?.length)) legend.textContent += ' · Orange marks disagreements at ambiguous positions';
   } else {
     const reference = consensus === undefined ? rows[0] : msaConsensusComparisonRow(rows, consensus);
     for (const row of consensus === undefined ? rows.slice(1) : rows) {
@@ -784,46 +843,221 @@ function* buildMsaOverview(
   svg.setAttribute('viewBox', `0 0 ${Math.max(1, length)} ${svgHeight}`);
   const cursor = doc.createElementNS(ns, 'rect');
   cursor.classList.add('molbio-msa-overview-cursor');
-  cursor.setAttribute('x', '0');
-  const cursorWidth = (columns: number | undefined) => String(Math.max(1, columns ?? length / 500));
-  let pageSize = options.windowColumns ?? 100;
-  cursor.setAttribute('width', cursorWidth(options.windowColumns));
   cursor.setAttribute('height', String(svgHeight));
   svg.appendChild(cursor);
+  if (options.perRow) {
+    const selected = doc.createElementNS(ns, 'rect');
+    selected.classList.add('molbio-msa-overview-selection');
+    selected.setAttribute('height', String(TRACK_PAD_PX));
+    svg.appendChild(selected);
+  }
   plot.appendChild(svg);
+  bindOverviewNavigation(host, plot, axis, cursor, length, options.windowColumns, onColumn);
+  return host;
+}
+
+/** Share a first visible column with the grid without changing its selection. */
+function bindOverviewNavigation(
+  host: MsaZoomOverview, plot: HTMLElement, axis: HTMLElement | undefined, cursor: SVGRectElement,
+  length: number, windowColumns: number | undefined, onColumn: (column: number) => void,
+): void {
+  const legend = host.querySelector(".molbio-msa-overview-legend");
+  const visibleRange = legend?.insertBefore(host.ownerDocument.createElement("span"), legend.firstChild);
+  if (visibleRange) visibleRange.className = "molbio-msa-overview-visible";
+  let visible = 0;
+  let first = 0;
+  let reported = 0;
+  let wheelRemainder = 0;
+  const maxFirst = () => Math.max(0, length - Math.max(1, visible));
+  const clamp = (column: number) => Math.max(0, Math.min(maxFirst(), Math.floor(column)));
   const update = (column: number) => {
-    const col = Math.max(0, Math.min(Math.max(0, length - 1), Math.floor(column)));
-    cursor.setAttribute('x', String(col));
-    host.setAttribute('aria-valuenow', String(col + 1));
-    host.setAttribute('aria-valuetext', `Column ${col + 1} of ${length}`);
-    return col;
+    // A resize can report the new origin before it reports the narrower window.
+    reported = column;
+    first = clamp(column);
+    cursor.setAttribute('x', String(first));
+    if (visible) {
+      plot.style.setProperty("--msa-window-start", first * 100 / length + "%");
+      plot.style.setProperty("--msa-window-end", (first + visible) * 100 / length + "%");
+    }
+    if (visibleRange) visibleRange.textContent = visible ? "Viewing " + (first + 1).toLocaleString() + "–" + (first + visible).toLocaleString() : "";
+    host.setAttribute('aria-valuenow', String(first + 1));
+    host.setAttribute('aria-valuetext', !length ? 'No columns' : visible > 1
+      ? `Columns ${first + 1}–${first + visible} of ${length}`
+      : `Column ${first + 1} of ${length}`);
   };
-  host.addEventListener('msa-column-visible', (event) => {
-    update((event as CustomEvent<number>).detail);
+  const setWindow = (columns?: number) => {
+    // Until the grid is measured, retain the single-column navigation mode.
+    visible = columns === undefined ? 0 : Math.min(length, Math.max(1, Math.floor(columns)));
+    cursor.setAttribute('width', String(visible || Math.max(1, length / 500)));
+    host.setAttribute('aria-valuemax', String(maxFirst() + 1));
+    update(reported);
+  };
+  setWindow(windowColumns);
+  host.addEventListener('msa-column-visible', event => {
+    const column = (event as CustomEvent<number>).detail;
+    if (Number.isFinite(column) && column !== reported) {
+      wheelRemainder = 0;
+      update(column);
+    }
   });
-  host.addEventListener('msa-window-columns', (event) => {
-    pageSize = (event as CustomEvent<number>).detail;
-    cursor.setAttribute('width', cursorWidth(pageSize));
+  host.addEventListener('msa-window-columns', event => {
+    const columns = (event as CustomEvent<number>).detail;
+    if (Number.isFinite(columns) && columns > 0 && Math.min(columns, length) !== visible) setWindow(columns);
   });
-  const choose = (column: number) => onColumn(update(column));
-  const chooseAtPointer = (event: MouseEvent) => {
-    const rect = plot.getBoundingClientRect();
+  const choose = (column: number) => {
+    const target = clamp(column);
+    if (target === first) return;
+    update(target);
+    onColumn(target);
+  };
+
+  const dragEvents = ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'];
+  let drag: {
+    id: number; x: number; origin: number; scale: number; owner: EventTarget;
+    resize?: (dx: number) => void;
+  } | undefined;
+  let handledPress = false;
+  const point = (event: MouseEvent) => {
+    // The modal's plot includes the host border. Map the painted track itself.
+    const painted = cursor.ownerSVGElement?.getBoundingClientRect();
+    const rect = painted?.width ? painted : plot.getBoundingClientRect();
     const x = event.clientX - rect.left;
-    if (x >= 0 && x < rect.width) choose(x / rect.width * length);
+    if (x < 0 || x >= rect.width) return;
+    const scale = length / rect.width;
+    return { column: x * scale, scale };
   };
-  plot.addEventListener('click', chooseAtPointer);
-  axis?.addEventListener('click', chooseAtPointer);
-  host.addEventListener('keydown', (event) => {
-    const current = Number(host.getAttribute('aria-valuenow')) - 1;
-    const targets: Record<string, number> = {
-      ArrowLeft: current - 1, ArrowRight: current + 1,
-      PageUp: current - pageSize, PageDown: current + pageSize, Home: 0, End: length - 1,
-    };
-    if (!(event.key in targets)) return;
+  const press = (event: PointerEvent) => {
+    if (event.button !== 0 || event.ctrlKey || drag) return;
+    const edge = (event.target as HTMLElement).dataset?.msaEdge;
+    const resizing = (edge === "left" || edge === "right") && visible > 0 && !!host.beginWindowResize;
+    if (!resizing && !maxFirst()) return;
+    if (event.pointerType === 'touch' && !event.isPrimary) return;
+    const hit = point(event);
+    if (!hit) return;
     event.preventDefault();
+    host.classList.add('is-pointer');
+    host.focus({ preventScroll: true });
+    wheelRemainder = 0;
+    // An overview of a long alignment may have a subpixel viewport.
+    const padding = Math.max(0, ((event.pointerType === 'touch' ? 20 : 8) * hit.scale - visible) / 2);
+    // When a window is only a few pixels wide the two grips shift inward
+    // at the ends. Keep the space between them usable as a pan target.
+    const inset = 26 * hit.scale;
+    const center = Math.max(inset, Math.min(length - inset, first + visible / 2));
+    const betweenGrips = host.beginWindowResize && Math.abs(hit.column - center) < 9 * hit.scale;
+    const grabbed = event.currentTarget === plot && visible > 0 &&
+      (event.target === cursor || betweenGrips || (hit.column >= first - padding && hit.column < first + visible + padding));
+    const origin = grabbed || resizing ? first : clamp(hit.column);
+    try {
+      host.setPointerCapture?.(event.pointerId);
+    } catch {
+      // A moving pane can lose capture. Its document can still receive the drag.
+    }
+    const owner = host.hasPointerCapture?.(event.pointerId) || !host.isConnected ? host : host.ownerDocument;
+    drag = { id: event.pointerId, x: event.clientX, origin, scale: hit.scale, owner };
+    if (resizing) {
+      // Preserve a usable movement range even for a subpixel window.
+      const pixels = Math.max(32, visible / hit.scale);
+      const resize = host.beginWindowResize!({ edge, fixed: edge === "left" ? first + visible : first });
+      drag.resize = dx => resize(1 + (edge === "left" ? -dx : dx) / pixels);
+      host.classList.add("is-resizing");
+    }
+    for (const type of dragEvents) owner.addEventListener(type, track, true);
+    // A modal can also handle Escape through its own keymap before DOM events.
+    host.ownerDocument.defaultView?.addEventListener("keydown", cancelDrag, true);
+    host.ownerDocument.defaultView?.addEventListener("blur", stop);
+    handledPress = true;
+    host.classList.add('is-dragging');
+    const ViewEvent = host.ownerDocument.defaultView?.CustomEvent ?? CustomEvent;
+    host.dispatchEvent(new ViewEvent("msa-overview-grab", { detail: abortGesture }));
+    choose(origin);
+  };
+  const stop = () => {
+    if (!drag) return;
+    const { id, owner } = drag;
+    drag = undefined;
+    for (const type of dragEvents) owner.removeEventListener(type, track, true);
+    host.ownerDocument.defaultView?.removeEventListener("keydown", cancelDrag, true);
+    host.ownerDocument.defaultView?.removeEventListener("blur", stop);
+    host.classList.remove('is-dragging', 'is-resizing');
+    if (host.hasPointerCapture?.(id)) host.releasePointerCapture(id);
+    const ViewEvent = host.ownerDocument.defaultView?.Event ?? Event;
+    host.dispatchEvent(new ViewEvent('msa-overview-release'));
+  };
+  const abortGesture = () => {
+    drag?.resize?.(0);
+    stop();
+  };
+  const cancelDrag = (event: KeyboardEvent) => {
+    if (!drag || event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    abortGesture();
+  };
+  const track = (event: Event) => {
+    const { pointerId, clientX } = event as PointerEvent;
+    if (!drag || pointerId !== drag.id) return;
+    if (event.type === 'pointermove' || event.type === 'pointerup') {
+      // Use the original grab point even across scroll echoes and clamped edges.
+      if (drag.resize) drag.resize(clientX - drag.x);
+      else choose(drag.origin + Math.round((clientX - drag.x) * drag.scale));
+    } else {
+      if (event.type === "pointercancel") drag.resize?.(0);
+      handledPress = false;
+    }
+    if (event.type !== 'pointermove') stop();
+  };
+  host.addEventListener('blur', () => {
+    host.classList.remove('is-pointer');
+    stop();
+  });
+
+  const wheel = (event: WheelEvent) => {
+    if (drag || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !maxFirst()) return;
+    // Leave vertical scrolling to the pane. Shift also works on a one-axis wheel.
+    if (!event.shiftKey && Math.abs(event.deltaX) < Math.abs(event.deltaY)) return;
+    const delta = event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+    if (!delta || (delta < 0 ? first === 0 : first === maxFirst())) return;
+    const page = visible || 100;
+    const width = cursor.ownerSVGElement?.getBoundingClientRect().width || plot.getBoundingClientRect().width;
+    if (width <= 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (wheelRemainder * delta < 0) wheelRemainder = 0;
+    const columnsPerUnit = event.deltaMode === event.DOM_DELTA_PAGE ? page
+      : event.deltaMode === event.DOM_DELTA_LINE ? 1 : page / width;
+    wheelRemainder += delta * columnsPerUnit;
+    const step = Math.trunc(wheelRemainder);
+    wheelRemainder -= step;
+    choose(first + step);
+  };
+  for (const control of axis ? [plot, axis] : [plot]) {
+    control.addEventListener('pointerdown', press);
+    control.addEventListener('click', event => {
+      // The click following release must not seek a second time at the grab offset.
+      if (handledPress) { handledPress = false; return; }
+      const hit = point(event);
+      if (hit && event.button === 0 && !event.ctrlKey) choose(hit.column);
+    });
+    control.addEventListener('wheel', wheel, { passive: false });
+  }
+
+  host.addEventListener('keydown', event => {
+    host.classList.remove('is-pointer');
+    if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (drag && event.key === 'Escape') return cancelDrag(event);
+    if (drag || !maxFirst()) return;
+    const page = visible || 100;
+    const targets: Record<string, number> = {
+      ArrowLeft: first - 1, ArrowRight: first + 1, ArrowDown: first - 1, ArrowUp: first + 1,
+      PageUp: first - page, PageDown: first + page, Home: 0, End: maxFirst(),
+    };
+    if (typeof targets[event.key] !== 'number') return;
+    event.preventDefault();
+    event.stopPropagation();
+    wheelRemainder = 0;
     choose(targets[event.key]);
   });
-  return host;
 }
 
 /** Existing callers can still build a small overview synchronously. */

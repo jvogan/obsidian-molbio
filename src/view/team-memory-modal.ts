@@ -1396,6 +1396,7 @@ export class TeamMemoryModal extends MolBioModal {
       }
     }
     let block: HTMLElement | null = null;
+    let quoteBreak = false;
     let blockKind = "";
     let fence: string[] | null = null;
     let leading = true;
@@ -1431,10 +1432,18 @@ export class TeamMemoryModal extends MolBioModal {
       }
       const quote = line.match(/^>\s?(.*)$/);
       if (quote) {
-        // A quote's lines run on as one paragraph, as Markdown joins them.
+        // Empty quoted lines separate paragraphs. A single newline only wraps text.
+        const text = quote[1].trim();
+        if (!text) {
+          if (blockKind !== "quote") close();
+          quoteBreak = true;
+          continue;
+        }
         const q = open("quote", () => el.createEl("blockquote"));
-        if (q.childNodes.length > 0) q.append(" ");
-        this.renderInline(q, quote[1].trim());
+        const paragraph = (!quoteBreak && (q.lastElementChild as HTMLElement | null)) || q.createEl("p");
+        quoteBreak = false;
+        if (paragraph.childNodes.length) paragraph.append(" ");
+        this.renderInline(paragraph, text);
         continue;
       }
       const bullet = line.match(/^\s*[-*+]\s+(.*)$/);

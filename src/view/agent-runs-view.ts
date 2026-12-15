@@ -48,13 +48,13 @@ export class AgentRunsView extends ItemView {
     this.ledger = this.contentEl.createDiv({ cls: "molbio-agent-write-ledger" });
     await this.service.ready;
     if (this.closed) return;
-    this.renderSettings();
-    this.unsubscribe = this.service.subscribe(() => this.render());
+    const syncSettings = this.renderSettings();
+    this.unsubscribe = this.service.subscribe(() => { syncSettings(); this.render(); });
   }
   async onClose(): Promise<void> { this.closed = true; this.unsubscribe?.(); this.unsubscribe = null; }
   private render(): void {
     this.warning.textContent = [this.service.error, this.service.archive.warning, this.service.ledgerWarning,
-      this.service.session.snapshot.activityWriteFailed ? "The run is saved, but its source-note activity could not be updated." : ""].filter(Boolean).join(" ");
+      this.service.session.snapshot.activityWriteFailed ? "The source note’s activity could not be updated." : ""].filter(Boolean).join(" ");
     const writes = this.service.writes;
     this.ledgerPage = Math.min(this.ledgerPage, Math.max(0, Math.ceil(writes.length / this.pageSize) - 1));
     if (this.renderedWrites !== writes || this.renderedPage !== this.ledgerPage) {
@@ -130,7 +130,8 @@ export class AgentRunsView extends ItemView {
       this.output = this.detail.createEl("pre", { cls: "molbio-agent-runs-output", attr: { tabindex: "0", "aria-label": "Run transcript" } });
       this.results = this.detail.createDiv();
     }
-    this.status!.textContent = `${runStatus(record.status)} · Started ${activityWhen(record.startedAt)} · Ended ${record.endedAt ? activityWhen(record.endedAt) : record.status === "running" ? "—" : "unknown"} · Exit ${record.exitCode ?? "—"}${record.terminationReason ? ` · ${record.terminationReason}` : ""}`;
+    const retention = this.service.savesRunHistory(record.id) ? "" : " · This session only";
+    this.status!.textContent = `${runStatus(record.status)}${retention} · Started ${activityWhen(record.startedAt)} · Ended ${record.endedAt ? activityWhen(record.endedAt) : record.status === "running" ? "—" : "unknown"} · Exit ${record.exitCode ?? "—"}${record.terminationReason ? ` · ${record.terminationReason}` : ""}`;
     const live = this.service.session.snapshot;
     this.stop!.disabled = record.id !== live.runId || !live.busy || live.status === "stopping";
     // A finished run shows no Stop; the button stays in the DOM, disabled.
@@ -168,23 +169,41 @@ export class AgentRunsView extends ItemView {
       void this.app.workspace.openLinkText(path, "", true).catch(() => notify.warn("Could not open the recorded file."));
     });
   }
-  private renderSettings(): void {
+  private renderSettings(): () => void {
     const details = this.contentEl.createEl("details");
     details.createEl("summary", { text: "Run settings and storage" });
-    // The privacy facts, shorter; the line about retention not stopping a process is cut.
-    details.createEl("p", { text: "Commands, paths, selections and output are saved in the plugin folder (agent-runs). They can contain private data and sync with plugin data. Notes get only the run status." });
+    const historyLabel = details.createEl("label");
+    const history = historyLabel.createEl("input", { attr: { type: "checkbox" } });
+    historyLabel.createSpan({ text: " Save run history" });
+    details.createEl("p", { text: "Saved commands, paths, selections and output can sync with the plugin folder. Turn this off and select Save to keep new runs in memory for this session only." });
+    details.createEl("p", { text: "Existing history and active runs stay unchanged. Source notes still record run status. Launch files and files created by commands are separate." });
     const timeoutLabel = details.createEl("label", { text: "Timeout in milliseconds (0 = none) " });
     const timeout = timeoutLabel.createEl("input", { attr: { type: "number", min: "0", step: "1" } });
-    timeout.value = String(this.service.archive.settings.timeoutMs);
     const bytesLabel = details.createEl("label", { text: "Retained transcript bytes per run " });
     const bytes = bytesLabel.createEl("input", { attr: { type: "number", min: "1", step: "1" } });
-    bytes.value = String(this.service.archive.settings.transcriptBytes);
     const save = details.createEl("button", { text: "Save", attr: { type: "button" } });
-    save.addEventListener("click", () => {
-      void this.service.archive.saveSettings({ timeoutMs: Number(timeout.value), transcriptBytes: Number(bytes.value) })
-        .then(() => notify.ok("Agent run settings saved."))
-        .catch(() => notify.warn("Could not save settings. Use whole numbers: timeout ≥ 0 and transcript bytes > 0."));
-    });
+    let displayed = this.service.archive.settings;
+    const reset = () => {
+      displayed = this.service.archive.settings;
+      history.checked = displayed.saveRunHistory;
+      timeout.value = String(displayed.timeoutMs);
+      bytes.value = String(displayed.transcriptBytes);
+    };
+    reset();
+    const savePreferences = async () => {
+      save.disabled = history.disabled = true;
+      try {
+        await this.service.saveSettings({
+          timeoutMs: Number(timeout.value), transcriptBytes: Number(bytes.value), saveRunHistory: history.checked,
+        });
+        notify.ok("Agent run settings saved.");
+      } catch {
+        reset();
+        notify.warn("Run settings were not saved. Check the numbers and plugin folder permissions.");
+      } finally { save.disabled = history.disabled = false; }
+    };
+    save.addEventListener("click", () => { void savePreferences(); });
+    return () => { if (displayed !== this.service.archive.settings) reset(); };
   }
 }
 function noteName(path: string): string {
