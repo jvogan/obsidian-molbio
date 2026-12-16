@@ -12,7 +12,7 @@
 MolBio is an open-source molecular biology workbench for researchers and their AI agents. It runs in [Obsidian](https://obsidian.md) and keeps plasmids, primers, experiments, and inventory as plain Markdown notes, so your AI agent reads the same files you do. MolBio needs no account and sends no telemetry.
 
 - Interactive plasmid maps, sequence views, and auto-annotation
-- Restriction digests with 207 built-in enzymes, cloning (ligation, Gibson, Golden Gate, Gateway), PCR, and primer design
+- Restriction digests with 207 built-in enzymes, graphical cloning (Golden Gate, Gibson with live overlap primers, ligation), Gateway, PCR, and primer design
 - Pairwise and multiple sequence alignment (MSA) and Sanger traces
 - 3D protein structures, CRISPR guides, codon optimization, and BLAST
 - A searchable research notebook, plasmid and primer libraries, and an inventory with freezer and plate maps
@@ -153,8 +153,17 @@ For a hands-on walkthrough with a 720 bp EGFP sequence (covering annotation, an 
 ### Cloning and primers
 
 - Digest a construct with 207 of the 212 built-in restriction enzymes, and get a fragment table and a simulated gel. The other five (AloI, AvaIII, BplI, FalI, and PsrI) mark recognition sites only, because MolBio cannot model where they cut.
-- Plan ligation, Gibson assembly, Golden Gate assembly, and Gateway BP and LR reactions, and simulate PCR.
+- Build Golden Gate and Gibson assemblies in synced **Stairs**, **Board**, and **Map** views with a linked **Sequence** drawer: drag parts to reorder them, flip strands, edit fragment ranges or 5′/3′ overhangs, repair Golden Gate mismatches with **Match →**, **Match ←**, or **Auto-link**, and copy the **Live Gibson primer set** (with highlighted 5′ homology tails, FASTA, and IDT CSV export) as your construct updates.
+- Simulate restriction ligation (with Step 3 **Graphical scheme & sequence** to inspect junctions and **Flip insert**), plan Gateway BP and LR reactions, simulate PCR, and inspect saved assemblies in **Cloning → Graphical** or the interactive cloning graph (**MolBio: Visualize: Cloning graph**). See [Review and edit graphical cloning diagrams](docs/user-guide.md#review-and-edit-graphical-cloning-diagrams).
 - Design PCR and site-directed mutagenesis primers with nearest-neighbor melting temperatures and hairpin and dimer checks, and save them to a primer library note.
+
+<img src="docs/images/screenshots/cloning-golden-gate.png" alt="Golden Gate assembly in Graphical Stairs view: four parts (pUC19 backbone, J23100 promoter, EGFP CDS, and B0015 terminator) with junction 2 to 3 flagged as AATG does not match GATC, and an inspector with editable 5 prime and 3 prime overhangs, Match → AATG, Match ← GATC, and Auto-link all." width="830">
+
+*Golden Gate in Graphical mode: mismatch warnings flag incompatible overhangs, and Match →, Match ←, and Auto-link update your draft overhangs and predicted DNA sequence.*
+
+<img src="docs/images/screenshots/cloning-gibson-primers.png" alt="Gibson assembly in Graphical Stairs view: pUC19 and a GFP coding fragment with junction overlap lengths and melting temperatures, a part inspector for strand flipping and coordinate ranges, and the Live Gibson primer set panel highlighting 5 prime homology tails beside Copy FASTA and Copy IDT CSV buttons." width="830">
+
+*Gibson assembly in Graphical mode: edit ranges, orientation, or overlap settings and copy the live overlap primer set.*
 
 <img src="docs/images/screenshots/digest-report.png" alt="A saved restriction digest report: enzymes, a fragment table, and a simulated gel." width="560">
 

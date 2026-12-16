@@ -79,7 +79,7 @@ For all graph lenses and filters, see [docs/connections-center-guide.md](connect
 
 ## Next steps
 
-- Plan a multi-part assembly with **MolBio: Cloning: Golden Gate…**. Before saving, check selected source regions, part order, junctions, and internal recognition sites in the preview. If a source note changes, review the preview again.
+- Plan a multi-part assembly with **MolBio: Cloning: Golden Gate…** or **MolBio: Cloning: Gibson assembly…**. Switch to **Graphical** to reorder parts in **Board**, repair Golden Gate overhang mismatches, or copy the live Gibson overlap primer set; before saving, check selected source regions, junctions, and (for Golden Gate) internal recognition sites in the preview. If a source note changes, review the preview again.
 - Browse common workflows and their commands in [docs/feature-index.md](feature-index.md).
 - Read detailed guides for imports, exports, alignments, and provenance in [docs/user-guide.md](user-guide.md).
 - Connect an MCP client through [docs/non-claude-mcp-guide.md](non-claude-mcp-guide.md).

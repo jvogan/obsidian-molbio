@@ -83,7 +83,7 @@ An outside edit to the sequence, topology, or join data can make a collection in
 
 ## Review and edit graphical cloning diagrams
 
-In a dialog, changes in **Graphical** update your draft. In a saved note, moving cards changes only the layout.
+Golden Gate and Gibson assembly dialogs include a synced **Graphical** view (**Stairs**, **Board**, **Map**, and a linked **Sequence** drawer) where edits update your draft parts, overhangs, orientation, primers, and predicted DNA sequence as you edit; restriction ligation adds Step 3 **Graphical scheme & sequence** to inspect junctions and flip the insert.
 
 ### Edit live in cloning workflows
 
@@ -93,9 +93,9 @@ In a dialog, changes in **Graphical** update your draft. In a saved note, moving
 
 ### Review a saved diagram
 
-Open **Cloning → Graphical** on a saved note. **Stairs** shows the saved order. **Board** lets you move cards for comparison. **Map** shows a circular ring for circular plasmids or an open 5′→3′ layout for linear sequences. Select an item or junction to see its details.
+Open **Cloning → Graphical** on a saved note to review its recorded construct. **Stairs** shows the saved order, **Board** lets you rearrange cards for comparison, and **Map** shows a circular ring for circular plasmids or an open 5′→3′ layout for linear sequences. Select an item or junction to see its details.
 
-**Reset layout** restores the original card order.
+On a saved note, moving cards changes only the layout; **Reset layout** restores the original card order.
 
 - Open **Sequence** to follow the selection between the diagram and the saved text. **Go to** counts from 1, and clicking overlapping features selects the narrower nested feature first.
 - Choose **Expand** for more room. Use **Restore** or **Esc** to return. The zoom buttons, slider and Ctrl-scroll change the scale.
