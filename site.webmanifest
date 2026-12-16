@@ -1,0 +1,11 @@
+{
+  "name": "MolBio",
+  "short_name": "MolBio",
+  "description": "A molecular biology plugin for Obsidian: plasmid maps, cloning, primers, a lab notebook, and inventory as Markdown notes.",
+  "start_url": "/obsidian-molbio/",
+  "scope": "/obsidian-molbio/",
+  "display": "browser",
+  "background_color": "#14121a",
+  "theme_color": "#14121a",
+  "icons": [{ "src": "img/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

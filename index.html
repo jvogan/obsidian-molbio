@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MolBio: molecular biology in Obsidian, for you and your AI agent</title>
+<meta name="description" content="MolBio is a free, open-source molecular biology plugin for Obsidian. Map plasmids, plan cloning, design primers, and keep your lab notebook and inventory as Markdown notes your AI agent can use.">
+<link rel="canonical" href="https://jvogan.github.io/obsidian-molbio/">
+<meta name="theme-color" content="#14121a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf9fc" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="MolBio">
+<meta property="og:title" content="MolBio: molecular biology in Obsidian, for you and your AI agent">
+<meta property="og:description" content="Map plasmids, plan cloning, design primers, and keep your lab notebook and inventory as Markdown notes. Free and open source.">
+<meta property="og:url" content="https://jvogan.github.io/obsidian-molbio/">
+<meta property="og:image" content="https://jvogan.github.io/obsidian-molbio/img/og.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="MolBio for Obsidian. A molecular biology workbench for you and your AI agent.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="site.webmanifest">
+<link rel="preload" href="fonts/source-serif-4.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="shared/site.css">
+<script>try{var t=localStorage.getItem("molbio-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"MolBio","alternateName":"MolBio for Obsidian","description":"An open-source molecular biology workbench for Obsidian: plasmid maps, cloning, primer design, alignments, a lab notebook, and inventory as Markdown notes, with an MCP server for AI agents.","applicationCategory":"UtilitiesApplication","applicationSubCategory":"Molecular biology","operatingSystem":"macOS, Windows, Linux","softwareRequirements":"Obsidian for desktop","license":"https://opensource.org/license/mit","url":"https://jvogan.github.io/obsidian-molbio/","installUrl":"https://community.obsidian.md/plugins/molbio","sameAs":["https://github.com/jvogan/obsidian-molbio","https://community.obsidian.md/plugins/molbio"],"image":"https://jvogan.github.io/obsidian-molbio/img/og.png","author":{"@type":"Person","@id":"https://jvogan.github.io/#person","name":"Jacob Vogan","url":"https://jvogan.github.io/"},"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wrap top">
+  <a class="brand" href="./" aria-label="MolBio home"><svg viewBox="0 0 96 96" aria-hidden="true"><path class="m1" d="M40.177,7.753A41 41 0 0 1 88.55,41.94L91.715,41.467L84.261,51.172L76.187,43.787L79.649,43.27A32 32 0 0 0 41.894,16.588Z"/><path class="m2" d="M87.949,57.223A41 41 0 0 1 46.212,88.961L46.072,92.158L37.967,82.99L46.757,76.473L46.604,79.97A32 32 0 0 0 79.18,55.198Z"/><path class="m3" d="M31.324,85.455A41 41 0 0 1 10.401,31.651L7.466,30.375L18.93,26.094L21.864,36.636L18.654,35.24A32 32 0 0 0 34.984,77.233Z"/><path class="m4" d="M22.191,22.191A36.5 36.5 0 0 1 36.117,13.489"/><path class="m5" d="M33 36.5 44.5 48 33 59.5M51 59.5H65"/></svg><span>MolBio</span></a>
+  <nav aria-label="Sections">
+    <a class="wide" href="#features">Features</a>
+    <a class="wide" href="#cloning">Cloning</a>
+    <a class="wide" href="#notebook">Notebook</a>
+    <a href="#agents">AI agents</a>
+    <a href="#privacy">Privacy</a>
+    <a href="#install">Install</a>
+    <a class="wide" href="https://github.com/jvogan/obsidian-molbio">GitHub</a>
+    <button class="theme" type="button">Light mode</button>
+  </nav>
+</header>
+
+<main id="main">
+
+<div class="wrap hero">
+  <div>
+    <h1>Molecular biology in Obsidian, for you and your AI agent</h1>
+    <p class="lede">Map plasmids, plan cloning, design primers, and keep your lab notebook and inventory as Markdown notes. Your AI agent works from the same files.</p>
+    <div class="actions">
+      <a class="btn primary" href="https://community.obsidian.md/plugins/molbio">Add to Obsidian</a>
+      <a class="btn" href="https://github.com/jvogan/obsidian-molbio">View on GitHub</a>
+    </div>
+    <p class="reqs">Free, open source, and no account needed. Works in desktop Obsidian on macOS, Windows, and Linux.</p>
+  </div>
+
+  <figure class="note">
+    <div class="note-src">
+      <p class="note-file">pUC19.md</p>
+<pre><span class="k">---</span>
+type: plasmid
+<span class="k">---</span>
+# pUC19
+
+<span class="k">```plasmid</span>
+name: "pUC19"
+length: 2686
+topology: circular
+sequence: |
+  <span class="seq">GCGCCCAATACGCAAACC…</span>
+features:
+  - { name: lacZ-α,
+      start: 216, end: 539,
+      strand: "+",
+      type: "CDS" }
+  - { name: AmpR,
+      start: 885, end: 1745,
+      strand: "+",
+      type: "CDS" }
+  <span class="seq">… 6 more features</span>
+<span class="k">```</span></pre>
+    </div>
+    <div class="note-map">
+      <svg class="map" viewBox="-48 20 616 480" role="img" aria-labelledby="map-title map-desc" xmlns="http://www.w3.org/2000/svg">
+<title id="map-title">pUC19 plasmid map</title>
+<desc id="map-desc">Circular map of pUC19, 2,686 bp, with lacZ-α, lac promoter, M13 fwd, MCS, M13 rev, AmpR, AmpR promoter, pMB1 ori, drawn from the feature table in MolBio's sample note.</desc>
+<circle class="backbone" cx="260" cy="260" r="170"/>
+<line class="tick" x1="260.0" y1="108.0" x2="260.0" y2="102.0"/>
+<text class="tick-label" x="260.0" y="131.7">1</text>
+<line class="tick" x1="399.9" y1="200.6" x2="405.5" y2="198.3"/>
+<text class="tick-label" x="378.1" y="209.9">500</text>
+<line class="tick" x1="369.3" y1="365.6" x2="373.6" y2="369.8"/>
+<text class="tick-label" x="352.3" y="349.2">1000</text>
+<line class="tick" x1="205.4" y1="401.9" x2="203.3" y2="407.5"/>
+<text class="tick-label" x="213.9" y="379.8">1500</text>
+<line class="tick" x1="108.1" y1="265.2" x2="102.1" y2="265.4"/>
+<text class="tick-label" x="131.8" y="264.4">2000</text>
+<line class="tick" x1="195.9" y1="122.2" x2="193.4" y2="116.7"/>
+<text class="tick-label" x="205.9" y="143.7">2500</text>
+<path class="feature" style="--i:0;stroke:var(--f-cds)" stroke-width="17" d="M409.4 341.1 A170 170 0 0 1 122.7 360.2"><title>AmpR, 885..1745 (CDS)</title></path>
+<path class="feature" style="--i:1;stroke:var(--f-origin)" stroke-width="17" d="M94.6 299.2 A170 170 0 0 1 189.8 105.2"><title>pMB1 ori, 1916..2504 (rep_origin)</title></path>
+<path class="feature" style="--i:2;stroke:var(--f-cds)" stroke-width="17" d="M341.9 111.1 A170 170 0 0 1 421.9 208.1"><title>lacZ-α, 216..539 (CDS)</title></path>
+<path class="feature" style="--i:3;stroke:var(--f-promoter)" stroke-width="17" d="M424.7 302.3 A170 170 0 0 1 409.4 341.1"><title>AmpR promoter, 780..884 (promoter)</title></path>
+<path class="feature" style="--i:4;stroke:var(--f-misc)" stroke-width="10" d="M356.1 100.7 A186 186 0 0 1 376.4 114.9"><title>MCS, 233..289 (misc_feature)</title></path>
+<path class="feature" style="--i:5;stroke:var(--f-promoter)" stroke-width="10" d="M320.2 84.0 A186 186 0 0 1 334.8 89.7"><title>lac promoter, 142..177 (promoter)</title></path>
+<path class="feature" style="--i:6;stroke:var(--f-primer)" stroke-width="10" d="M376.4 114.9 A186 186 0 0 1 382.1 119.7"><title>M13 fwd, 290..306 (primer_bind)</title></path>
+<path class="feature" style="--i:7;stroke:var(--f-primer)" stroke-width="10" d="M345.0 94.6 A186 186 0 0 1 351.6 98.1"><title>M13 rev, 204..220 (primer_bind)</title></path>
+<text class="feat-label" x="425.4" y="124.2" text-anchor="start">lacZ-α</text>
+<text class="feat-label" x="274.0" y="473.5" text-anchor="start">AmpR</text>
+<text class="feat-label" x="68.0" y="165.5" text-anchor="end">pMB1 ori</text>
+<text class="map-name" x="260" y="254">pUC19</text>
+<text class="map-len" x="260" y="282">2,686 bp</text>
+</svg>
+    </div>
+    <figcaption class="note-cap">MolBio draws the map from the features in the note. This is the sample pUC19 note, shortened.</figcaption>
+  </figure>
+</div>
+
+<section id="features" class="wrap">
+  <h2>What you can do</h2>
+  <figure class="shot lead">
+    <button type="button" class="on-dark" data-full="img/workbench-map-dark.webp"><img src="img/workbench-map-dark.webp" width="2000" height="1104" loading="lazy" alt="The Molecular Workbench on the Map tab in Obsidian's dark theme: a circular map of pET-28a(+) with labelled features and restriction sites, beside a list of unique cutters and features."></button>
+    <button type="button" class="on-light" data-full="img/workbench-map-light.webp"><img src="img/workbench-map-light.webp" width="2000" height="1104" loading="lazy" alt="The Molecular Workbench on the Map tab in Obsidian's light theme: a circular map of pET-28a(+) with labelled features and restriction sites, beside a list of unique cutters and features."></button>
+    <figcaption>pET-28a(+) in the Molecular Workbench, with its unique restriction sites and features.</figcaption>
+  </figure>
+  <dl class="caps">
+    <div><dt>Maps and sequences</dt><dd>View circular and linear maps, restriction sites, open reading frames, and six-frame translations. Import GenBank, FASTA, SnapGene, and AB1 files, or fetch records from NCBI and Addgene. Export GenBank, FASTA, and map images.</dd></div>
+    <div><dt>Cloning and primers</dt><dd>Simulate digests, ligation, Golden Gate, Gibson, Gateway, and PCR. Design primers for PCR and site-directed mutagenesis, with melting temperature, hairpin, and dimer checks.</dd></div>
+    <div><dt>Alignments and traces</dt><dd>Align two sequences or build a multiple sequence alignment with a guide tree and sequence logo. Read Sanger traces and align them to your reference.</dd></div>
+    <div><dt>Proteins and search</dt><dd>Open AlphaFold DB and Protein Data Bank structures in 3D, find CRISPR guides, optimize codons, and run NCBI BLAST or search a local BLAST+ database.</dd></div>
+    <div><dt>Lab notebook</dt><dd>Keep experiments, protocols, datasets, and results as linked notes. Import articles by DOI, and search your records in one table.</dd></div>
+    <div><dt>Inventory and teams</dt><dd>Track plasmid stocks, strains, oligos, and cell lines by freezer, shelf, box, and well. Share projects by syncing the vault, and use Team inventory for shared stock.</dd></div>
+  </dl>
+  <div class="gallery soft">
+      <figure class="shot">
+        <button type="button" data-full="img/msa.webp"><img src="img/msa.webp" width="1136" height="710" loading="lazy" alt="An alignment of the replication origins of pUC19, pBR322, and pET-28a(+). Matches appear as dots, one substitution is highlighted, and a sequence logo runs below."></button>
+        <figcaption>An alignment with its one substitution highlighted.</figcaption>
+      </figure>
+      <figure class="shot">
+        <button type="button" data-full="img/trace.webp"><img src="img/trace.webp" width="800" height="500" loading="lazy" alt="A Sanger chromatogram with four colored base traces and a quality bar under each base."></button>
+        <figcaption>A Sanger trace with a quality bar for each base.</figcaption>
+      </figure>
+      <figure class="shot">
+        <button type="button" data-full="img/structure.webp"><img src="img/structure.webp" width="800" height="500" loading="lazy" alt="The crystal structure of green fluorescent protein as a rainbow ribbon in the 3D viewer."></button>
+        <figcaption>Green fluorescent protein (PDB 1GFL) in the 3D viewer.</figcaption>
+      </figure>
+  </div>
+  <p class="more"><a href="https://github.com/jvogan/obsidian-molbio/blob/main/docs/feature-index.md">Browse features and commands</a></p>
+</section>
+
+<section id="cloning" class="wrap">
+  <div class="split soft">
+    <div>
+      <h2>Check your cloning plan before you order primers</h2>
+      <p class="intro">Lay out Golden Gate and Gibson assemblies on a diagram. Drag parts into order, flip a strand, or edit a range or overhang, and the predicted sequence updates with each change.</p>
+      <p class="intro">MolBio flags overhangs that do not match. Here, one click changes GATC to AATG and clears the warning.</p>
+    </div>
+    <figure class="shot">
+        <video data-loop autoplay muted loop playsinline preload="metadata" width="1290" height="966" poster="img/loop-golden-gate.jpg" aria-label="A Golden Gate assembly of four parts with one warning: AATG does not match GATC. Choosing Match → AATG clears the warning, and the Map view then shows the four parts joined in a circle.">
+          <source src="img/loop-golden-gate.webm" type="video/webm">
+          <source src="img/loop-golden-gate.mp4" type="video/mp4">
+        </video>
+        <figcaption>A four-part Golden Gate assembly with BsaI.</figcaption>
+      </figure>
+  </div>
+  <div class="two soft">
+    <figure class="shot">
+        <video data-loop autoplay muted loop playsinline preload="metadata" width="1400" height="762" poster="img/loop-digest.jpg" aria-label="Choosing BamHI and SalI in the Restriction digest dialog for pUC19. A simulated gel appears with a band at 2,674 bp and a faint one at 12 bp.">
+          <source src="img/loop-digest.webm" type="video/webm">
+          <source src="img/loop-digest.mp4" type="video/mp4">
+        </video>
+        <figcaption>Pick enzymes and the simulated gel and fragment table update. Save the result as a note.</figcaption>
+      </figure>
+    <figure class="shot">
+        <button type="button" data-full="img/gibson.webp"><img src="img/gibson.webp" width="1230" height="670" loading="lazy" alt="A Gibson assembly of pUC19 and a GFP coding fragment. Each junction shows a 25 bp overlap with its melting temperature."></button>
+        <figcaption>A Gibson assembly with each overlap and its melting temperature. Copy the primers as FASTA or IDT CSV.</figcaption>
+      </figure>
+  </div>
+</section>
+
+<section id="notebook" class="wrap">
+  <div class="split flip soft">
+    <figure class="shot">
+        <button type="button" data-full="img/notebook-link.webp"><img src="img/notebook-link.webp" width="1600" height="900" loading="lazy" alt="A notebook entry in Obsidian titled Gibson and Digest Verification. A preview of the linked pUC19-GFP plasmid map is open over the note. The sidebar lists the project's entries and results."></button>
+        <figcaption>Hold Ctrl or Cmd and hover over a plasmid link to preview its map.</figcaption>
+      </figure>
+    <div>
+      <h2>A lab notebook that links to your plasmids</h2>
+      <p class="intro">Plasmids, primers, experiments, and stocks are all Markdown notes in your vault. Link them with <code>[[ ]]</code>, then search, sync, and version them like any other note.</p>
+      <p class="intro">A project page gathers its entries, constructs, and primers, with a work queue of what to check next.</p>
+    </div>
+  </div>
+  <div class="two soft">
+    <figure class="shot">
+        <button type="button" data-full="img/project.webp"><img src="img/project.webp" width="1280" height="667" loading="lazy" alt="A project page titled GFP Expression Cloning. It lists two entries, the linked construct and primers, and a work queue that asks for Sanger verification."></button>
+        <figcaption>A project page with its entries, linked primers, and work queue.</figcaption>
+      </figure>
+    <figure class="shot">
+        <button type="button" data-full="img/freezer-map.webp"><img src="img/freezer-map.webp" width="1120" height="528" loading="lazy" alt="A freezer map of a nine by nine box with four filled wells in view. The selected stock shows its amount and a barcode label."></button>
+        <figcaption>A freezer box with a stock selected and its barcode label.</figcaption>
+      </figure>
+  </div>
+</section>
+
+<section id="agents" class="wrap split">
+  <div>
+    <h2>Connect your AI agent</h2>
+    <p class="intro">With the MolBio MCP server, Claude Code, Codex, Gemini CLI, and other clients can read your plasmids and notebook, run digests, and design primers. If you allow writes, your agent saves its results as notes.</p>
+    <ol class="plain">
+      <li>In Obsidian, run <strong>MolBio: Settings: Set up agent access</strong> and turn on <strong>Enable HTTP bridge</strong>. Keep Obsidian open while your agent works.</li>
+      <li>Extract the <code>mcp-server</code> folder from the <a href="https://github.com/jvogan/obsidian-molbio/releases/latest">latest release</a> zip to a place outside your vault. Install the Node.js version named in the <a href="https://github.com/jvogan/obsidian-molbio/blob/main/mcp-server/README.md">MCP setup guide</a>, then run <code>npm ci</code> inside the folder.</li>
+      <li>Register the server with your agent, using the full path to <code>molbio-mcp.js</code>, and restart the agent. The guide has steps for each client.</li>
+    </ol>
+    <p class="intro">An agent with access to your vault folder can also edit the Markdown notes directly, but then it works without MolBio's tools and checks.</p>
+  </div>
+  <div>
+    <figure class="shot">
+      <pre class="term prompt"><span class="c"># Claude Code</span>
+claude mcp add molbio -- node /absolute/path/to/mcp-server/molbio-mcp.js
+
+<span class="c"># Then ask</span>
+<span class="p">&gt;</span> Use the MolBio tools to list my plasmids and tell me which notes have complete sequences. Do not write to the vault.</pre>
+      <figcaption>Start with a read-only request.</figcaption>
+    </figure>
+    <figure class="shot themed">
+      <button type="button" class="on-dark" data-full="img/agent-access-dark.svg"><img src="img/agent-access-dark.svg" width="860" height="460" loading="lazy" alt="Four switches in MolBio settings, all off at first. Enable HTTP bridge lets local agents read the vault through MolBio. Write access, local module runs, and outbound network fetches each have their own switch. Modules you expose to agents can run local commands even when write access is off."></button>
+      <button type="button" class="on-light" data-full="img/agent-access-light.svg"><img src="img/agent-access-light.svg" width="860" height="460" loading="lazy" alt="Four switches in MolBio settings, all off at first. Enable HTTP bridge lets local agents read the vault through MolBio. Write access, local module runs, and outbound network fetches each have their own switch. Modules you expose to agents can run local commands even when write access is off."></button>
+      <figcaption>You choose what an agent can do. On Windows, use the bridge only on a computer you do not share.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="privacy" class="wrap">
+  <h2>Privacy</h2>
+  <p class="intro">Your notes stay in your vault. MolBio has no telemetry, and opening a note sends nothing.</p>
+  <dl class="caps">
+    <div><dt>On your computer</dt><dd>Maps, digests, cloning, alignments, primer design, and the 3D viewer run inside Obsidian.</dd></div>
+    <div><dt>Online lookups</dt><dd>MolBio asks before BLAST or structure lookup sends a sequence. You can turn off the BLAST prompt for selected sequences. Other lookups send only the name, ID, or link they need.</dd></div>
+    <div><dt>AI agents</dt><dd>The bridge accepts connections only from your computer, and it starts off. What an agent reads may go to its AI provider, so check that agent's own privacy terms.</dd></div>
+    <div><dt>Shared projects</dt><dd>Before it exports a project, MolBio checks the text against notes you marked private. Look through the export yourself too, because the check can miss something.</dd></div>
+    <div><dt>Optional services</dt><dd>Notion, hosted models, and any online modules you add send data to the service you choose. They stay off until you set them up.</dd></div>
+    <div><dt>Reference downloads</dt><dd>CRISPR off-target search and gene neighborhoods download reference files from GitHub the first time you need them.</dd></div>
+  </dl>
+  <p class="more"><a href="https://github.com/jvogan/obsidian-molbio/blob/main/PRIVACY.md">Read the full privacy policy</a></p>
+</section>
+
+<section id="install" class="wrap">
+  <h2>Install</h2>
+  <div class="install">
+    <div>
+      <ol class="plain">
+        <li>Open <a href="https://community.obsidian.md/plugins/molbio">MolBio in the Obsidian directory</a> and select <strong>Add to Obsidian</strong>. You can also search for MolBio under <strong>Settings → Community plugins → Browse</strong>.</li>
+        <li>If <strong>Restricted mode</strong> is on, turn it off. Select <strong>Install</strong>, then <strong>Enable</strong>.</li>
+        <li>Close Settings. On the welcome screen, choose <strong>Open Home</strong>, then <strong>Explore samples</strong>.</li>
+        <li>Choose <strong>Install samples</strong>, then <strong>Open</strong> beside <strong>pUC19 map</strong>.</li>
+      </ol>
+      <h3>Or ask your AI agent</h3>
+      <pre class="term prompt plainbox">Install the MolBio Obsidian plugin from https://github.com/jvogan/obsidian-molbio into my Obsidian vault at /path/to/your/vault. Follow the agent install steps in its README.</pre>
+      <p class="after">Put your own vault folder in the request. When the agent finishes, open <strong>Settings → Community plugins</strong>, turn off <strong>Restricted mode</strong> if it is on, select <strong>Reload plugins</strong>, and enable MolBio.</p>
+    </div>
+    <aside class="aside">
+      <h3>Before you start</h3>
+      <ul>
+        <li>MolBio needs <a href="https://obsidian.md/">Obsidian</a> for desktop. It does not run on phones or tablets.</li>
+        <li>MolBio is an alpha release, so try it in a new vault first.</li>
+        <li>Check sequences, primers, and digests before you use them at the bench.</li>
+        <li>With Obsidian Sync Standard, install and update MolBio on each computer. The plugin is larger than that plan's file limit, but your notes still sync.</li>
+      </ul>
+      <h3>Next steps</h3>
+      <ul>
+        <li><a href="https://github.com/jvogan/obsidian-molbio/blob/main/docs/quick-start.md">Quick start</a></li>
+        <li><a href="https://github.com/jvogan/obsidian-molbio/blob/main/docs/user-guide.md">User guide</a></li>
+        <li><a href="https://github.com/jvogan/obsidian-molbio/issues">Report a bug or request a feature</a></li>
+      </ul>
+    </aside>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Made by <a href="https://jvogan.github.io/">Jacob Vogan</a>. MolBio is an independent project, not affiliated with or endorsed by Obsidian.</span>
+    <nav aria-label="Project links">
+      <a href="https://github.com/jvogan/obsidian-molbio">Source</a>
+      <a href="https://github.com/jvogan/obsidian-molbio/releases">Releases</a>
+      <a href="https://github.com/jvogan/obsidian-molbio/blob/main/LICENSE">MIT license</a>
+    </nav>
+  </div>
+</footer>
+
+<dialog class="lightbox" aria-label="Screenshot">
+  <form method="dialog"><button>Close</button></form>
+  <img src="" alt="">
+</dialog>
+<script src="shared/site.js" defer></script>
+</body>
+</html>
