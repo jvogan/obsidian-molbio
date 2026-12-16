@@ -53,8 +53,8 @@ Assign keys under **Settings → Hotkeys** and search for “MolBio”. You can 
 | Build a construct (Workbench Cloning tab) | **MolBio: Cloning: Build a construct** |
 | Restriction digest (gel + fragment table) | **MolBio: Digest: Restriction digest…** |
 | Linear restriction map | **MolBio: Visualize: Linear restriction map** |
-| Simulate ligation | **MolBio: Cloning: Ligate digest fragments…** |
-| Gibson + Golden Gate assembly | **MolBio: Cloning: Gibson assembly…** / **MolBio: Cloning: Golden Gate…** |
+| Simulate ligation (Step 3 **Graphical scheme & sequence**, **Flip insert**, and live sequence) | **MolBio: Cloning: Ligate digest fragments…** |
+| Gibson + Golden Gate assembly (live **Stairs** / **Board** / **Map** editing, overhang repair, live Gibson overlap primers) | **MolBio: Cloning: Gibson assembly…** / **MolBio: Cloning: Golden Gate…** |
 | Gateway BP/LR reaction | **MolBio: Cloning: Gateway BP/LR cloning…** |
 | Simulate PCR | **MolBio: Cloning: PCR…** |
 | Design primers for current plasmid | **MolBio: Cloning: Design primers…** |
@@ -62,9 +62,10 @@ Assign keys under **Settings → Hotkeys** and search for “MolBio”. You can 
 | CRISPR guides and PAMs (built-in scanner + local modules) | **MolBio: Analyze: Find CRISPR guides…** |
 | Codon optimization | **MolBio: Analyze: Codon optimization…** |
 | **[Cloning strategy canvas](strategy-canvas.md)** (form, inline preview, restore prompt, Reports column) | **MolBio: Cloning: Strategy canvas from plasmid** |
+| Interactive cloning graph (stage-by-stage workflow view) | **MolBio: Visualize: Cloning graph** |
 | Compare two plasmids | **MolBio: Analyze: Compare two plasmids…** |
 
-Use the digest fragment table to select inputs for ligation or Gibson assembly.
+Use the digest fragment table to select inputs for ligation or Gibson assembly. Open **Cloning → Graphical** on a saved construct note to inspect its diagram and linked sequence ([user guide](user-guide.md#review-and-edit-graphical-cloning-diagrams)).
 
 ## Analysis
 
