@@ -343,6 +343,7 @@ const MAX_BRIDGE_DIRECT_RESPONSE_BYTES = MAX_BRIDGE_JSON_RESPONSE_BYTES;
  * small, truthful completion receipt after the vault write has committed.
  */
 type BridgeResponseMutationContext = {
+  listenerSession: object;
   method: string;
   path: string;
   /** Undefined until the execution path supplies guarded-write evidence. */
@@ -462,19 +463,26 @@ function cachePreReadRequestBody(req: IncomingMessage, body: string): void {
   }
 }
 
+type BridgeSettingsCollections = {
+  savedEnzymeSets?: SavedRestrictionEnzymeSet[];
+  customRestrictionEnzymes?: CustomRestrictionEnzymeDefinition[];
+  moduleConfigs?: LocalModuleConfig[];
+};
+
 type BridgeSettingsPlugin = {
   featureUndoStack?: FeatureUndoStack;
-  settings?: {
-    savedEnzymeSets?: Array<{ name: string; enzymes: string[] }>;
-    customRestrictionEnzymes?: CustomRestrictionEnzymeDefinition[];
-    moduleConfigs?: LocalModuleConfig[];
-  };
+  settings?: BridgeSettingsCollections;
+  updateSettingsCollections?: (changes: BridgeSettingsCollections) => Promise<void>;
   manifest?: {
     dir?: string;
     id?: string;
   };
   saveSettings?: () => Promise<void>;
 };
+
+function canSaveSettingsCollections(plugin?: BridgeSettingsPlugin): plugin is BridgeSettingsPlugin & { settings: BridgeSettingsCollections } {
+  return !!plugin?.settings && (typeof plugin.updateSettingsCollections === "function" || typeof plugin.saveSettings === "function");
+}
 
 type BridgeEnzymeSelection =
   | {
@@ -2227,6 +2235,45 @@ export class HttpBridge {
     return getMolBioPlugin(registry) as BridgeSettingsPlugin | undefined;
   }
 
+  private async saveSettingsCollections(
+    plugin: BridgeSettingsPlugin & { settings: BridgeSettingsCollections },
+    changes: BridgeSettingsCollections,
+    response?: ServerResponse,
+  ): Promise<void> {
+    // Shutdown can begin while the ledger is being prepared. Never enqueue
+    // behind a reset that is waiting for this request to finish.
+    const mutation = response && responseMutationContexts.get(response);
+    if (this.accessSuspended || this.disposed || (mutation && mutation.listenerSession !== this.listenerSession)) {
+      throw new BridgeHttpError(503, "BRIDGE_STOPPING", "Bridge is stopping.");
+    }
+    if (plugin.updateSettingsCollections) {
+      try {
+        await plugin.updateSettingsCollections(changes);
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code !== "REVISION_CONFLICT") throw error;
+        if (response && !changes.moduleConfigs) this.assertRestrictionSettingsRevision(this.expectedRevisionForResponse(response));
+        throw new BridgeHttpError(409, "REVISION_CONFLICT", "Settings changed while the request was pending. Read the current settings and retry.");
+      }
+      return;
+    }
+
+    // Older hosts save live settings. Restore only arrays still owned by
+    // this request, since a later editor can replace either one separately.
+    const settings = plugin.settings;
+    const before = { ...settings };
+    Object.assign(settings, changes);
+    try {
+      await plugin.saveSettings!();
+    } catch (error) {
+      for (const key of Object.keys(changes) as Array<keyof BridgeSettingsCollections>) {
+        if (settings[key] !== changes[key]) continue;
+        if (Object.hasOwn(before, key)) Object.assign(settings, { [key]: before[key] });
+        else delete settings[key];
+      }
+      throw error;
+    }
+  }
+
   private savedEnzymeSets(): SavedRestrictionEnzymeSet[] {
     const live = this.molbioSettingsPlugin()?.settings?.savedEnzymeSets;
     return sanitizeSavedEnzymeSets(live, this.restrictionEnzymeResolver());
@@ -2427,7 +2474,7 @@ export class HttpBridge {
     response?: ServerResponse,
   ): Promise<BridgeEnzymeSetRecord | BridgeEnzymeSelection> {
     const plugin = this.molbioSettingsPlugin();
-    if (!plugin?.settings || typeof plugin.saveSettings !== "function") {
+    if (!canSaveSettingsCollections(plugin)) {
       return {
         ok: false,
         status: 500,
@@ -2454,16 +2501,9 @@ export class HttpBridge {
         enzymes: resolved.enzymeNames,
       };
       const nextSets = upsertSavedEnzymeSet(existing, canonical, this.restrictionEnzymeResolver());
-      const previousSets = plugin.settings!.savedEnzymeSets;
-      await this.prepareAgentWrite(response, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: plugin.settings!.customRestrictionEnzymes, savedEnzymeSets: nextSets }) ?? undefined }], { savedEnzymeSet: canonical });
+      await this.prepareAgentWrite(response, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: plugin.settings.customRestrictionEnzymes, savedEnzymeSets: nextSets }) ?? undefined }], { savedEnzymeSet: canonical });
       this.assertRestrictionSettingsRevision(expectedRevision);
-      plugin.settings!.savedEnzymeSets = nextSets;
-      try {
-        await plugin.saveSettings!();
-      } catch (err) {
-        plugin.settings!.savedEnzymeSets = previousSets;
-        throw err;
-      }
+      await this.saveSettingsCollections(plugin, { savedEnzymeSets: nextSets }, response);
       if (response) markResponseMutationCommitted(response, "settings:restriction-config", this.restrictionSettingsRevision() ?? undefined);
       this.emitSavedEnzymeSetsChange("save-set", nextSets);
       return {
@@ -2481,7 +2521,7 @@ export class HttpBridge {
     response?: ServerResponse,
   ): Promise<BridgeEnzymeSetRecord | BridgeEnzymeSelection> {
     const plugin = this.molbioSettingsPlugin();
-    if (!plugin?.settings || typeof plugin.saveSettings !== "function") {
+    if (!canSaveSettingsCollections(plugin)) {
       return {
         ok: false,
         status: 500,
@@ -2502,21 +2542,14 @@ export class HttpBridge {
           message: deleted.message,
         };
       }
-      const previousSets = plugin.settings!.savedEnzymeSets;
       const mutation = response ? responseMutationContexts.get(response) : undefined;
       if (mutation) {
         mutation.changes = { removedEnzymeSet: deleted.deleted };
         mutation.summary = `Deleted enzyme set ${deleted.deleted.name}`;
-        await this.prepareAgentWrite(response, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: plugin.settings!.customRestrictionEnzymes, savedEnzymeSets: deleted.sets }) ?? undefined }], mutation.changes);
+        await this.prepareAgentWrite(response, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: plugin.settings.customRestrictionEnzymes, savedEnzymeSets: deleted.sets }) ?? undefined }], mutation.changes);
       }
       this.assertRestrictionSettingsRevision(expectedRevision);
-      plugin.settings!.savedEnzymeSets = deleted.sets;
-      try {
-        await plugin.saveSettings!();
-      } catch (err) {
-        plugin.settings!.savedEnzymeSets = previousSets;
-        throw err;
-      }
+      await this.saveSettingsCollections(plugin, { savedEnzymeSets: deleted.sets }, response);
       if (response) markResponseMutationCommitted(response, "settings:restriction-config", this.restrictionSettingsRevision() ?? undefined);
       this.emitSavedEnzymeSetsChange("delete-set", deleted.sets);
       const enzymes = deleted.deleted.enzymes.filter((enzyme) => enzyme.trim().length > 0);
@@ -2985,6 +3018,7 @@ export class HttpBridge {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const listenerSession = this.listenerSession;
     if (this.accessSuspended || this.disposed) {
       sendError(res, 503, "Bridge is stopping.", "BRIDGE_STOPPING");
       return;
@@ -3248,7 +3282,7 @@ export class HttpBridge {
       return;
     }
     if (isMutatingRequest) {
-      const mutation: BridgeResponseMutationContext = { method, path, operation: bridgeLedgerOperation(path, opForGate?.name),
+      const mutation: BridgeResponseMutationContext = { method, path, listenerSession, operation: bridgeLedgerOperation(path, opForGate?.name),
         prepareText: (path, source, next) => this.prepareAgentTextWrite(res, path, source, next) };
       mutation.finalize = async () => {
         if (!mutation.pending) return;
@@ -3740,7 +3774,7 @@ export class HttpBridge {
   /** POST /restriction/enzymes  body: { name, recognition, overhang, typeIIs? } */
   private async handleSaveCustomRestrictionEnzyme(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const plugin = this.molbioSettingsPlugin();
-    if (!plugin?.settings || typeof plugin.saveSettings !== "function") {
+    if (!canSaveSettingsCollections(plugin)) {
       sendError(res, 500, "MolBio plugin settings are unavailable.", "PLUGIN_UNAVAILABLE");
       return;
     }
@@ -3775,20 +3809,13 @@ export class HttpBridge {
         }
 
         const definitions = sanitizeCustomRestrictionEnzymes([...existing, normalized.definition]);
-        const previousDefinitions = plugin.settings!.customRestrictionEnzymes;
-        const previousSets = plugin.settings!.savedEnzymeSets;
+        const previousSets = plugin.settings.savedEnzymeSets;
         await this.prepareAgentWrite(res, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: definitions, savedEnzymeSets: previousSets }) ?? undefined }], { savedEnzyme: normalized.definition });
         this.assertRestrictionSettingsRevision(this.expectedRevisionForResponse(res));
-        plugin.settings!.customRestrictionEnzymes = definitions;
-        const resolveEnzyme = restrictionEnzymeNameResolver(definitions);
-        plugin.settings!.savedEnzymeSets = sanitizeSavedEnzymeSets(plugin.settings!.savedEnzymeSets, resolveEnzyme);
-        try {
-          await plugin.saveSettings!();
-        } catch (err) {
-          plugin.settings!.customRestrictionEnzymes = previousDefinitions;
-          plugin.settings!.savedEnzymeSets = previousSets;
-          throw err;
-        }
+        await this.saveSettingsCollections(plugin, {
+          customRestrictionEnzymes: definitions,
+          savedEnzymeSets: sanitizeSavedEnzymeSets(plugin.settings.savedEnzymeSets, restrictionEnzymeNameResolver(definitions)),
+        }, res);
         markResponseMutationCommitted(res, "settings:restriction-config", this.restrictionSettingsRevision() ?? undefined);
         return { normalized: normalized.definition, customCount: definitions.length };
       });
@@ -3811,7 +3838,7 @@ export class HttpBridge {
   /** DELETE /restriction/enzymes/:name */
   private async handleDeleteCustomRestrictionEnzyme(res: ServerResponse, rawName: string): Promise<void> {
     const plugin = this.molbioSettingsPlugin();
-    if (!plugin?.settings || typeof plugin.saveSettings !== "function") {
+    if (!canSaveSettingsCollections(plugin)) {
       sendError(res, 500, "MolBio plugin settings are unavailable.", "PLUGIN_UNAVAILABLE");
       return;
     }
@@ -3828,8 +3855,7 @@ export class HttpBridge {
           throw new BridgeHttpError(404, "UNKNOWN_CUSTOM_ENZYME", `Unknown custom restriction enzyme: ${name}`);
         }
         const definitions = existing.filter((definition) => definition.name.toLowerCase() !== match.name.toLowerCase());
-        const previousDefinitions = plugin.settings!.customRestrictionEnzymes;
-        const previousSets = plugin.settings!.savedEnzymeSets;
+        const previousSets = plugin.settings.savedEnzymeSets;
         const mutation = responseMutationContexts.get(res);
         if (mutation) {
           mutation.changes = { removedEnzyme: match, savedEnzymeSetsBefore: previousSets };
@@ -3837,18 +3863,10 @@ export class HttpBridge {
           await this.prepareAgentWrite(res, [{ path: "settings:restriction-config", revision: this.restrictionSettingsRevision({ customRestrictionEnzymes: definitions, savedEnzymeSets: previousSets }) ?? undefined }], mutation.changes);
         }
         this.assertRestrictionSettingsRevision(this.expectedRevisionForResponse(res));
-        plugin.settings!.customRestrictionEnzymes = definitions;
-        plugin.settings!.savedEnzymeSets = sanitizeSavedEnzymeSets(
-          plugin.settings!.savedEnzymeSets,
-          restrictionEnzymeNameResolver(definitions),
-        );
-        try {
-          await plugin.saveSettings!();
-        } catch (err) {
-          plugin.settings!.customRestrictionEnzymes = previousDefinitions;
-          plugin.settings!.savedEnzymeSets = previousSets;
-          throw err;
-        }
+        await this.saveSettingsCollections(plugin, {
+          customRestrictionEnzymes: definitions,
+          savedEnzymeSets: sanitizeSavedEnzymeSets(plugin.settings.savedEnzymeSets, restrictionEnzymeNameResolver(definitions)),
+        }, res);
         markResponseMutationCommitted(res, "settings:restriction-config", this.restrictionSettingsRevision() ?? undefined);
         return { match, customCount: definitions.length };
       });
@@ -11424,7 +11442,7 @@ export class HttpBridge {
       return;
     }
     const plugin = this.molbioSettingsPlugin();
-    if (!plugin?.settings || !plugin.saveSettings) {
+    if (!canSaveSettingsCollections(plugin)) {
       sendError(res, 503, "Module settings are unavailable; the draft was not saved.", "MODULE_SETTINGS_UNAVAILABLE");
       return;
     }
@@ -11462,16 +11480,17 @@ export class HttpBridge {
       sendError(res, 409, "Module settings changed while the draft was being recorded; review the current settings and retry.", "REVISION_CONFLICT");
       return;
     }
-    plugin.settings.moduleConfigs = next;
-    this.setModuleConfigs(next);
     try {
-      await plugin.saveSettings();
+      await this.saveSettingsCollections(plugin, { moduleConfigs: next }, res);
     } catch (error) {
-      plugin.settings.moduleConfigs = modules;
-      this.setModuleConfigs(modules);
+      if (error instanceof BridgeHttpError) {
+        sendError(res, error.status, error.message, error.code);
+        return;
+      }
       sendError(res, 500, "Module draft could not be saved; no draft was added.", "MODULE_DRAFT_SAVE_FAILED");
       return;
     }
+    this.setModuleConfigs(plugin.settings.moduleConfigs ?? next);
     markResponseMutationCommitted(res, "settings:module-configs", computeVaultRevision(JSON.stringify(next)));
     const mutation = responseMutationContexts.get(res);
     if (mutation) {

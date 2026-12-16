@@ -49,9 +49,8 @@ export function migrateCanvasRendererDefault(
  * applied; keys that the caller did not touch remain from `latest`, including
  * unknown/user-authored keys.
  *
- * This helper is deliberately record-level and pure.  The plugin serializes
- * calls around it and updates its committed baseline only after a successful
- * write, so a failed write does not poison the next rebase.
+ * This record-level helper is for isolated three-way merges. The live write
+ * queue must also track pending edits, including a return to the base value.
  */
 export function rebaseSettingsUpdate(
   baseRaw: unknown,
@@ -100,6 +99,97 @@ function defineOwnSetting(record: Record<string, unknown>, key: string, value: u
     enumerable: true,
     configurable: true,
   });
+}
+
+type SettingsRecord = Record<string, unknown>;
+type SettingsEdit = { key: string; group?: string; value: unknown };
+
+function ownSetting(record: SettingsRecord, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** Layout groups can be imported and edited independently. Other objects and arrays are single values. */
+function settingsEdits(before: SettingsRecord, after: SettingsRecord): SettingsEdit[] {
+  const edits: SettingsEdit[] = [];
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const previous = ownSetting(before, key);
+    const value = ownSetting(after, key);
+    if (settingsValueEqual(previous, value)) continue;
+    if (key === "layout" && previous && value) {
+      const a = settingsRecord(previous);
+      const b = settingsRecord(value);
+      for (const group of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const next = ownSetting(b, group);
+        if (!settingsValueEqual(ownSetting(a, group), next)) edits.push({ key, group, value: next });
+      }
+    } else {
+      edits.push({ key, value });
+    }
+  }
+  return edits;
+}
+
+function editTarget(record: SettingsRecord, edit: SettingsEdit): SettingsRecord {
+  return edit.group === undefined ? record : settingsRecord(record[edit.key]);
+}
+
+function applyEdit(record: SettingsRecord, edit: SettingsEdit): void {
+  const target = editTarget(record, edit);
+  const key = edit.group ?? edit.key;
+  if (edit.value === undefined) delete target[key];
+  else defineOwnSetting(target, key, cloneJsonValue(edit.value));
+}
+
+/**
+ * Ordinary callers mutate a shared settings object before asking for a save.
+ * Compare consecutive requests so even an edit back to an earlier value counts.
+ * Begin each write in queue order. Ordinary edits remain intent on failure,
+ * while changes made only to the returned draft take effect at commit.
+ */
+export class SettingsWriteState {
+  private observed: SettingsRecord;
+  private intent: SettingsRecord;
+  private readonly pending = new Map<string, SettingsEdit>();
+
+  constructor(initial: SettingsRecord) {
+    this.observed = cloneJsonRecord(initial);
+    this.intent = cloneJsonRecord(initial);
+  }
+
+  capture(snapshot: SettingsRecord): () => SettingsRecord {
+    const next = cloneJsonRecord(snapshot);
+    const edits = settingsEdits(this.observed, next);
+    this.observed = next;
+    for (const edit of edits) this.pending.set(this.id(edit), edit);
+    return () => {
+      for (const edit of edits) {
+        applyEdit(this.intent, edit);
+        const id = this.id(edit);
+        if (this.pending.get(id) === edit) this.pending.delete(id);
+      }
+      return cloneJsonRecord(this.intent);
+    };
+  }
+
+  commit(written: SettingsRecord, live: SettingsRecord): void {
+    for (const edit of settingsEdits(this.intent, written)) {
+      // A pending save can have changed a field twice. Also leave an unsaved
+      // change alone, e.g. a slider that has not reached its debounce yet.
+      if (this.pending.has(this.id(edit))) continue;
+      const key = edit.group ?? edit.key;
+      if (settingsValueEqual(ownSetting(editTarget(live, edit), key), ownSetting(editTarget(this.observed, edit), key))) {
+        applyEdit(live, edit);
+      }
+      // Even if an unqueued edit is visible, compare its eventual save to
+      // the new value, including when it returns to the pre-import value.
+      applyEdit(this.observed, edit);
+    }
+    this.intent = written;
+  }
+
+  private id(edit: SettingsEdit): string {
+    return JSON.stringify([edit.key, edit.group]);
+  }
 }
 
 export function cloneSettingsDefaults<T extends Record<string, unknown>>(defaults: T): T {

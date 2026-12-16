@@ -119,11 +119,13 @@ type DigestPluginLike = {
     customRestrictionEnzymes?: CustomRestrictionEnzymeDefinition[];
   };
   saveSettings?: () => Promise<void>;
+  updateSettingsCollections?: (changes: DigestLibraryChanges) => Promise<void>;
 };
 
 type DigestLibraryChanges = Pick<NonNullable<DigestPluginLike["settings"]>, "savedEnzymeSets" | "customRestrictionEnzymes">;
 
 async function saveDigestLibraryChanges(plugin: DigestPluginLike, changes: DigestLibraryChanges): Promise<void> {
+  if (plugin.updateSettingsCollections) return plugin.updateSettingsCollections(changes);
   const settings = plugin.settings;
   if (!settings || !plugin.saveSettings) throw new Error("MolBio settings are unavailable.");
   const previous = { customRestrictionEnzymes: settings.customRestrictionEnzymes, savedEnzymeSets: settings.savedEnzymeSets };

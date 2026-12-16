@@ -1,6 +1,6 @@
 {
   "name": "obsidian-molbio",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Map plasmids, run digests, plan cloning, design primers, and align sequences in an open-source molecular biology workbench. Keep your research notebook and inventory as plain Markdown notes that your AI agents can read and write.",
   "main": "main.js",
@@ -31,8 +31,8 @@
   "devDependencies": {
     "@codemirror/state": "6.5.0",
     "@codemirror/view": "6.38.6",
-    "@types/node": "^22.20.7",
-    "3dmol": "2.5.2",
+    "@types/node": "^22.20.8",
+    "3dmol": "2.5.5",
     "acorn": "^8.19.2",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",

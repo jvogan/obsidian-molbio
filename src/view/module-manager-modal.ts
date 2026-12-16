@@ -130,6 +130,20 @@ export interface ModuleManagerPlugin {
     moduleConfigs?: LocalModuleConfig[];
   };
   saveSettings: () => Promise<void>;
+  updateSettingsCollections?: (changes: { moduleConfigs: LocalModuleConfig[] }) => Promise<void>;
+}
+
+/** Keep drafts private until their write succeeds. Older hosts only support saving live settings. */
+async function saveModuleDrafts(plugin: ModuleManagerPlugin, moduleConfigs: LocalModuleConfig[]): Promise<void> {
+  if (plugin.updateSettingsCollections) return plugin.updateSettingsCollections({ moduleConfigs });
+  const previous = plugin.settings.moduleConfigs;
+  plugin.settings.moduleConfigs = moduleConfigs;
+  try {
+    await plugin.saveSettings();
+  } catch (error) {
+    if (plugin.settings.moduleConfigs === moduleConfigs) plugin.settings.moduleConfigs = previous;
+    throw error;
+  }
 }
 
 /** The views of the manager. A person sees three tabs; the views under Available and Installed are chosen inside them. */
@@ -1397,18 +1411,11 @@ export class ModuleManagerModal extends MolBioModal {
       throw new Error("GuideScan2 setup changed. Open its setup again and choose the index.");
     }
     const existingReference = modules.some((entry) => entry.id === draft.id);
-    const previous = this.plugin.settings.moduleConfigs;
     const next = existingReference
       ? modules.map((entry) => entry.id === draft.id ? draft : entry)
       : [...modules, draft];
-    const saving = this.setModules(next);
-    const pending = this.plugin.settings.moduleConfigs;
-    try {
-      await saving;
-    } catch (error) {
-      if (this.plugin.settings.moduleConfigs === pending) this.plugin.settings.moduleConfigs = previous;
-      throw error;
-    }
+    await saveModuleDrafts(this.plugin, next.map(entry => normalizeLocalModuleConfig(entry)));
+    this.invalidateDisplayStatus();
     if (!this.isModalSessionCurrent(session)) return;
     notify.ok(`${existingReference ? "Updated" : "Added"} ${draft.label}. Probe and test its current index, then approve it.`);
     this.activeTab = "installed";
@@ -2921,6 +2928,7 @@ class ModuleConfigModal extends MolBioModal {
       .some((config) => normalizeLocalModuleConfig(config).id === current.id)
       ? current.id
       : null;
+    const openedRecord = JSON.stringify(current);
 
     const fields = this.contentEl.createDiv({ cls: "molbio-module-form" });
     this.section(fields, "Identity", "Name and classification.");
@@ -3070,6 +3078,7 @@ class ModuleConfigModal extends MolBioModal {
 
     saveHandler = async () => {
       if (saving) return;
+      const session = this.captureModalSession();
       // Clear summaries only when the saved command, args or probe args change.
       let draft = clearChangedProgramHistory(normalizeLocalModuleConfig({
         ...buildDraft(),
@@ -3149,6 +3158,7 @@ class ModuleConfigModal extends MolBioModal {
           cancelText: "Cancel",
           destructive: true,
         });
+        if (!this.isModalSessionCurrent(session)) return;
         if (!confirmed) {
           status.createEl("p", { text: "Agent exposure was not enabled. Save canceled so you can review the adapter." });
           return;
@@ -3179,6 +3189,12 @@ class ModuleConfigModal extends MolBioModal {
           });
           return;
         }
+      } else if (editingId && JSON.stringify(modules.find(entry => entry.id === editingId)) !== openedRecord) {
+        status.createEl("p", {
+          cls: "is-error",
+          text: "This module changed or was removed. Reopen the editor to review the current settings.",
+        });
+        return;
       }
       if (modules.some((moduleConfig) => moduleConfig.id === draft.id && moduleConfig.id !== editingId)) {
         status.createEl("p", {
@@ -3187,21 +3203,14 @@ class ModuleConfigModal extends MolBioModal {
         });
         return;
       }
-      const session = this.captureModalSession();
-      const previousConfigs = this.plugin.settings.moduleConfigs;
       const next = modules.filter((m) => m.id !== editingId);
       next.push(draft);
-      this.plugin.settings.moduleConfigs = next;
       saving = true;
       save.disabled = true;
       save.setAttribute("aria-busy", "true");
       try {
-        await this.plugin.saveSettings();
+        await saveModuleDrafts(this.plugin, next);
       } catch (error) {
-        // Roll back the staged in-memory config only if nothing else replaced it while saving.
-        if (this.plugin.settings.moduleConfigs === next) {
-          this.plugin.settings.moduleConfigs = previousConfigs;
-        }
         saving = false;
         if (!this.isModalSessionCurrent(session)) return;
         save.removeAttribute("aria-busy");
@@ -3472,6 +3481,7 @@ class ModuleImportModal extends MolBioModal {
     });
 
     validateSaveHandler = async () => {
+      if (save.disabled) return;
       status.empty();
       const parsed = updatePreview().validation;
       if (!parsed) return;
@@ -3480,6 +3490,10 @@ class ModuleImportModal extends MolBioModal {
         status.createEl("p", { cls: "molbio-seq-error", text: validation.errors.join("; ") });
         return;
       }
+      const session = this.captureModalSession();
+      const staged = stageImportedLocalModuleConfig(validation.normalized);
+      const reviewed = JSON.stringify((this.plugin.settings.moduleConfigs ?? [])
+        .map(m => normalizeLocalModuleConfig(m)).find(m => m.id === staged.id));
       const confirmed = await confirmDialog(this.app, {
         title: "Import disabled adapter draft?",
         message: `Import saves "${validation.normalized.label}" as a disabled draft without running it. Probe and Test Adapter can run the command while disabled. Test Adapter may send sample data and a configured token to the endpoint. Routine runs require enablement. Agent access requires separate approval.`,
@@ -3487,20 +3501,32 @@ class ModuleImportModal extends MolBioModal {
         cancelText: "Cancel",
         destructive: true,
       });
+      if (!this.isModalSessionCurrent(session)) return;
       if (!confirmed) {
         status.createEl("p", { text: "Import canceled. No module settings were changed." });
         return;
       }
       const modules = (this.plugin.settings.moduleConfigs ?? []).map((m) => normalizeLocalModuleConfig(m));
-      const staged = stageImportedLocalModuleConfig(validation.normalized);
-      this.plugin.settings.moduleConfigs = [
-        ...modules.filter((m) => m.id !== staged.id),
-        staged,
-      ];
+      if (JSON.stringify(modules.find(m => m.id === staged.id)) !== reviewed) {
+        updatePreview();
+        status.createEl("p", { cls: "is-error", text: "The module changed. Review the current settings before importing." });
+        return;
+      }
+      save.disabled = true;
+      textarea.readOnly = true;
+      try {
+        await saveModuleDrafts(this.plugin, [...modules.filter(m => m.id !== staged.id), staged]);
+      } catch (error) {
+        if (this.isModalSessionCurrent(session)) {
+          textarea.readOnly = false;
+          save.disabled = false;
+        }
+        notify.error("Import module", error);
+        return;
+      }
       this.onSaved(staged.id);
-      await this.plugin.saveSettings();
       notify.ok(`Staged ${staged.label} as a disabled draft. Probe/test it before enabling.`);
-      this.close();
+      if (this.isModalSessionCurrent(session)) this.close();
     };
 
     updatePreview();

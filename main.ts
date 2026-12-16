@@ -263,7 +263,7 @@ import {
   isStoredModuleDefinition,
   migrateCanvasRendererDefault,
   mergeLegacySettingsData,
-  rebaseSettingsUpdate,
+  SettingsWriteState,
   settingsRecord,
 } from "./src/settings-persistence";
 import {
@@ -1237,7 +1237,10 @@ export default class MolBioPlugin extends Plugin {
     }));
     this.registerEvent(this.app.workspace.on("quit", (tasks) => {
       tasks?.add?.(() => flushPendingHomeRecentPaths(this));
-      tasks?.add?.(() => this.flushPins());
+      tasks?.add?.(async () => {
+        await this.flushPins();
+        await this.settingsWriteChain;
+      });
     }));
     // bind selection mode controller so it can persist the cart
     // and access app. Unbind happens in onunload.
@@ -6346,6 +6349,10 @@ export default class MolBioPlugin extends Plugin {
   }
 
   onunload(): void {
+    // Pin changes still waiting on the debounce belong in the final write queue.
+    void this.flushPins();
+    this.settingsClosed = true;
+    this.featureLibraryListeners.clear();
     this.bridgeDisposed = true;
     this.inventoryRecoveryCancelled = true;
     this.cancelDeferredInventoryOwnershipScan?.();
@@ -6602,12 +6609,14 @@ export default class MolBioPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    // A plugin this one replaces may still be writing the pins it holds.
-    await pinStoreFor(this.app).pendingSave;
+    // The shared pin store outlives a plugin reload. Every write includes
+    // pins, so wait for all accepted writes before reading the replacement.
+    const store = this.settingsStore = pinStoreFor(this.app);
+    await store.pendingSave;
     await this.applySettingsRecord(await this.loadData());
   }
 
-  private async applySettingsRecord(saved: unknown, importing = false): Promise<void> {
+  private async applySettingsRecord(saved: unknown): Promise<void> {
     this.sangerReferenceMemory ??= readSangerReferenceMemory(saved);
     const savedObj = saved && typeof saved === "object" && !Array.isArray(saved)
       ? (saved as Record<string, unknown>)
@@ -6620,6 +6629,11 @@ export default class MolBioPlugin extends Plugin {
     delete savedRecord[SANGER_REFERENCE_MEMORY_KEY];
     this.loadPins(savedRecord);
     let settingsNeedsSave = legacyMerge.migrated;
+    // Keep future settings out of the active settings object, exports and
+    // import allowlist, but carry them through local writes unchanged.
+    const extra = Object.keys(savedRecord).filter(key => !Object.hasOwn(DEFAULT_SETTINGS, key) && key !== "useMonotoneTheme");
+    this.extraSettings = Object.fromEntries(extra.map(key => [key, savedRecord[key]]));
+    for (const key of extra) delete savedRecord[key];
     const normalizedLoaded = normalizeLoadedSettings(savedRecord);
     this.settings = normalizedLoaded.settings;
     Object.assign(this.settings, readExternalAlignerPreferences(this.app));
@@ -6649,96 +6663,7 @@ export default class MolBioPlugin extends Plugin {
       this.settings.molbioTheme = "monotone";
       settingsNeedsSave = true;
     }
-    this.settings.customFeatures = sanitizeLibraryFeatures(savedRecord.customFeatures ?? this.settings.customFeatures);
-    const rawCustomRestrictionEnzymes = Array.isArray(savedRecord.customRestrictionEnzymes)
-      ? savedRecord.customRestrictionEnzymes
-      : this.settings.customRestrictionEnzymes;
-    const inspectedCustomRestrictionEnzymes = inspectCustomRestrictionEnzymes(
-      rawCustomRestrictionEnzymes,
-    );
-    this.settings.customRestrictionEnzymes = inspectedCustomRestrictionEnzymes.definitions;
-    const activeCustomEnzymeNames = new Set(
-      inspectedCustomRestrictionEnzymes.definitions.map((entry) => entry.name.toLowerCase()),
-    );
-    const priorCustomEnzymeReviewQueue = Array.isArray(savedRecord.customRestrictionEnzymeReviewQueue)
-      ? savedRecord.customRestrictionEnzymeReviewQueue
-      : [];
-    const retainedCustomEnzymeReviewQueue: RejectedCustomRestrictionEnzymeDefinition[] = [];
-    const retainedCustomEnzymeFingerprints = new Set<string>();
-    for (const candidate of [...priorCustomEnzymeReviewQueue, ...inspectedCustomRestrictionEnzymes.rejected]) {
-      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-      const record = candidate as Record<string, unknown>;
-      const definition = Object.prototype.hasOwnProperty.call(record, "definition")
-        ? record.definition
-        : candidate;
-      const definitionName = definition && typeof definition === "object" && !Array.isArray(definition)
-        && typeof (definition as Record<string, unknown>).name === "string"
-        ? ((definition as Record<string, unknown>).name as string).trim().toLowerCase()
-        : "";
-      if (definitionName && activeCustomEnzymeNames.has(definitionName)) continue;
-      const message = typeof record.message === "string" && record.message.trim()
-        ? record.message.trim()
-        : "Definition is invalid and cannot be used for digestion.";
-      const fingerprint = JSON.stringify({ definition, message });
-      if (retainedCustomEnzymeFingerprints.has(fingerprint)) continue;
-      retainedCustomEnzymeFingerprints.add(fingerprint);
-      retainedCustomEnzymeReviewQueue.push({ definition, message });
-    }
-    this.settings.customRestrictionEnzymeReviewQueue = retainedCustomEnzymeReviewQueue;
-    if (JSON.stringify(priorCustomEnzymeReviewQueue) !== JSON.stringify(retainedCustomEnzymeReviewQueue)) {
-      settingsNeedsSave = true;
-    }
-    if (inspectedCustomRestrictionEnzymes.rejected.length > 0) {
-      const rejectedCount = inspectedCustomRestrictionEnzymes.rejected.length;
-      console.warn(
-        `MolBio: retained ${rejectedCount} invalid custom restriction enzyme definition${rejectedCount === 1 ? "" : "s"} for review; they are disabled until corrected.`,
-      );
-    }
-    const rawSavedEnzymeSets = Array.isArray(savedRecord.savedEnzymeSets)
-      ? savedRecord.savedEnzymeSets
-      : this.settings.savedEnzymeSets;
-    this.settings.savedEnzymeSets = sanitizeSavedEnzymeSets(
-      rawSavedEnzymeSets,
-      restrictionEnzymeNameResolver(this.settings.customRestrictionEnzymes),
-    );
-    const savedModules: unknown[] = this.settings.moduleConfigs;
-    this.settings.moduleConfigs = [];
-    for (const entry of savedModules) {
-      if (!isStoredModuleDefinition(entry)) continue;
-      try {
-        const config = normalizeLocalModuleConfig(entry);
-        if (!config.id) {
-          // A display name may have no characters usable in an ASCII id.
-          // Keep it as an editable draft with a distinct, unapproved id.
-          config.id = `recovered-${crypto.randomUUID()}`;
-          if (typeof entry.id === "string" && !String(entry.label ?? "").trim()) config.label = entry.id.trim();
-          config.enabled = false;
-          config.agentEnabled = false;
-          delete config.approval;
-          delete config.lastHealthCheck;
-          delete config.lastRun;
-        }
-        if (typeof config.lastHealthCheck?.message !== "string") delete config.lastHealthCheck;
-        if (typeof config.lastRun?.message !== "string") delete config.lastRun;
-        this.settings.moduleConfigs.push(config);
-      } catch {
-        // A malformed nested record must not prevent loading its neighbors.
-      }
-    }
-    const skippedModules = savedModules.length - this.settings.moduleConfigs.length;
-    if (skippedModules) {
-      console.warn(`MolBio: skipped ${skippedModules} invalid local module definition(s).`);
-      settingsNeedsSave = true;
-    }
-    const refreshedModelContracts = refreshLegacyModelRecipeContracts(this.settings.moduleConfigs);
-    if (refreshedModelContracts.refreshedIds.length > 0) {
-      this.settings.moduleConfigs = refreshedModelContracts.configs;
-      settingsNeedsSave = true;
-      const refreshedCount = refreshedModelContracts.refreshedIds.length;
-      console.debug(
-        `MolBio: refreshed ${refreshedCount} built-in model adapter contract${refreshedCount === 1 ? "" : "s"}; Probe, Test, and approve them again before use.`,
-      );
-    }
+    settingsNeedsSave = this.normalizeSettingsCollections(this.settings, savedRecord) || settingsNeedsSave;
     settingsNeedsSave = initializeLocalModuleDeviceApprovals(this.app, this.settings.moduleConfigs) || settingsNeedsSave;
     // Only pre-module settings need migration. An empty or damaged list
     // must not recreate a program the user may have removed.
@@ -6800,15 +6725,11 @@ export default class MolBioPlugin extends Plugin {
       const raw = savedRecord[key];
       if (Array.isArray(raw) && JSON.stringify(raw) !== JSON.stringify(this.settings[key])) settingsNeedsSave = true;
     }
-    // Keep a committed baseline for the settings write queue.  Each save
-    // captures a snapshot against this baseline; queued independent updates
-    // can then be rebased onto the latest successful write instead of
-    // serially persisting stale full-object snapshots.
-    if (!importing) {
-      this.settingsWriteCommitted = settingsNeedsSave
-        ? cloneSettingsRecord(savedRecord)
-        : cloneSettingsRecord(this.settings);
-    }
+    // Never use the unvalidated disk record as the basis for later edits,
+    // even if persisting this migration fails.
+    const initial = cloneSettingsRecord(this.settings);
+    this.savedLibrary = initial.customFeatures;
+    this.settingsWrites = new SettingsWriteState(initial);
     if (settingsNeedsSave) {
       try {
         await this.saveSettings();
@@ -6816,27 +6737,146 @@ export default class MolBioPlugin extends Plugin {
         console.warn("MolBio: settings migration save failed", err);
       }
     }
-    // BLAST consent and approval secrets stay in per-vault device storage.
   }
 
-  /**
-   * serial write chain for settings data writes.
-   *
-   * `Plugin.saveData(...)` writes the FULL JSON every call. With
-   * 60+ call sites that mutate `this.settings.<field>` then await
-   * `saveSettings()`, two concurrent calls can interleave: each captures the
-   * mutated settings at enqueue time, but the underlying file write races.
-   * Under crash-or-quit, the file ends up with whichever fsync landed last,
-   * silently dropping the other call's intent.
-   *
-   * The chain serializes all writes, including portable settings imports: a new call awaits the previous one
-   * before invoking `saveData`. `.catch(() => undefined)` strips errors from
-   * the *internal* chain (so one failing write does not poison subsequent
-   * writes) while `return next` preserves the caller's view of any error.
-   */
+  /** Validate imported libraries before any part of a replacement is written or made live. */
+  private normalizeSettingsCollections(settings: MolBioSettings, savedRecord: Record<string, unknown>): boolean {
+    let settingsNeedsSave = false;
+    settings.customFeatures = sanitizeLibraryFeatures(savedRecord.customFeatures ?? settings.customFeatures);
+    const rawCustomRestrictionEnzymes = Array.isArray(savedRecord.customRestrictionEnzymes)
+      ? savedRecord.customRestrictionEnzymes
+      : settings.customRestrictionEnzymes;
+    const inspectedCustomRestrictionEnzymes = inspectCustomRestrictionEnzymes(
+      rawCustomRestrictionEnzymes,
+    );
+    settings.customRestrictionEnzymes = inspectedCustomRestrictionEnzymes.definitions;
+    const activeCustomEnzymeNames = new Set(
+      inspectedCustomRestrictionEnzymes.definitions.map((entry) => entry.name.toLowerCase()),
+    );
+    const priorCustomEnzymeReviewQueue = Array.isArray(savedRecord.customRestrictionEnzymeReviewQueue)
+      ? savedRecord.customRestrictionEnzymeReviewQueue
+      : [];
+    const retainedCustomEnzymeReviewQueue: RejectedCustomRestrictionEnzymeDefinition[] = [];
+    const retainedCustomEnzymeFingerprints = new Set<string>();
+    for (const candidate of [...priorCustomEnzymeReviewQueue, ...inspectedCustomRestrictionEnzymes.rejected]) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+      const record = candidate as Record<string, unknown>;
+      const definition = Object.prototype.hasOwnProperty.call(record, "definition")
+        ? record.definition
+        : candidate;
+      const definitionName = definition && typeof definition === "object" && !Array.isArray(definition)
+        && typeof (definition as Record<string, unknown>).name === "string"
+        ? ((definition as Record<string, unknown>).name as string).trim().toLowerCase()
+        : "";
+      if (definitionName && activeCustomEnzymeNames.has(definitionName)) continue;
+      const message = typeof record.message === "string" && record.message.trim()
+        ? record.message.trim()
+        : "Definition is invalid and cannot be used for digestion.";
+      const fingerprint = JSON.stringify({ definition, message });
+      if (retainedCustomEnzymeFingerprints.has(fingerprint)) continue;
+      retainedCustomEnzymeFingerprints.add(fingerprint);
+      retainedCustomEnzymeReviewQueue.push({ definition, message });
+    }
+    settings.customRestrictionEnzymeReviewQueue = retainedCustomEnzymeReviewQueue;
+    if (JSON.stringify(priorCustomEnzymeReviewQueue) !== JSON.stringify(retainedCustomEnzymeReviewQueue)) {
+      settingsNeedsSave = true;
+    }
+    if (inspectedCustomRestrictionEnzymes.rejected.length > 0) {
+      const rejectedCount = inspectedCustomRestrictionEnzymes.rejected.length;
+      console.warn(
+        `MolBio: retained ${rejectedCount} invalid custom restriction enzyme definition${rejectedCount === 1 ? "" : "s"} for review; they are disabled until corrected.`,
+      );
+    }
+    const rawSavedEnzymeSets = Array.isArray(savedRecord.savedEnzymeSets)
+      ? savedRecord.savedEnzymeSets
+      : settings.savedEnzymeSets;
+    settings.savedEnzymeSets = sanitizeSavedEnzymeSets(
+      rawSavedEnzymeSets,
+      restrictionEnzymeNameResolver(settings.customRestrictionEnzymes),
+    );
+    const savedModules: unknown[] = settings.moduleConfigs;
+    settings.moduleConfigs = [];
+    for (const entry of savedModules) {
+      if (!isStoredModuleDefinition(entry)) continue;
+      try {
+        const config = normalizeLocalModuleConfig(entry);
+        if (!config.id) {
+          // A display name may have no characters usable in an ASCII id.
+          // Keep it as an editable draft with a distinct, unapproved id.
+          config.id = `recovered-${crypto.randomUUID()}`;
+          if (typeof entry.id === "string" && !String(entry.label ?? "").trim()) config.label = entry.id.trim();
+          config.enabled = false;
+          config.agentEnabled = false;
+          delete config.approval;
+          delete config.lastHealthCheck;
+          delete config.lastRun;
+        }
+        if (typeof config.lastHealthCheck?.message !== "string") delete config.lastHealthCheck;
+        if (typeof config.lastRun?.message !== "string") delete config.lastRun;
+        settings.moduleConfigs.push(config);
+      } catch {
+        // A malformed nested record must not prevent loading its neighbors.
+      }
+    }
+    const skippedModules = savedModules.length - settings.moduleConfigs.length;
+    if (skippedModules) {
+      console.warn(`MolBio: skipped ${skippedModules} invalid local module definition(s).`);
+      settingsNeedsSave = true;
+    }
+    const refreshedModelContracts = refreshLegacyModelRecipeContracts(settings.moduleConfigs);
+    if (refreshedModelContracts.refreshedIds.length > 0) {
+      settings.moduleConfigs = refreshedModelContracts.configs;
+      settingsNeedsSave = true;
+      const refreshedCount = refreshedModelContracts.refreshedIds.length;
+      console.debug(
+        `MolBio: refreshed ${refreshedCount} built-in model adapter contract${refreshedCount === 1 ? "" : "s"}; Probe, Test, and approve them again before use.`,
+      );
+    }
+    return settingsNeedsSave;
+  }
+
   private settingsWriteChain: Promise<unknown> = Promise.resolve();
-  /** Last full settings record known to have reached `saveData` successfully. */
-  private settingsWriteCommitted: Record<string, unknown> | null = null;
+  private settingsWrites?: SettingsWriteState;
+  private settingsStore?: ReturnType<typeof pinStoreFor>;
+  private settingsClosed = false;
+  private extraSettings: Record<string, unknown> = {};
+  private savedLibrary: unknown;
+  private readonly featureLibraryListeners = new Set<() => void>();
+
+  subscribeFeatureLibrary(listener: () => void): () => void {
+    this.featureLibraryListeners.add(listener);
+    return () => this.featureLibraryListeners.delete(listener);
+  }
+
+  /** Validate against the latest library in queue order. A rejection publishes nothing. */
+  updateFeatureLibrary(mutate: (features: LibraryFeature[]) => LibraryFeature[]): Promise<void> {
+    return this.writeSettingsData(() => this.settings, undefined, current => ({
+      ...current,
+      customFeatures: mutate(current.customFeatures),
+    }));
+  }
+
+  /** Publish replacement lists only after persistence. Never overwrite an intervening edit. */
+  updateSettingsCollections(changes: Partial<Pick<MolBioSettings, "moduleConfigs" | "savedEnzymeSets" | "customRestrictionEnzymes">>): Promise<void> {
+    const patch = cloneSettingsRecord(changes);
+    // Definitions and saved sets can refer to each other, so check them together.
+    const keys = new Set(Object.keys(patch) as (keyof typeof changes)[]);
+    if (keys.has("customRestrictionEnzymes") || keys.has("savedEnzymeSets")) {
+      keys.add("customRestrictionEnzymes");
+      keys.add("savedEnzymeSets");
+    }
+    const expected = new Map([...keys].map(key => [key, JSON.stringify(this.settings[key])]));
+    return this.writeSettingsData(() => this.settings, undefined, current => {
+      for (const [key, value] of expected) {
+        if (JSON.stringify(current[key]) !== value) {
+          throw Object.assign(new Error("These settings changed in another window. Reopen the editor and try again."), {
+            code: "REVISION_CONFLICT",
+          });
+        }
+      }
+      return { ...current, ...patch };
+    });
+  }
 
   private pinSaveTimer = 0;
   /** The pinned translations as private plugin data; unset until the saved pins are read. */
@@ -6916,89 +6956,89 @@ export default class MolBioPlugin extends Plugin {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       return Promise.reject(new Error("Enter a port from 1024 to 65535."));
     }
-    return this.writeSettingsData(() => this.settings, () => {
-      this.settings.httpBridgePort = port;
-    }, port);
+    return this.writeSettingsData(() => this.settings, undefined, current => ({ ...current, httpBridgePort: port }));
   }
 
   async resetSettings(): Promise<void> {
-    await this.disableBridgeAccess().finally(() => this.refreshBridgeStatus());
-    await this.settingsWriteChain;
-    const current = this.settings;
-    const before = cloneSettingsDefaults({ ...current });
-    const fresh = cloneDefaultSettings();
-    const preservedCustomRestrictionEnzymes = current.customRestrictionEnzymes;
-    const preservedCustomRestrictionEnzymeReviewQueue = current.customRestrictionEnzymeReviewQueue;
-    fresh.blastSkipPrivacyPrompt = current.blastSkipPrivacyPrompt;
-    fresh.customFeatures = current.customFeatures;
-    fresh.savedEnzymeSets = current.savedEnzymeSets;
-    fresh.customRestrictionEnzymes = preservedCustomRestrictionEnzymes;
-    fresh.customRestrictionEnzymeReviewQueue = preservedCustomRestrictionEnzymeReviewQueue;
-    fresh.moduleConfigs = current.moduleConfigs;
-    fresh.notionSync = current.notionSync;
-    fresh.firstRunComplete = current.firstRunComplete;
-    fresh.legacyPluginDataMigratedAt = current.legacyPluginDataMigratedAt;
-
-    // Access revocations stand even if the settings file cannot be written.
-    await this.writeSettingsRecord({ ...fresh });
-    // An open editor may have queued its own update while reset was writing.
-    const changes: Partial<MolBioSettings> = { ...fresh };
-    for (const key of Object.keys(fresh) as (keyof MolBioSettings)[]) {
-      if (JSON.stringify(current[key]) !== JSON.stringify(before[key])) delete changes[key];
-    }
-    Object.assign(current, changes);
-    this.saveHomeRecentPaths();
-    if (!writeExternalAlignerPreferences(this.app, current)) {
-      Object.assign(current, readExternalAlignerPreferences(this.app));
-      notify.warn("Could not reset the external program preferences on this device.");
-    }
-    this.vaultNoteIndex?.refreshScope();
+    const local = this.settings;
+    const deviceKeys = ["homeRecentPaths", "externalAlignerEnabled", "externalAlignerBinary", "externalAlignerType"] as const;
+    const before = new Map(deviceKeys.map(key => [key, JSON.stringify(local[key])]));
+    const defaults = cloneDefaultSettings();
+    await this.writeSettingsRecord(current => {
+      const fresh = { ...defaults };
+      fresh.customFeatures = current.customFeatures;
+      fresh.savedEnzymeSets = current.savedEnzymeSets;
+      fresh.customRestrictionEnzymes = current.customRestrictionEnzymes;
+      fresh.customRestrictionEnzymeReviewQueue = current.customRestrictionEnzymeReviewQueue;
+      fresh.moduleConfigs = current.moduleConfigs;
+      fresh.notionSync = current.notionSync;
+      fresh.firstRunComplete = current.firstRunComplete;
+      fresh.legacyPluginDataMigratedAt = current.legacyPluginDataMigratedAt;
+      return fresh;
+    }, () => {
+      for (const key of deviceKeys) {
+        if (JSON.stringify(local[key]) === before.get(key)) Object.assign(local, { [key]: defaults[key] });
+      }
+      this.saveHomeRecentPaths();
+      if (!writeExternalAlignerPreferences(this.app, local)) {
+        Object.assign(local, readExternalAlignerPreferences(this.app));
+        if (!this.settingsClosed) notify.warn("Could not reset the external program preferences on this device.");
+      }
+    });
+    if (!this.settingsClosed) this.vaultNoteIndex?.refreshScope();
   }
 
-  private writeSettingsRecord(record: Record<string, unknown>): Promise<void> {
-    return this.writeSettingsData(() => record);
+  /** Reserve the position of a reset or import immediately, even if stopping the bridge takes time. */
+  private async writeSettingsRecord(update: (current: MolBioSettings) => MolBioSettings, persistDevice: () => void): Promise<void> {
+    if (this.settingsClosed) throw new Error("MolBio has been unloaded. Reopen Settings to save.");
+    const revoked = this.disableBridgeAccess().finally(() => {
+      if (!this.settingsClosed) this.refreshBridgeStatus();
+    });
+    const saved = this.writeSettingsData(() => this.settings, undefined, async current => {
+      await revoked;
+      return update(current);
+    }, persistDevice);
+    // Observe a failed revocation immediately, even when a prior write is still pending.
+    await Promise.all([revoked, saved]);
   }
 
   private writeSettingsData(
-    data: () => unknown,
+    read: () => unknown,
     afterWrite?: () => void,
-    bridgePort?: number,
+    update?: (current: MolBioSettings) => MolBioSettings | Promise<MolBioSettings>,
+    persistDevice?: () => void,
   ): Promise<void> {
-    // Capture the value and whether this is the live mutable settings object
-    // synchronously, before another modal/agent can replace it.  A direct
-    // settings-record write (portable import) intentionally retains its
-    // replacement semantics; ordinary `saveSettings()` calls use the
-    // three-way rebase below.
-    const enqueuedValue = data();
-    const isLiveSettings = enqueuedValue === this.settings;
-    const snapshot = cloneSettingsRecord(enqueuedValue);
-    const baseline = isLiveSettings && this.settingsWriteCommitted
-      ? cloneSettingsRecord(this.settingsWriteCommitted)
-      : null;
+    if (this.settingsClosed) return Promise.reject(new Error("MolBio has been unloaded. Reopen the dialog to save."));
+    const snapshot = cloneSettingsRecord(read());
+    const state = this.settingsWrites ??= new SettingsWriteState(snapshot);
+    const begin = state.capture(snapshot);
     const next = this.settingsWriteChain.then(async () => {
-      let value = snapshot;
-      if (isLiveSettings && baseline && this.settingsWriteCommitted) {
-        value = rebaseSettingsUpdate(baseline, snapshot, this.settingsWriteCommitted);
-      }
-      // An explicit edit wins even if the user typed the original value
-      // while another port was still being written.
-      if (bridgePort !== undefined) value.httpBridgePort = bridgePort;
-      // Keep the existing `data()` call shape: the complete record is handed
-      // to Obsidian's saveData boundary here.
-      data = () => ({
+      // Apply ordinary edits first. Draft changes (including imports, port
+      // edits and library mutations) are visible only once saveData succeeds.
+      const draft = begin();
+      const value = update ? cloneSettingsRecord(await update({ ...cloneDefaultSettings(), ...draft })) : draft;
+      const data = () => ({
+        ...this.extraSettings,
         ...value,
         [SANGER_REFERENCE_MEMORY_KEY]: this.sangerReferenceMemory ?? {},
         ...this.pinsForSave?.(),
       });
       await this.saveData(data());
-      // Do not copy this completed snapshot back over the live settings
-      // object: a newer queued caller may already have changed that object.
-      // The committed baseline tracks what reached disk; the live object
-      // remains the newest local intent and the next queued write rebases it.
-      this.settingsWriteCommitted = cloneSettingsRecord(value);
-      afterWrite?.();
+      state.commit(value, this.settings as unknown as Record<string, unknown>);
+      // A replacement instance waits on this queue before loading device preferences.
+      persistDevice?.();
+      const previous = this.savedLibrary;
+      this.savedLibrary = value.customFeatures;
+      if (this.featureLibraryListeners.size && JSON.stringify(previous) !== JSON.stringify(this.savedLibrary)) {
+        for (const listener of this.featureLibraryListeners) {
+          try { listener(); }
+          catch (error) { console.warn("MolBio: could not refresh the annotation library", error); }
+        }
+      }
+      if (!this.settingsClosed) afterWrite?.();
     });
     this.settingsWriteChain = next.catch(() => undefined);
+    if (this.settingsStore) this.settingsStore.pendingSave = this.settingsWriteChain;
     return next;
   }
 
@@ -7025,19 +7065,22 @@ export default class MolBioPlugin extends Plugin {
     });
     const warnings = [...parsed.warnings];
     const migrationMarker = this.settings.legacyPluginDataMigratedAt ?? new Date().toISOString();
-    await this.disableBridgeAccess().finally(() => this.refreshBridgeStatus());
-    // A pending port edit becomes local state only after its write succeeds.
-    await this.settingsWriteChain;
-    const before = cloneSettingsRecord(this.settings);
-    await this.writeSettingsRecord({
-      ...parsed.settings,
-      ...retainedLocalSettingsForImport(this.settings, parsed.settings),
-      legacyPluginDataMigratedAt: migrationMarker,
+    await this.writeSettingsRecord(current => {
+      const record = {
+        ...parsed.settings,
+        ...retainedLocalSettingsForImport(current, parsed.settings),
+        legacyPluginDataMigratedAt: migrationMarker,
+      };
+      const { settings } = normalizeLoadedSettings(record);
+      migrateCanvasRendererDefault(record, settings);
+      this.normalizeSettingsCollections(settings, record);
+      return settings;
+    }, () => {
+      if (!this.restorePortableSettingsLocalStorage(parsed.localStorageEntries)) {
+        warnings.push("Could not import local browser preferences.");
+      }
     });
-    // Use the successful write directly. A second disk read can fail or race
-    // another editor. Its pending edits belong on top of the imported record.
-    const updated = rebaseSettingsUpdate(before, cloneSettingsRecord(this.settings), this.settingsWriteCommitted);
-    await this.applySettingsRecord(updated, true);
+    if (this.settingsClosed) return { source: parsed.source, warnings };
     this.vaultNoteIndex?.refreshScope();
     applyDisplaySettings(this.settings);
     applyMolbioHighContrast(this.settings.highContrastMode);
@@ -7055,9 +7098,6 @@ export default class MolBioPlugin extends Plugin {
         reason: "save-set",
       },
     }));
-    if (!this.restorePortableSettingsLocalStorage(parsed.localStorageEntries)) {
-      warnings.push("Could not import local browser preferences.");
-    }
     return {
       source: parsed.source,
       warnings,

@@ -35,58 +35,22 @@ function replaceExactRegex(source, pattern, replacement, label, expected = 1) {
 
 export const PINNED_3DMOL_PATH = resolve(import.meta.dirname, "../node_modules/3dmol/build/3Dmol-min.js");
 
-// A lost context can make drawing-buffer dimensions unavailable even before
-// the first GL call. Keep canvas sizing and framebuffer initialization intact.
-const grid = "null!=this.rows&&null!=this.cols&&null!=this.row&&null!=this.col";
 const rejectNetwork = 'Promise.reject(new Error("MolBio disables 3Dmol network helpers; load structure data through Obsidian requestUrl."))';
+// The upstream renderer now checks for a lost context before it reads
+// drawing-buffer dimensions. Keep our remaining patches specific to the host.
 export const PINNED_3DMOL_PATCHES = [
-  [
-    `${grid}){var e=this._gl.drawingBufferWidth`,
-    `${grid}&&!this.isLost()){var e=this._gl.drawingBufferWidth`,
-    "setViewport grid condition",
-  ],
-  [
-    "this.isLost()||(this._gl.enable(this._gl.SCISSOR_TEST)",
-    "this._gl.enable(this._gl.SCISSOR_TEST)",
-    "setViewport scissor guard",
-  ],
-  [
-    "this._gl.viewport(e*this.col,t*this.row,e,t))",
-    "this._gl.viewport(e*this.col,t*this.row,e,t)",
-    "setViewport guard end",
-  ],
-  [
-    "setSize(e,t){if(this.devicePixelRatio=",
-    "setSize(e,t){this.devicePixelRatio=",
-    "setSize pixel ratio",
-  ],
-  [
-    `${grid}){var i=e/this.cols,r=t/this.rows;`
-      + "this._viewportWidth=i*this.devicePixelRatio,this._viewportHeight=r*this.devicePixelRatio,"
-      + "this._viewportWidth=this._gl.drawingBufferWidth/this.cols,this._viewportHeight=this._gl.drawingBufferHeight/this.rows,"
-      + "this.setViewport()}else this._viewportWidth=this._canvas.width",
-    `${grid}?(this.isLost()||(this._viewportWidth=this._gl.drawingBufferWidth/this.cols,`
-      + "this._viewportHeight=this._gl.drawingBufferHeight/this.rows),this.setViewport()):(this._viewportWidth=this._canvas.width",
-    "setSize grid dimensions",
-  ],
-  [
-    "this._gl.drawingBufferHeight);this.initFrameBuffer()",
-    "this._gl.drawingBufferHeight)),this.initFrameBuffer()",
-    "setSize framebuffer initialization",
-  ],
   [
     'callback=eval("("+callback+")")',
     `callback=function(){console.warn("String callbacks are disabled in MolBio's bundled 3Dmol runtime.")}`,
     "string callback",
   ],
   [
-    "function get(e,t){var i=fetch(e).then(checkStatus).then((e=>e.text()));",
+    "function get(e,t){var i=fetch(e).then(checkStatus).then(e=>e.text());",
     `function get(e,t){var i=${rejectNetwork};`,
     "text request helper",
   ],
   [
-    'function getbin(e,t,i,r){var s;return s="POST"==i?fetch(e,{method:"POST",body:r}).then((e=>checkStatus(e))).then((e=>e.arrayBuffer())):'
-      + "fetch(e).then((e=>checkStatus(e))).then((e=>e.arrayBuffer())),t?s.then(t):s}",
+    'function getbin(e,t,i,r){var n;return n="POST"==i?fetch(e,{method:"POST",body:r}).then(e=>checkStatus(e)).then(e=>e.arrayBuffer()):fetch(e).then(e=>checkStatus(e)).then(e=>e.arrayBuffer()),t?n.then(t):n}',
     `function getbin(e,t,i,r){var s=${rejectNetwork};return t?s.then(t):s}`,
     "binary request helper",
   ],
@@ -99,8 +63,8 @@ export function patchPinned3DmolSource(source) {
   // The downstream hardening depends on the entire input, including code
   // outside the replacement anchors.
   const sha256 = createHash("sha256").update(source).digest("hex");
-  if (sha256 !== "6ae0464d9872ef64a8d55f3955742be85b5a4abf1bd2d37c3419c0b442cb8950") {
-    throw new Error(`Unexpected patched 3Dmol.js 2.5.2 SHA-256: ${sha256}.`);
+  if (sha256 !== "63766682392a3fa9b1637545f8f18bd38765c99932f2c3d2344a6d29610c0134") {
+    throw new Error(`Unexpected patched 3Dmol.js 2.5.5 SHA-256: ${sha256}.`);
   }
   return source;
 }
@@ -110,7 +74,7 @@ export function readPinned3DmolSource() {
 }
 
 /**
- * Apply fail-closed security and lifecycle patches to the pinned 3Dmol v2.5.2
+ * Apply fail-closed security and lifecycle patches to the pinned 3Dmol v2.5.5
  * asset. Every fragile upstream anchor is counted exactly; an asset update
  * must be reviewed instead of silently dropping one of these protections.
  */
@@ -136,8 +100,8 @@ export function harden3DmolSource(source) {
   );
   bundledSource = replaceExact(
     bundledSource,
-    '307:e=>{"object"==typeof e.exports&&(e.exports=window.$3Dmol)}',
-    '307:e=>{"object"==typeof e.exports&&(e.exports=$3Dmol)}',
+    '307(e){"object"==typeof e.exports&&(e.exports=window.$3Dmol)}',
+    '307(e){"object"==typeof e.exports&&(e.exports=$3Dmol)}',
     "private runtime export",
   );
 
@@ -335,7 +299,7 @@ ${bundledSource}
 `;
 }
 
-const SHADER_LITERAL_COUNT = 31;
+const SHADER_LITERAL_COUNT = 33;
 const SHADER_KEYWORDS = /\b(?:uniform|varying|attribute|gl_FragColor|gl_Position)\b/;
 // Line comments that 3Dmol's Renderer.getShader rewrites as text under WebGL2
 // (`//DEFINEFRAGCOLOR` becomes `out vec4 glFragColor;`). Dropping one leaves
@@ -495,13 +459,13 @@ function webpackModuleTable(source, onToken) {
 export function drop3DmolApngExport(source) {
   let bundledSource = replaceExact(
     source,
-    "var r,s,n=i(111),a=i(378),",
-    "var r,s,a=i(378),",
+    "var r,n,s=i(111),a=i(59),",
+    "var r,n,a=i(59),",
     "UPNG import",
   );
   bundledSource = replaceExactRegex(
     bundledSource,
-    /apngURI\(e\)\{let t=this;.*?\(0,n\.encode\)\(r,s,a,0,o\).*?\}getCanvas\(\)\{/g,
+    /apngURI\(e\)\{let t=this;.*?\(0,s\.encode\)\(r,n,a,0,o\).*?\}getCanvas\(\)\{/g,
     `apngURI(e){return Promise.reject(new Error(${JSON.stringify(APNG_DISABLED_ERROR)}))}getCanvas(){`,
     "apngURI method",
   );
@@ -534,7 +498,7 @@ export function drop3DmolApngExport(source) {
 // passes uncompressed "pdb" text and adds no volumes.
 export const GZIP_MODULE_ID = 75;
 export const GZIP_DISABLED_ERROR = "MolBio's bundled 3Dmol runtime does not read gzip-compressed data.";
-const GZIP_MODULE_HEAD = "75:(e,t,i)=>{function r(e){let t=e.length;for(;--t>=0;)e[t]=0}i.r(t),i.d(t,{Deflate:()=>yi,Inflate:()=>Ai,constants:()=>Mi,default:()=>Ti,deflate:()=>bi,deflateRaw:()=>xi,gzip:()=>wi,inflate:()=>Ci,inflateRaw:()=>Si,ungzip:()=>zi});";
+const GZIP_MODULE_HEAD = "75(e,t,i){function r(e){let t=e.length;for(;--t>=0;)e[t]=0}i.r(t),i.d(t,{Deflate:()=>yi,Inflate:()=>Ai,constants:()=>Mi,default:()=>Ti,deflate:()=>bi,deflateRaw:()=>xi,gzip:()=>wi,inflate:()=>Ci,inflateRaw:()=>Si,ungzip:()=>zi});";
 const GZIP_READS = [
   [848, "(0,o.inflate)", 2],
   [864, "pako__WEBPACK_IMPORTED_MODULE_3__", 2],
@@ -570,8 +534,8 @@ export function drop3DmolGzipReader(source) {
 
 export const PDB_ONLY_READER_ERROR = "MolBio's bundled 3Dmol runtime reads PDB structure data only.";
 export const NETCDF_DISABLED_ERROR = "MolBio's bundled 3Dmol runtime does not read NetCDF trajectories.";
-const PARSER_REGISTRY = "const pe={vasp:E.VASP,VASP:E.VASP,cube:L.CUBE,CUBE:L.CUBE,xyz:I,XYZ:I,sdf:O,SDF:O,json:D,cdjson:D,CDJSON:D,mcif:N,cif:N,CIF:N,mol2:V,MOL2:V,pdb:Y,PDB:Y,pdbqt:Y,PDBQT:Y,pqr:Z,PQR:Z,mmtf:J,MMTF:J,prmtop:ee,PRMTOP:ee,gro:te,GRO:te,lammpstrj:re,LAMMPSTRJ:re,bcif:fe,BCIF:fe};";
-const NETCDF_READ = 'var n=new NetCDFReader(e);i=[].concat.apply([],n.getDataVariable("coordinates"))';
+const PARSER_REGISTRY = "const fe={vasp:C.VASP,VASP:C.VASP,cube:S.CUBE,CUBE:S.CUBE,xyz:M,XYZ:M,sdf:F,SDF:F,json:I,cdjson:I,CDJSON:I,mcif:N,cif:N,CIF:N,mol2:G,MOL2:G,pdb:q,PDB:q,pdbqt:q,PDBQT:q,pqr:Y,PQR:Y,mmtf:$,MMTF:$,prmtop:J,PRMTOP:J,gro:ee,GRO:ee,lammpstrj:ie,LAMMPSTRJ:ie,bcif:ue,BCIF:ue};";
+const NETCDF_READ = 'var s=new NetCDFReader(e);i=[].concat.apply([],s.getDataVariable("coordinates"))';
 
 /**
  * MolBio's sole model-loading call is addModelsAsFrames(pdbText, "pdb").
@@ -588,8 +552,8 @@ const NETCDF_READ = 'var n=new NetCDFReader(e);i=[].concat.apply([],n.getDataVar
 export function drop3DmolUnusedReaders(source) {
   const modules = webpackModuleTable(source);
   for (const [id, expected] of [
-    [16, "1b7a887ac9f1fc0723f6357f10330b62346ed9a2ebb02792bbdfc39175281113"],
-    [471, "7e4333168cf5ef6d9cad00ca518fe53695630b38ab3699be2e1375fe64b50832"],
+    [16, "20fd1722e78a13eb00bb2b1c6974ea587cfa2a57aa40dba3c5e6fcafc93cba58"],
+    [471, "531de39c64c30fb7609e74eac11742cfb0689f4193ed80fffffde336fe03d4aa"],
   ]) {
     const module = modules.find((entry) => entry.id === id);
     if (!module || createHash("sha256").update(module.text).digest("hex") !== expected) {
@@ -601,7 +565,7 @@ export function drop3DmolUnusedReaders(source) {
     throw new Error(`Embedded 3Dmol reader removal expected MessagePack reader 16, found ${readers.join(",")}.`);
   }
   let viewer = modules.find((module) => module.id === 16).text;
-  const registry = PARSER_REGISTRY.replace(/:([\w.]+)/g, (match, value) => value === "Y" ? match : ":__molbioUnusedReader");
+  const registry = PARSER_REGISTRY.replace(/:([\w$.]+)/g, (match, value) => value === "q" ? match : ":__molbioUnusedReader");
   viewer = replaceExact(viewer, PARSER_REGISTRY,
     `function __molbioUnusedReader(){throw new Error(${JSON.stringify(PDB_ONLY_READER_ERROR)})}${registry}`,
     "non-PDB parser registry");
@@ -675,8 +639,8 @@ function rewriteExportTable(text, pattern, keep, label) {
 export function drop3DmolUnusedViewerSurface(source) {
   const modules = webpackModuleTable(source);
   for (const [id, expected] of [
-    [16, "eed2e8813c5c2d11707b358a89a52e049bcffe133eda53207ca610ba353abf1f"],
-    [864, "d2a11f5e91e37b86ab2579313486c4bd20103a98beb9aa97e880633634d5f9b9"],
+    [16, "c2fcdae58df717a415b5c0f6af29fe14718a40299a488b63148defb8bc586a7c"],
+    [864, "76258b24a396f2c194d4aa9bc1f0a9bcf0fa57ed9b5ccff1ad9cc4af288dadfa"],
   ]) {
     const module = modules.find((entry) => entry.id === id);
     if (!module || createHash("sha256").update(module.text).digest("hex") !== expected) {
@@ -729,11 +693,11 @@ export function drop3DmolUnusedViewerSurface(source) {
   for (const [start, end, replacement] of edits.sort((left, right) => right[0] - left[0])) {
     viewer = viewer.slice(0, start - viewerModule.start) + replacement + viewer.slice(end - viewerModule.start);
   }
-  viewer = replaceExact(viewer, "var E=i(797),L=i(865),F=i(392);", "var E=void 0,L=void 0,F=i(392);", "volume reader imports");
+  viewer = replaceExact(viewer, "var C=i(797),S=i(865),z=i(392);", "var C=void 0,S=void 0,z=i(392);", "volume reader imports");
   viewer = replaceExact(viewer, "let MarchingCube=new MarchingCubeInitializer;", "let MarchingCube=void 0;", "shared marching-cube table");
-  viewer = replaceExact(viewer, "ProteinSurface.MarchingCube=new MarchingCubeInitializer;var Be=i(848);",
-    "var Be=void 0;", "ProteinSurface marching-cube table and VolumeData import");
-  const viewerTable = rewriteExportTable(viewer, /^16:\(e,t,i\)=>\{i\.r\(t\),i\.d\(t,\{([^{}]*)\}\);/, VIEWER_EXPORTS, "viewer");
+  viewer = replaceExact(viewer, "ProteinSurface.MarchingCube=new MarchingCubeInitializer;var Ue=i(848);",
+    "var Ue=void 0;", "ProteinSurface marching-cube table and VolumeData import");
+  const viewerTable = rewriteExportTable(viewer, /^16\(e,t,i\)\{i\.r\(t\),i\.d\(t,\{([^{}]*)\}\);/, VIEWER_EXPORTS, "viewer");
   viewer = viewerTable.text;
   const globalReads = new Set([...viewer.matchAll(/\$3Dmol\.([\w$]+)/g)].map((match) => match[1]));
   for (const name of globalReads) {
@@ -830,16 +794,20 @@ export function drop3DmolUnusedModelDrawing(source) {
     let replacement = `${member.static ? "static " : ""}${name}(){${thrown}}`;
     const style = MODEL_GUARDED_DRAWERS[name];
     if (style) {
-      // Only declarations without initializers may precede the guard, and
-      // nothing may follow it, so the stub is a no-op for every other atom.
+      // A missing style must skip all work. The stick renderer exits early,
+      // while the other renderers wrap their drawing in a positive guard.
       const atom = member.value.params[0];
       const body = member.value.body.body;
-      const guard = body.at(-1);
-      const test = guard?.type === "IfStatement" && !guard.alternate ? guard.test : undefined;
-      if (atom?.type !== "Identifier" || member.static
-        || body.slice(0, -1).some((node) => node.type !== "VariableDeclaration" || node.declarations.some((entry) => entry.init))
-        || source.slice(test?.start, test?.end) !== `${atom.name}.style.${style}`) {
-        throw new Error(`Embedded 3Dmol model-drawing removal expected GLModel.${name} to be one if (atom.style.${style}) block.`);
+      const first = body.findIndex((node) => node.type !== "VariableDeclaration"
+        || node.declarations.some((entry) => entry.init));
+      const guard = body[first];
+      const check = `${atom?.name}.style.${style}`;
+      const expected = name === "drawBondSticks"
+        ? guard?.consequent?.type === "ReturnStatement" && !guard.consequent.argument
+          && source.slice(guard.test.start, guard.test.end) === `!${check}`
+        : first === body.length - 1 && guard?.test && source.slice(guard.test.start, guard.test.end) === check;
+      if (atom?.type !== "Identifier" || member.static || guard?.type !== "IfStatement" || guard.alternate || !expected) {
+        throw new Error(`Embedded 3Dmol model-drawing removal expected GLModel.${name} to guard atom.style.${style} before drawing.`);
       }
       replacement = `${name}(${atom.name}){if(${atom.name}.style.${style})${thrown}}`;
     }
@@ -854,9 +822,9 @@ export function drop3DmolUnusedModelDrawing(source) {
 // Reject missing definitions and additional occurrences before removing them.
 // Keep GLViewer.apngURI as an explicit rejection stub (drop3DmolApngExport).
 export const UNNAMED_MEMBERS = [
-  "GLModel.addAtomSpecs", "GLModel.addFrame", "GLModel.adjustCoord", "GLModel.getCrystData", "GLModel.getRadiusFromStyle",
+  "GLModel.addAtomSpecs", "GLModel.addFrame", "GLModel.adjustCoord", "GLModel.getCrystData",
   "GLModel.getViewer", "GLModel.removeAtoms", "GLModel.sameObj", "GLModel.setDontDuplicateAtoms", "GLModel.setModelData",
-  "GLModel.setupDFS", "GLViewer.addStyle", "GLViewer.getConfig", "GLViewer.getPerceivedDistance",
+  "GLModel.setupDFS", "GLViewer.getConfig", "GLViewer.getPerceivedDistance",
   "GLViewer.getRenderer", "GLViewer.getSurface", "GLViewer.modelToScreen", "GLViewer.nextSurfID",
   "GLViewer.screenToModelDistance", "GLViewer.setContainer", "GLViewer.setHeight", "GLViewer.setStateChangeCallback",
   "GLViewer.setViewChangeCallback", "GLViewer.setWidth", "GLViewer.shallowCopy", "GLViewer.volume",

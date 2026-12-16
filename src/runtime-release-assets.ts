@@ -11,7 +11,7 @@ import { requestUrl, type App } from "obsidian";
 import { LEGACY_MOLBIO_PLUGIN_ID, MOLBIO_PLUGIN_ID } from "./plugin-id";
 
 const PUBLIC_RELEASE_ORIGIN = "https://github.com/jvogan/obsidian-molbio/releases/download";
-const FALLBACK_RELEASE_VERSION = "0.1.3";
+const FALLBACK_RELEASE_VERSION = "0.1.4";
 
 export interface VerifiedReleaseAsset {
   relativePath: string;

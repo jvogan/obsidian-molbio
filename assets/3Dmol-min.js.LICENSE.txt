@@ -1,11 +1,11 @@
-3Dmol.js v2.5.2
+3Dmol.js v2.5.5
 JavaScript/TypeScript molecular visualization library
 Project: https://github.com/3dmol/3Dmol.js
 
 3Dmol.js incorporates code from GLmol, Three.js, and jQuery and is licensed
 under a BSD-3-Clause license.
 
-MolBio packaging note: the vendored `assets/3Dmol-min.js` copy disables
+MolBio builds the viewer from the pinned npm package and disables
 3Dmol's string-callback evaluation and network helper functions. MolBio fetches
 structure files through Obsidian's `requestUrl` API and passes model text to
 3Dmol directly.

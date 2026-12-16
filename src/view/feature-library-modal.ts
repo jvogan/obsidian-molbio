@@ -10,12 +10,12 @@ import { readTabularFile, worksheetColumnView, worksheetToCsv } from "../util/ta
  *   - FeatureLibraryModal  — main list/manage modal
  *   - EditFeatureModal     — add/edit sub-dialog opened from the main modal
  *
- * Deliberately self-contained: does NOT import from main.ts or
- * auto-annotate-modal.ts.  Wire-up of plugin.settings.customFeatures happens
- * in a separate step.
+ * The host owns persistence. Dialogs review changes against a private copy
+ * and submit a transaction that validates them against the saved library.
  */
 
 import { App, setIcon } from "obsidian";
+import type MolBioPlugin from "../../main";
 import type { LibraryFeature } from "../plasmid/feature-library";
 import { BUILT_IN_FEATURES, ensureFeatureUuids, sanitizeLibraryFeatures } from "../plasmid/feature-library";
 import {
@@ -217,9 +217,73 @@ function getCustomFeatures(plugin: any): LibraryFeature[] {
   return list;
 }
 
-/** A record's contents in any key order. Delete compares it with the row's copy. */
+/** A record's contents in any key order, for comparing a decision with its target. */
 const featureRecordKey = (feature: LibraryFeature): string =>
   JSON.stringify(feature, Object.keys(feature).sort());
+
+const nameKey = (feature: LibraryFeature) => feature.name.trim().toLowerCase();
+const editableFields = ["name", "type", "sequence", "description", "color"] as const;
+type Field = typeof editableFields[number];
+
+class LibraryConflict extends Error {
+  constructor(message: string, readonly fields: [Field, string][] = []) {
+    super(message);
+  }
+}
+
+/** Keep a batch private through all duplicate prompts. Only the reviewed
+ * additions and replacements are applied when the settings queue gets to it. */
+async function reviewEntries(
+  app: App, features: LibraryFeature[], entries: LibraryFeature[], stillOpen: () => boolean,
+) {
+  const baseline = features.map(entry => ({ ...entry }));
+  const lib = baseline.slice();
+  const replacements = new Set<number>();
+  let added = 0, replaced = 0, renamed = 0, skipped = 0;
+  for (const entry of entries) {
+    const resolution = await resolveDuplicateName(app, entry.name, lib, {
+      contextLabel: "the feature library",
+    });
+    if (!stillOpen() || resolution.action === "cancel") return null;
+    if (resolution.action === "use-existing") {
+      skipped++;
+    } else if (resolution.action === "replace") {
+      const index = lib.findIndex(item => nameKey(item) === nameKey(entry));
+      lib[index] = { ...entry, uuid: lib[index].uuid };
+      if (index < baseline.length) replacements.add(index);
+      replaced++;
+    } else {
+      lib.push({ ...entry, name: resolution.newName });
+      if (resolution.newName !== entry.name.trim()) renamed++;
+      else added++;
+    }
+  }
+  const reviewed = sanitizeLibraryFeatures(lib);
+  if (reviewed.length !== lib.length) {
+    throw new Error("One or more entries failed persistence validation.");
+  }
+  const apply = (current: LibraryFeature[]) => {
+    const slots = new Map(current.map((entry, index) => [entry.uuid, index]));
+    const names = new Set(current.map(nameKey));
+    const next = current.slice();
+    for (const index of replacements) {
+      const before = baseline[index];
+      const slot = slots.get(before.uuid);
+      if (slot === undefined || featureRecordKey(current[slot]) !== featureRecordKey(before)) {
+        throw new Error(`"${before.name}" changed or was removed. Review the library and try again.`);
+      }
+      next[slot] = reviewed[index];
+    }
+    for (const entry of reviewed.slice(baseline.length)) {
+      if (names.has(nameKey(entry)) || slots.has(entry.uuid)) {
+        throw new Error(`An annotation with the name or ID of "${entry.name}" now exists. Review the library and try again.`);
+      }
+      next.push(entry);
+    }
+    return next;
+  };
+  return { apply, added, replaced, renamed, skipped };
+}
 
 let featureLibraryControlId = 0;
 
@@ -236,7 +300,7 @@ function nextFeatureLibraryControlId(prefix: string): string {
 export class EditFeatureModal extends MolBioModal {
   private readonly plugin: any;
   private readonly initial: LibraryFeature | null;
-  private readonly onSave: (feature: LibraryFeature) => Promise<boolean>;
+  private readonly onSave: (feature: LibraryFeature, stillOpen: () => boolean) => Promise<boolean>;
 
   // Form state
   private name = "";
@@ -255,7 +319,7 @@ export class EditFeatureModal extends MolBioModal {
     app: App,
     plugin: any,
     initial: LibraryFeature | null,
-    onSave: (feature: LibraryFeature) => Promise<boolean>,
+    onSave: (feature: LibraryFeature, stillOpen: () => boolean) => Promise<boolean>,
   ) {
     // "Add" (not "New") for collection-item append; "New"
     // would imply a top-level object. Edit-vs-add distinction remains.
@@ -275,6 +339,7 @@ export class EditFeatureModal extends MolBioModal {
 
   onOpen(): void {
     super.onOpen();
+    this.saveInProgress = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("molbio-edit-feature-modal");
@@ -282,7 +347,7 @@ export class EditFeatureModal extends MolBioModal {
     const form = contentEl.createEl("form");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      this.attemptSave().catch(error => reportViewFailure("Save annotation", error));
+      this.attemptSave(form).catch(error => reportViewFailure("Save annotation", error));
     });
 
     // ── Name ──────────────────────────────────────────────────────────────
@@ -475,7 +540,7 @@ export class EditFeatureModal extends MolBioModal {
     const saveBtn = createActionButton(footer, {
       text: "Save",
       cta: true,
-      onClick: () => { void this.attemptSave().catch(error => reportViewFailure("Save annotation", error)); },
+      onClick: () => { void this.attemptSave(form).catch(error => reportViewFailure("Save annotation", error)); },
     });
     saveBtn.type = "submit";
     this.saveBtn = saveBtn;
@@ -494,14 +559,16 @@ export class EditFeatureModal extends MolBioModal {
 
   private updateSaveBtn(): void {
     if (this.saveBtn) {
-      this.saveBtn.disabled = !this.isFormValid();
+      this.saveBtn.disabled = this.saveInProgress || !this.isFormValid();
     }
   }
 
-  private async attemptSave(): Promise<void> {
-    if (!this.isFormValid()) return;
+  private async attemptSave(form: HTMLFormElement): Promise<void> {
+    if (!form.isConnected || !this.isFormValid()) return;
     if (this.saveInProgress) return;
     this.saveInProgress = true;
+    const session = this.captureModalSession();
+    const stillOpen = () => this.isModalSessionCurrent(session);
 
     const feature: LibraryFeature = {
       name: this.name.trim(),
@@ -512,8 +579,7 @@ export class EditFeatureModal extends MolBioModal {
       // preserve the original entry's uuid through the
       // edit so the modal's save callback can address the slot by id.
       // For "add new" (this.initial === null), the uuid stays undefined
-      // and the caller (openAddDialog → ensureFeatureUuids on push)
-      // assigns a fresh one.
+      // and reviewEntries assigns a fresh one.
       ...(this.initial?.uuid ? { uuid: this.initial.uuid } : {}),
       // These expert flags are not editable in this compact form, but they
       // still drive annotation output and must survive an ordinary edit.
@@ -521,6 +587,9 @@ export class EditFeatureModal extends MolBioModal {
       ...(this.initial?.variantSearch === false ? { variantSearch: false as const } : {}),
     };
 
+    // A successful save closes this editor. Keep the submitted fields
+    // fixed until it settles, leaving Cancel outside the inert form.
+    form.inert = true;
     if (this.saveBtn) {
       this.saveBtn.disabled = true;
       this.saveBtn.setAttribute("aria-busy", "true");
@@ -528,17 +597,19 @@ export class EditFeatureModal extends MolBioModal {
     }
 
     try {
-      const committed = await this.onSave(feature);
-      if (committed) this.close();
+      const committed = await this.onSave(feature, stillOpen);
+      if (committed && stillOpen()) this.close();
     } catch (err) {
       notify.error("Save annotation", err);
     } finally {
-      this.saveInProgress = false;
-      if (this.saveBtn?.isConnected) {
+      if (stillOpen() && this.saveBtn?.isConnected) {
+        this.saveInProgress = false;
+        form.inert = false;
         this.saveBtn.removeAttribute("aria-busy");
         this.saveBtn.setText("Save");
         this.updateSaveBtn();
-        this.saveBtn.focus({ preventScroll: true });
+        const doc = this.saveBtn.ownerDocument;
+        if (doc.activeElement === doc.body) this.saveBtn.focus({ preventScroll: true });
       }
     }
   }
@@ -552,7 +623,7 @@ export class EditFeatureModal extends MolBioModal {
 // ── FeatureLibraryModal ────────────────────────────────────────────────────
 
 export class FeatureLibraryModal extends MolBioModal {
-  private readonly plugin: any;
+  private readonly plugin: Pick<MolBioPlugin, "settings" | "saveSettings" | "updateFeatureLibrary" | "subscribeFeatureLibrary">;
   private readonly modeConfig: FeatureLibraryModeConfig;
   private activeTab: "builtin" | "custom";
   private tableBody: HTMLTableSectionElement | null = null;
@@ -563,6 +634,8 @@ export class FeatureLibraryModal extends MolBioModal {
   private importGeneration = 0;
   private activeFileReaders = new Set<FileReader>();
   private dropCleanup?: () => void;
+  private unsubscribeLibrary?: () => void;
+  private readonly pendingDeletes = new Set<string>();
 
   constructor(app: App, plugin: any, options: FeatureLibraryModalOptions = {}) {
     const modeConfig = resolveFeatureLibraryModeConfig(options.mode);
@@ -574,6 +647,12 @@ export class FeatureLibraryModal extends MolBioModal {
 
   onOpen(): void {
     super.onOpen();
+    this.unsubscribeLibrary?.();
+    this.pendingDeletes.clear();
+    const session = this.captureModalSession();
+    this.unsubscribeLibrary = this.plugin.subscribeFeatureLibrary(() => {
+      if (this.isModalSessionCurrent(session)) this.refresh();
+    });
 
     // migrate legacy customFeatures entries that lack a
     // stable `uuid` field BEFORE building any row. If any entries were
@@ -821,6 +900,7 @@ export class FeatureLibraryModal extends MolBioModal {
       onClick: () => this.openAddDialog(),
     });
 
+    let pendingImports = 0;
     const importContent = async (raw: string, format: "json" | "csv" | "tsv" | "auto", generation: number, session: number, reviewedExtras = false) => {
       try {
         let entries: unknown;
@@ -836,119 +916,42 @@ export class FeatureLibraryModal extends MolBioModal {
             if (choice === null || generation !== this.importGeneration || !this.isModalSessionCurrent(session)) return;
           }
         }
-          if (!Array.isArray(entries)) throw new Error("Expected a JSON array of features");
-          const valid = entries.map((item, index) =>
-            normalizeImportedLibraryFeature(item, index),
-          );
-          const normalizedValid = sanitizeLibraryFeatures(valid);
-          if (normalizedValid.length !== valid.length) {
-            throw new Error("One or more normalized feature entries did not pass persistence validation");
-          }
-          if (valid.length === 0)
-            throw new Error("No valid feature entries found in file");
+        if (!Array.isArray(entries)) throw new Error("Expected a JSON array of features");
+        const valid = entries.map((item, index) => normalizeImportedLibraryFeature(item, index));
+        if (!valid.length) throw new Error("No valid feature entries found in file");
+        const current = () => generation === this.importGeneration && this.isModalSessionCurrent(session);
+        const changes = await reviewEntries(this.app, getCustomFeatures(this.plugin), valid, current);
+        if (!current()) return;
+        if (!changes) {
+          notify.ok("Import cancelled. No annotations were saved.");
+          return;
+        }
 
-          if (!(this.plugin)?.settings) return;
-          // Resolve duplicate decisions against a private snapshot. Mutating
-          // live settings one entry at a time while awaiting conflict dialogs
-          // would leave a partially applied, unsaved library in memory if the
-          // modal closed or a later step failed.
-          const baseline = getCustomFeatures(this.plugin);
-          const baselineFingerprint = JSON.stringify(baseline);
-          const lib = baseline.map((entry) => ({ ...entry }));
-
-          // Walk each imported entry through the shared
-          // `resolveDuplicateName` helper so users can choose per-entry
-          // whether to use-existing, replace, rename, or skip. Silently appended
-          // duplicates would confuse the auto-annotate engine (multiple library
-          // entries with the same name).
-          let added = 0;
-          let replaced = 0;
-          let renamed = 0;
-          let skipped = 0;
-          for (const entry of normalizedValid) {
-            const resolution = await resolveDuplicateName(this.app, entry.name, lib, {
-              contextLabel: "the feature library",
-            });
-            if (
-              generation !== this.importGeneration
-              || !this.isModalSessionCurrent(session)
-            ) return;
-            if (resolution.action === "cancel") {
-              notify.ok("Import cancelled. No annotations were saved.");
-              return;
-            }
-            if (resolution.action === "use-existing") {
-              skipped += 1;
-              continue;
-            }
-            if (resolution.action === "replace") {
-              const lower = entry.name.trim().toLowerCase();
-              const matchIdx = lib.findIndex(
-                (e) => e.name.trim().toLowerCase() === lower,
-              );
-              if (matchIdx >= 0) {
-                // carry the existing uuid through the
-                // replace so the slot's identity is preserved across the
-                // swap (otherwise a stale uuid in any in-flight open
-                // EditFeatureModal would orphan).
-                const existingUuid = lib[matchIdx].uuid;
-                lib[matchIdx] = { ...entry, uuid: existingUuid };
-                replaced += 1;
-              } else {
-                lib.push(entry);
-                added += 1;
-              }
-              continue;
-            }
-            // rename — possibly auto-suffixed
-            const wasRenamed = resolution.newName !== entry.name.trim();
-            lib.push({ ...entry, name: resolution.newName });
-            if (wasRenamed) renamed += 1;
-            else added += 1;
-          }
-          // assign uuids to any imported entries that
-          // arrived without one (most JSON exports won't carry uuids).
-          const committedLibrary = sanitizeLibraryFeatures(lib);
-          if (committedLibrary.length !== lib.length) {
-            throw new Error("One or more imported entries failed final persistence validation");
-          }
-          if (
-            generation !== this.importGeneration
-            || !this.isModalSessionCurrent(session)
-          ) return;
-
-          // CAS against the library observed before the first conflict
-          // dialog. A concurrent add/edit/delete must not be overwritten by
-          // this import's older snapshot.
-          const current = getCustomFeatures(this.plugin);
-          if (JSON.stringify(current) !== baselineFingerprint) {
-            notify.warn("The annotation library changed during import. No imported entries were saved; review the latest library and try again.");
-            return;
-          }
-
-          (this.plugin).settings.customFeatures = committedLibrary;
+        const { added, replaced, renamed, skipped } = changes;
+        if (added || replaced || renamed) {
+          pendingImports++;
+          importBtn.setAttribute("aria-busy", "true");
+          importBtn.setText("Importing…");
           try {
-            await (this.plugin).saveSettings();
-          } catch (err) {
-            // Roll back only while our staged array is still authoritative;
-            // never overwrite a newer operation that replaced it meanwhile.
-            if ((this.plugin).settings.customFeatures === committedLibrary) {
-              (this.plugin).settings.customFeatures = current;
-              // A tab switch or an earlier import may have drawn the unsaved records.
-              if (this.isModalSessionCurrent(session)) this.refresh();
+            await this.plugin.updateFeatureLibrary(changes.apply);
+          } catch (error) {
+            // A newer import can supersede a file read, never an outstanding save.
+            notify.error("Import annotation library", error);
+            return;
+          } finally {
+            if (!--pendingImports && this.isModalSessionCurrent(session)) {
+              importBtn.removeAttribute("aria-busy");
+              importBtn.setText("Import");
             }
-            throw err;
           }
-          // Saved: report it and show it even if a newer import started meanwhile.
-          if (!this.isModalSessionCurrent(session)) return;
-
-          const summaryParts: string[] = [];
-          if (added) summaryParts.push(`${added} added`);
-          if (renamed) summaryParts.push(`${renamed} renamed`);
-          if (replaced) summaryParts.push(`${replaced} replaced`);
-          if (skipped) summaryParts.push(`${skipped} skipped`);
-          notify.ok(`Imported ${valid.length} feature${valid.length === 1 ? "" : "s"}: ${summaryParts.join(", ")}.`);
-          this.refresh();
+        }
+        if (!this.isModalSessionCurrent(session)) return;
+        const summaryParts: string[] = [];
+        if (added) summaryParts.push(`${added} added`);
+        if (renamed) summaryParts.push(`${renamed} renamed`);
+        if (replaced) summaryParts.push(`${replaced} replaced`);
+        if (skipped) summaryParts.push(`${skipped} skipped`);
+        notify.ok(`Imported ${valid.length} feature${valid.length === 1 ? "" : "s"}: ${summaryParts.join(", ")}.`);
       } catch (err: unknown) {
         if (generation === this.importGeneration && this.isModalSessionCurrent(session)) notify.error("Import annotation library", err);
       }
@@ -1153,6 +1156,7 @@ export class FeatureLibraryModal extends MolBioModal {
     // ── Table / empty state ────────────────────────────────────────────────
     const bodyContainer = pane.createDiv({
       cls: "molbio-feature-library-body molbio-feature-library-body--custom",
+      attr: { tabindex: "-1" },
     });
     this.buildTable(bodyContainer);
   }
@@ -1261,6 +1265,7 @@ export class FeatureLibraryModal extends MolBioModal {
     const featureUuid = feature.uuid;
     const featureNameAtRender = feature.name;
     const featureAtRender = featureRecordKey(feature);
+    tr.dataset.featureUuid = featureUuid;
 
     const editBtn = createActionButton(actionTd, {
       // Lucide glyph (matches the rest of the surface) instead of
@@ -1295,6 +1300,7 @@ export class FeatureLibraryModal extends MolBioModal {
           notify.warn("Cannot delete this feature — it is missing a stable identifier. Please re-open the modal.");
           return;
         }
+        if (this.pendingDeletes.has(featureUuid)) return;
         if (!deleteArmed) {
           deleteArmed = true;
           deleteBtn.classList.add("is-armed");
@@ -1315,21 +1321,20 @@ export class FeatureLibraryModal extends MolBioModal {
           window.clearTimeout(deleteArmTimer);
           deleteArmTimer = null;
         }
-        deleteBtn.disabled = true;
+        // Keep focus on the action while saving. A native disabled button
+        // would drop focus before the redraw can see which row owned it.
+        deleteBtn.focus({ preventScroll: true });
+        deleteBtn.setAttribute("aria-disabled", "true");
         deleteBtn.setAttribute("aria-busy", "true");
-        void this.deleteFeature(featureUuid, featureNameAtRender, featureAtRender).then((deleted) => {
-          if (deleted || !deleteBtn.isConnected) return;
-          deleteArmed = false;
-          deleteBtn.disabled = false;
-          deleteBtn.removeAttribute("aria-busy");
-          deleteBtn.classList.remove("is-armed");
-          deleteLabel.setText(`Delete ${featureNameAtRender}`);
-          deleteBtn.focus({ preventScroll: true });
-        });
+        void this.deleteFeature(featureUuid, featureNameAtRender, featureAtRender);
       },
     });
     let deleteArmed = false;
     let deleteArmTimer: number | null = null;
+    if (featureUuid && this.pendingDeletes.has(featureUuid)) {
+      deleteBtn.setAttribute("aria-disabled", "true");
+      deleteBtn.setAttribute("aria-busy", "true");
+    }
     setIcon(deleteBtn, "trash-2");
     const deleteLabelId = nextFeatureLibraryControlId("delete-label");
     deleteBtn.setAttribute("aria-labelledby", deleteLabelId);
@@ -1348,7 +1353,20 @@ export class FeatureLibraryModal extends MolBioModal {
     const bodyContainer = this.customPaneEl?.querySelector(
       ".molbio-feature-library-body--custom",
     ) as HTMLElement | null;
-    if (bodyContainer) this.buildTable(bodyContainer);
+    if (!bodyContainer) return;
+    // Only restore focus if rebuilding this table removes the focused
+    // control. The user may have moved to an editor, another window or tab.
+    const active = bodyContainer.ownerDocument.activeElement;
+    const row = active && this.tableBody?.contains(active) ? active.closest("tr") : null;
+    const position = row?.sectionRowIndex;
+    this.buildTable(bodyContainer);
+    if (!row || position === undefined || this.activeTab !== "custom") return;
+    const rows = this.tableBody?.rows;
+    const target = rows && (Array.from(rows).find(item => item.dataset.featureUuid === row.dataset.featureUuid)
+      ?? rows[Math.min(position, rows.length - 1)]);
+    const selector = active?.classList.contains("molbio-feature-library-edit-btn")
+      ? ".molbio-feature-library-edit-btn" : ".molbio-feature-library-delete-btn";
+    (target?.querySelector<HTMLElement>(selector) ?? bodyContainer).focus({ preventScroll: true });
   }
 
   private updateSubtitle(): void {
@@ -1428,60 +1446,13 @@ export class FeatureLibraryModal extends MolBioModal {
   }
 
   private openAddDialog(): void {
-    new EditFeatureModal(this.app, this.plugin, null, async (feature) => {
-      if (!(this.plugin)?.settings) return false;
-      if (!(this.plugin).settings.customFeatures)
-        (this.plugin).settings.customFeatures = [];
-      const lib = (this.plugin).settings.customFeatures as LibraryFeature[];
-
-      // Block silent duplicate-name additions. Routes
-      // through the shared `resolveDuplicateName` helper so this modal,
-      // create-feature-modal, and add-feature-modal share the conflict UX.
-      const resolution = await resolveDuplicateName(this.app, feature.name, lib, {
-        contextLabel: "the feature library",
-      });
-      if (resolution.action === "cancel") return false;
-
-      if (resolution.action === "use-existing") {
-        this.refresh();
-        return true;
-      }
-
-      const before = lib.map((entry) => ({ ...entry }));
-
-      try {
-        if (resolution.action === "replace") {
-          const lower = feature.name.trim().toLowerCase();
-          const matchIdx = lib.findIndex(
-            (e) => e.name.trim().toLowerCase() === lower,
-          );
-          if (matchIdx >= 0) {
-            // carry the existing uuid through the replace so
-            // edit/delete addressing stays stable across the swap.
-            const existingUuid = lib[matchIdx].uuid;
-            lib[matchIdx] = { ...feature, uuid: existingUuid };
-          } else {
-            // Defensive: shouldn't happen because `replace` only fires after
-            // a collision, but fall through to append rather than swallow.
-            lib.push(feature);
-          }
-        } else {
-          // resolution.action === "rename" — apply the (possibly auto-suffixed)
-          // name and append.
-          lib.push({ ...feature, name: resolution.newName });
-        }
-
-        // Make sure every entry (including the new one)
-        // has a stable uuid before persisting.
-        ensureFeatureUuids(lib);
-        await (this.plugin).saveSettings();
-        this.refresh();
-        return true;
-      } catch (err) {
-        (this.plugin).settings.customFeatures = before;
-        throw err;
-      }
-    }).open();
+    const editor = new EditFeatureModal(this.app, this.plugin, null, async (feature, stillOpen) => {
+      const changes = await reviewEntries(this.app, getCustomFeatures(this.plugin), [feature], stillOpen);
+      if (!changes || !stillOpen()) return false;
+      if (!changes.skipped) await this.plugin.updateFeatureLibrary(changes.apply);
+      return true;
+    });
+    editor.open();
   }
 
   /**
@@ -1508,37 +1479,49 @@ export class FeatureLibraryModal extends MolBioModal {
     }
 
     const opened = { ...existing };
-    const editableFields = ["name", "type", "sequence", "description", "color"] as const;
-    type Field = typeof editableFields[number];
     const formValue = (feature: LibraryFeature, field: Field) => {
       const value = feature[field] ?? "";
       return field === "sequence" ? normalizeFeatureLibrarySequence(value) : value.trim();
     };
-    const save = async (updated: LibraryFeature, approved?: Partial<Record<Field, string>>): Promise<boolean> => {
-      const current = getCustomFeatures(this.plugin);
-      const idx = current.findIndex((f) => f.uuid === uuid);
-      if (idx === -1) {
-        notify.warn(`Feature "${opened.name}" was removed elsewhere — edit not saved.`);
-        this.refresh();
-        return false;
-      }
-      const previous = current[idx];
-      const merged = { ...previous };
-      const conflicts: Field[] = [];
-      for (const field of editableFields) {
-        const draft = formValue(updated, field);
-        const original = formValue(opened, field);
-        const latest = formValue(previous, field);
-        if (draft === original || draft === latest) continue;
-        if (latest !== original && latest !== approved?.[field]) conflicts.push(field);
-        Object.assign(merged, { [field]: updated[field] });
-      }
-      if (conflicts.length) {
-        if (approved) {
-          notify.warn("The annotation changed again. Review the latest values before saving.");
+    const save = async (
+      updated: LibraryFeature, stillOpen: () => boolean, approved?: Partial<Record<Field, string>>,
+    ): Promise<boolean> => {
+      try {
+        await this.plugin.updateFeatureLibrary(current => {
+          const idx = current.findIndex((f) => f.uuid === uuid);
+          if (idx === -1) {
+            throw new LibraryConflict(`Feature "${opened.name}" was removed elsewhere. Your edit was not saved.`);
+          }
+          const previous = current[idx];
+          const merged = { ...previous };
+          const conflicts: [Field, string][] = [];
+          for (const field of editableFields) {
+            const draft = formValue(updated, field);
+            const original = formValue(opened, field);
+            const latest = formValue(previous, field);
+            if (draft === original || draft === latest) continue;
+            if (latest !== original && latest !== approved?.[field]) conflicts.push([field, latest]);
+            Object.assign(merged, { [field]: updated[field] });
+          }
+          if (conflicts.length) {
+            throw new LibraryConflict("The annotation changed again. Review the latest values before saving.", conflicts);
+          }
+          const duplicate = current.find(feature => feature.uuid !== uuid && nameKey(feature) === nameKey(merged));
+          if (duplicate) {
+            throw new LibraryConflict(`An annotation named "${duplicate.name}" already exists. Choose a different name.`);
+          }
+          current[idx] = merged;
+          return current;
+        });
+        return true;
+      } catch (err) {
+        if (!(err instanceof LibraryConflict)) throw err;
+        if (!err.fields.length || approved || !stillOpen()) {
+          notify.warn(err.message);
           return false;
         }
-        const latestValues = Object.fromEntries(conflicts.map(field => [field, formValue(previous, field)]));
+        // Review happens outside the queue. Check the approved values again
+        // in a new transaction so a further change cannot slip through.
         const apply = await confirmDialog(this.app, {
           title: "Review conflicting annotation edits",
           message: "These fields changed after you opened the editor.",
@@ -1546,33 +1529,15 @@ export class FeatureLibraryModal extends MolBioModal {
           confirmText: "Apply my changes",
           content: el => {
             const list = el.createEl("dl");
-            for (const field of conflicts) {
+            for (const [field, latest] of err.fields) {
               list.createEl("dt", { text: field });
-              list.createEl("dd", { text: `Saved: ${latestValues[field] || "(empty)"}` });
+              list.createEl("dd", { text: `Saved: ${latest || "(empty)"}` });
               list.createEl("dd", { text: `Your edit: ${formValue(updated, field) || "(empty)"}` });
             }
           },
         });
-        if (!apply || !editor.contentEl.isConnected) return false;
-        return save(updated, latestValues);
-      }
-      const duplicate = current.find((feature) =>
-        feature.uuid !== uuid && feature.name.trim().toLowerCase() === merged.name.trim().toLowerCase(),
-      );
-      if (duplicate) {
-        notify.warn(`An annotation named "${duplicate.name}" already exists. Choose a different name.`);
-        return false;
-      }
-      current[idx] = merged;
-      try {
-        await (this.plugin).saveSettings();
-        this.refresh();
-        return true;
-      } catch (err) {
-        const library = getCustomFeatures(this.plugin);
-        const slot = library.indexOf(merged);
-        if (slot !== -1) library[slot] = previous;
-        throw err;
+        if (!apply || !stillOpen()) return false;
+        return save(updated, stillOpen, Object.fromEntries(err.fields));
       }
     };
     const editor = new EditFeatureModal(this.app, this.plugin, opened, save);
@@ -1589,33 +1554,31 @@ export class FeatureLibraryModal extends MolBioModal {
    * needs a fresh confirmation.
    */
   private async deleteFeature(uuid: string, name: string, rendered: string): Promise<boolean> {
-    const features = getCustomFeatures(this.plugin);
-    const idx = features.findIndex((f) => f.uuid === uuid);
-    if (idx === -1) {
-      notify.warn(`"${name}" was already removed.`);
-      this.refresh();
-      return true;
-    }
-    if (featureRecordKey(features[idx]) !== rendered) {
-      const changed = `The annotation changed. Nothing was deleted. Review "${features[idx].name}" before trying again.`;
-      notify.warn(changed);
-      this.announce(changed);
-      this.refresh();
-      // The refresh removed the focused button: focus moves to the same row's new Delete.
-      this.tableBody?.rows[idx]?.querySelector<HTMLElement>(".molbio-feature-library-delete-btn")?.focus();
-      return false;
-    }
-    const [removed] = features.splice(idx, 1);
-    (this.plugin).settings.customFeatures = features;
+    const session = this.captureModalSession();
+    this.pendingDeletes.add(uuid);
     try {
-      await (this.plugin).saveSettings();
-      this.refresh();
+      await this.plugin.updateFeatureLibrary(features => {
+        const idx = features.findIndex((f) => f.uuid === uuid);
+        if (idx === -1) throw new LibraryConflict(`"${name}" was already removed.`);
+        if (featureRecordKey(features[idx]) !== rendered) {
+          throw new LibraryConflict(`The annotation changed. Nothing was deleted. Review "${features[idx].name}" before trying again.`);
+        }
+        features.splice(idx, 1);
+        return features;
+      });
+      if (this.isModalSessionCurrent(session)) {
+        this.pendingDeletes.delete(uuid);
+        this.announce(`Deleted "${name}".`);
+      }
       return true;
     } catch (err) {
-      features.splice(idx, 0, removed);
-      (this.plugin).settings.customFeatures = features;
-      notify.error("Delete annotation", err);
-      this.refresh();
+      if (err instanceof LibraryConflict) notify.warn(err.message);
+      else notify.error("Delete annotation", err);
+      if (this.isModalSessionCurrent(session)) {
+        this.pendingDeletes.delete(uuid);
+        this.announce(err instanceof LibraryConflict ? err.message : `Could not delete "${name}".`);
+        this.refresh();
+      }
       return false;
     }
   }
@@ -1660,6 +1623,8 @@ export class FeatureLibraryModal extends MolBioModal {
 
   onClose(): void {
     this.importGeneration++;
+    this.unsubscribeLibrary?.();
+    this.unsubscribeLibrary = undefined;
     this.dropCleanup?.();
     this.dropCleanup = undefined;
     for (const reader of this.activeFileReaders) {
