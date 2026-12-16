@@ -93,13 +93,13 @@ export class NotionRestClient implements NotionSyncClient {
   }
 
   /** Connection identity is checked by the host against its explicitly selected workspace. */
-  async getIdentity(): Promise<Record<string, any>> { return this.request("GET", "/v1/users/me"); }
+  async getIdentity(): Promise<Record<string, unknown>> { return this.request("GET", "/v1/users/me"); }
 
   /** Fetch the current schema; database summaries do not include property types. */
-  async retrieveDataSource(dataSourceId: string): Promise<Record<string, any>> {
+  async retrieveDataSource(dataSourceId: string): Promise<Record<string, unknown>> {
     return this.request("GET", `/v1/data_sources/${encodeURIComponent(dataSourceId)}`);
   }
-  async retrievePage(pageId: string): Promise<Record<string, any>> { return this.request("GET", `/v1/pages/${encodeURIComponent(pageId)}`); }
+  async retrievePage(pageId: string): Promise<Record<string, unknown>> { return this.request("GET", `/v1/pages/${encodeURIComponent(pageId)}`); }
 
   async listDataSources(parentPageId = ""): Promise<NotionDataSourceSummary[]> {
     const results = await this.paginatedSearch({
@@ -232,13 +232,13 @@ export class NotionRestClient implements NotionSyncClient {
     return results;
   }
 
-  private async request(method: "GET" | "POST" | "PATCH", path: string, body?: Record<string, unknown>): Promise<Record<string, any>> {
+  private async request(method: "GET" | "POST" | "PATCH", path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const task = this.requestQueue.then(() => this.performRequest(method, path, body));
     this.requestQueue = task.then(() => undefined, () => undefined);
     return task;
   }
 
-  private async performRequest(method: "GET" | "POST" | "PATCH", path: string, body?: Record<string, unknown>): Promise<Record<string, any>> {
+  private async performRequest(method: "GET" | "POST" | "PATCH", path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
     let attempt = 0;
     while (true) {
       const wait = this.nextRequestAt - Date.now();
@@ -286,7 +286,7 @@ export class NotionRestClient implements NotionSyncClient {
         continue;
       }
       const message = (json?.message ? String(json.message) : text || `HTTP ${response.status}`).replaceAll(this.token, "[redacted]");
-      const error = new Error(`Notion ${method} ${path} failed: ${message}`) as Error & { status?: number; refusal?: string };
+      const error: Error & { status?: number; refusal?: string } = new Error(`Notion ${method} ${path} failed: ${message}`);
       error.status = response.status;
       if ([400,401,403,404,409].includes(response.status) && json?.object === "error" && typeof json.message === "string") error.refusal = `Notion ${response.status}${json.code ? " "+json.code : ""}: ${message.slice(0,500)}${response.status === 401 ? " Check the token." : response.status === 403 ? " Check the integration's Update content capability." : ""}`.replaceAll(this.token, "[redacted]");
       throw error;
@@ -297,7 +297,7 @@ export class NotionRestClient implements NotionSyncClient {
 export function toNotionRestPageProperties(properties: Record<string, unknown>): NotionPageProperties {
   const out: NotionPageProperties = {};
   for (const [key, value] of Object.entries(properties)) {
-    out[key] = isNotionPropertyValue(value) ? value as Record<string, unknown> : serializeNotionPropertyValue(value, guessSchemaForProperty(key));
+    out[key] = isNotionPropertyValue(value) ? value : serializeNotionPropertyValue(value, guessSchemaForProperty(key));
   }
   return out;
 }
@@ -324,7 +324,13 @@ export function notionPageToRemoteRow(page: unknown, fallbackDataSourceId = ""):
   };
 }
 
-function databaseSummary(response: Record<string, any>, fallbackDatabaseId: string): NotionDatabaseSummary {
+interface DatabaseSummaryFields {
+  id?: unknown;
+  data_sources?: unknown;
+  parent?: { page_id?: unknown } | null;
+}
+
+function databaseSummary(response: DatabaseSummaryFields, fallbackDatabaseId: string): NotionDatabaseSummary {
   const databaseId = String(response.id ?? fallbackDatabaseId);
   const dataSources = Array.isArray(response.data_sources)
     ? response.data_sources.map((item: unknown) => dataSourceSummary(item, databaseId)).filter((item: NotionDataSourceSummary) => item.id)
@@ -395,21 +401,25 @@ function isNotionPropertyValue(value: unknown): value is Record<string, unknown>
   return ["title", "rich_text", "number", "checkbox", "date", "status", "select", "multi_select", "url", "email", "phone_number"].some((key) => key in value);
 }
 
-function objectProp(value: unknown, key?: string): Record<string, any> {
+function objectProp(value: unknown, key?: string): Record<string, unknown> {
   const target = key && value && typeof value === "object" ? (value as Record<string, unknown>)[key] : value;
-  return target && typeof target === "object" && !Array.isArray(target) ? target as Record<string, any> : {};
+  return target && typeof target === "object" && !Array.isArray(target) ? target as Record<string, unknown> : {};
 }
 
 function parseJsonObject(text: string): Record<string, any> | undefined {
   try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
   } catch {
     return undefined;
   }
 }
 
-function validateList(response: Record<string, any>): void {
+function validateList(response: Record<string, unknown>): asserts response is Record<string, unknown> & {
+  results: unknown[];
+  has_more: boolean;
+  next_cursor?: string | null;
+} {
   if (!Array.isArray(response.results) || typeof response.has_more !== "boolean"
     || (response.has_more ? typeof response.next_cursor !== "string" || !response.next_cursor : response.next_cursor != null)) {
     throw new Error("Notion pagination is incomplete or invalid; refusing partial results.");
@@ -422,7 +432,7 @@ function sameNotionId(a: string, b: string): boolean {
   return uuid.test(a) && uuid.test(b) && a.replaceAll("-", "").toLowerCase() === b.replaceAll("-", "").toLowerCase();
 }
 
-function pageReceipt(response: Record<string, any>, expectedId?: string): { id: string } {
+function pageReceipt(response: Record<string, unknown>, expectedId?: string): { id: string } {
   if (response.object !== "page" || typeof response.id !== "string" || !response.id.trim() || (expectedId && !sameNotionId(expectedId, response.id))) {
     throw new Error("Notion did not confirm the written page's identity.");
   }

@@ -1112,8 +1112,8 @@ export function applyNeutralNotebookExportNames(
     const base = !note.packageName && original && plasmid && !isPrivateNoteFact(note) ? neutralNotebookExportName(original, references) : undefined;
     if (!base) continue;
     const own = [key("p", note.path), ...(note.object.id ? [key("i", note.object.id)] : [])];
-    const keys = (neutral: string) => [key("p", neutralNotebookExportNotePath(note.path, { packageName: { original: original!, neutral } })),
-      ...(note.object.id ? [key("i", neutralNotebookExportContent(note.object.id, { original: original!, neutral }))] : [])].filter(item => !own.includes(item));
+    const keys = (neutral: string) => [key("p", neutralNotebookExportNotePath(note.path, { packageName: { original: original, neutral } })),
+      ...(note.object.id ? [key("i", neutralNotebookExportContent(note.object.id, { original: original, neutral }))] : [])].filter(item => !own.includes(item));
     let neutral = base;
     for (let n = 2; keys(neutral).some(item => taken.has(item)); n++) neutral = `${base} ${n}`;
     for (const item of keys(neutral)) taken.add(item);
@@ -1132,7 +1132,7 @@ export function applyNeutralNotebookExportNames(
         return { ...record, name, id };
       });
       note = { ...note, object: { ...note.object, exportMetadata: { ...note.object.exportMetadata!, primerRecords } },
-        ...(content !== note.content ? { content, bytes: new TextEncoder().encode(content!), publicCopySourceChecksum: capturedNoteSourceChecksum(note) } : {}) };
+        ...(content !== note.content ? { content, bytes: new TextEncoder().encode(content), publicCopySourceChecksum: capturedNoteSourceChecksum(note) } : {}) };
     }
     // A construct is named after its parts; a research note's own title stays reviewable.
     const original = note.object.title?.trim(), neutral = neutralNames.get(note.path);
@@ -1144,7 +1144,7 @@ export function applyNeutralNotebookExportNames(
       packageName: { original, neutral },
       ...(content !== note.content ? {
         content,
-        bytes: new TextEncoder().encode(content!),
+        bytes: new TextEncoder().encode(content),
         publicCopySourceChecksum: capturedNoteSourceChecksum(note),
       } : {}),
     };
@@ -1209,11 +1209,11 @@ export function withheldNotebookExportId(id: string, names: ReadonlySet<string>)
     idPatterns.set(names, match);
   }
   const generated = (word: string) => /^(?=.*[a-f])[\da-f]{8,}$/i.test(word);
-  return (id.toLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => match!.first.has(word)) ? id.replace(match.pattern, (found: string, at: number) => found
+  return (id.toLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => match.first.has(word)) ? id.replace(match.pattern, (found: string, at: number) => found
     // Keep the prefix; each run of other words becomes one `withheld`.
     .replace(/[\p{L}\p{N}]+/gu, (part: string, index: number) => !(at + index) && /^mb[pf]$/i.test(part) ? part : "\0")
     .replace(/\0(?:[^\p{L}\p{N}\0]+\0)*/gu, "withheld")) : id)
-    .replace(/[\p{L}\p{N}]+/gu, word => generated(word) || !match!.glued.test(word) ? word : "withheld");
+    .replace(/[\p{L}\p{N}]+/gu, word => generated(word) || !match.glued.test(word) ? word : "withheld");
 }
 const idPatterns = new WeakMap<ReadonlySet<string>, { first: ReadonlySet<string>; pattern: RegExp; glued: RegExp }>();
 
@@ -1624,7 +1624,7 @@ function resolveArtifact(
         });
         return undefined;
       }
-      const sourceBytes = file.bytes ?? new TextEncoder().encode(file.content!);
+      const sourceBytes = file.bytes ?? new TextEncoder().encode(file.content);
       try {
         const projection = projectPublicNotebookExportMarkdownArtifact({
           sourcePath: file.path,
@@ -2638,7 +2638,7 @@ function plainReferencesInFrontmatter(frontmatter: Record<string, unknown>): Arr
   const visit = (field: string, value: unknown, depth: number): void => {
     if (depth > 4) return;
     if (typeof value === "string") {
-      if (isPlainNotePath(value)) found!.push({ field, value: value.trim() });
+      if (isPlainNotePath(value)) found.push({ field, value: value.trim() });
     } else if (Array.isArray(value)) {
       for (const item of value) visit(field, item, depth + 1);
     } else if (field === "links" && value && typeof value === "object") {

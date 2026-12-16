@@ -207,7 +207,7 @@ function rect(o: RectOpts): ExRect {
   };
 }
 
-interface EllipseOpts extends Omit<RectOpts, "roundness"> {}
+type EllipseOpts = Omit<RectOpts, "roundness">;
 function ellipse(o: EllipseOpts): ExEllipse {
   return {
     ...BASE, type: "ellipse",

@@ -122,7 +122,7 @@ export function isEpisodeKind(action: string): action is EpisodeKind {
  * subtle visual distinction. Callers may pass any string — unknown values
  * render as-is in the muted suffix column.
  */
-export type ActivityBy = "user" | "http-bridge" | string;
+export type ActivityBy = string;
 
 export interface ActivityMetadata {
   sourceRevision?: ResultSourceRevision;
@@ -140,8 +140,10 @@ export interface ActivityMetadata {
   previousCoordinates?: string;
   newCoordinates?: string;
   actorClient?: string;
-  resultStatus?: "succeeded" | "warning" | "failed" | string;
-  validationStatus?: "passed" | "warning" | "failed" | string;
+  /** Includes succeeded, warning, failed, and operation-specific statuses. */
+  resultStatus?: string;
+  /** Includes passed, warning, failed, and operation-specific statuses. */
+  validationStatus?: string;
   resultDetail?: string;
   productSize?: number;
   tm?: number;
@@ -203,7 +205,7 @@ export interface ActivityEntry {
   /** ISO-8601 timestamp. */
   time: string;
   /** Short action slug. */
-  action: ActivityAction | string;
+  action: string;
   /** Human-readable one-liner describing the change. */
   detail: string;
   /**
@@ -272,7 +274,7 @@ export interface Episode {
   /** ISO-8601 wall-clock timestamp. */
   time: string;
   /** Episode kind. Use the EpisodeKind union for type-narrowed checks. */
-  action: EpisodeKind | string;
+  action: string;
   /** Human-readable one-liner. */
   detail: string;
   /** Provenance — who initiated the Episode (user, http-bridge, mcp, …). */
@@ -319,7 +321,7 @@ interface AppRuntimeActivityState {
 const runtimeActivityByApp = new WeakMap<object, AppRuntimeActivityState>();
 
 function runtimeStateFor(app: App): AppRuntimeActivityState {
-  const key = app as unknown as object;
+  const key = app;
   let state = runtimeActivityByApp.get(key);
   if (!state) {
     state = { activity: new Map(), writeQueue: new Map(), sourceParses: new Map() };
@@ -404,8 +406,8 @@ export function readActivity(
   }
   const runtimeActivityCache = runtimeStateFor(app).activity;
   const fm = cache?.sourceFrontmatter !== undefined
-    ? (cache.sourceFrontmatter as Record<string, unknown> | null | undefined)
-    : (app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined);
+    ? cache.sourceFrontmatter
+    : app.metadataCache.getFileCache(file)?.frontmatter;
   const provenancePath = provenancePathFromFrontmatter(fm ?? undefined) ?? provenanceSidecarPath(app, file);
   const sidecarMatchOptions = {
     app,
@@ -425,7 +427,7 @@ export function readActivity(
         const parsed = activitySourceParse(
           app,
           file.path,
-          cache.sourceText!,
+          cache.sourceText,
           cache.sourceFrontmatterFromSource ? cache.sourceFrontmatter ?? undefined : undefined,
         );
         return [...parsed.appendix.entries, ...parsed.legacyJsonEntries];
@@ -492,13 +494,22 @@ export interface ActivityIntoNotesPreview {
   sidecarFile?: TFile;
 }
 
+interface VerifiedSidecar {
+  file: TFile;
+  path: string;
+  revision: string;
+  owner: TFile;
+  ownerPath: string;
+  ownerRevision: string;
+}
+
 export interface ActivityIntoNotesMigrationResult {
   scanned: number;
   migrated: number;
   copied: number;
   verified: number;
   failures: string[];
-  verifiedSidecars: TFile[];
+  verifiedSidecars: VerifiedSidecar[];
 }
 
 /** Preview all activity that can be copied from legacy sources into notes. */
@@ -544,6 +555,17 @@ export async function migrateActivityIntoNotes(
     verifiedSidecars: [],
   };
   const verifiedSidecarPaths = new Set<string>();
+  const recordSidecar = (owner: TFile, snapshot: ActivitySourceSnapshot) => {
+    const { sidecarFile, sidecarText, sourceText, sidecarEntries, appendixEntries } = snapshot;
+    if (!sidecarFile || !sidecarText || !sourceText || !sidecarEntries.length || verifiedSidecarPaths.has(sidecarFile.path)) return;
+    const copied = new Set(appendixEntries.map(activityDedupeKey));
+    if (!sidecarEntries.every(entry => copied.has(activityDedupeKey(entry)))) return;
+    verifiedSidecarPaths.add(sidecarFile.path);
+    result.verifiedSidecars.push({
+      file: sidecarFile, path: sidecarFile.path, revision: computeVaultRevision(sidecarText),
+      owner, ownerPath: owner.path, ownerRevision: computeVaultRevision(sourceText),
+    });
+  };
   for (const file of candidates) {
     if (isLegacyProvenanceSidecarPath(file.path)) continue;
     try {
@@ -556,10 +578,7 @@ export async function migrateActivityIntoNotes(
       const appendixKeys = new Set(before.appendixEntries.map(activityDedupeKey));
       const toCopy = legacyEntries.filter((entry) => !appendixKeys.has(activityDedupeKey(entry)));
       if (toCopy.length === 0) {
-        if (before.sidecarFile && !verifiedSidecarPaths.has(before.sidecarFile.path)) {
-          verifiedSidecarPaths.add(before.sidecarFile.path);
-          result.verifiedSidecars.push(before.sidecarFile);
-        }
+        recordSidecar(file, before);
         continue;
       }
       await appendActivityEntriesToNote(app, file, toCopy);
@@ -573,9 +592,8 @@ export async function migrateActivityIntoNotes(
       }
       result.migrated++;
       result.verified += toCopy.length;
-      if (after.sidecarFile && !verifiedSidecarPaths.has(after.sidecarFile.path)) {
-        verifiedSidecarPaths.add(after.sidecarFile.path);
-        result.verifiedSidecars.push(after.sidecarFile);
+      if (after.sidecarFile === before.sidecarFile && before.sidecarText === after.sidecarText) {
+        recordSidecar(file, after);
       }
     } catch {
       result.failures.push(file.path);
@@ -584,16 +602,22 @@ export async function migrateActivityIntoNotes(
   return result;
 }
 
-/** Move only verified, recognized legacy sidecars to the operating system trash. */
-export async function trashLegacyActivitySidecars(app: App, files: readonly TFile[]): Promise<number> {
+/** Request system trash with vault trash as fallback, even when permanent deletion is configured. */
+export async function trashLegacyActivitySidecars(app: App, files: readonly VerifiedSidecar[]): Promise<number> {
   if (!app || typeof app.vault.trash !== "function") return 0;
   let moved = 0;
-  for (const file of files) {
-    if (!isLegacyProvenanceSidecarPath(file.path)) continue;
-    const current = app.vault.getAbstractFileByPath(file.path);
-    if (current !== file) continue;
-    await app.vault.trash(file, true);
-    moved++;
+  for (const { file, path, revision, owner, ownerPath, ownerRevision } of files) {
+    const unchanged = () => file.path === path && owner.path === ownerPath
+      && app.vault.getAbstractFileByPath(path) === file && app.vault.getAbstractFileByPath(ownerPath) === owner;
+    if (!isLegacyProvenanceSidecarPath(path) || !unchanged()) continue;
+    try {
+      const [note, sidecar] = await Promise.all([app.vault.read(owner), app.vault.read(file)]);
+      if (!unchanged() || computeVaultRevision(note) !== ownerRevision || computeVaultRevision(sidecar) !== revision) continue;
+      await app.vault.trash(file, true);
+      moved++;
+    } catch {
+      // A missing, offline or locked file is counted as skipped by the caller.
+    }
   }
   return moved;
 }
@@ -683,7 +707,7 @@ interface ActivityAppendOptions {
   canAppend?: (source: string) => boolean;
 }
 
-const activityAppendSkipped = Symbol("activity append skipped");
+const activityAppendSkipped = new Error("Activity append skipped");
 
 /**
  * Append a new activity entry to the note's collapsed activity callout.
@@ -700,7 +724,7 @@ const activityAppendSkipped = Symbol("activity append skipped");
 export async function logActivity(
   app: App,
   file: TFile,
-  action: ActivityAction | string,
+  action: string,
   detail: string,
   by: ActivityBy = "user",
   metadata?: ActivityMetadata,
@@ -744,7 +768,7 @@ export function agentRunBookkeepingPaths(app: object): Set<string> {
 }
 
 export interface ActivityRecordInput {
-  action: ActivityAction | string;
+  action: string;
   detail: string;
   by?: ActivityBy;
   metadata?: ActivityMetadata;
@@ -862,7 +886,7 @@ export async function processNoteTextWithActivity<T>(
 }
 
 function createActivityEntry(
-  action: ActivityAction | string,
+  action: string,
   detail: string,
   by: ActivityBy,
   metadata?: ActivityMetadata,
@@ -884,7 +908,7 @@ function createActivityEntry(
 
 export interface LogEpisodeInput {
   /** Episode kind — see EpisodeKind. Free-form strings tolerated. */
-  action: EpisodeKind | string;
+  action: string;
   /** Human-readable one-liner describing the Episode. */
   detail: string;
   /** Who originated the Episode (user, http-bridge, mcp, …). */
@@ -1093,7 +1117,7 @@ export function makeEpisodeId(
 
 function randomIdSuffix(): string {
   try {
-    const g: { crypto?: { randomUUID?: () => string } } = globalThis as any;
+    const g: { crypto?: { randomUUID?: () => string } } = globalThis;
     if (g.crypto && typeof g.crypto.randomUUID === "function") {
       // Take the first segment of the UUID (8 hex chars) — enough entropy
       // to make collision with the counter+djb2 head astronomically small,
@@ -1120,6 +1144,8 @@ function makeSyntheticEpisodeId(
 }
 
 interface ActivitySourceSnapshot {
+  sourceText?: string;
+  sidecarText?: string;
   frontmatterEntries: ActivityEntry[];
   sidecarEntries: ActivityEntry[];
   appendixEntries: ActivityEntry[];
@@ -1155,7 +1181,7 @@ async function readActivitySources(
     : sourceParse?.frontmatter
       ?? (cache?.sourceFrontmatter !== undefined
         ? cache.sourceFrontmatter ?? undefined
-        : (app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined));
+        : app.metadataCache.getFileCache(file)?.frontmatter);
   const frontmatterEntries = stableIdsForLegacyEntries(dedupeActivityEntries([
     ...readActivityFromFrontmatter(sourceFm),
     ...(isLegacyProvenanceSidecarPath(file.path) ? sourceParse?.legacyJsonEntries ?? [] : []),
@@ -1166,16 +1192,16 @@ async function readActivitySources(
   if (!isFileLikeActivityFile(sidecarCandidate)) {
     return { frontmatterEntries, sidecarEntries: [], appendixEntries };
   }
-  const sidecarFile = sidecarCandidate as TFile;
+  const sidecarFile = sidecarCandidate;
   const sidecarText = cache?.sidecarText ?? await app.vault.cachedRead(sidecarFile).catch(() => "");
   const cachedSidecar = cache?.sidecarFrontmatterFromSource || cache?.sidecarFrontmatter !== undefined
     ? cache?.sidecarFrontmatter
-    : (app.metadataCache.getFileCache(sidecarFile)?.frontmatter as Record<string, unknown> | undefined);
+    : app.metadataCache.getFileCache(sidecarFile)?.frontmatter;
   const sidecarMatchOptions = { app, sourceFrontmatter: sourceFm, sidecarPath };
   const sidecarEntries = activityFromSidecar(app, file, sidecarMatchOptions, sidecarText, cachedSidecar, cache?.sidecarFrontmatterFromSource);
   return sidecarEntries === null
     ? { frontmatterEntries, sidecarEntries: [], appendixEntries }
-    : { frontmatterEntries, sidecarEntries: stableIdsForLegacyEntries(sidecarEntries, file.path), appendixEntries, sidecarFile };
+    : { frontmatterEntries, sidecarEntries: stableIdsForLegacyEntries(sidecarEntries, file.path), appendixEntries, sidecarFile, sourceText, sidecarText };
 }
 
 function activityFromSidecar(

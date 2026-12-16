@@ -20,10 +20,11 @@
  */
 
 import type { App } from "obsidian";
+import type { EmbeddedRuntime, ViewerRuntime } from "molbio:asset/3dmol-runtime";
 
-let loadPromise: Promise<any> | null = null;
+let loadPromise: Promise<ViewerRuntime> | null = null;
 
-function normalize3DmolRuntime(runtime: any): any {
+function normalize3DmolRuntime(runtime: EmbeddedRuntime): ViewerRuntime {
   const candidate = [
     runtime?.default,
     runtime?.$3Dmol,
@@ -50,7 +51,7 @@ function normalize3DmolRuntime(runtime: any): any {
 export async function load3Dmol(
   _app: App,
   _pluginId?: string,
-): Promise<any> {
+): Promise<ViewerRuntime> {
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
@@ -94,7 +95,10 @@ export interface ProteinViewerOptions {
  * idempotent. The `clear()` fallback exists only for narrow test doubles or an
  * already-created legacy viewer from a hot reload.
  */
-export function disposeProteinViewer(viewer: any): void {
+export function disposeProteinViewer(viewer: {
+  __molbioDispose?: () => void;
+  clear?: () => unknown;
+} | null | undefined): void {
   if (!viewer) return;
   if (typeof viewer.__molbioDispose === "function") {
     viewer.__molbioDispose();
@@ -118,10 +122,10 @@ export function disposeProteinViewer(viewer: any): void {
  */
 export function createProteinViewer(
   container: HTMLElement,
-  $3Dmol: any,
+  $3Dmol: ViewerRuntime,
   pdbText: string,
   options?: ProteinViewerOptions,
-): any {
+): ReturnType<ViewerRuntime["createViewer"]> {
   const viewer = $3Dmol.createViewer(container, {
     backgroundColor: options?.backgroundColor ?? "white",
   });

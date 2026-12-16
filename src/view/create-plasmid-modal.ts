@@ -512,7 +512,7 @@ export class CreatePlasmidModal extends MolBioModal {
 
     // ── Sequence textarea ────────────────────────────────────────────────────
     this.sequenceSectionEl = contentEl.createDiv({ cls: "molbio-create-plasmid-sequence-section" });
-    this.sequenceSectionEl.createEl("div", {
+    this.sequenceSectionEl.createDiv({
       cls: "molbio-create-plasmid-seq-label setting-item-name",
       text: "Sequence",
       attr: { id: "molbio-create-plasmid-seq-label" },
@@ -532,7 +532,7 @@ export class CreatePlasmidModal extends MolBioModal {
         "aria-label": "DNA sequence",
         "aria-labelledby": "molbio-create-plasmid-seq-label",
       },
-    }) as HTMLTextAreaElement;
+    });
     // Seed from persisted draft so the textarea paints with the recovery text.
     seqArea.value = this.rawSequence;
     this.seqArea = seqArea;
@@ -545,7 +545,7 @@ export class CreatePlasmidModal extends MolBioModal {
     });
 
     this.lengthSectionEl = contentEl.createDiv({ cls: "molbio-create-plasmid-length-section" });
-    this.lengthSectionEl.createEl("div", {
+    this.lengthSectionEl.createDiv({
       cls: "molbio-create-plasmid-seq-label setting-item-name",
       text: "Map length",
       attr: { id: "molbio-create-plasmid-length-label" },
@@ -563,7 +563,7 @@ export class CreatePlasmidModal extends MolBioModal {
         "aria-label": "Map length in base pairs",
         "aria-labelledby": "molbio-create-plasmid-length-label",
       },
-    }) as HTMLInputElement;
+    });
     lengthInput.value = this.rawLength;
     lengthRow.createSpan({ cls: "molbio-create-plasmid-length-unit", text: "bp" });
     this.lengthSectionEl.createEl("p", {
@@ -1299,7 +1299,7 @@ export class CreatePlasmidModal extends MolBioModal {
       });
       return;
     }
-    this.summaryEl.createEl("div", {
+    this.summaryEl.createDiv({
       cls: "molbio-create-plasmid-summary-title",
       // Unnamed, Create is disabled: the box asks for the name rather than saying "Ready to create".
       text: this.plasmidName.trim() ? summary.title : this.mode === "length" ? LENGTH_MAP_NAME_NEEDED

@@ -138,13 +138,13 @@ export class CreatePrimerFromSelectionModal extends MolBioModal {
 
     // Stats badges.
     const statsEl = contentEl.createEl("p", { cls: "molbio-primer-stats" });
-    statsEl.createEl("span", {
+    statsEl.createSpan({
       text: `Tm: ${tmDisplay}`,
       cls: "molbio-primer-stat-badge",
       ...(tmDisplay !== "n/a" ? { attr: { title: PRIMER_TM_METHOD } } : {}),
     });
-    statsEl.createEl("span", { text: " · " });
-    statsEl.createEl("span", { text: `GC: ${gcDisplay}`, cls: "molbio-primer-stat-badge" });
+    statsEl.createSpan({ text: " · " });
+    statsEl.createSpan({ text: `GC: ${gcDisplay}`, cls: "molbio-primer-stat-badge" });
 
     // Name field — auto-focused, Enter triggers save.
     let nameInput: HTMLInputElement | null = null;

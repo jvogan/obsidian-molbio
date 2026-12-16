@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import type { App } from "obsidian";
 import { colorVarForType, normalizeFeatureColor } from "../plasmid/colors";
 import type { MsaSequenceInput } from "../plasmid/msa-input-preparation";
@@ -62,7 +63,7 @@ export function createMsaAnnotationTracks(
     }).catch(error => notify.error("Add feature", error)).finally(() => { add.disabled = false; });
   });
   let saving = false;
-  pin.addEventListener("click", async () => {
+  pin.addEventListener("click", viewAction("Pin annotation", async () => {
     const target = preview;
     if (saving || !target?.frames.length) return;
     const { row, start, end, frames } = target;
@@ -89,7 +90,7 @@ export function createMsaAnnotationTracks(
       saving = false;
       pin.disabled = !preview?.frames.length;
     }
-  });
+  }));
   const featureRows: HTMLElement[] = [];
   const clearFeatures = () => {
     for (const el of featureRows.splice(0)) el.remove();

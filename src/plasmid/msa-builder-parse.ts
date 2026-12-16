@@ -201,7 +201,7 @@ function parseFastaFile(filename: string, text: string): ParsedSequences {
     name: rec.name || stem(filename),
     sequence: normalizeSequence(rec.sequence, filename),
     quality: [],
-    type: "FASTA" as SequenceType,
+    type: "FASTA",
     sourceLabel: basename(filename),
   }));
 }

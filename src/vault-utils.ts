@@ -42,10 +42,12 @@ import {
 } from "./plasmid/feature-yaml";
 import { NOTE_SIZE_LIMIT } from "./plasmid/vault-sequence-index";
 import { isDefaultScopePath, vaultExportRoots } from "./vault-scope";
+import type { VaultScopeHost } from "./vault-scope";
 import { projectSavedVerification, type SavedReviewStanding } from "./view/direct-review-standing";
 import { getMolBioPlugin } from "./plugin-id";
 import { withVaultPathLocks } from "./vault-write-lock";
 import { parseSourceFrontmatter } from "./util/source-frontmatter";
+import { asError } from "./util/safe-error";
 import { readCloningNoteMetadata } from "./cloning-note-metadata";
 
 /** Keep the identity check and save together across UI and bridge imports. */
@@ -328,7 +330,7 @@ const PLASMID_FILE_READ_TIMEOUT_MS = 8_000;
 const RECENT_FILE_CACHE_BYPASS_MS = 2 * 60 * 1000;
 
 function parseCacheFor(app: App): Map<string, CacheEntry> {
-  const key = app as unknown as object;
+  const key = app;
   activeCacheApp = key;
   let cache = parseCaches.get(key);
   if (!cache) {
@@ -339,7 +341,7 @@ function parseCacheFor(app: App): Map<string, CacheEntry> {
 }
 
 function parseCacheGenerationFor(app: App): Map<string, number> {
-  const key = app as unknown as object;
+  const key = app;
   let generations = parseCacheGenerations.get(key);
   if (!generations) {
     generations = new Map<string, number>();
@@ -358,19 +360,19 @@ function advanceParseCacheGeneration(app: App, path: string): number {
 
 /** Fence an in-flight whole-vault publication while retaining a corrected index. */
 function advancePlasmidIdentityGeneration(app: App): number {
-  const key = app as unknown as object;
+  const key = app;
   const next = (plasmidIdentityGenerations.get(key) ?? 0) + 1;
   plasmidIdentityGenerations.set(key, next);
   return next;
 }
 
 function parseCacheLifecycleFor(app: App): number {
-  const key = app as unknown as object;
+  const key = app;
   return parseCacheLifecycles.get(key) ?? 0;
 }
 
 function plasmidIdentityGenerationFor(app: App): number {
-  return plasmidIdentityGenerations.get(app as unknown as object) ?? 0;
+  return plasmidIdentityGenerations.get(app) ?? 0;
 }
 
 function invalidatePlasmidIdentityIndex(key: object): void {
@@ -417,7 +419,7 @@ function readWithDeadline(file: TFile, read: () => Promise<string>): Promise<str
       pending = read();
     } catch (error) {
       clearTimeout(timer);
-      reject(error);
+      reject(asError(error, `Could not read ${file.path}.`));
       return;
     }
     pending.then(
@@ -425,9 +427,9 @@ function readWithDeadline(file: TFile, read: () => Promise<string>): Promise<str
         clearTimeout(timer);
         resolve(content);
       },
-      (error) => {
+      (error: unknown) => {
         clearTimeout(timer);
-        reject(error);
+        reject(asError(error, `Could not read ${file.path}.`));
       },
     );
   });
@@ -454,7 +456,7 @@ export function invalidatePlasmidCache(path: string, app?: App): void {
     parseCacheFor(app).delete(path);
     const generations = parseCacheGenerationFor(app);
     generations.set(path, (generations.get(path) ?? 0) + 1);
-    invalidatePlasmidIdentityIndex(app as unknown as object);
+    invalidatePlasmidIdentityIndex(app);
   } else if (activeCacheApp) {
     importIdentityCaches.get(activeCacheApp)?.delete(path);
     parseCaches.get(activeCacheApp)?.delete(path);
@@ -485,7 +487,7 @@ export function clearPlasmidCache(app?: App): void {
   // plugin/test instances share this module. Keep the no-argument form as a
   // deliberate global reset for legacy callers and isolated test teardown.
   if (app) {
-    const key = app as unknown as object;
+    const key = app;
     importIdentityCaches.delete(key);
     parseCaches.delete(key);
     parseCacheLifecycles.set(key, parseCacheLifecycleFor(app) + 1);
@@ -532,7 +534,7 @@ export function clearPlasmidCache(app?: App): void {
 export function peekCachedVaultPlasmid(app: App, file: TFile): VaultPlasmid | null {
   // Teardown defense-in-depth, same as the other cache entry points.
   if (!app || !file?.path) return null;
-  const cached = parseCaches.get(app as unknown as object)?.get(file.path);
+  const cached = parseCaches.get(app)?.get(file.path);
   if (!cached || cached.mtime !== (file.stat?.mtime ?? 0) || cached.size !== (file.stat?.size ?? 0)) return null;
   return cached.plasmid;
 }
@@ -892,7 +894,7 @@ async function getCachedOrParse(
  * cache — repeat calls for unchanged files skip cachedRead + parse.
  */
 export async function loadVaultPlasmids(app: App): Promise<VaultPlasmid[]> {
-  const key = app as unknown as object;
+  const key = app;
   pickerLoads.set(key, (pickerLoads.get(key) ?? 0) + 1);
   warmupCancels.get(key)?.();
   try {
@@ -941,7 +943,7 @@ export async function loadVaultPlasmidsFromCandidates(
     }
     return [file];
   });
-  const key = app as unknown as object;
+  const key = app;
   pickerLoads.set(key, (pickerLoads.get(key) ?? 0) + 1);
   warmupCancels.get(key)?.();
   try {
@@ -976,7 +978,7 @@ async function loadVaultPlasmidsInternal(
   const parseCache = parseCacheFor(app);
   const identityToken = capturePlasmidIdentityToken(app);
   // Filter out test fixtures so they never appear in PCR/ligation/Gibson/etc. modals
-  const includeUiFixtures = Boolean((globalThis as any).__molbioIncludeUiFixtures);
+  const includeUiFixtures = Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures);
   const notebookTemplatesFolder = getMolBioPlugin<{ settings?: { notebookTemplatesFolder?: string } }>(
     (app as unknown as { plugins?: { plugins?: Record<string, { settings?: { notebookTemplatesFolder?: string } }> } }).plugins?.plugins,
   )?.settings?.notebookTemplatesFolder;
@@ -1060,7 +1062,7 @@ export async function getVaultDuplicatePlasmidIdPaths(
     if (index) return index.pathsById.get(cleanId) ?? EMPTY_PLASMID_ID_PATHS;
 
     const token = capturePlasmidIdentityToken(app);
-    const key = app as unknown as object;
+    const key = app;
     const pending = plasmidIdentityBuilds.get(key);
     if (
       pending
@@ -1127,7 +1129,7 @@ export function reconcileFreshVaultPlasmidIdentityPath(
   if (!app || !fence || !fresh?.path || !fresh.revision) return false;
   if (!isCurrentPlasmidIdentityToken(app, fence)) return false;
 
-  const key = app as unknown as object;
+  const key = app;
   const index = currentPlasmidIdentityIndex(app);
   // A published index that arrived after the read began is authoritative. If
   // no index exists yet, the exact source may still refresh the parse cache
@@ -1212,7 +1214,7 @@ export function reconcileFreshVaultPlasmidIdentityPath(
 }
 
 function currentPlasmidIdentityIndex(app: App): VaultPlasmidIdentityIndex | null {
-  const index = plasmidIdentityIndexes.get(app as unknown as object);
+  const index = plasmidIdentityIndexes.get(app);
   return index && isCurrentPlasmidIdentityToken(app, index) ? index : null;
 }
 
@@ -1237,7 +1239,7 @@ function publishCompletePlasmidIdentityIndex(
 ): VaultPlasmid[] {
   if (!isCurrentPlasmidIdentityToken(app, token)) return entries;
 
-  const key = app as unknown as object;
+  const key = app;
   if (!identityComplete) {
     plasmidIdentityIndexes.delete(key);
     // Storage can recover without a note event. Reject this strict attempt,
@@ -1321,7 +1323,7 @@ export function schedulePlasmidIndexRefresh(app: App, path?: string): void {
     refreshTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
     return;
   }
-  const appKey = app as unknown as object;
+  const appKey = app;
   cancelRefreshTimer(appKey);
   const timer = setTimeout(() => {
     if (refreshTimers.get(appKey) === timer) refreshTimers.delete(appKey);
@@ -1386,7 +1388,7 @@ export function warmPlasmidIndexWhenIdle(app: App): () => void {
     idleHandle = null;
     timerHandle = null;
     if (cancelled || !app) return;
-    if (pickerLoads.get(app as unknown as object)) {
+    if (pickerLoads.get(app)) {
       // The picker uses entries already parsed by this warm-up and owns the
       // remaining scan. Do not restart a second background walk afterward.
       cancelled = true;
@@ -1400,7 +1402,7 @@ export function warmPlasmidIndexWhenIdle(app: App): () => void {
     const processSlice = async (): Promise<void> => {
       while (!cancelled && cursor < files!.length && performance.now() < deadline
         && (idleDeadline?.timeRemaining() ?? 8) > 0) {
-        if (pickerLoads.get(app as unknown as object)) {
+        if (pickerLoads.get(app)) {
           cancelled = true;
           break;
         }
@@ -1421,12 +1423,12 @@ export function warmPlasmidIndexWhenIdle(app: App): () => void {
       if (cancelled) return;
       if (cursor < files!.length) {
         schedule();
-      } else if (identityToken && !pickerLoads.get(app as unknown as object)) {
+      } else if (identityToken && !pickerLoads.get(app)) {
         results.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
         publishCompletePlasmidIdentityIndex(
           app, annotateDuplicatePlasmidIds(results), identityToken, identityComplete, false,
         );
-        warmupCancels.delete(app as unknown as object);
+        warmupCancels.delete(app);
       }
     };
     void processSlice();
@@ -1437,7 +1439,7 @@ export function warmPlasmidIndexWhenIdle(app: App): () => void {
   };
   const cancel = (): void => {
     cancelled = true;
-    warmupCancels.delete(app as unknown as object);
+    warmupCancels.delete(app);
     if (idleHandle !== null) {
       const cancelIdle = (globalThis as { cancelIdleCallback?: (handle: number) => void }).cancelIdleCallback;
       if (typeof cancelIdle === "function") cancelIdle(idleHandle);
@@ -1448,7 +1450,7 @@ export function warmPlasmidIndexWhenIdle(app: App): () => void {
       timerHandle = null;
     }
   };
-  warmupCancels.set(app as unknown as object, cancel);
+  warmupCancels.set(app, cancel);
   const workspace = app?.workspace as { onLayoutReady?: (cb: () => void) => void } | undefined;
   if (workspace && typeof workspace.onLayoutReady === "function") {
     workspace.onLayoutReady(onLayoutReady);

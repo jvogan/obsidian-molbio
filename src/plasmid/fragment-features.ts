@@ -75,7 +75,7 @@ export function persistFragmentFeatureEvidence(features: readonly Feature[]): Fe
     // Escape brackets inside strings so other note-metadata readers cannot
     // mistake a copied original note for a live marker. There are no arrays.
     const json = JSON.stringify(record)
-      .replace(/[\[\]\u007f-\u009f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+      .replace(/[[\]\u007f-\u009f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
     const marker = `${SOURCE_PREFIX}${json}]`;
     const notes = new TextEncoder().encode(marker).length <= MAX_FRAGMENT_SOURCE_MARKER_LENGTH
       ? [plain.notes, marker].filter(Boolean).join("\n") : plain.notes;

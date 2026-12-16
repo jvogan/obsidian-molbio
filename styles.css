@@ -53500,10 +53500,6 @@ body.molbio-theme-mono button.molbio-molecular-workbench-status-more {
 }
 
 @container molbio-molecular-workbench (max-width: 760px) {
-  .molbio-molecular-workbench-workspace {
-    grid-template-columns: minmax(0, 1fr) !important;
-  }
-
   .molbio-molecular-workbench-workspace[data-workbench-rail="open"] {
     grid-template-rows: minmax(0, 1fr) minmax(168px, 32%);
   }
@@ -53514,14 +53510,6 @@ body.molbio-theme-mono button.molbio-molecular-workbench-status-more {
 
   .molbio-molecular-workbench-split-handle {
     display: none;
-  }
-
-  .molbio-molecular-workbench-rail {
-    justify-self: end;
-    width: min(100%, var(--molbio-workbench-rail-width, 500px)) !important;
-    max-width: min(100%, 500px);
-    border-left: 0;
-    border-top: 1px solid var(--molbio-workbench-border);
   }
 
   .molbio-molecular-workbench-rail.is-collapsed {

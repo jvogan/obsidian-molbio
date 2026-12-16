@@ -409,7 +409,7 @@ export function repairDuplicateFeatureIdsWithReport<T extends Plasmid>(
   });
 
   return {
-    plasmid: { ...plasmid, features } as T,
+    plasmid: { ...plasmid, features },
     repairs,
   };
 }

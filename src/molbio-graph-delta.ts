@@ -62,13 +62,12 @@ import { noteReferencePath, type NoteReferenceLookup } from "./note-references";
  * it, updates exact paths and basenames on structural deltas, and uses a
  * reverse reference index to re-project affected notes.
  */
-import type { App, TFile } from "obsidian";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import {
   type LineageCanvasNote,
   extractLineageParentsFromBody,
 } from "./plasmid/lineage-canvas";
 import {
-  type ConstructDepKind,
   type ConstructDepNote,
   sequenceNoteDepKind,
 } from "./construct-deps";
@@ -89,7 +88,6 @@ import {
   provenancePathFromFrontmatter,
   readActivityAsync,
   type ActivityEntry,
-  type ActivityMetadata,
 } from "./view/activity-log";
 import {
   PARENT_KEYS,
@@ -470,7 +468,7 @@ async function buildFactsSnapshotLegacy(
       if (entry.content !== undefined) contentByPath!.set(file.path, entry.content);
     } else {
       const meta = app.metadataCache.getFileCache(file);
-      fm = (meta?.frontmatter ?? null) as Record<string, unknown> | null;
+      fm = meta?.frontmatter ?? null;
     }
     if (isNotebookCandidate(fm)) {
       candidatePaths.push(file.path);
@@ -563,7 +561,7 @@ export async function extractPerPathSlice(
     sourceFrontmatterFromSource = entry.content !== undefined;
   } else {
     const meta = app.metadataCache.getFileCache(file);
-    fm = (meta?.frontmatter ?? null) as Record<string, unknown> | null;
+    fm = meta?.frontmatter ?? null;
     try {
       cachedBody = await app.vault.cachedRead(file);
     } catch {
@@ -584,17 +582,15 @@ export async function extractPerPathSlice(
       const sidecar = app.vault.getAbstractFileByPath(resolvedSidecarPath);
       if (isFileLike(sidecar)) {
         if (cache) {
-          const sidecarEntry = await cache.getOrExtract(app, sidecar as TFile, {
+          const sidecarEntry = await cache.getOrExtract(app, sidecar, {
             includeContent: true,
           });
           sidecarFrontmatter = sidecarEntry.frontmatter;
           sidecarText = sidecarEntry.content;
           sidecarFrontmatterFromSource = sidecarEntry.content !== undefined;
         } else {
-          sidecarFrontmatter = (app.metadataCache.getFileCache(sidecar as TFile)?.frontmatter ?? null) as
-            | Record<string, unknown>
-            | null;
-          sidecarText = await app.vault.cachedRead(sidecar as TFile).catch(() => undefined);
+          sidecarFrontmatter = (app.metadataCache.getFileCache(sidecar)?.frontmatter ?? null);
+          sidecarText = await app.vault.cachedRead(sidecar).catch(() => undefined);
         }
       } else {
         // An explicit pointer to a missing sidecar is authoritative: prevent
@@ -700,13 +696,13 @@ export async function extractDeltaNotebookFact(
   let fm: Record<string, unknown> | null;
   let content: string | undefined;
   if (cache) {
-    const entry = await cache.getOrExtract(app, file as TFile, { includeContent: true });
+    const entry = await cache.getOrExtract(app, file, { includeContent: true });
     fm = entry.frontmatter;
     content = entry.content;
   } else {
-    const meta = app.metadataCache.getFileCache(file as TFile);
-    fm = (meta?.frontmatter ?? null) as Record<string, unknown> | null;
-    content = await app.vault.cachedRead(file as TFile).catch(() => undefined);
+    const meta = app.metadataCache.getFileCache(file);
+    fm = meta?.frontmatter ?? null;
+    content = await app.vault.cachedRead(file).catch(() => undefined);
   }
   return collectDeltaNotebookFact(app, path, pathLookup, fm, content, exportRoots, cache);
 }
@@ -764,7 +760,7 @@ export async function applySnapshotDelta(
   if (!isFileLike(file)) {
     throw new Error(`applySnapshotDelta: ${path} not a file (delete?)`);
   }
-  const tfile = file as TFile;
+  const tfile = file;
   if (tfile.extension.toLowerCase() !== "md") {
     throw new Error(`applySnapshotDelta: ${path} not markdown`);
   }
@@ -1147,7 +1143,7 @@ export async function applySnapshotPathDelta(
       refs = new Set<string>();
       parentRefs.set(parent, refs);
     }
-    return refs!;
+    return refs;
   };
   const writableEventsForId = (id: string): Map<string, ProvenanceEvent> => {
     let events = provenanceEventsById.get(id);
@@ -1160,7 +1156,7 @@ export async function applySnapshotPathDelta(
       events = new Map<string, ProvenanceEvent>();
       provenanceEventsById.set(id, events);
     }
-    return events!;
+    return events;
   };
 
   const removeSliceContribution = (path: string, slice: PerPathSlice | undefined): void => {
@@ -1517,7 +1513,7 @@ function extractConstructDepNote(
     : [];
   let operationOutput: string | undefined;
   let operationKind: string | undefined;
-  let kind: ConstructDepKind | string | undefined;
+  let kind: string | undefined;
 
   if (fm) {
     for (const key of PARENT_KEYS) parents.push(...readStringList(fm[key]));
@@ -1624,7 +1620,7 @@ async function collectProvenanceForPath(
     if (!sourcePath || (exportRoots && !isDefaultScopePath(sourcePath, { exportRoots, includeExports }))) return [];
     const sourceFile = app.vault.getAbstractFileByPath(sourcePath);
     if (isFileLike(sourceFile)) {
-      const tfile = sourceFile as TFile;
+      const tfile = sourceFile;
       const sourceEntry = cache
         ? await cache.getOrExtract(app, tfile, { includeContent: true })
         : undefined;
@@ -1681,9 +1677,11 @@ async function collectProvenanceForPath(
  * Exported so the index can re-use it for the same purpose without
  * re-importing the Obsidian shim.
  */
-export function isFileLike(value: unknown): value is { path: string; basename: string; extension: string } {
+export function isFileLike(value: TAbstractFile | null): value is TFile;
+export function isFileLike(value: unknown): value is Pick<TFile, "path" | "basename" | "extension">;
+export function isFileLike(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
-  const obj = value as { path?: unknown; basename?: unknown; extension?: unknown };
+  const obj: { path?: unknown; basename?: unknown; extension?: unknown } = value;
   return typeof obj.path === "string"
     && typeof obj.basename === "string"
     && typeof obj.extension === "string";

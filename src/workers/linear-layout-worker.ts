@@ -70,7 +70,7 @@ function handleComputeRequest(e: MessageEvent<WorkerRequest>): void {
     }
     const layout = computeLinearLayout(
       plasmid as Plasmid,
-      opts as LinearLayoutOptions,
+      opts,
     );
     postMsg({ id, ok: true, result: layout });
   } catch (err) {

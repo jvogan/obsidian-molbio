@@ -688,7 +688,7 @@ class FreezerBoxMoveModal extends MolBioModal {
     const field = (label: string, value: string): HTMLInputElement => {
       const wrap = form.createEl("label");
       wrap.createSpan({ text: label });
-      const input = wrap.createEl("input", { attr: { type: "text", required: "true" } }) as HTMLInputElement;
+      const input = wrap.createEl("input", { attr: { type: "text", required: "true" } });
       input.value = value;
       return input;
     };
@@ -697,12 +697,12 @@ class FreezerBoxMoveModal extends MolBioModal {
     const box = field("New box", this.from.box ?? "");
     const actorLabel = form.createEl("label");
     actorLabel.createSpan({ text: "Actor" });
-    const actor = actorLabel.createEl("input", { attr: { type: "text", placeholder: "Name or initials" } }) as HTMLInputElement;
+    const actor = actorLabel.createEl("input", { attr: { type: "text", placeholder: "Name or initials" } });
     const error = this.contentEl.createEl("p", { cls: "molbio-wellmap-error is-hidden", attr: { role: "alert" } });
     const actions = this.contentEl.createDiv({ cls: "molbio-inventory-form-actions" });
     const cancel = actions.createEl("button", { text: "Cancel", attr: { type: "button" } });
     cancel.addEventListener("click", () => this.close());
-    const submit = actions.createEl("button", { text: `Move ${countLabel(this.affected.length, "item")}`, cls: "mod-cta", attr: { type: "button" } }) as HTMLButtonElement;
+    const submit = actions.createEl("button", { text: `Move ${countLabel(this.affected.length, "item")}`, cls: "mod-cta", attr: { type: "button" } });
     submit.addEventListener("click", () => {
       if (!freezer.value.trim() || !box.value.trim()) {
         error.setText("Enter a freezer and box.");

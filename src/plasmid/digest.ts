@@ -1168,7 +1168,7 @@ export function* uncertainRestrictionSites(
 ): Generator<void, RestrictionSite[] | null> {
   const upper = sequence.toUpperCase();
   const len = upper.length;
-  const ambiguous = [...upper.matchAll(/[^ACGT]/g)].map((match) => match.index!);
+  const ambiguous = [...upper.matchAll(/[^ACGT]/g)].map((match) => match.index);
   const sites: RestrictionSite[] = [];
   let units = 0;
   for (const enzyme of enzymes) {

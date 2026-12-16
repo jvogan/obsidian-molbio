@@ -475,7 +475,7 @@ export class ShortcutsModal extends MolBioModal {
         autocomplete: "off",
         spellcheck: "false",
       },
-    }) as HTMLInputElement;
+    });
     // "Show all commands" toggle, wrapped in a <label> so the checkbox and its
     // text are a single click target.
     const toggleLabel = toolbar.createEl("label", {
@@ -483,7 +483,7 @@ export class ShortcutsModal extends MolBioModal {
     });
     const toggle = toggleLabel.createEl("input", {
       attr: { type: "checkbox" },
-    }) as HTMLInputElement;
+    });
     toggle.checked = this.showNoChordCommands;
     toggleLabel.appendText(" Show all commands");
     setTooltip(toggleLabel, "List every MolBio command, with or without a hotkey");

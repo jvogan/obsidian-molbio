@@ -483,6 +483,15 @@ interface ParsedAmount {
 // Public builder
 // ────────────────────────────────────────────────────────────────────────────
 
+// Array.isArray alone widens readonly inputs to an untyped mutable array.
+function isInventoryList<T>(values: readonly T[] | undefined): values is readonly T[] {
+  return Array.isArray(values);
+}
+
+function isInventoryFrontmatter(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
 export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexResult {
   const parsedItems: Array<{
     item: InventoryItem;
@@ -492,7 +501,7 @@ export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexR
   }> = [];
   const warnings: string[] = [];
 
-  const candidates = input && Array.isArray(input.candidates) ? input.candidates : [];
+  const candidates = input && isInventoryList(input.candidates) ? input.candidates : [];
   const now = typeof input?.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
   const seenPaths = new Set<string>();
   const seenIds = new Map<string, string[]>();
@@ -522,9 +531,7 @@ export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexR
     }
     seenPaths.add(path);
 
-    const fm = candidate.frontmatter && typeof candidate.frontmatter === "object" && !Array.isArray(candidate.frontmatter)
-      ? (candidate.frontmatter as Record<string, unknown>)
-      : {};
+    const fm = isInventoryFrontmatter(candidate.frontmatter) ? candidate.frontmatter : {};
 
     const parsedId = parseIdWithState(fm, path);
     const id = parsedId.id;
@@ -761,14 +768,14 @@ export function findInventoryItems(
   items: ReadonlyArray<InventoryItem>,
   query: InventoryLookupQuery,
 ): InventoryItem[] {
-  if (!Array.isArray(items)) return [];
+  if (!isInventoryList(items)) return [];
   const q = query ?? {};
   const id = typeof q.id === "string" && q.id.trim() ? normalizedIdentity(q.id) : undefined;
   const nameContainsRaw = typeof q.nameContains === "string" && q.nameContains.trim() ? q.nameContains.trim().toLowerCase() : undefined;
-  const kind = typeof q.kind === "string" && KIND_SET.has(q.kind) ? (q.kind as InventoryItemKind) : undefined;
+  const kind = typeof q.kind === "string" && KIND_SET.has(q.kind) ? (q.kind) : undefined;
   const locationContainsRaw = typeof q.locationContains === "string" && q.locationContains.trim() ? q.locationContains.trim().toLowerCase() : undefined;
   const tagRaw = typeof q.tag === "string" && q.tag.trim() ? q.tag.trim().toLowerCase() : undefined;
-  const status = typeof q.status === "string" && STATUS_SET.has(q.status) ? (q.status as InventoryStatus) : undefined;
+  const status = typeof q.status === "string" && STATUS_SET.has(q.status) ? (q.status) : undefined;
 
   const out: InventoryItem[] = [];
   for (const item of items) {
@@ -809,7 +816,7 @@ export function inventoryLineageOf(
   items: ReadonlyArray<InventoryItem>,
   itemId: string,
 ): InventoryItem[] {
-  if (!Array.isArray(items) || typeof itemId !== "string" || !itemId.trim()) return [];
+  if (!isInventoryList(items) || typeof itemId !== "string" || !itemId.trim()) return [];
   const target = normalizedIdentity(itemId);
   const byId = new Map<string, InventoryItem>();
   const byPath = new Map<string, InventoryItem>();
@@ -1147,7 +1154,7 @@ export function buildInventoryItemMarkdown(item: InventoryItem, options: { prese
 
   const loc = item.location ?? {};
   for (const key of ["freezer", "shelf", "box", "well", "notes"] as const) {
-    if (loc[key]) lines.push(`${key === "notes" ? "locationNotes" : key}: ${yamlString(loc[key]!)}`);
+    if (loc[key]) lines.push(`${key === "notes" ? "locationNotes" : key}: ${yamlString(loc[key])}`);
   }
 
   if (item.concentration) lines.push(`concentration: ${yamlString(item.concentration)}`);
@@ -1220,7 +1227,7 @@ export function buildInventoryItemUpdate(
   const mergedLocation: InventoryLocation = {
     ...(existing.location ?? {}),
     ...stripUndefined((patch.location ?? {}) as Record<string, unknown>),
-  } as InventoryLocation;
+  };
   const merged: InventoryItem = {
     ...existing,
     ...stripUndefined(patch as Record<string, unknown>),
@@ -1374,7 +1381,7 @@ function mergeInventoryMutation(
   patch: InventoryItemMutationPatch,
   now: number,
 ): InventoryItem {
-  const merged = { ...existing } as InventoryItem;
+  const merged = { ...existing };
   for (const key of Object.keys(patch) as Array<keyof InventoryItem>) {
     const value = patch[key];
     if (key === "location") {
@@ -1759,7 +1766,10 @@ function editLocationField(lines: string[], location: InventoryLocation): void {
 function editTagsField(lines: string[], tags: readonly string[]): void {
   const normalized = uniqueStrings(tags);
   const document = parseDocument(lines.join("\n"));
-  if (!document.errors.length && JSON.stringify(uniqueStrings(parseTags(document.toJS()) ?? [])) === JSON.stringify(normalized)) return;
+  if (!document.errors.length) {
+    const fm: unknown = document.toJS();
+    if (isInventoryFrontmatter(fm) && JSON.stringify(uniqueStrings(parseTags(fm) ?? [])) === JSON.stringify(normalized)) return;
+  }
   // Parsed ranges handle explicit following keys and block-scalar payloads;
   // the common writer also refuses shared anchors with a tags-specific error.
   editScalarField(lines, "tags", normalized.length ? normalized : undefined);
@@ -1809,15 +1819,6 @@ function assertNoDuplicateManagedFrontmatterFields(lines: readonly string[], edi
     const detail = duplicates.map(([field, keys]) => `${field} (${keys.join(", ")})`).join("; ");
     throw new Error(`Inventory note has duplicate managed frontmatter fields; repair before mutation: ${detail}`);
   }
-}
-
-function findIndentedKeyLine(lines: readonly string[], start: number, end: number, aliases: readonly string[]): number {
-  const wanted = new Set(aliases);
-  for (let i = start; i < end; i++) {
-    const key = /^\s+/.test(lines[i]) ? inventoryYamlKey(lines[i].trimStart()) : undefined;
-    if (key && wanted.has(key)) return i;
-  }
-  return -1;
 }
 
 function topLevelSectionEnd(lines: readonly string[], start: number): number {
@@ -1906,7 +1907,7 @@ export function parseInventoryFrontmatterMarkdown(
 ): Record<string, unknown> {
   const bounds = locateInventoryFrontmatter(source);
   if (!bounds) throw new Error(`Existing inventory note ${path} has no YAML frontmatter; refusing lossy overwrite.`);
-  let document: any;
+  let document: ReturnType<typeof parseDocument>;
   try {
     document = parseDocument(bounds.frontmatter, {
       version: "1.2",
@@ -1934,12 +1935,11 @@ export function parseInventoryFrontmatterMarkdown(
   }
   // Blank or comment-only front matter has no contents; an explicit `null` does.
   if (value == null && document.contents == null) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!isInventoryFrontmatter(value)) {
     throw new Error(`Existing inventory note ${path} has unreadable YAML frontmatter.`);
   }
-  const frontmatter = value as Record<string, unknown>;
-  preserveInventoryBarcodeYamlText(frontmatter, document);
-  return frontmatter;
+  preserveInventoryBarcodeYamlText(value, document);
+  return value;
 }
 
 /** Barcodes are identifiers. Keep the spelling of numeric-looking YAML values. */
@@ -1952,7 +1952,7 @@ export function preserveInventoryBarcodeYamlText(frontmatter: Record<string, unk
   if (!isMap(document.contents)) return;
   for (const key of INVENTORY_FRONTMATTER_ALIASES.barcode) {
     if (typeof frontmatter[key] !== "number") continue;
-    const node = document.get(key, true);
+    const node: unknown = document.get(key, true);
     const barcode = inventoryBarcodeYamlText(isAlias(node) ? node.resolve(document) : node);
     if (barcode !== undefined) frontmatter[key] = barcode;
   }
@@ -2353,6 +2353,14 @@ export function normalizePortableInventoryNamespace(value: string): string {
 // across index, transactions, and reciprocal-link recovery.
 const normalizedIdentity = normalizeInventoryIdentity;
 
+function hasAsciiControl(path: string): boolean {
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 /**
  * Inventory candidates and lineage paths are vault-relative note identities.
  * Validate them at the index boundary as well as at transaction-input
@@ -2362,7 +2370,7 @@ const normalizedIdentity = normalizeInventoryIdentity;
 export function isSafeInventoryNotePath(path: string): boolean {
   if (!path || !path.endsWith(".md") || path.startsWith("/") || path.includes("\\")) return false;
   if (/^[A-Za-z]:/u.test(path) || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(path)) return false;
-  if (/[\u0000-\u001f\u007f]/u.test(path)) return false;
+  if (hasAsciiControl(path)) return false;
   const parts = path.split("/");
   return parts.length > 0 && parts.every((part) => Boolean(part) && part !== "." && part !== "..");
 }
@@ -3501,7 +3509,7 @@ function parseInventoryPlasmidLink(value: string | undefined): string | undefine
 function inventoryPlasmidLink(path: string): string {
   const target = parseInventoryPlasmidLink(path) ?? path;
   // Keep unusual legacy paths lossless when they cannot be expressed as a wikilink.
-  return /[\[\]|#\r\n]/.test(target) ? target : `[[${target}]]`;
+  return /[[\]|#\r\n]/.test(target) ? target : `[[${target}]]`;
 }
 
 function stripUndefined<T extends Record<string, unknown>>(input: T): T {
@@ -3558,7 +3566,7 @@ function normalizeLineagePathInput(value: string, label: string): string {
   ) {
     throw new Error(`transaction.${label} must be a vault-relative path`);
   }
-  if (/[\u0000-\u001f\u007f]/u.test(normalized)) {
+  if (hasAsciiControl(normalized)) {
     throw new Error(`transaction.${label} must not contain control characters`);
   }
   const segments = normalized.split("/");
@@ -3594,7 +3602,7 @@ let transactionSequence = -1;
 
 function randomToken(length: number): string {
   try {
-    const cryptoObject = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (array: Uint8Array) => Uint8Array } }).crypto;
+    const cryptoObject = typeof crypto === "undefined" ? undefined : crypto;
     if (cryptoObject?.randomUUID) return cryptoObject.randomUUID().replace(/-/g, "").slice(0, length);
     if (cryptoObject?.getRandomValues) {
       const bytes = cryptoObject.getRandomValues(new Uint8Array(Math.ceil(length / 2)));

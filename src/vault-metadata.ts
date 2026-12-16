@@ -1,6 +1,6 @@
 import { directVerificationNeedsReview } from "./notebook-bases-metadata";
-import { maskFencedCode } from "../addons/gbrain/src/genbank-archive-privacy.mjs";
-import type { App, TFile } from "obsidian";
+import { maskFencedCode as sharedMaskFencedCode } from "../addons/gbrain/src/genbank-archive-privacy.mjs";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import { sangerScopedVerdict, type MolBioVerificationRecord, type MolBioVerificationStatus, type SangerDifferenceDecision, type SangerReviewedSpan } from "./plasmid/identity";
 import {
   createMolBioId,
@@ -25,6 +25,8 @@ import {
   CANONICAL_MSA_VERIFICATION_SNAPSHOT_KEY,
   MSA_VERIFICATION_SNAPSHOT_KEYS,
 } from "./molbio-relation-keys";
+
+const maskFencedCode: (source: string) => string = sharedMaskFencedCode;
 
 export interface MolBioFrontmatterSnapshot {
   molbioId?: string;
@@ -170,7 +172,9 @@ export function renameDirectReviewSource(source: string, kind: "binary" | "text"
     if (kind === "binary") fm["molbio-verification-trace"] = newPath;
     const old = fm["molbio-verification-reviewed-sources"];
     if (Array.isArray(old)) {
-      fm["molbio-verification-reviewed-sources"] = old.map(item => item?.kind === kind && item.path === oldPath ? { ...item, path: newPath } : item);
+      fm["molbio-verification-reviewed-sources"] = old.map((item: unknown) =>
+        item && typeof item === "object" && "kind" in item && item.kind === kind && "path" in item && item.path === oldPath
+          ? { ...item, path: newPath } : item);
     } else {
       for (const [index, item] of review.reviewedSources!.entries()) {
         if (item.kind === kind && item.path === oldPath) fm[`${PLASMID_SOURCE_PREFIX}${index + 1}-path`] = newPath;
@@ -541,9 +545,7 @@ function verificationTarget(app: App, entry: string, fromPath: string): string {
  * namespaced spellings.
  */
 export function readBuiltAgainst(app: App, file: TFile): string | null {
-  const fm = app.metadataCache.getFileCache(file)?.frontmatter as
-    | Record<string, unknown>
-    | undefined;
+  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm) return null;
   for (const key of BUILT_AGAINST_KEYS) {
     const value = fm[key];
@@ -565,6 +567,10 @@ function builtAgainstPaths(app: App, value: string, fromPath: string): string[] 
   const exact = /\.md$/i.test(link) ? link : `${link}.md`;
   const resolved = app.metadataCache.getFirstLinkpathDest?.(link, fromPath)?.path;
   return app.vault.getAbstractFileByPath?.(exact) || !resolved ? [exact] : [exact, resolved];
+}
+
+function isReviewFile(file: TAbstractFile | null | undefined): file is TFile {
+  return !!file && "extension" in file && typeof file.extension === "string";
 }
 
 /** Resolved scientific hashes plus whole-file checks against frozen source revisions. */
@@ -610,17 +616,17 @@ export function msaReviewState(
   const clean = msaPath.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
   const file = app.metadataCache.getFirstLinkpathDest?.(clean, referencePath)
     ?? app.vault.getAbstractFileByPath?.(clean);
-  if (!file || !("extension" in file) || file.extension !== "md") return null;
+  if (!isReviewFile(file) || file.extension !== "md") return null;
   // A deleted reference verifies nothing.
   if (referenceFingerprints && !app.vault.getAbstractFileByPath(referencePath)) return null;
   const fm = frontmatterByPath?.has(file.path) ? frontmatterByPath.get(file.path)
-    : app.metadataCache.getFileCache(file as TFile)?.frontmatter;
+    : app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm || isRepairStubFrontmatter(fm)) return null;
   const snapshot = readFlatMsaSnapshot(fm);
   // A scoped verdict may retain differences outside its span. Inside it,
   // every difference must be resolved; read errors are counted separately.
   if (!snapshot?.status || !BUILT_AGAINST_KEYS.some((key) => typeof fm[key] === "string"
-    && builtAgainstPaths(app, fm[key] as string, file.path).includes(referencePath))
+    && builtAgainstPaths(app, fm[key], file.path).includes(referencePath))
     || snapshot.evidenceVersion !== SANGER_MSA_REVIEW_EVIDENCE_VERSION || !snapshot.evidenceHash) return null;
   if (snapshot.status === "verified" && !(snapshot.ambiguousCalls === 0
     && (snapshot.variantCalls === 0 || (snapshot.unresolvedDifferences === 0
@@ -636,9 +642,10 @@ export function msaReviewState(
   let touched = false;
   for (const source of snapshot.reviewedSources ?? []) {
     if (source.path === file.path || source.path === referencePath) continue;
-    const trace = app.vault.getAbstractFileByPath(source.path) as TFile | null;
-    if (!trace?.stat || trace.stat.size !== source.size) return null;
-    touched ||= trace.stat.mtime !== source.mtime;
+    const trace = app.vault.getAbstractFileByPath(source.path);
+    const stat = trace && "stat" in trace ? trace.stat : null;
+    if (!stat || typeof stat !== "object" || !("size" in stat) || stat.size !== source.size) return null;
+    touched ||= !("mtime" in stat) || stat.mtime !== source.mtime;
   }
   if (reviewed && referenceFingerprints && !referenceFingerprints().has(reviewed)) return null;
   // Only a saved pass can become "Verified earlier". Other verdicts never
@@ -673,9 +680,9 @@ export function readUnverdictedMsaPaths(
   return linkedMsaEntries(app, reference, frontmatter).map((entry) => entry.path).filter((clean) => {
     const file = app.metadataCache.getFirstLinkpathDest?.(clean, reference.path)
       ?? app.vault.getAbstractFileByPath?.(clean);
-    if (!file || !("extension" in file) || file.extension !== "md") return false;
+    if (!isReviewFile(file) || file.extension !== "md") return false;
     const review = frontmatterByPath?.has(file.path) ? frontmatterByPath.get(file.path)
-      : app.metadataCache.getFileCache(file as TFile)?.frontmatter;
+      : app.metadataCache.getFileCache(file)?.frontmatter;
     return !!review && !hasRecordedMsaVerdict(review);
   });
 }
@@ -717,11 +724,11 @@ export function readOutdatedMsaPaths(
   return readLinkedMsaPaths(app, reference, undefined, (path) => {
     if (currentPaths.includes(path)) return false;
     const file = app.metadataCache.getFirstLinkpathDest?.(path, reference.path) ?? app.vault.getAbstractFileByPath?.(path);
-    return !!file && "extension" in file
+    return isReviewFile(file)
       // An incomplete snapshot still has a saved verdict. Use the shared
       // classifier so it remains visible as out of date on every surface.
       && (msaReviewVerdict(app, path, reference.path, referenceFingerprints, evidenceHashes) === "Verdict out of date"
-        || (!referenceFingerprints && !evidenceHashes && !!readMsaVerificationSnapshot(app, file as TFile)?.status));
+        || (!referenceFingerprints && !evidenceHashes && !!readMsaVerificationSnapshot(app, file)?.status));
   });
 }
 
@@ -736,14 +743,15 @@ export function msaReviewVerdict(
   evidenceHashes?: SangerReviewEvidenceHashes,
 ): string | null {
   const file = app.metadataCache.getFirstLinkpathDest?.(msaPath, referencePath) ?? app.vault.getAbstractFileByPath?.(msaPath);
-  const fm = file && "extension" in file ? app.metadataCache.getFileCache(file as TFile)?.frontmatter : null;
+  if (!isReviewFile(file)) return null;
+  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm) return null;
   const state = msaReviewState(app, msaPath, referencePath, undefined, referenceFingerprints, evidenceHashes);
   const snapshot = readFlatMsaSnapshot(fm);
   const saved = fm[`${MSA_REVIEW_PREFIX}status`];
   if (state === "unchecked") return "Verified earlier";
   if (!state && hasRecordedMsaVerdict(fm)) return "Verdict out of date";
-  if (saved == null) return fm["molbio-msa-reviewed-at"] || fm["molbio-msa-verified-at"] || readMsaVerificationSnapshot(app, file as TFile)
+  if (saved == null) return fm["molbio-msa-reviewed-at"] || fm["molbio-msa-verified-at"] || readMsaVerificationSnapshot(app, file)
     ? MSA_REVIEW_NO_VERDICT_LABEL : MSA_BUILT_NOT_REVIEWED_LABEL;
   const status = state ?? snapshot?.status;
   if (!status) return null;
@@ -1163,9 +1171,7 @@ export function readMsaVerificationSnapshot(
   app: App,
   file: TFile,
 ): MsaVerificationSnapshot | null {
-  const fm = app.metadataCache.getFileCache(file)?.frontmatter as
-    | Record<string, unknown>
-    | undefined;
+  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm) return null;
   const flat = readFlatMsaSnapshot(fm);
   if (flat) return flat;

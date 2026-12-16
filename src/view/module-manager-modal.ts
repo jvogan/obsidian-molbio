@@ -111,6 +111,19 @@ import { MolBioModal } from "./molbio-modal";
 import { confirmDialog, promptDialog } from "./modal-utils";
 import { notify } from "../util/notify";
 
+async function copyModuleText(text: string, label: string): Promise<void> {
+  try {
+    if (!navigator.clipboard?.writeText) {
+      notify.copyFailed("no-api");
+      return;
+    }
+    await navigator.clipboard.writeText(text);
+    notify.copied(label);
+  } catch {
+    notify.copyFailed("manual");
+  }
+}
+
 export interface ModuleManagerPlugin {
   app: App;
   settings: {
@@ -384,7 +397,7 @@ export class ModuleManagerModal extends MolBioModal {
           "aria-description": tab.desc,
           "data-full-text": tab.desc,
         },
-      }) as HTMLButtonElement;
+      });
       btn.toggleClass("is-active", moduleManagerTopTab(this.activeTab) === tab.id);
       tabButtons.push({ id: tab.id, button: btn });
     }
@@ -563,7 +576,7 @@ export class ModuleManagerModal extends MolBioModal {
           "aria-description": filter.desc,
           "data-module-filter": filter.id,
         },
-      }) as HTMLButtonElement;
+      });
       chip.addEventListener("click", () => {
         if (this.activeTab === filter.id) return;
         this.activeTab = filter.id;
@@ -649,7 +662,7 @@ export class ModuleManagerModal extends MolBioModal {
           "data-setup-action": `capability-${info.id}`,
           "data-setup-capability": info.id,
         },
-      }) as HTMLButtonElement;
+      });
       choice.toggleClass("is-active", selected);
       const icon = choice.createSpan({ cls: "molbio-module-setup-capability-icon" });
       setIcon(icon, info.icon);
@@ -674,7 +687,7 @@ export class ModuleManagerModal extends MolBioModal {
     const recipesRow = choices.createEl("button", {
       cls: "molbio-module-setup-capability molbio-module-setup-capability--recipes",
       attr: { type: "button", "aria-pressed": String(recipesView), "data-setup-action": "capability-recipes" },
-    }) as HTMLButtonElement;
+    });
     recipesRow.toggleClass("is-active", recipesView);
     setIcon(recipesRow.createSpan({ cls: "molbio-module-setup-capability-icon" }), "file-plus");
     const recipesText = recipesRow.createSpan({ cls: "molbio-module-setup-capability-text" });
@@ -773,7 +786,7 @@ export class ModuleManagerModal extends MolBioModal {
           "data-setup-action": `tool-${recipe.id}`,
           ...(unsupported ? { "aria-description": unsupported } : {}),
         },
-      }) as HTMLButtonElement;
+      });
       button.toggleClass("is-active", recipe.id === selected.id);
       button.toggleClass("is-unsupported", !!unsupported);
       button.addEventListener("click", () => {
@@ -879,7 +892,7 @@ export class ModuleManagerModal extends MolBioModal {
     if (!find && (!present || recipe.setup.presetHelperId)) void this.findSetupTool(recipe, false);
     if (present && !find?.showResults) {
       const body = this.setupStep(list, "locate", 1, title, "done");
-      this.setupMessage(body, `Using ${config!.commandPath}.`, "ok");
+      this.setupMessage(body, `Using ${config.commandPath}.`, "ok");
       const actions = body.createDiv({ cls: "molbio-module-setup-actions" });
       this.setupButton(actions, `Find ${program} again`, "search", `find-${recipe.id}`, () => void this.findSetupTool(recipe));
       this.renderSetupChooseFile(body, recipe);
@@ -893,7 +906,7 @@ export class ModuleManagerModal extends MolBioModal {
     // While other copies are listed, the program in use stays listed first and the later steps keep their state.
     // A deleted chosen program is not offered from stale discovery results.
     const candidates = present
-      ? [{ path: config!.commandPath! }, ...(find?.candidates ?? []).filter((candidate) => candidate.path !== config!.commandPath)] : (find?.candidates ?? []).filter(candidate => candidate.path !== config?.commandPath);
+      ? [{ path: config.commandPath }, ...(find?.candidates ?? []).filter((candidate) => candidate.path !== config.commandPath)] : (find?.candidates ?? []).filter(candidate => candidate.path !== config?.commandPath);
     if (!find || find.status === "finding") {
       this.setupMessage(body, `Looking for ${program} in the usual install folders and conda environments…`).setAttribute("role", "status");
     } else if (candidates.length === 0 && !find.candidates.length) {
@@ -1039,7 +1052,7 @@ export class ModuleManagerModal extends MolBioModal {
     const picker = row.createEl("input", {
       cls: "molbio-module-setup-file-input",
       attr: { type: "file", tabindex: "-1", "aria-hidden": "true" },
-    }) as HTMLInputElement;
+    });
     picker.addEventListener("change", () => {
       const file = picker.files?.[0];
       const path = file ? localFilePath(file) : "";
@@ -1051,7 +1064,7 @@ export class ModuleManagerModal extends MolBioModal {
     label.createSpan({ cls: "molbio-module-setup-path-label", text: "or path" });
     const input = label.createEl("input", {
       attr: { type: "text", placeholder: `/path/to/${recipe.setup.executableNames[0] ?? "tool"}`, "aria-label": `Full path to ${recipe.setup.programName ?? recipe.setup.toolName}`, spellcheck: "false", "data-setup-action": `path-${recipe.id}` },
-    }) as HTMLInputElement;
+    });
     // A redraw recreates the field; keep what the person typed.
     input.value = this.setupPathDrafts.get(recipe.id) ?? "";
     input.addEventListener("input", () => { this.setupPathDrafts.set(recipe.id, input.value); });
@@ -1421,7 +1434,7 @@ export class ModuleManagerModal extends MolBioModal {
     label.createSpan({ cls: "molbio-module-setup-path-label", text: "DOI" });
     const input = label.createEl("input", {
       attr: { type: "text", placeholder: "10.1093/molbev/mst010", "aria-label": "DOI", spellcheck: "false", "data-setup-action": `doi-input-${recipe.id}` },
-    }) as HTMLInputElement;
+    });
     input.value = state.doi ?? "";
     input.readOnly = !!state.busy;
     input.addEventListener("input", () => { this.setupUse.set(recipe.id, { ...(this.setupUse.get(recipe.id) ?? {}), doi: input.value }); });
@@ -1824,7 +1837,7 @@ export class ModuleManagerModal extends MolBioModal {
       const activeRun = this.activeModuleRuns.get(config.id);
       if (activeRun) {
         for (const button of Array.from(actions.querySelectorAll("button"))) {
-          this.setModuleRunActionBusy(button as HTMLButtonElement, activeRun);
+          this.setModuleRunActionBusy(button, activeRun);
         }
         this.renderModuleRunState(actions, config, activeRun);
       }
@@ -1916,7 +1929,7 @@ export class ModuleManagerModal extends MolBioModal {
     let guideScanIndexSnapshot: GuideScanIndexSnapshot | undefined;
     const result = await this.startModuleRun(initial.id, "fixture-test", async (signal) => {
       if (guideScanReference) guideScanIndexSnapshot = await captureGuideScanIndexSnapshot(guideScanReference, signal);
-      const runResult = await runLocalModuleCommand(probeEvidence!, fixture.input, { purpose: "fixture-test", signal, vaultRoot });
+      const runResult = await runLocalModuleCommand(probeEvidence, fixture.input, { purpose: "fixture-test", signal, vaultRoot });
       if (runResult.ok && guideScanIndexSnapshot) await assertGuideScanIndexSnapshotCurrent(guideScanIndexSnapshot);
       return runResult;
     });
@@ -2752,8 +2765,7 @@ export class ModuleManagerModal extends MolBioModal {
   }
 
   private async copyModuleJson(moduleConfig: LocalModuleConfig): Promise<void> {
-    await navigator.clipboard.writeText(JSON.stringify(moduleConfig, null, 2));
-    notify.copied("module JSON");
+    await copyModuleText(JSON.stringify(moduleConfig, null, 2), "module JSON");
   }
 
   private async copyAgentPrompt(): Promise<void> {
@@ -2773,14 +2785,12 @@ export class ModuleManagerModal extends MolBioModal {
       "Call molbio_submit_module_draft with the config object. Do not run the proposed command.",
       "Tell the user to click Review in the MolBio notice. Only the user can approve the module in MolBio Module Manager.",
     ].join("\n");
-    await navigator.clipboard.writeText(prompt);
-    notify.copied("agent module prompt");
+    await copyModuleText(prompt, "agent module prompt");
   }
 
   private async copyRecipePrompt(recipe: ModuleRecipe): Promise<void> {
     const commands = recipe.setup ? moduleSetupInstallCommands(recipe.setup, this.setupOptions.platform) : [];
-    await navigator.clipboard.writeText(buildModuleAgentPrompt(recipe.config, commands));
-    notify.copied(`${recipe.label} prompt`);
+    await copyModuleText(buildModuleAgentPrompt(recipe.config, commands), `${recipe.label} prompt`);
   }
 
   private selectedRecipe(): ModuleRecipe | null {
@@ -3156,7 +3166,7 @@ class ModuleConfigModal extends MolBioModal {
       } else if (!draft.agentEnabled) {
         draft = clearLocalModuleAgentApproval(draft);
       }
-      const modules = ((this.plugin.settings.moduleConfigs ?? []) as LocalModuleConfig[]).map((m) => normalizeLocalModuleConfig(m));
+      const modules = (this.plugin.settings.moduleConfigs ?? []).map((m) => normalizeLocalModuleConfig(m));
       if (draftRecord) {
         // This editor opened on one review of an agent draft. If another
         // window approved, rejected or edited it since, saving this form
@@ -3220,7 +3230,7 @@ class ModuleConfigModal extends MolBioModal {
   private input(parent: HTMLElement, labelText: string, value: string, placeholder: string): HTMLInputElement {
     const label = parent.createEl("label", { cls: "molbio-module-field" });
     label.createSpan({ text: labelText });
-    const input = label.createEl("input", { attr: { type: "text", placeholder } }) as HTMLInputElement;
+    const input = label.createEl("input", { attr: { type: "text", placeholder } });
     input.value = value;
     return input;
   }
@@ -3232,7 +3242,7 @@ class ModuleConfigModal extends MolBioModal {
     placeholder: string,
   ): { values: () => string[]; onChange: (cb: () => void) => void } {
     const wrap = parent.createDiv({ cls: "molbio-module-arg-list" });
-    wrap.createEl("span", { cls: "molbio-module-arg-list-label", text: labelText });
+    wrap.createSpan({ cls: "molbio-module-arg-list-label", text: labelText });
     const rows = wrap.createDiv({ cls: "molbio-module-arg-list-rows" });
     const toolbar = wrap.createDiv({ cls: "molbio-module-arg-list-toolbar" });
     const listeners = new Set<() => void>();
@@ -3252,7 +3262,7 @@ class ModuleConfigModal extends MolBioModal {
             placeholder,
             "aria-label": `${labelText} ${i + 1}`,
           },
-        }) as HTMLInputElement;
+        });
         input.value = values[i];
         input.addEventListener("input", () => {
           values = currentValues();
@@ -3328,7 +3338,7 @@ class ModuleConfigModal extends MolBioModal {
   private textarea(parent: HTMLElement, labelText: string, value: string, placeholder: string): HTMLTextAreaElement {
     const label = parent.createEl("label", { cls: "molbio-module-field" });
     label.createSpan({ text: labelText });
-    const input = label.createEl("textarea", { attr: { placeholder } }) as HTMLTextAreaElement;
+    const input = label.createEl("textarea", { attr: { placeholder } });
     input.value = value;
     input.rows = 3;
     return input;
@@ -3337,7 +3347,7 @@ class ModuleConfigModal extends MolBioModal {
   private select<T extends string>(parent: HTMLElement, labelText: string, values: T[], value: T): HTMLSelectElement {
     const label = parent.createEl("label", { cls: "molbio-module-field" });
     label.createSpan({ text: labelText });
-    const select = label.createEl("select") as HTMLSelectElement;
+    const select = label.createEl("select");
     for (const entry of values) select.createEl("option", { value: entry, text: entry });
     select.value = value;
     return select;
@@ -3345,7 +3355,7 @@ class ModuleConfigModal extends MolBioModal {
 
   private checkbox(parent: HTMLElement, labelText: string, checked: boolean): HTMLInputElement {
     const label = parent.createEl("label", { cls: "molbio-module-checkbox" });
-    const input = label.createEl("input", { attr: { type: "checkbox" } }) as HTMLInputElement;
+    const input = label.createEl("input", { attr: { type: "checkbox" } });
     input.checked = checked;
     label.createSpan({ text: labelText });
     return input;
@@ -3372,7 +3382,7 @@ class ModuleImportModal extends MolBioModal {
     const textarea = this.contentEl.createEl("textarea", {
       cls: "molbio-module-import-text",
       attr: { "aria-label": "Module JSON" },
-    }) as HTMLTextAreaElement;
+    });
     textarea.rows = 12;
     const preview = this.contentEl.createDiv({ cls: "molbio-module-preview" });
     preview.createEl("h4", { text: "Validated preview" });
@@ -3426,7 +3436,7 @@ class ModuleImportModal extends MolBioModal {
         return { validation: null };
       }
       const parsedConfig = parsed as Partial<LocalModuleConfig>;
-      const existing = ((this.plugin.settings.moduleConfigs ?? []) as LocalModuleConfig[])
+      const existing = (this.plugin.settings.moduleConfigs ?? [])
         .map((m) => normalizeLocalModuleConfig(m))
         .find((m) => m.id === normalizeLocalModuleConfig(parsedConfig).id);
       // Older exported JSON may not know about newer contract metadata. Merge
@@ -3472,7 +3482,7 @@ class ModuleImportModal extends MolBioModal {
       }
       const confirmed = await confirmDialog(this.app, {
         title: "Import disabled adapter draft?",
-        message: `Import "${validation.normalized.label}" as a disabled draft? It will not execute or be visible to agents until you review it, probe/test it, and explicitly enable it.`,
+        message: `Import saves "${validation.normalized.label}" as a disabled draft without running it. Probe and Test Adapter can run the command while disabled. Test Adapter may send sample data and a configured token to the endpoint. Routine runs require enablement. Agent access requires separate approval.`,
         confirmText: "Import disabled draft",
         cancelText: "Cancel",
         destructive: true,
@@ -3481,7 +3491,7 @@ class ModuleImportModal extends MolBioModal {
         status.createEl("p", { text: "Import canceled. No module settings were changed." });
         return;
       }
-      const modules = ((this.plugin.settings.moduleConfigs ?? []) as LocalModuleConfig[]).map((m) => normalizeLocalModuleConfig(m));
+      const modules = (this.plugin.settings.moduleConfigs ?? []).map((m) => normalizeLocalModuleConfig(m));
       const staged = stageImportedLocalModuleConfig(validation.normalized);
       this.plugin.settings.moduleConfigs = [
         ...modules.filter((m) => m.id !== staged.id),
@@ -3524,10 +3534,7 @@ class ModuleAgentPromptModal extends MolBioModal {
     createActionButton(footer, {
       text: "Copy agent prompt",
       cta: true,
-      onClick: async () => {
-        await navigator.clipboard.writeText(render());
-        notify.copied("agent adapter prompt");
-      },
+      onClick: () => { void copyModuleText(render(), "agent adapter prompt"); },
     });
     for (const field of [toolName, intent]) {
       field.addEventListener("input", render);
@@ -3539,7 +3546,7 @@ class ModuleAgentPromptModal extends MolBioModal {
   private input(parent: HTMLElement, labelText: string, value: string, placeholder: string): HTMLInputElement {
     const label = parent.createEl("label", { cls: "molbio-module-field" });
     label.createSpan({ text: labelText });
-    const input = label.createEl("input", { attr: { type: "text", placeholder } }) as HTMLInputElement;
+    const input = label.createEl("input", { attr: { type: "text", placeholder } });
     input.value = value;
     return input;
   }
@@ -3547,7 +3554,7 @@ class ModuleAgentPromptModal extends MolBioModal {
   private textarea(parent: HTMLElement, labelText: string, value: string, placeholder: string): HTMLTextAreaElement {
     const label = parent.createEl("label", { cls: "molbio-module-field" });
     label.createSpan({ text: labelText });
-    const input = label.createEl("textarea", { attr: { placeholder } }) as HTMLTextAreaElement;
+    const input = label.createEl("textarea", { attr: { placeholder } });
     input.value = value;
     input.rows = 4;
     return input;
@@ -3592,18 +3599,16 @@ class ModuleRunResultModal extends MolBioModal {
     const save = createActionButton(footer, {
       text: "Save report",
       cta: true,
-      onClick: async () => {
+      onClick: () => {
         if (save.disabled || !this.isModalSessionCurrent(session)) return;
         save.disabled = true;
         save.setAttribute("aria-busy", "true");
-        try {
-          await this.saveReport(session);
-        } catch (error) {
-          notify.error("Save module report", error);
-        } finally {
-          save.disabled = false;
-          save.removeAttribute("aria-busy");
-        }
+        void this.saveReport(session)
+          .catch((error) => notify.error("Save module report", error))
+          .finally(() => {
+            save.disabled = false;
+            save.removeAttribute("aria-busy");
+          });
       },
     });
   }

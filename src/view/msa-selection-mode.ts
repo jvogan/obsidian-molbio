@@ -505,11 +505,11 @@ class MSASelectionModeController {
         });
 
         const info = row.createDiv({ cls: "molbio-selection-cart-item-info" });
-        info.createEl("span", {
+        info.createSpan({
           cls: "molbio-selection-cart-item-name",
           text: item.name,
         });
-        info.createEl("span", {
+        info.createSpan({
           cls: "molbio-selection-cart-item-source",
           text: item.sourceLabel,
         });
@@ -517,7 +517,7 @@ class MSASelectionModeController {
         const right = row.createDiv({ cls: "molbio-selection-cart-item-right" });
 
         if (item.lengthBp > 0) {
-          right.createEl("span", {
+          right.createSpan({
             cls: "molbio-selection-cart-item-bp",
             text: `${item.lengthBp.toLocaleString()} bp`,
           });

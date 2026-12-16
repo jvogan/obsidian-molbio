@@ -201,7 +201,7 @@ export function buildNotionCsvExports(input: {
     const subject: NotebookReviewSubject = {
       kind, name: noteTitle(note), path: note.path, frontmatter: fm, content: note.content,
       molbioId: noteId(note, kind),
-      hasSequence: typeof fm["molbio-has-sequence"] === "boolean" ? fm["molbio-has-sequence"] as boolean
+      hasSequence: typeof fm["molbio-has-sequence"] === "boolean" ? fm["molbio-has-sequence"]
         : typeof fm["has-sequence"] === "boolean" ? fm["has-sequence"] : null,
       staleMetadata: kind === "plasmid" && (
         fm["molbio-last-sync"] == null

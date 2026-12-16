@@ -38,7 +38,7 @@ export function notebookExportLinkInclusion(
 export function extractLightweightExportFrontmatter(content: string): Record<string, unknown> | undefined {
   const match = content.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---(?:[ \t]*\r?\n|$)/);
   if (!match) return undefined;
-  if (/^\s*[\[{]/.test(match[1])) {
+  if (/^\s*[[{]/.test(match[1])) {
     if (match[1].length > 65_536) return undefined;
     try {
       const value = JSON.parse(match[1]);

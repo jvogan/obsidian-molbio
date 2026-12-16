@@ -22,6 +22,7 @@ import { sha256HexFromBytes } from "./notebook-checksum";
 import { computeVaultRevision, normalizeVaultRevision, type VaultRevision } from "./vault-revision";
 import { vaultPathLockKey, withVaultPathLocks } from "./vault-write-lock";
 import { isManagedExportPath } from "./notebook-export-root";
+import { asError } from "./util/safe-error";
 import { generatedFolder } from "./molbio-folders";
 import { attestAbifArtifact, sanitizeAbifForTransfer, type AbifArtifactAttestation } from "./plasmid/ab1-attest";
 
@@ -159,6 +160,7 @@ export interface ArtifactScanInspection {
 /** Minimal Obsidian-vault surface used by the Inbox registration service. */
 export interface AuthoritativeArtifactVaultApp {
   vault?: {
+    configDir?: string;
     getAbstractFileByPath?: (path: string) => unknown;
     readBinary?: (
       file: unknown,
@@ -320,7 +322,7 @@ export async function readVaultBinaryWithTimeout(
       }, boundedTimeout);
       readPromise.then(
         (value) => cancelled || signal?.aborted ? reject(createAbortError()) : resolve(value),
-        (error) => cancelled || signal?.aborted ? reject(createAbortError()) : reject(error),
+        (error: unknown) => reject(cancelled || signal?.aborted ? createAbortError() : asError(error, "Artifact read failed.")),
       );
     });
   } finally {
@@ -391,6 +393,8 @@ const KIND_RANK: Record<ResearchArtifactKind, number> = {
   other: 15,
 };
 
+// Offline file lists can contain settings copied from a different vault.
+// Keep the default directory excluded even when the active vault uses a custom one.
 const GENERATED_DIR_SEGMENTS = new Set([
   ".git",
   ".obsidian",
@@ -401,6 +405,19 @@ const GENERATED_DIR_SEGMENTS = new Set([
   ".cache",
   "__macosx",
 ]);
+
+export function isArtifactConfigPath(path: string, configDir?: string): boolean {
+  const directory = normalizePath(configDir ?? "").normalize("NFC").toLowerCase();
+  if (!directory) return false;
+  const candidate = normalizePath(path).normalize("NFC").toLowerCase();
+  return candidate === directory || candidate.startsWith(`${directory}/`);
+}
+
+function assertOutsideArtifactConfig(path: string, configDir?: string): void {
+  if (isArtifactConfigPath(path, configDir)) {
+    throw new Error("Choose a file outside the vault configuration directory.");
+  }
+}
 
 const GENERATED_FILE_NAMES = new Set([
   ".ds_store",
@@ -727,7 +744,7 @@ export function inspectAuthoritativeArtifactBytes(input: AuthoritativeArtifactBy
  * revision, and scan evidence are all re-derived from the same binary read.
  */
 export async function buildAuthoritativeArtifactRecord(
-  app: AuthoritativeArtifactVaultApp | unknown,
+  app: unknown,
   input: AuthoritativeArtifactRecordInput,
 ): Promise<AuthoritativeArtifactRecord> {
   if (!input || typeof input !== "object" || !input.artifact || typeof input.artifact !== "object") {
@@ -743,6 +760,7 @@ export async function buildAuthoritativeArtifactRecord(
   if (!vault || typeof vault.getAbstractFileByPath !== "function") {
     throw new Error("Cannot register artifact: vault resolution APIs are unavailable.");
   }
+  assertOutsideArtifactConfig(normalizedPath, vault.configDir);
   const file = vault.getAbstractFileByPath(normalizedPath);
   if (!file || isArtifactVaultFolderLike(file)) {
     throw new Error(`Cannot register artifact: source file was not found in the vault: ${normalizedPath}.`);
@@ -846,7 +864,7 @@ export async function buildAuthoritativeArtifactRecord(
  * note revision in its atomic callback before replacing it.
  */
 export async function writeAuthoritativeArtifactRecord(
-  app: AuthoritativeArtifactVaultApp | unknown,
+  app: unknown,
   record: AuthoritativeArtifactRecord,
   options: AuthoritativeArtifactRecordWriteOptions,
 ): Promise<AuthoritativeArtifactRecordWriteResult> {
@@ -865,6 +883,7 @@ export async function writeAuthoritativeArtifactRecord(
     throw new Error("Cannot write artifact record: vault APIs are unavailable.");
   }
 
+  assertOutsideArtifactConfig(path, vault.configDir);
   return withVaultPathLocks(
     vault as object,
     [vaultPathLockKey(source), vaultPathLockKey(path)],
@@ -880,15 +899,16 @@ export async function writeAuthoritativeArtifactRecord(
         ) {
           throw new Error("Cannot write artifact record safely: create rollback API is unavailable.");
         }
-        await vault.create(path, record.note.markdown);
+        const created = await vault.create(path, record.note.markdown) ?? vault.getAbstractFileByPath!(path);
+        const ownsRecord = captureArtifactRecordOwner(vault, path, created);
         try {
           await verifyAuthoritativeArtifactRecordSource(app, record);
         } catch (error) {
           try {
-            await removeCreatedArtifactRecord(vault, path, record.note.markdown);
+            await removeCreatedArtifactRecord(vault, path, created, record.note.markdown, ownsRecord);
           } catch (rollbackError) {
             const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-            throw new Error(`${error instanceof Error ? error.message : String(error)} Destination cleanup failed: ${rollbackMessage}`);
+            throw new Error(`${error instanceof Error ? error.message : String(error)} Destination cleanup failed for ${path}: ${rollbackMessage}`);
           }
           throw error;
         }
@@ -943,7 +963,7 @@ export async function writeAuthoritativeArtifactRecord(
 
 /** Capture a destination note revision before collision confirmation. */
 export async function readAuthoritativeArtifactRecordRevision(
-  app: AuthoritativeArtifactVaultApp | unknown,
+  app: unknown,
   rawPath: string,
 ): Promise<VaultRevision> {
   const path = cleanText(rawPath);
@@ -952,6 +972,7 @@ export async function readAuthoritativeArtifactRecordRevision(
   if (!vault || typeof vault.getAbstractFileByPath !== "function") {
     throw new Error("Cannot read artifact record revision: vault APIs are unavailable.");
   }
+  assertOutsideArtifactConfig(path, vault.configDir);
   const file = vault.getAbstractFileByPath(normalizeArtifactSourcePath(path));
   if (!file || isArtifactVaultFolderLike(file)) throw new Error(`Cannot read artifact record revision: note was not found: ${path}.`);
   return readVaultTextRevision(vault, file, path);
@@ -961,7 +982,7 @@ export async function readAuthoritativeArtifactRecordRevision(
  * note is valid only for the exact byte revision that produced its evidence;
  * a changed source must leave the destination untouched. */
 async function verifyAuthoritativeArtifactRecordSource(
-  app: AuthoritativeArtifactVaultApp | unknown,
+  app: unknown,
   record: AuthoritativeArtifactRecord,
 ): Promise<void> {
   const artifact = record.registration?.artifact ?? record.object?.artifacts?.[0];
@@ -974,6 +995,7 @@ async function verifyAuthoritativeArtifactRecordSource(
   if (!vault || typeof vault.getAbstractFileByPath !== "function" || typeof vault.readBinary !== "function") {
     throw new Error("Cannot write artifact record: authoritative source read APIs are unavailable.");
   }
+  assertOutsideArtifactConfig(path, vault.configDir);
   const file = vault.getAbstractFileByPath(path);
   if (!file || isArtifactVaultFolderLike(file)) {
     throw new Error(`Cannot write artifact record: source file was not found in the vault: ${path}.`);
@@ -1042,20 +1064,32 @@ function normalizeArtifactSourcePath(path: string): string {
     .join("/");
 }
 
+/** Capture ownership before checking the source again. A replacement can have
+ * identical content, and an original file can move while a read is pending. */
+function captureArtifactRecordOwner(
+  vault: NonNullable<AuthoritativeArtifactVaultApp["vault"]>,
+  path: string,
+  created: unknown,
+): () => boolean {
+  if (!created || typeof created !== "object" || isArtifactVaultFolderLike(created)) return () => false;
+  const file = created as { path?: string; stat?: { size?: number; mtime?: number; ctime?: number } };
+  const { size, mtime, ctime } = file.stat ?? {};
+  return () => file.path === path && vault.getAbstractFileByPath?.(path) === created
+    && !isArtifactVaultFolderLike(file)
+    && file.stat?.size === size && file.stat?.mtime === mtime && file.stat?.ctime === ctime;
+}
+
 async function removeCreatedArtifactRecord(
   vault: NonNullable<AuthoritativeArtifactVaultApp["vault"]>,
   path: string,
+  created: unknown,
   expectedContent: string,
+  ownsRecord: () => boolean,
 ): Promise<void> {
-  const created = vault.getAbstractFileByPath?.(path);
-  if (!created) return;
-  if (isArtifactVaultFolderLike(created)) {
-    throw new Error(`created destination is unexpectedly a folder: ${path}`);
-  }
   const read = vault.read ?? vault.cachedRead;
   if (typeof read !== "function") throw new Error("destination cleanup read API is unavailable");
-  const currentContent = await read.call(vault, created);
-  if (currentContent !== expectedContent) {
+  if (!ownsRecord() || await read.call(vault, created) !== expectedContent || !ownsRecord()
+    || await read.call(vault, created) !== expectedContent || !ownsRecord()) {
     throw new Error("destination changed during cleanup; refusing to delete a newer edit");
   }
   const cleanupErrors: string[] = [];
@@ -1070,18 +1104,12 @@ async function removeCreatedArtifactRecord(
   if (vault.getAbstractFileByPath?.(path)) {
     if (typeof vault.trash === "function") {
       try {
-        const current = vault.getAbstractFileByPath?.(path);
-        if (current && !isArtifactVaultFolderLike(current)) {
-          // A failed delete attempt may yield to another vault writer. Re-read
-          // immediately before the fallback trash operation so cleanup never
-          // treats an earlier equality check as permission to remove a newer
-          // user edit.
-          const latestContent = await read(current);
-          if (latestContent !== expectedContent) {
-            throw new Error("destination changed during cleanup; refusing to trash a newer edit");
-          }
-          await vault.trash(current, true);
+        // A failed delete may yield to another writer. Re-read through the
+        // vault receiver and recheck ownership before the fallback.
+        if (!ownsRecord() || await read.call(vault, created) !== expectedContent || !ownsRecord()) {
+          throw new Error("destination changed during cleanup; refusing to trash a newer edit");
         }
+        await vault.trash(created, true);
       } catch (error) {
         cleanupErrors.push(error instanceof Error ? error.message : String(error));
       }
@@ -2356,10 +2384,10 @@ function readBase64CandidateDetailed(value: string): { candidate: string; rawLen
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index];
     const trimmed = line.trim();
-    if (!/^\s+/.test(line) || !trimmed || !/^[A-Za-z0-9+/_=\-]+$/.test(trimmed)) break;
+    if (!/^\s+/.test(line) || !trimmed || !/^[A-Za-z0-9+/_=-]+$/.test(trimmed)) break;
     raw += `\n${line}`;
   }
-  const unwrapped = raw.replace(/^[\s\[({<]*["'`]?\s*/, "");
+  const unwrapped = raw.replace(/^[\s[({<]*["'`]?\s*/, "");
   const candidateRaw = unwrapped.slice(0, MAX_BASE64_CANDIDATE_CHARS + 256).match(/^[A-Za-z0-9+/_=\-\s]+/)?.[0];
   if (!candidateRaw) return undefined;
   const compact = candidateRaw.replace(/\s+/g, "");
@@ -2395,7 +2423,7 @@ function decodeBoundedBase64CandidateDetailed(candidate: string): { value: strin
 }
 
 function candidateEndsAtWindowBoundary(value: string, candidate: string): boolean {
-  const unwrapped = value.replace(/^[\s\[({<]*["'`]?\s*/, "");
+  const unwrapped = value.replace(/^[\s[({<]*["'`]?\s*/, "");
   const windowValue = unwrapped.slice(0, MAX_BASE64_CANDIDATE_CHARS + 256);
   const raw = windowValue.match(/^[A-Za-z0-9+/_=\-\s]+/)?.[0] ?? "";
   return raw.length === windowValue.length && raw.replace(/\s+/g, "").endsWith(candidate);

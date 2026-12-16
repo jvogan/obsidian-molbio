@@ -7,10 +7,11 @@
  * frontmatter parsing live here. The modal stays a pure rendering layer
  * driven by the typed graph from `src/construct-deps.ts`.
  */
+import { viewAction } from "./view-action";
 import { readFirstString, readStringList } from "../graph-frontmatter-values";
 import { App, TFile } from "obsidian";
 import { notify } from "../util/notify";
-import { sequenceNoteDepKind, type ConstructDepKind, type ConstructDepNote } from "../construct-deps";
+import { sequenceNoteDepKind, type ConstructDepNote } from "../construct-deps";
 import { isRepairStubFrontmatter } from "../notebook-repair-policy";
 import { isLabelOnlySource } from "./lineage-source-labels";
 import { ConstructDepsModal, type ConstructDepsModalPlugin } from "./construct-deps-modal";
@@ -91,9 +92,7 @@ function runOpen(
     plugin,
     { pendingData: true },
   );
-  modal.setRetargetHandler(() => {
-    void retargetConstructDepsModal(app, modal);
-  });
+  modal.setRetargetHandler(viewAction("Refresh dependencies", () => retargetConstructDepsModal(app, modal)));
 
   try {
     modal.open();
@@ -102,8 +101,10 @@ function runOpen(
     return;
   }
 
+  const isOpen = () => modal.contentEl?.isConnected !== false;
   const load = (): void => {
-    queueMicrotask(async () => {
+    queueMicrotask(viewAction("Load construct dependencies", async () => {
+      if (!isOpen()) return;
       try {
         const notes = await collectConstructDepNotes(app);
         const identityLookup = await identityLookupForApp(app);
@@ -112,14 +113,16 @@ function runOpen(
         const currentPath = hubTargetPath !== undefined
           ? targetPath
           : targetPath || (resolveActivePlasmidFile(app)?.path ?? "");
+        if (!isOpen()) return;
         modal.setData({ targetPath: currentPath, notes, identityLookup });
       } catch (err) {
+        if (!isOpen()) return;
         modal.setError(err, () => {
           modal.setSkeleton();
           load();
         });
       }
-    });
+    }));
   };
   load();
 }
@@ -179,7 +182,7 @@ export async function collectConstructDepNotes(app: App): Promise<ConstructDepNo
     if (file.extension.toLowerCase() !== "md") continue;
     if (!isDefaultScopePath(file.path, { exportRoots })) continue;
     const cache = app.metadataCache.getFileCache(file);
-    const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+    const fm = cache?.frontmatter ?? null;
     if (isRepairStubFrontmatter(fm)) continue;
 
     const parents: string[] = [];
@@ -195,7 +198,7 @@ export async function collectConstructDepNotes(app: App): Promise<ConstructDepNo
       : [];
     let operationOutput: string | undefined;
     let operationKind: string | undefined;
-    let kind: ConstructDepKind | string | undefined;
+    let kind: string | undefined;
 
     if (fm) {
       for (const key of PARENT_KEYS) parents.push(...readStringList(fm[key]));
@@ -316,11 +319,11 @@ export async function collectConstructDepNotes(app: App): Promise<ConstructDepNo
   for (const note of notes) {
     if (note.kind) continue;
     const folder = note.path.split("/")[0]?.toLowerCase() ?? "";
-    if (folder.startsWith("primer")) (note as ConstructDepNote).kind = "primer";
-    else if (folder.startsWith("source") || folder.startsWith("addgene")) (note as ConstructDepNote).kind = "source";
-    else if (folder.startsWith("part")) (note as ConstructDepNote).kind = "part";
-    else if (folder.startsWith("construct")) (note as ConstructDepNote).kind = "construct";
-    else (note as ConstructDepNote).kind = "plasmid";
+    if (folder.startsWith("primer")) note.kind = "primer";
+    else if (folder.startsWith("source") || folder.startsWith("addgene")) note.kind = "source";
+    else if (folder.startsWith("part")) note.kind = "part";
+    else if (folder.startsWith("construct")) note.kind = "construct";
+    else note.kind = "plasmid";
   }
   return notes;
 }

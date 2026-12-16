@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { MULTIPART_OMISSION } from "../plasmid/multipart-guard";
 /**
  * pcr-modal.ts — Virtual PCR simulation modal.
@@ -965,16 +966,17 @@ export class PcrModal extends MolBioModal {
           ?? this.openingPlasmidFile?.path
           ?? resolveActivePlasmidFile(this.app)?.path;
         if (this.availablePlasmids.some(p => p.path === preferred)) picker.value = preferred!;
-        createActionButton(actionsEl, { text: "Add sequence…", cta: true, onClick: async () => {
+        createActionButton(actionsEl, { text: "Add sequence…", cta: true, onClick: viewAction("Open sequence recovery", async () => {
           const file = this.app.vault.getAbstractFileByPath(picker.value);
           if (!(file instanceof TFile)) { notify.warn("The selected plasmid is unavailable."); return; }
           const { SequenceRecoveryModal } = await import("./sequence-recovery-modal");
+          if (!picker.isConnected) return;
           this.closeNow();
           new SequenceRecoveryModal({ app: this.app, file, onApplied: () => {
             new PcrModal(this.app, { suggestedTemplate: file, polymerase: this.polymerase,
               preloadedPrimerPair: this.preloadedPrimerPair }).open();
           } }).open();
-        } });
+        }) });
       }
       createActionButton(actionsEl, {
         text: "Create new plasmid…",
@@ -1391,8 +1393,8 @@ export class PcrModal extends MolBioModal {
     const saved = draft.savedPrimers ?? {};
     const library = Object.keys(saved).length ? findActivePrimerLibraryFile(this.app)?.path : undefined;
     const namesInForce = (["forward", "reverse"] as const).every((direction) => !saved[direction]
-      || (saved[direction]!.path === library
-        && saved[direction]!.sequence === (direction === "forward" ? this.fwdPrimerValue : this.revPrimerValue).replace(/\s+/g, "").toUpperCase()));
+      || (saved[direction].path === library
+        && saved[direction].sequence === (direction === "forward" ? this.fwdPrimerValue : this.revPrimerValue).replace(/\s+/g, "").toUpperCase()));
     const nothingToRestore = sameFwd && sameRev && sameMismatch && namesInForce;
     const draftIsBlank = !draft.fwdPrimerValue.trim() && !draft.revPrimerValue.trim();
     if (nothingToRestore || draftIsBlank) {
@@ -2110,7 +2112,7 @@ export class PcrModal extends MolBioModal {
       if (generation !== this.pcrGeneration) return;
       vp = vaultPlasmidFromSourceSnapshot(vp, sourceSnapshot);
       this.availablePlasmids = this.availablePlasmids.map((candidate) =>
-        candidate.path === vp!.path ? vp! : candidate,
+        candidate.path === vp.path ? vp : candidate,
       );
     } catch (err) {
       if (generation !== this.pcrGeneration) return;
@@ -2400,7 +2402,7 @@ export class PcrModal extends MolBioModal {
     const productNameInput = nameRow.createEl("input", {
       cls: "molbio-pcr-input molbio-pcr-product-name",
       attr: { id: `molbio-pcr-product-name-${idx}`, type: "text" },
-    }) as HTMLInputElement;
+    });
     productNameInput.value = suggestedPcrProductName(sourceVp.name, this.fwdPrimerValue, this.revPrimerValue, idx);
 
     const productName = () => productNameInput.value.trim() || suggestedPcrProductName(sourceVp.name, this.fwdPrimerValue, this.revPrimerValue, idx);
@@ -2574,7 +2576,7 @@ export class PcrModal extends MolBioModal {
       const names = direction === "pair" ? saved : [saved[direction === "forward" ? 0 : 1]];
       button.disabled = names.every(Boolean);
       button.setText(button.disabled ? `${direction === "pair" ? "Pair saved" : "Saved"} as ${names.join(" / ")}` : button.dataset.label!);
-      button.setAttribute("aria-label", button.textContent!);
+      button.setAttribute("aria-label", button.textContent);
       button.style.display = pairSaved && direction !== "pair" ? "none" : "";
     });
     if (clicked && !clicked.disabled && clicked.isConnected) {
@@ -2663,7 +2665,7 @@ export class PcrModal extends MolBioModal {
       new SaveToLibraryDialog(this.app, first.sequence, first.tm, first.gc, saved[0] ? "reverse" : "forward", onSaved, {
         ...first,
         templatePath: template.path,
-        templateRevision: computeTemplateBasesRevision(template!.plasmid),
+        templateRevision: computeTemplateBasesRevision(template.plasmid),
         reusedPrimer: saved[0] ?? saved[1],
         companion: saved.some(Boolean) ? undefined : reverseSource,
         receiptHost: () => this.isModalSessionCurrent(session) ? this.contentEl : null,

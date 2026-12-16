@@ -1,3 +1,5 @@
+import { safeErrorMessage } from "../util/safe-error";
+import { viewAction } from "./view-action";
 import { captureStandaloneExportPrivacy, prepareStandaloneExport, StandaloneExportPrivacy, StandaloneExportCancelled, writeWithPrivateOwnership } from "../standalone-export-privacy";
 import { mutateSourceFrontmatter } from "../util/source-frontmatter";
 /**
@@ -794,7 +796,7 @@ export class VisualizeHubModal extends MolBioModal {
     });
     setIcon(exportIcon, "image-down");
     exportBtn.createSpan({ text: "Export" });
-    exportBtn.addEventListener("click", () => this.exportActiveTabToExcalidraw());
+    exportBtn.addEventListener("click", viewAction("Export visualization", () => this.exportActiveTabToExcalidraw()));
     this.exportBtnEl = exportBtn;
     this.exportBtnIconEl = exportIcon;
     this.exportStatusEl = toolbar.createSpan({
@@ -1155,7 +1157,9 @@ export class VisualizeHubModal extends MolBioModal {
         if (!this.isMountCurrent(id, host, epoch)) {
           try {
             panel.destroy();
-          } catch {}
+          } catch (error) {
+            console.warn("[molbio] Could not release the visualization", safeErrorMessage(error));
+          }
           return;
         }
         host.removeAttribute("aria-busy");
@@ -1418,12 +1422,11 @@ export class VisualizeHubModal extends MolBioModal {
     // Recompute re-targets this tab at the active note by the stand-alone
     // Lineage window's own path.
     this.lineageTargetPath = null;
-    modal.setRetargetHandler(() => {
-      void retargetConstructDepsModal(this.app, modal).then(() => {
-        this.lineageTargetPath = modal.currentTargetPath();
-        this.breadcrumbEl?.setText(this.breadcrumbText());
-      });
-    });
+    modal.setRetargetHandler(viewAction("Refresh dependencies", async () => {
+      await retargetConstructDepsModal(this.app, modal);
+      this.lineageTargetPath = modal.currentTargetPath();
+      this.breadcrumbEl?.setText(this.breadcrumbText());
+    }));
     modal.mountIntoHub(host);
     return {
       id: "lineage",
@@ -1729,7 +1732,9 @@ export class VisualizeHubModal extends MolBioModal {
         if (this.strategyTabState?.graphModal) {
           try {
             this.strategyTabState.graphModal.destroyEmbed();
-          } catch {}
+          } catch (error) {
+            console.warn("[molbio] Could not release the visualization", safeErrorMessage(error));
+          }
           this.strategyTabState.graphModal = null;
         }
         this.strategyTabState = null;
@@ -2077,7 +2082,9 @@ export class VisualizeHubModal extends MolBioModal {
     for (const [, panel] of entries) {
       try {
         panel.destroy();
-      } catch {}
+      } catch (error) {
+        console.warn("[molbio] Could not release the visualization", safeErrorMessage(error));
+      }
       panel.host.empty();
     }
     // Defer the re-mount by one task tick so any fire-and-forget

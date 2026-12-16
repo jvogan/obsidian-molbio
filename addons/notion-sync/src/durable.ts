@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { buildNotionSyncDryRun, buildNotionSyncApplyPlan, buildNotionSyncPullback, NOTION_DATA_SOURCE_SPECS, notionPropertyNameToFieldKey, type NotionRemoteRow, type NotionSyncRecord } from "../../../src/notion-sync";
+import { buildNotionSyncDryRun, buildNotionSyncApplyPlan, buildNotionSyncPullback, NOTION_DATA_SOURCE_SPECS, notionPropertyNameToFieldKey, type NotionRemoteRow, type NotionSyncApplyRequest, type NotionSyncRecord } from "../../../src/notion-sync";
 import { NotionRestClient, readNotionPropertyValue } from "./client";
 import { ensureLocalNotionWorkspace } from "./sync";
 import type { TeamSyncTransport } from "./transport";
@@ -11,7 +11,12 @@ export type InventoryRequest = { requestId: string; pageId: string; creatorId: s
 export const CHANGE_ALREADY_APPLIED="Change already applied. Add a new row with a new Request ID.";
 export const APPLIED_ROW_EDITED="Change already applied; row edited afterwards: Write it again or Stop trying.";
 export type InventoryRequestDraft = Omit<InventoryRequest,"pageId"|"creatorId"|"lastEditorId"|"status">;
-type Entry = { request: any; before?: NotionRemoteRow; phase: "pending" | "inflight" | "done" | "needs-review" | "abandoned"; resultId?: string; reason?: string; ambiguous?: boolean };
+type PublicationRequest = NotionSyncApplyRequest & { dataSourceId: string } & (
+  | { action: "create_page"; body: { properties: Record<string, unknown> } }
+  | { action: "update_page"; notionPageId: string; body: { properties: Record<string, unknown> } }
+  | { action: "archive_page"; notionPageId: string; body: { archived: true } }
+);
+type Entry = { request: PublicationRequest; before?: NotionRemoteRow; phase: "pending" | "inflight" | "done" | "needs-review" | "abandoned"; resultId?: string; reason?: string; ambiguous?: boolean };
 type PublishedRef={molbioId:string;kind:string;sourcePath?:string;sourceHash:string};
 type ApplyOptions = {
   ledgerRevision?: string;
@@ -45,6 +50,40 @@ export type HostArchiveEvidence={pageId:string;dataSourceId:string;archived:true
 type Retirement = { molbioId:string; kind:string; pageId:string; retiredAt:string; retiredBy:string; reason:string };
 type State = { version: 1; connectionId?: string; parentPageId?: string; queueOnlySourceId?:string; workspaceId?: string; setupPending?: boolean; mappings: Record<string,string>; baselines: Record<string,NotionRemoteRow>; published?:PublishedRef[]; retired?:Retirement[]; propertyIds?:Record<string,Record<string,string>>; runs: Run[]; acks?:Ack[]; submissions?:Submission[] };
 const emptyState = (): State => ({ version: 1, mappings: {}, baselines: {}, runs: [] });
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function field(value: unknown, key: string): unknown {
+  return isRecord(value) ? value[key] : undefined;
+}
+
+function stringField(value: unknown, key: string): string {
+  const item = field(value, key);
+  return typeof item === "string" ? item : "";
+}
+
+function isPublicationRequest(request: unknown): request is PublicationRequest {
+  if (!isRecord(request) || !isRecord(request.body) || !stringField(request, "dataSourceId")
+    || !stringField(request, "dataSourceSpecId") || !stringField(request, "molbioId") || !stringField(request, "path")) return false;
+  if (request.action === "create_page") return request.method === "POST" && isRecord(request.body.properties);
+  if (request.method !== "PATCH" || !stringField(request, "notionPageId")) return false;
+  return request.action === "archive_page" ? request.body.archived === true
+    : request.action === "update_page" && isRecord(request.body.properties);
+}
+
+function isSyncState(value: unknown): value is State {
+  return isRecord(value) && value.version === 1 && isRecord(value.mappings)
+    && Object.values(value.mappings).every(id => typeof id === "string")
+    && isRecord(value.baselines) && Array.isArray(value.runs)
+    && value.runs.every((run: unknown) => isRecord(run) && Array.isArray(run.entries)
+      && run.entries.every((entry: unknown) => isPublicationRequest(field(entry, "request"))))
+    && (value.acks === undefined || (Array.isArray(value.acks) && value.acks.every((ack: unknown) =>
+      isRecord(ack) && !!stringField(ack, "requestId") && !!stringField(ack, "pageId")
+      && typeof ack.result === "string" && typeof ack.afterRevision === "string"
+      && ["inflight", "done", "needs-review", "abandoned"].includes(stringField(ack, "phase")))));
+}
+
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,canonical(v)]));
@@ -65,14 +104,15 @@ export class DurableNotionSync {
     const lock = join(this.directory, ".lock");
     let handle;
     try { handle = await open(lock, "wx", 0o600); }
-    catch (error: any) { if (error?.code === "EEXIST") throw new Error("Notion sync state is locked. Stop the other process; investigate an interrupted owner before removing the lock."); throw error; }
+    catch (error) { if (field(error, "code") === "EEXIST") throw new Error("Notion sync state is locked. Stop the other process; investigate an interrupted owner before removing the lock."); throw error; }
     try {
       await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
       await handle.sync();
-      let state: State;
-      try { state = JSON.parse(await readFile(join(this.directory,"state.json"),"utf8")); }
-      catch (error: any) { if (error?.code === "ENOENT") state = emptyState(); else throw new Error("Notion sync state is unreadable; restore from backup before continuing."); }
-      if (state.version !== 1 || !state.mappings || !state.baselines || !Array.isArray(state.runs)) throw new Error("Notion sync state has an unsupported format.");
+      let parsed: unknown;
+      try { parsed = JSON.parse(await readFile(join(this.directory,"state.json"),"utf8")); }
+      catch (error) { if (field(error, "code") === "ENOENT") parsed = emptyState(); else throw new Error("Notion sync state is unreadable; restore from backup before continuing."); }
+      if (!isSyncState(parsed)) throw new Error("Notion sync state has an unsupported format.");
+      const state = parsed;
       const save = async () => {
         for(const ack of state.acks ?? []) if(ack.phase === "done") delete ack.error;
         const temp = join(this.directory, `.state-${randomUUID()}.tmp`);
@@ -125,7 +165,7 @@ export class DurableNotionSync {
       if (Object.keys(state.mappings).length) throw new Error("This state already has mappings; use explicit setup mappings to change them.");
       if (state.setupPending) throw new Error("A setup attempt was interrupted or failed. Inspect the remote workspace and explicitly map reviewed sources; automatic setup cannot safely replay uncertain creates.");
       state.setupPending=true; await save();
-      const mappings=await this.transport.setup(state.parentPageId!,input.databaseId);
+      const mappings=await this.transport.setup(state.parentPageId,input.databaseId);
       const ids=await this.preflight(mappings); state.mappings=mappings; state.propertyIds=ids; state.setupPending=false; await save(); return {mappings};
     });
   }
@@ -180,8 +220,12 @@ export class DurableNotionSync {
       // Operators explicitly accepted the missing page, so its retired reference needs no archive proof.
       const retiredOnly = new Set((state.retired ?? []).map(entry => entry.molbioId).filter(id => !(state.published ?? []).some(entry => entry.molbioId === id)));
       const plan = buildNotionSyncApplyPlan(dry);
+      const entries = plan.requests.map((request): Entry => {
+        if (!isPublicationRequest(request)) throw new Error("No valid mapped publication target. Review the data source and preview again.");
+        return { request, before: rows.find(row => row.molbioId === request.molbioId), phase: "pending" };
+      });
       const snapshotAt=options.asOf && Number.isFinite(Date.parse(options.asOf)) ? new Date(options.asOf).toISOString() : undefined;
-      const run: Run = { id: randomUUID(), createdAt: new Date().toISOString(), snapshotAt, ledgerRevision:options.ledgerRevision, recordsHash: digest(records), sourceRevisions:Object.fromEntries(records.map(record=>[record.molbioId,record.sourceHash!])), sources:records.map(({molbioId,kind,sourcePath,sourceHash})=>({molbioId,kind,sourcePath,sourceHash:sourceHash!})), skippedPresent:dry.items.filter(item=>item.action==="skip" && item.notionPageId).map(item=>item.molbioId), skippedArchived:dry.items.filter(item=>item.action==="skip" && records.find(record=>record.molbioId===item.molbioId)?.archived && !retiredOnly.has(item.molbioId)).map(item=>item.molbioId), skippedBefore:dry.items.filter(item=>item.action==="skip" && item.notionPageId).map(item=>rows.find(row=>row.molbioId===item.molbioId)!), entries: plan.requests.map(request => ({ request, before: rows.find(row => row.molbioId === request.molbioId), phase: "pending" })), warnings: plan.warnings, conflicts: dry.items.filter(item=>item.action === "conflict") };
+      const run: Run = { id: randomUUID(), createdAt: new Date().toISOString(), snapshotAt, ledgerRevision:options.ledgerRevision, recordsHash: digest(records), sourceRevisions:Object.fromEntries(records.map(record=>[record.molbioId,record.sourceHash!])), sources:records.map(({molbioId,kind,sourcePath,sourceHash})=>({molbioId,kind,sourcePath,sourceHash:sourceHash!})), skippedPresent:dry.items.filter(item=>item.action==="skip" && item.notionPageId).map(item=>item.molbioId), skippedArchived:dry.items.filter(item=>item.action==="skip" && records.find(record=>record.molbioId===item.molbioId)?.archived && !retiredOnly.has(item.molbioId)).map(item=>item.molbioId), skippedBefore:dry.items.filter(item=>item.action==="skip" && item.notionPageId).map(item=>rows.find(row=>row.molbioId===item.molbioId)!), entries, warnings: plan.warnings, conflicts: dry.items.filter(item=>item.action === "conflict") };
       if(options.hostLookups)run.publishedAtPreview=structuredClone(options.publishedAtPreview??[]);const skippedArchiveTargets=(run.skippedArchived??[]).map(molbioId=>{const source=run.sources?.find(record=>record.molbioId===molbioId),spec=NOTION_DATA_SOURCE_SPECS.find(item=>item.kind===source?.kind || item.id===source?.kind),dataSourceId=spec && state.mappings[spec.id],before=state.baselines[molbioId];return before?.notionPageId && before.molbioId===molbioId && before.dataSourceId===dataSourceId ? {molbioId,pageId:before.notionPageId,dataSourceId,unresolved:false} : {molbioId,unresolved:true};});run.skippedArchiveBefore=Object.fromEntries(skippedArchiveTargets.filter(target=>!target.unresolved).map(target=>[target.molbioId,{pageId:target.pageId!,dataSourceId:target.dataSourceId!}]));state.runs.push(run); await save();return { runId: run.id, asOf:run.snapshotAt, ledgerRevision:run.ledgerRevision, previewedAt:run.createdAt, sourceRevisions:run.sourceRevisions, dryRun: dry, ...(options.hostLookups?{skippedArchiveTargets}:{}) };
     });
   }
@@ -364,7 +408,36 @@ export class DurableNotionSync {
     return this.locked(async state => { await this.verifyIdentity(state); if (dataSourceId !== state.mappings["inventory-requests"]) throw new Error("Inventory request data source is not mapped in this connection."); if (!this.transport.listRequests) throw new Error("Transport cannot retrieve trusted request creators."); await this.requestSchema(state, dataSourceId); return decodeInventoryRequests(await this.transport.listRequests(dataSourceId)); });
   }
   async listInventoryRequestBatch(dataSourceId:string,accepted=new Set<string>()) {
-    return this.locked(async state => {await this.verifyIdentity(state);if(dataSourceId!==state.mappings["inventory-requests"]) throw new Error("Inventory request data source is not mapped in this connection.");if(!this.transport.listRequests)throw new Error("Transport cannot retrieve trusted request creators.");await this.requestSchema(state, dataSourceId);const pages=await this.transport.listRequests(dataSourceId);const invalid=pages.filter((page:any)=>page?.parent?.data_source_id!==dataSourceId);const batch=receiptRequestBatch(state,pages.filter((page:any)=>page?.parent?.data_source_id===dataSourceId),accepted);const fingerprints=pages.map((raw:any)=>{const page=structuredClone(raw);delete page.last_edited_by;delete page.last_edited_time;if(page.properties){delete page.properties.Status;delete page.properties.Result;delete page.properties["Applied Revision"];delete page.properties["Last edited by"];}return {pageId:typeof raw?.id==="string"?raw.id:"",full:inventoryRequestPageFingerprint(raw),confirmed:(state.acks ?? []).some(ack=>ack.phase==="done" && showsAcknowledgement(raw,ack)),ackIndependent:inventoryRequestPageFingerprint(page)};});return {requests:batch.requests,errors:[...invalid.map((page:any)=>({pageId:typeof page?.id==="string"?page.id:"",error:"Request page is outside the configured source."})),...batch.errors],fingerprints};});
+    return this.locked(async state => {
+      await this.verifyIdentity(state);
+      if (!dataSourceId || dataSourceId !== state.mappings["inventory-requests"]) throw new Error("Inventory request data source is not mapped in this connection.");
+      if (!this.transport.listRequests) throw new Error("Transport cannot retrieve trusted request creators.");
+      await this.requestSchema(state, dataSourceId);
+      const pages = await this.transport.listRequests(dataSourceId);
+      const invalid = pages.filter(page => sourceIdOf(page) !== dataSourceId);
+      const batch = receiptRequestBatch(state, pages.filter(page => sourceIdOf(page) === dataSourceId), accepted);
+      const fingerprints = pages.map(raw => {
+        const page: Record<string, unknown> = isRecord(raw) ? { ...raw } : {};
+        delete page.last_edited_by;
+        delete page.last_edited_time;
+        if (isRecord(page.properties)) {
+          const properties = { ...page.properties };
+          delete properties.Status;
+          delete properties.Result;
+          delete properties["Applied Revision"];
+          delete properties["Last edited by"];
+          page.properties = properties;
+        }
+        return {
+          pageId: stringField(raw, "id"),
+          full: inventoryRequestPageFingerprint(raw),
+          confirmed: (state.acks ?? []).some(ack => ack.phase === "done" && matchesAcknowledgement(raw, ack, dataSourceId) === true),
+          ackIndependent: inventoryRequestPageFingerprint(page),
+        };
+      });
+      const outside = invalid.map(page => ({pageId: stringField(page, "id"), error: "Request page is outside the configured source."}));
+      return {requests: batch.requests, errors: [...outside, ...batch.errors], fingerprints};
+    });
   }
   async decodeInventoryRequestBatch(pages:unknown[],accepted=new Set<string>(),ids?:string[]) {
     return this.locked(async state=>receiptRequestBatch(state,pages,accepted,ids));
@@ -398,7 +471,7 @@ export class DurableNotionSync {
   async observeHostSubmission(raw:unknown) {
     return this.locked(async(state,save)=>{
       const row=decodeInventoryRequests([raw])[0]; const entry=(state.submissions ?? []).find(e=>e.request.requestId===row.requestId);
-      if(!entry || (entry.phase!=="inflight" && entry.phase!=="needs-review") || (raw as any)?.parent?.data_source_id!==state.mappings["inventory-requests"] || !same(requestDraft(row),entry.request)) throw new Error("Observed request does not match the reserved request and data source.");
+      if(!entry || (entry.phase!=="inflight" && entry.phase!=="needs-review") || sourceIdOf(raw)!==state.mappings["inventory-requests"] || !same(requestDraft(row),entry.request)) throw new Error("Observed request does not match the reserved request and data source.");
       entry.phase="done"; entry.pageId=row.pageId; await save(); return row;
     });
   }
@@ -462,8 +535,8 @@ export class DurableNotionSync {
       if (prior.phase === "done" || prior.phase === "abandoned") return {phase: prior.phase};
       return {phase: await this.reconcileAcknowledgement(prior, ds, save)};
     }
-    const raw: any = await this.transport.getRequest!(expected.pageId);
-    if (raw?.parent?.data_source_id !== ds || !same(decodeInventoryRequests([raw])[0], expected)) {
+    const raw = await this.transport.getRequest!(expected.pageId);
+    if (sourceIdOf(raw) !== ds || !same(decodeInventoryRequests([raw])[0], expected)) {
       throw new Error("Request changed or moved after it was read; review it again.");
     }
     const ack: Ack = {requestId: expected.requestId, pageId: expected.pageId, fingerprint, result, afterRevision, phase: "inflight", row: digest(expected)};
@@ -501,22 +574,23 @@ export class DurableNotionSync {
   }
   /** Read the row: it already shows the receipt, it is unchanged since acceptance and may be written, or it needs review. */
   private async planAcknowledgement(ack: Ack, ds: string): Promise<AcknowledgementPlan> {
-    let raw: any;
+    let raw: unknown;
     try {
       raw = await this.transport.getRequest!(ack.pageId);
     } catch {
       return "unreadable";
     }
-    const inSource = raw?.parent?.data_source_id === ds;
-    if (inSource && showsAcknowledgement(raw, ack)) return "confirm";
-    if (ack.phase === "needs-review") return "review";
+    const match = matchesAcknowledgement(raw, ack, ds);
+    if (match === undefined) return "unreadable";
+    if (match) return "confirm";
+    if (ack.phase === "needs-review" || sourceIdOf(raw) !== ds || stringField(raw, "id") !== ack.pageId) return "review";
     let current: InventoryRequest | undefined;
     try {
       current = decodeInventoryRequests([raw])[0];
     } catch {
       current = undefined;
     }
-    return inSource && current && ack.row && digest(current) === ack.row ? "write" : "review";
+    return current && ack.row && digest(current) === ack.row ? "write" : "review";
   }
   /** Act on a plan. Only a sync that applies calls this. */
   private async settleAcknowledgement(ack: Ack, plan: AcknowledgementPlan, save: () => Promise<void>): Promise<AcknowledgementOutcome> {
@@ -572,12 +646,16 @@ export class DurableNotionSync {
       return {pageId: expected.pageId, properties: acknowledgementProperties({result: receipt.operationId, afterRevision: receipt.afterRevision})};
     });
   }
-  async observeHostAcknowledgement(raw:any) {
-    return this.locked(async(state,save)=>{
-      const row=decodeInventoryRequests([raw])[0]; const ack=(state.acks ?? []).find(a=>a.requestId===row.requestId);
-      const text=(key:string)=>(raw?.properties?.[key]?.rich_text ?? []).map((p:any)=>p.plain_text ?? p.text?.content ?? "").join("");
-      if(!ack || ack.phase==="done" || row.pageId!==ack.pageId || raw?.parent?.data_source_id!==state.mappings["inventory-requests"] || row.status!=="Done" || text("Result")!==ack.result || text("Applied Revision")!==ack.afterRevision) throw new Error("Observed acknowledgement does not match the reserved authority receipt.");
-      ack.phase="done"; await save(); return {requestId:row.requestId,phase:"done" as const};
+  async observeHostAcknowledgement(raw: unknown) {
+    return this.locked(async (state, save) => {
+      const row = decodeInventoryRequests([raw])[0];
+      const ack = state.acks?.find(a => a.requestId === row.requestId);
+      if (!ack || ack.phase === "done" || !matchesAcknowledgement(raw, ack, state.mappings["inventory-requests"])) {
+        throw new Error("Observed acknowledgement does not match the reserved authority receipt.");
+      }
+      ack.phase = "done";
+      await save();
+      return {requestId: row.requestId, phase: "done" as const};
     });
   }
   /**
@@ -605,8 +683,10 @@ export class DurableNotionSync {
     return this.locked(async(state,save)=>{
       await this.verifyIdentity(state); if (!this.transport.getRequest) throw new Error("Transport cannot retrieve inventory requests.");
       const ack=(state.acks ?? []).find(ack=>ack.requestId===requestId); if (!ack || ack.phase!=="needs-review") throw new Error("No acknowledgement is awaiting review.");
-      const raw:any=await this.transport.getRequest(ack.pageId); const text=(key:string)=>(raw?.properties?.[key]?.rich_text ?? []).map((p:any)=>p.plain_text ?? p.text?.content ?? "").join("");
-      if (raw?.properties?.Status?.status?.name!=="Done" || text("Result")!==ack.result || text("Applied Revision")!==ack.afterRevision) throw new Error("Remote acknowledgement does not match the authority receipt.");
+      const ds = state.mappings["inventory-requests"];
+      if (!ds || !matchesAcknowledgement(await this.transport.getRequest(ack.pageId), ack, ds)) {
+        throw new Error("Remote acknowledgement does not match the authority receipt.");
+      }
       ack.phase="done"; await save(); return {requestId,phase:"done" as const};
     });
   }
@@ -641,8 +721,8 @@ export class DurableNotionSync {
       if (!ack || (ack.phase !== "needs-review" && ack.phase !== "abandoned")) {
         throw new Error("Only an acknowledgement held for review or abandoned can be written again.");
       }
-      const raw: any = await this.transport.getRequest(ack.pageId);
-      if (raw?.id !== ack.pageId || raw?.parent?.data_source_id !== ds) throw new Error("The request row is no longer in the configured request source.");
+      const raw = await this.transport.getRequest(ack.pageId);
+      if (stringField(raw, "id") !== ack.pageId || sourceIdOf(raw) !== ds) throw new Error("The request row is no longer in the configured request source.");
       ack.phase = "needs-review";
       ack.rewritten = {by, at: new Date().toISOString()};
       delete ack.error;
@@ -676,10 +756,32 @@ function acknowledgementProperties(ack: {result:string; afterRevision:string}): 
   };
 }
 
-/** The row already shows "Done" with this exact receipt. */
-function showsAcknowledgement(raw: any, ack: Ack): boolean {
-  const text = (key: string) => (raw?.properties?.[key]?.rich_text ?? []).map((p: any) => p.plain_text ?? p.text?.content ?? "").join("");
-  return raw?.id === ack.pageId && raw?.properties?.Status?.status?.name === "Done" && text("Result") === ack.result && text("Applied Revision") === ack.afterRevision;
+function sourceIdOf(page: unknown): string {
+  return stringField(field(page, "parent"), "data_source_id");
+}
+
+function readRichText(parts: unknown): string | undefined {
+  if (!Array.isArray(parts)) return undefined;
+  let text = "";
+  for (const part of parts) {
+    const value = field(part, "plain_text") ?? field(field(part, "text"), "content");
+    if (typeof value !== "string") return undefined;
+    text += value;
+  }
+  return text;
+}
+
+/** Distinguish an unreadable receipt from a changed row so recovery can continue without rewriting either. */
+function matchesAcknowledgement(raw: unknown, ack: Ack, sourceId: string): boolean | undefined {
+  if (!sourceId || stringField(raw, "id") !== ack.pageId || sourceIdOf(raw) !== sourceId) return false;
+  const properties = field(raw, "properties");
+  const status = stringField(field(field(properties, "Status"), "status"), "name");
+  if (!status) return undefined;
+  if (status !== "Done") return false;
+  const result = readRichText(field(field(properties, "Result"), "rich_text"));
+  const revision = readRichText(field(field(properties, "Applied Revision"), "rich_text"));
+  if (result === undefined || revision === undefined) return undefined;
+  return result === ack.result && revision === ack.afterRevision;
 }
 
 function missingPageMessage(molbioId: string, pageId: string): string {
@@ -706,7 +808,7 @@ function updatePublished(state:State,run:Run,molbioId:string,remove:boolean) {
   if(!remove) {const source=run.sources?.find(entry=>entry.molbioId===molbioId);if(source)state.published.push(source);}
 }
 
-function matchesProperties(row: NotionRemoteRow, properties: Record<string,any>): boolean {
+function matchesProperties(row: NotionRemoteRow, properties: Record<string,unknown>): boolean {
   return Object.entries(properties).every(([name,value]) => {
     const field=notionPropertyNameToFieldKey(name);
     const expected=readNotionPropertyValue(value);
@@ -729,7 +831,7 @@ const WRITTEN_OPTIONS: Readonly<Record<string,Record<string,readonly string[]>>>
 export const INVENTORY_REQUEST_SCHEMA: Readonly<Record<string,string>> = Object.freeze({ "Name":"title", "Request ID":"rich_text", "Item ID":"rich_text", "Status":"status", "Intent":"select", "Amount":"rich_text", "Reason":"rich_text", "Expected Revision":"rich_text", "Result":"rich_text", "Applied Revision":"rich_text", "Created by":"created_by", "Last edited by":"last_edited_by" });
 /** The fields a page read alone and the same page from the queue query both carry; a page read alone adds a `request_id` that changes on every call. */
 const REQUEST_PAGE_FIELDS=["id","parent","created_by","last_edited_by","last_edited_time","in_trash","archived","properties"];
-export function inventoryRequestPageFingerprint(page:unknown):string {return digest(REQUEST_PAGE_FIELDS.map(key=>(page as any)?.[key]));}
+export function inventoryRequestPageFingerprint(page:unknown):string {return digest(REQUEST_PAGE_FIELDS.map(key=>field(page, key)));}
 export function notionAuthorityRequestId(connectionId:string,dataSourceId:string,pageId:string):string {if(!connectionId || !dataSourceId || !pageId) throw new Error("Notion connection, source and page identity are required.");return `notion-${digest([connectionId,dataSourceId,pageId]).slice(0,48)}`;}
 export function inventoryRequestProperties(input:InventoryRequestDraft):Record<string,unknown> {
   if (Object.keys(input).some(key=>!["requestId","itemId","intent","amount","reason","expectedRevision"].includes(key)) || !input.requestId?.trim() || input.requestId.length>128 || !input.itemId?.trim() || !input.reason?.trim() || !input.amount?.trim() || [input.itemId,input.reason,input.amount].some(value=>value.length>2000) || !["delta","absolute"].includes(input.intent) || (input.intent==="absolute" && !/^sha256:[0-9a-f]{64}$/i.test(input.expectedRevision ?? ""))) throw new Error("Invalid inventory request draft.");
@@ -739,28 +841,42 @@ export function inventoryRequestProperties(input:InventoryRequestDraft):Record<s
 function requestDraft(request:InventoryRequest):InventoryRequestDraft { const {requestId,itemId,intent,amount,reason,expectedRevision}=request; return {requestId,itemId,intent,amount,reason,...(expectedRevision ? {expectedRevision}: {})}; }
 export function decodeInventoryRequests(pages: unknown[]): InventoryRequest[] {
   const seen=new Set<string>();
-  return pages.map((raw:any)=> {
-    const p=raw?.properties ?? {}; const text=(name:string)=> (p[name]?.rich_text ?? p[name]?.title ?? []).map((x:any)=>x.plain_text ?? x.text?.content ?? "").join("");
-    const requestId=text("Request ID"), pageId=typeof raw?.id==="string" ? raw.id : "", creatorId=typeof raw?.created_by?.id==="string" ? raw.created_by.id : "", lastEditorId=typeof raw?.last_edited_by?.id==="string" ? raw.last_edited_by.id : "";
-    const status=p.Status?.status?.name ?? "", itemId=text("Item ID"), intent=p.Intent?.select?.name, amount=text("Amount"), reason=text("Reason"), expectedRevision=text("Expected Revision") || undefined;
+  return pages.map((raw): InventoryRequest => {
+    const properties = field(raw, "properties");
+    const text = (name: string) => {
+      const property = field(properties, name);
+      if (property === undefined) return "";
+      const value = readRichText(field(property, "rich_text") ?? field(property, "title"));
+      if (value === undefined) throw new Error(`Invalid ${name} text. Review the data source.`);
+      return value;
+    };
+    const requestId = text("Request ID"), pageId = stringField(raw, "id");
+    const creatorId = stringField(field(raw, "created_by"), "id"), lastEditorId = stringField(field(raw, "last_edited_by"), "id");
+    const status = stringField(field(field(properties, "Status"), "status"), "name");
+    const intent = stringField(field(field(properties, "Intent"), "select"), "name");
+    const itemId = text("Item ID"), amount = text("Amount"), reason = text("Reason"), expectedRevision = text("Expected Revision") || undefined;
     if (!itemId.trim()) throw new Error("This row has no Item ID.");
-    if (!requestId.trim() || !pageId || !creatorId || !lastEditorId || !status || !amount.trim() || !reason.trim() || !["delta","absolute"].includes(intent) || (intent==="absolute" && !/^sha256:[0-9a-f]{64}$/i.test(expectedRevision ?? "")) || seen.has(requestId)) throw new Error("Invalid or duplicate inventory request; review the data source.");
-    if(status!=="Done" && lastEditorId!==creatorId) throw new Error("Request was edited by someone other than its creator; review attribution.");
-    if (p.Actor || p.Assignee) throw new Error("Request actor fields are not trusted; use Notion created_by.");
-    seen.add(requestId); return {requestId,pageId,creatorId,lastEditorId,status,itemId,intent,amount,reason,expectedRevision} as InventoryRequest;
+    if (!requestId.trim() || !pageId || !creatorId || !lastEditorId || !status || !amount.trim() || !reason.trim()
+      || (intent !== "delta" && intent !== "absolute") || (intent === "absolute" && !/^sha256:[0-9a-f]{64}$/i.test(expectedRevision ?? ""))
+      || seen.has(requestId)) throw new Error("Invalid or duplicate inventory request; review the data source.");
+    if (status !== "Done" && lastEditorId !== creatorId) throw new Error("Request was edited by someone other than its creator; review attribution.");
+    if (field(properties, "Actor") || field(properties, "Assignee")) throw new Error("Request actor fields are not trusted; use Notion created_by.");
+    seen.add(requestId);
+    return {requestId, pageId, creatorId, lastEditorId, status, itemId, intent, amount, reason, expectedRevision};
   });
 }
-function pageRequestId(page:any):string {
-  const parts=page?.properties?.["Request ID"]?.rich_text;
-  return Array.isArray(parts)?parts.map((p:any)=>p.plain_text ?? p.text?.content ?? "").join(""):"";
+
+function pageRequestId(page: unknown): string {
+  return readRichText(field(field(field(page, "properties"), "Request ID"), "rich_text")) ?? "";
 }
 
 /** Receipt bindings survive a page being archived. A previously bound page cannot claim a second ID. */
 function receiptRequestBatch(state:State,pages:unknown[],accepted:Set<string>,ids?:string[]) {
   const receipts=(state.acks ?? []).map(ack=>({pageId:ack.pageId,requestId:ack.requestId,applied:!!ack.afterRevision}));
-  for(const page of pages as any[]) {
-    if(page?.id && accepted.size && !receipts.some(receipt=>receipt.pageId===page.id) && accepted.has(notionAuthorityRequestId(state.connectionId!,state.mappings["inventory-requests"],page.id))) {
-      receipts.push({pageId:page.id,requestId:pageRequestId(page),applied:true});
+  for (const page of pages) {
+    const pageId = stringField(page, "id");
+    if (pageId && accepted.size && !receipts.some(receipt => receipt.pageId === pageId) && accepted.has(notionAuthorityRequestId(state.connectionId!, state.mappings["inventory-requests"], pageId))) {
+      receipts.push({pageId, requestId:pageRequestId(page), applied:true});
     }
   }
   return decodeInventoryRequestBatch(pages,receipts,ids);
@@ -792,7 +908,7 @@ export function decodeInventoryRequestBatch(pages:unknown[],receipts:Array<{requ
   const counts=new Map<string,number>();
   for(const id of ids ?? pages.map(pageRequestId))if(id)counts.set(id,(counts.get(id)??0)+1);
   for(const page of pages) {
-    const pageId=typeof (page as any)?.id==="string"?(page as any).id:"", id=pageRequestId(page);
+    const pageId = stringField(page, "id"), id = pageRequestId(page);
     const holders=[...new Map(receipts.filter(receipt=>receipt.requestId===id).map(receipt=>[receipt.pageId,receipt])).values()];
     if(id && ((counts.get(id)??0)>1 || holders.length) && (holders.length!==1 || holders[0].pageId!==pageId)) {
       errors.push({pageId,requestId:id,error:holders.length===1?(holders[0].applied?CHANGE_ALREADY_APPLIED:"Request ID already used by a declined request. Give this row a new Request ID."):"Duplicate request ID requires review."});
@@ -805,27 +921,39 @@ export function decodeInventoryRequestBatch(pages:unknown[],receipts:Array<{requ
 }
 
 export function restTeamSyncTransport(client: NotionRestClient): TeamSyncTransport {
+  const schemaProperties = async (id: string) => {
+    const properties = field(await client.retrieveDataSource(id), "properties");
+    if (!isRecord(properties)) throw new Error("The provider returned an unreadable data source schema.");
+    return Object.entries(properties);
+  };
   return {
     mode:"rest",
     async getPageArchiveEvidence(pageId) {
-      let raw: any;
+      let raw: unknown;
       try {
         raw = await client.retrievePage(pageId);
       } catch (error) {
         // 404: purged from trash or no longer shared with the integration. Never counted as archived.
-        if ((error as {status?: number})?.status === 404) return {pageId, dataSourceId: "", archived: false, missing: true};
+        if (field(error, "status") === 404) return {pageId, dataSourceId: "", archived: false, missing: true};
         throw error;
       }
-      return {pageId: String(raw.id ?? ""), dataSourceId: String(raw.parent?.data_source_id ?? ""), archived: raw.archived === true || raw.in_trash === true};
+      return {pageId: stringField(raw, "id"), dataSourceId: sourceIdOf(raw), archived: field(raw, "archived") === true || field(raw, "in_trash") === true};
     },
-    async identity() { const raw=await client.getIdentity(); return {connectionId:String(raw.id ?? ""),workspaceId:typeof raw.bot?.workspace_id === "string" ? raw.bot.workspace_id : undefined,workspaceName:typeof raw.bot?.workspace_name === "string" ? raw.bot.workspace_name : undefined}; },
-    async schema(id) { const raw=await client.retrieveDataSource(id); return Object.fromEntries(Object.entries(raw.properties ?? {}).map(([name,value]:[string,any])=>[name,String(value.type ?? "")])); },
+    async identity() {
+      const raw = await client.getIdentity();
+      const bot = field(raw, "bot");
+      return {connectionId: stringField(raw, "id"), workspaceId: stringField(bot, "workspace_id") || undefined, workspaceName: stringField(bot, "workspace_name") || undefined};
+    },
+    async schema(id) {
+      return Object.fromEntries((await schemaProperties(id)).map(([name, value]) => [name, stringField(value, "type")]));
+    },
     async schemaDetails(id) {
-      const raw = await client.retrieveDataSource(id);
-      return Object.fromEntries(Object.entries(raw.properties ?? {}).map(([name, value]: [string, any]) => {
-        const type = String(value?.type ?? "");
-        const options = type === "status" || type === "select" ? (value?.[type]?.options ?? []).map((option: any) => String(option?.name ?? "")) : undefined;
-        return [name, {type, id: typeof value?.id === "string" ? value.id : undefined, ...(options ? {options} : {})}];
+      return Object.fromEntries((await schemaProperties(id)).map(([name, value]) => {
+        const type = stringField(value, "type");
+        const items = field(field(value, type), "options");
+        const options = type === "status" || type === "select"
+          ? (Array.isArray(items) ? items.map((item: unknown) => stringField(item, "name")) : []) : undefined;
+        return [name, {type, id: stringField(value, "id") || undefined, ...(options ? {options} : {})}];
       }));
     },
     find: (id,molbioId)=>client.findPageByMolBioId(id,molbioId), create:(id,properties)=>client.createPage(id,properties), update:(id,properties)=>client.updatePage(id,properties), archive:id=>client.archivePage(id), listRequests:id=>client.queryAllDataSourcePages(id,{resultType:"page"}), getRequest:id=>client.retrievePage(id), acknowledgeRequest:(id,properties)=>client.updatePage(id,properties),

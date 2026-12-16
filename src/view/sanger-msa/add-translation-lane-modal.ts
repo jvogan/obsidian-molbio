@@ -194,7 +194,7 @@ export class AddTranslationLaneModal extends MolBioModal {
         id: prefix + "-start",
         "aria-label": "Start base position",
       },
-    }) as HTMLInputElement;
+    });
     rangeWrap.createEl("label", { text: "to", attr: { for: prefix + "-end" } });
     this.endInput = rangeWrap.createEl("input", {
       cls: "molbio-smsa-add-translation-input is-end",
@@ -207,7 +207,7 @@ export class AddTranslationLaneModal extends MolBioModal {
         id: prefix + "-end",
         "aria-label": "End base position",
       },
-    }) as HTMLInputElement;
+    });
 
     // Frame dropdown
     const frameRow = contentEl.createDiv({ cls: "molbio-smsa-add-translation-row" });
@@ -215,7 +215,7 @@ export class AddTranslationLaneModal extends MolBioModal {
     this.frameSelect = frameRow.createEl("select", {
       cls: "molbio-smsa-add-translation-select",
       attr: { id: prefix + "-frame", "aria-label": "Reading frame" },
-    }) as HTMLSelectElement;
+    });
     for (const f of ["1", "2", "3", "-1", "-2", "-3"] as const) {
       const opt = this.frameSelect.createEl("option", { text: Number(f) > 0 ? `+${f}` : f, attr: { value: f } });
       if (f === this.frame) opt.selected = true;
@@ -233,7 +233,7 @@ export class AddTranslationLaneModal extends MolBioModal {
         id: prefix + "-label",
         "aria-label": "Lane label",
       },
-    }) as HTMLInputElement;
+    });
 
     // Sync state → autofill label from start/end/source unless user has edited
     const syncLabelFromRange = () => {

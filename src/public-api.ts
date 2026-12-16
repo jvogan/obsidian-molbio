@@ -365,8 +365,8 @@ function createV1(api: MolbioApiV0, app: App): { api: MolbioApiV1; ready: () => 
     on(event, callback) {
       if (!listeners.has(event)) throw new Error(`Unknown MolBio extension event "${event}".`);
       const callbacks = listeners.get(event)!;
-      callbacks.add(callback as ExtensionCallback);
-      return () => { callbacks.delete(callback as ExtensionCallback); };
+      callbacks.add(callback);
+      return () => { callbacks.delete(callback); };
     },
     registerOperation,
     unregisterOperation,

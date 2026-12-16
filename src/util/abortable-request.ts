@@ -75,7 +75,8 @@ export function raceRequestWithAbortAndTimeout<T>(
 
     request.then(
       (value) => finish(() => resolve(value)),
-      (error) => finish(() => reject(error)),
+      (error: unknown) => finish(() => reject(error instanceof Error ? error
+        : new Error(typeof error === "string" ? error : "Request failed.", { cause: error }))),
     );
   });
 }

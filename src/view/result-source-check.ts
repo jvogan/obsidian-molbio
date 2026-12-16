@@ -1,3 +1,5 @@
+import { viewAction } from "./view-action";
+import { safeErrorMessage } from "../util/safe-error";
 import { TFile, type App, type Command, type MarkdownView } from "obsidian";
 import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import { parseSourceFrontmatter } from "../util/source-frontmatter";
@@ -55,13 +57,18 @@ function sourceCache(
     for (const ref of state.statuses) if (!ref.deref()?.isConnected) release(ref);
     if (state.statuses.size) {
       clearTimeout(state.timer);
-      state.timer = setTimeout(async () => {
+      state.timer = setTimeout(viewAction("Refresh source notices", async () => {
         for (const ref of state.statuses) {
           const el = ref.deref();
-          if (el?.isConnected) await statusChecks.get(el)?.().catch(() => {});
-          else release(ref);
+          if (!el?.isConnected) { release(ref); continue; }
+          try {
+            await statusChecks.get(el)?.();
+          } catch (error) {
+            // One unreadable source should not prevent other cards from refreshing.
+            console.warn("[molbio] Could not refresh a source notice", safeErrorMessage(error));
+          }
         }
-      }, 100);
+      }), 100);
     }
     for (const tracked of state.tokens.keys()) {
       if (tracked === path || tracked.startsWith(`${path}/`)) {
@@ -317,11 +324,11 @@ export async function showChangedParent(
         parent.createSpan({ text: `${label} changed after this was made.`, attr: { title: full, "aria-description": full } });
         const button = parent.createEl("button", { text: `Open ${label}` });
         button.setAttribute("title", "Command: Open changed parent");
-        button.onclick = async () => {
+        button.onclick = viewAction("Open changed parent", async () => {
           if (!findParent) return app.workspace.openLinkText(path, notePath, "tab");
           const file = await findParent(path);
-          if (file) await revealWorkbenchFile(app, file);
-        };
+          if (file && button.isConnected) await revealWorkbenchFile(app, file);
+        });
       }
     }
   };

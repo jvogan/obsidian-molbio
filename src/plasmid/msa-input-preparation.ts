@@ -20,7 +20,7 @@ export interface MsaSequenceInput {
  * alphabet to preserve.
  */
 function reverseComplementMsaSequence(sequence: string): string {
-  const clean = sequence.replace(/[\s.\-]/g, "");
+  const clean = sequence.replace(/[\s.-]/g, "");
   const rnaOnly = /U/i.test(clean) && !/T/i.test(clean);
   const reversed = reverseComplement(clean);
   return rnaOnly ? reversed.replace(/T/g, "U") : reversed;
@@ -51,7 +51,7 @@ function circularOriginPlacement<T extends { sequence: string; rotation?: number
     const word = reference.slice(at, at + k);
     if (/^[ACGT]+$/.test(word)) words.set(word, words.has(word) ? -1 : at);
   }
-  const sequence = row.sequence.toUpperCase().replace(/[\s.\-]/g, ""), n = sequence.length;
+  const sequence = row.sequence.toUpperCase().replace(/[\s.-]/g, ""), n = sequence.length;
   const scoringSequence = sequence.replace(/U/g, "T");
   const doubled = scoringSequence + scoringSequence.slice(0, k - 1);
   const own = new Map<string, number>();
@@ -113,7 +113,7 @@ export function rotateCircularMsaInputs<T extends { sequence: string; circular?:
   onProgress?: (fraction: number) => void,
 ): T[] {
   onProgress?.(0);
-  const reference = rows[0]?.sequence.toUpperCase().replace(/[\s.\-]/g, "").replace(/U/g, "T");
+  const reference = rows[0]?.sequence.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
   if (!reference) { onProgress?.(1); return [...rows]; }
   if (Math.min(20, Math.floor(reference.length / 4)) < 6) { onProgress?.(1); return [...rows]; }
   const placed = new Set<number>([0]);
@@ -136,7 +136,7 @@ export function rotateCircularMsaInputs<T extends { sequence: string; circular?:
   while (pending.size) {
     for (const partner of placed) if (!offered.has(partner)) {
       offered.add(partner);
-      const reference = rotated[partner].sequence.toUpperCase().replace(/[\s.\-]/g, "").replace(/U/g, "T");
+      const reference = rotated[partner].sequence.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
       for (const i of pending) {
         const candidate = circularOriginPlacement(reference, rotated[i]), previous = candidates.get(i);
         if (candidate.support && (!previous || candidate.support > previous.support
@@ -152,7 +152,7 @@ export function rotateCircularMsaInputs<T extends { sequence: string; circular?:
   // Select one already-prepared family member deterministically, then verify
   // every transferred rotation against its entire sequence. Never transfer
   // through a partial shared block, ambiguous bases, or a linear fragment.
-  const clean = rotated.map(row => row.sequence.toUpperCase().replace(/[\s.\-]/g, ""));
+  const clean = rotated.map(row => row.sequence.toUpperCase().replace(/[\s.-]/g, ""));
   const scoringSequences = clean.map(sequence => sequence.replace(/U/g, "T"));
   const visited = new Set<number>();
   for (let i = 0; i < rotated.length; i++) {
@@ -205,8 +205,8 @@ export function suggestMsaOrientation(reference: string, sequence: string): {
   forwardKmers: number;
   reverseKmers: number;
 } {
-  const cleanRef = reference.toUpperCase().replace(/[\s.\-]/g, "").replace(/U/g, "T");
-  const cleanSeq = sequence.toUpperCase().replace(/[\s.\-]/g, "").replace(/U/g, "T");
+  const cleanRef = reference.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
+  const cleanSeq = sequence.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
   const words = (value: string, k: number): Set<string> => {
     const result = new Set<string>();
     for (let i = 0; i + k <= value.length; i++) {

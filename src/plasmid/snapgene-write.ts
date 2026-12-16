@@ -54,7 +54,7 @@ export function encodeSnapGeneDna(plasmid: Plasmid): ArrayBuffer {
   const dna = new Uint8Array(plasmid.length + 1);
   // Bit 1 is double-stranded DNA; this workbench models plasmids and DNA fragments.
   dna[0] = 2 | (plasmid.topology === "circular" ? 1 : 0);
-  dna.set(encoder.encode(plasmid.sequence!), 1);
+  dna.set(encoder.encode(plasmid.sequence), 1);
   const packets: Array<[number, Uint8Array]> = [[0x09, cookie], [0x00, dna]];
   // An empty <Features/> packet trips readers that expect a Feature child.
   if (plasmid.features.length) packets.push([0x0a, xml]);

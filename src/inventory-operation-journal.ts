@@ -375,7 +375,7 @@ export function parseInventoryOperationJournalMarkdown(
   if (fm["bulk-evidence-compacted"] === "true") record.bulkEvidenceCompacted = true;
   if (fm["bulk-targets"]) {
     try {
-      const parsedTargets = JSON.parse(fm["bulk-targets"]);
+      const parsedTargets: unknown = JSON.parse(fm["bulk-targets"]);
       if (!Array.isArray(parsedTargets)) return null;
       if (parsedTargets.length > MAX_BULK_JOURNAL_TARGETS) return null;
       const targets: InventoryBulkImportJournalTarget[] = [];
@@ -418,7 +418,7 @@ export function parseInventoryOperationJournalMarkdown(
   }
   if (fm["bulk-backlinks"]) {
     try {
-      const parsed = JSON.parse(fm["bulk-backlinks"]);
+      const parsed: unknown = JSON.parse(fm["bulk-backlinks"]);
       if (!Array.isArray(parsed) || parsed.length > MAX_BULK_JOURNAL_TARGETS) return null;
       let bytes = 0;
       record.bulkBacklinks = parsed.map((value: Record<string, unknown>) => {
@@ -437,7 +437,7 @@ export function parseInventoryOperationJournalMarkdown(
   }
   if (fm["bulk-transactions"]) {
     try {
-      const parsed = JSON.parse(fm["bulk-transactions"]);
+      const parsed: unknown = JSON.parse(fm["bulk-transactions"]);
       if (!Array.isArray(parsed) || parsed.length > MAX_BULK_JOURNAL_TARGETS) return null;
       record.bulkTransactions = parsed.map((value: Record<string, unknown>) => {
         const revision = normalizeVaultRevision(value?.revision);
@@ -630,7 +630,7 @@ export async function recoverInventoryOperations(
           // recovery folder while waiting for a foreground journal/target can
           // deadlock that writer when it needs to quarantine during rollback.
           const heldFolderPaths = new Set<string>();
-          const lease = await acquireVaultPathLocks(vault as object, [
+          const lease = await acquireVaultPathLocks(vault, [
             vaultPathLockKey(file.path),
             ...[...heldTargetPaths].map(vaultPathLockKey),
           ]);
@@ -1027,7 +1027,7 @@ async function recoverBulkImportRecord(
         continue;
       }
       try {
-        const lease = await acquireVaultPathLocks(vault as object, [
+        const lease = await acquireVaultPathLocks(vault, [
           ...(heldTargetPaths.has(target.path) ? [] : [vaultPathLockKey(target.path)]),
           ...(heldFolderPaths.has(INVENTORY_RECOVERY_FOLDER) ? [] : [vaultPathLockKey(INVENTORY_RECOVERY_FOLDER)]),
         ]);
@@ -1111,7 +1111,7 @@ async function recoverBulkImportRecord(
 async function operationSource(vault: InventoryJournalVault, record: InventoryOperationJournalRecord): Promise<unknown> {
   const file = vault.getAbstractFileByPath(record.sourcePath);
   const carries = async (candidate: unknown) => {
-    const source = await vault.cachedRead(candidate as never);
+    const source = await vault.cachedRead(candidate);
     return readInventoryOperationWitness(source) === record.operationId
       && [record.afterRevision, record.activityRevision].includes(computeVaultRevision(source));
   };
@@ -1221,7 +1221,7 @@ function findBulkRecoveryPath(
 
 interface TransactionTargetEvidence {
   ok: boolean;
-  file: unknown | null;
+  file: unknown;
   source: string | null;
   alreadyRolledBack: boolean;
   /** A safe, absent target is expected before the transaction create phase. */
@@ -1490,7 +1490,7 @@ function parsePlasmidRecoveryTarget(path: string, markdown: string): PlasmidReco
   try {
     const document = parseDocument(match[1], { uniqueKeys: true });
     if (document.errors.length > 0) return null;
-    const value = document.toJS({ maxAliasCount: 50 });
+    const value: unknown = document.toJS({ maxAliasCount: 50 });
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const frontmatter = value as Record<string, unknown>;
     const kind = typeof frontmatter["molbio-kind"] === "string"
@@ -1612,7 +1612,7 @@ function parseScalar(value: string): string {
   const trimmed = value.trim();
   if (trimmed.startsWith('"')) {
     try {
-      const parsed = JSON.parse(trimmed);
+      const parsed: unknown = JSON.parse(trimmed);
       if (typeof parsed === "string") return parsed;
     } catch {
       /* fall through */

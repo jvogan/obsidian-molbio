@@ -168,7 +168,7 @@ export function openFeatureStackPicker(options: FeatureStackPickerOptions): Feat
 
   const header = picker.createDiv({ cls: "molbio-feature-stack-picker-header" });
   header.createEl("strong", { text: options.title ?? "Overlapping Features" });
-  header.createEl("span", {
+  header.createSpan({
     cls: "molbio-feature-stack-picker-count",
     text: `${options.items.length} features`,
   });

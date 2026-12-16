@@ -168,7 +168,7 @@ export function renderFeatureWorkbenchForm(
   endInput.setAttribute("aria-invalid", validateCoord(state.end, endMax()) ? "false" : "true");
 
   const strandGroup = position.createDiv({ cls: "molbio-feature-workbench-field" });
-  strandGroup.createEl("div", { text: "Orientation", cls: "molbio-feature-workbench-label" });
+  strandGroup.createDiv({ text: "Orientation", cls: "molbio-feature-workbench-label" });
   const strandButtons = strandGroup.createDiv({ cls: "molbio-feature-segmented", attr: { role: "group", "aria-label": "Feature orientation" } });
   const setStrandActive = () => {
     strandButtons.querySelectorAll<HTMLButtonElement>("button[data-strand]").forEach((btn) => {
@@ -202,7 +202,7 @@ export function renderFeatureWorkbenchForm(
   if (opts.compact) {
     appearanceDetails = shell.createEl("details", {
       cls: "molbio-feature-workbench-section molbio-feature-workbench-appearance-disclosure",
-    }) as HTMLDetailsElement;
+    });
     appearanceDetails.open = opts.appearanceOpen
       ?? Boolean(state.colorOverride || (state.shape && state.shape !== "auto"));
     const summary = appearanceDetails.createEl("summary", {
@@ -239,7 +239,7 @@ export function renderFeatureWorkbenchForm(
   }).name = "feature-shape";
 
   const colorField = appearance.createDiv({ cls: "molbio-feature-workbench-field" });
-  colorField.createEl("div", { text: "Color", cls: "molbio-feature-workbench-label" });
+  colorField.createDiv({ text: "Color", cls: "molbio-feature-workbench-label" });
   const swatches = colorField.createDiv({ cls: "molbio-feature-swatch-grid" });
   const colorButtons: Array<{ button: HTMLButtonElement; color?: string }> = [];
   const typeBtn = swatches.createEl("button", {
@@ -297,7 +297,7 @@ export function renderFeatureWorkbenchForm(
       type: "color",
       value: state.colorOverride ?? COLOR_PRESETS[0],
     },
-  }) as HTMLInputElement;
+  });
   customInput.addEventListener("input", () => {
     state.colorOverride = customInput.value;
     syncColorSelection();
@@ -390,7 +390,7 @@ function createLabeledInput(
       ...(opts.min ? { min: opts.min } : {}),
       ...(opts.max ? { max: opts.max } : {}),
     },
-  }) as HTMLInputElement;
+  });
   input.addEventListener("input", () => opts.onInput(input.value));
   return input;
 }
@@ -417,7 +417,7 @@ function createLabeledSelect(
       name: opts.id,
       autocomplete: "off",
     },
-  }) as HTMLSelectElement;
+  });
   for (const option of opts.options) {
     select.createEl("option", {
       text: option.label,

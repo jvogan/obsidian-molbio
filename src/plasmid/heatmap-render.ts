@@ -326,7 +326,7 @@ function renderHeatmapLegend(
   maxBin: number,
 ): void {
   const ownerDocument = parent.ownerDocument;
-  const g = ownerDocument.createElementNS(SVG_NS, "g") as SVGGElement;
+  const g = ownerDocument.createElementNS(SVG_NS, "g");
   g.classList.add("molbio-heatmap-legend");
   g.setAttribute("aria-hidden", "false");
   g.setAttribute("role", "img");
@@ -342,7 +342,7 @@ function renderHeatmapLegend(
   // Use a unique gradient id per render so multiple plasmids on a page don't
   // collide. SVG <defs> ids are document-scoped.
   const gradId = `molbio-heatmap-legend-grad-${Math.random().toString(36).slice(2, 10)}`;
-  const defs = ownerDocument.createElementNS(SVG_NS, "defs") as SVGDefsElement;
+  const defs = ownerDocument.createElementNS(SVG_NS, "defs");
   // Reuse this legend's unique defs owner for its accessible name. SVG
   // aria-label would enter Obsidian's HTML-only hover tooltip handler.
   const description = ownerDocument.createElementNS(SVG_NS, "desc");
@@ -350,7 +350,7 @@ function renderHeatmapLegend(
   description.textContent = `Feature density legend, 1 to ${maxBin} per bin`;
   defs.appendChild(description);
   g.setAttribute("aria-labelledby", description.id);
-  const grad = ownerDocument.createElementNS(SVG_NS, "linearGradient") as SVGLinearGradientElement;
+  const grad = ownerDocument.createElementNS(SVG_NS, "linearGradient");
   grad.setAttribute("id", gradId);
   grad.setAttribute("x1", "0");
   grad.setAttribute("y1", "1");
@@ -366,7 +366,7 @@ function renderHeatmapLegend(
   defs.appendChild(grad);
   g.appendChild(defs);
 
-  const bar = ownerDocument.createElementNS(SVG_NS, "rect") as SVGRectElement;
+  const bar = ownerDocument.createElementNS(SVG_NS, "rect");
   bar.classList.add("molbio-heatmap-legend-bar");
   bar.setAttribute("x", String(barX));
   bar.setAttribute("y", String(barY));
@@ -378,7 +378,7 @@ function renderHeatmapLegend(
   g.appendChild(bar);
 
   // Min label (bottom) — represents the lightest density (1 feature).
-  const minLbl = ownerDocument.createElementNS(SVG_NS, "text") as SVGTextElement;
+  const minLbl = ownerDocument.createElementNS(SVG_NS, "text");
   minLbl.classList.add("molbio-heatmap-legend-label");
   minLbl.setAttribute("x", String(barX + barW + 4));
   minLbl.setAttribute("y", String(barY + barH));
@@ -388,7 +388,7 @@ function renderHeatmapLegend(
   g.appendChild(minLbl);
 
   // Max label (top) — represents the densest bin.
-  const maxLbl = ownerDocument.createElementNS(SVG_NS, "text") as SVGTextElement;
+  const maxLbl = ownerDocument.createElementNS(SVG_NS, "text");
   maxLbl.classList.add("molbio-heatmap-legend-label");
   maxLbl.setAttribute("x", String(barX + barW + 4));
   maxLbl.setAttribute("y", String(barY));
@@ -398,7 +398,7 @@ function renderHeatmapLegend(
   g.appendChild(maxLbl);
 
   // Title above the bar — "density" axis label.
-  const title = ownerDocument.createElementNS(SVG_NS, "text") as SVGTextElement;
+  const title = ownerDocument.createElementNS(SVG_NS, "text");
   title.classList.add("molbio-heatmap-legend-title");
   title.setAttribute("x", String(barX + barW / 2));
   title.setAttribute("y", String(barY - 6));
@@ -449,7 +449,7 @@ export function renderHeatmapRing(
   // Nothing to draw if there are no features at all.
   if (maxBin === 0) return;
 
-  const group = ownerDocument.createElementNS(SVG_NS, "g") as SVGGElement;
+  const group = ownerDocument.createElementNS(SVG_NS, "g");
   group.classList.add("molbio-heatmap-ring");
   group.setAttribute("data-color-scale", colorScale);
   // Opacity is also reinforced by CSS (.molbio-heatmap-ring path).
@@ -461,7 +461,7 @@ export function renderHeatmapRing(
     const startAngle = (i / binCount) * 2 * Math.PI;
     const endAngle = ((i + 1) / binCount) * 2 * Math.PI;
 
-    const path = ownerDocument.createElementNS(SVG_NS, "path") as SVGPathElement;
+    const path = ownerDocument.createElementNS(SVG_NS, "path");
     path.classList.add("molbio-heatmap-segment");
     path.setAttribute(
       "d",
@@ -473,7 +473,7 @@ export function renderHeatmapRing(
     // Native SVG <title> tooltip — appears on hover with
     // position range + feature count. No external listener needed.
     const [startBp, endBp] = binBpRange(i, binCount, plasmid.length);
-    const titleEl = ownerDocument.createElementNS(SVG_NS, "title") as SVGTitleElement;
+    const titleEl = ownerDocument.createElementNS(SVG_NS, "title");
     titleEl.textContent = `${startBp.toLocaleString()}–${endBp.toLocaleString()} bp · ${pluralize(
       bins[i],
       "feature",

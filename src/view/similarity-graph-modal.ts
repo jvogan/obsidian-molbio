@@ -1398,7 +1398,7 @@ export class SimilarityGraphModal extends MolBioModal {
     this.lastLibrarySelectionIndex = null;
     for (const [index, plasmid] of this.vaultPlasmids.entries()) {
       const row = librarySelectEl.createEl("label", { cls: "molbio-similarity-graph-library-row" });
-      const checkbox = row.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+      const checkbox = row.createEl("input", { type: "checkbox" });
       checkbox.value = plasmid.path;
       checkbox.checked = this.restoredSnapshot?.selectedPlasmids === undefined || savedSelection.has(plasmid.path);
       checkbox.addEventListener("click", (event) => {
@@ -1470,8 +1470,8 @@ export class SimilarityGraphModal extends MolBioModal {
         if (this.statsEl) {
           this.statsEl.empty();
           const emptyDiv = this.statsEl.createDiv({ cls: "molbio-modal-empty-state" });
-          emptyDiv.createEl("div", { cls: "molbio-modal-empty-state-title", text: "No sequences gathered from the selected source." });
-          emptyDiv.createEl("div", { cls: "molbio-modal-empty-state-desc", text: "Try selecting a different source." });
+          emptyDiv.createDiv({ cls: "molbio-modal-empty-state-title", text: "No sequences gathered from the selected source." });
+          emptyDiv.createDiv({ cls: "molbio-modal-empty-state-desc", text: "Try selecting a different source." });
         }
         this.showEmptyState();
         if (this.canvasEl) setCanvasFade(this.canvasEl, "blank");

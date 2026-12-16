@@ -57,6 +57,7 @@ import { dropPinsForRewrite, followPinsThroughEdits, followPinsThroughFeatureBlo
 import type { PinDelta } from "./plasmid/translation-pins";
 import { DuplicateFeatureIdError } from "./plasmid/identity";
 import { isDefaultScopePath, vaultExportRoots } from "./vault-scope";
+import type { VaultScopeHost } from "./vault-scope";
 import { NOTE_SIZE_LIMIT } from "./plasmid/vault-sequence-index";
 import { notify } from "./util/notify";
 import { safeErrorMessage } from "./util/safe-error";
@@ -181,8 +182,6 @@ import {
   optimizeCodonCandidates,
   optimizeCodons,
   type CodonOptimizeOptions,
-  type CodonOptimizationCandidateOptions,
-  type Organism,
 } from "./plasmid/codon-optimize";
 import { listCodonUsageTables } from "./plasmid/codon-usage-tables";
 import { OperationSourceError } from "./operation-source-error";
@@ -193,7 +192,7 @@ import { progressiveAlign, resolveMsaConfiguration, type MsaInput, runExternalAl
 import { prepareMsaInputs, applyMsaInputAdjustments, msaRowsWithReferenceFirst, type MsaSequenceInput } from "./plasmid/msa-input-preparation";
 import { msaNoReferenceOrder, msaBridgeRows, msaRowsFromRunOrder, type MsaComparison } from "./view/msa-result-overview";
 import { rotateOrigin } from "./plasmid/rotate";
-import { buildCloningCanvas, type CanvasFileRef, type CloningWorkflowType } from "./plasmid/cloning-canvas";
+import { buildCloningCanvas, type CanvasFileRef } from "./plasmid/cloning-canvas";
 import {
   NATIVE_WORKFLOW_OPERATION_MANIFEST,
   getRegisteredOperations,
@@ -1733,7 +1732,7 @@ function buildFeatureYamlLine(feature: {
     feature.strand === "+" ? '"+"' : feature.strand === "-" ? '"-"' : "0";
   // Quote name if it contains YAML-special characters or surrounding whitespace.
   const needsQuotes =
-    /[:{},\[\]#&*!|>'"%@`\n]/.test(feature.name) ||
+    /[:{},[\]#&*!|>'"%@`\n]/.test(feature.name) ||
     feature.name !== feature.name.trim() ||
     feature.name.length === 0;
   const safeName = needsQuotes ? JSON.stringify(feature.name) : feature.name;
@@ -1912,7 +1911,7 @@ export class HttpBridge {
     keys: readonly string[],
     operation: () => Promise<T>,
   ): Promise<T> {
-    const lease = await acquireVaultPathLocks(this.app.vault as object, keys);
+    const lease = await acquireVaultPathLocks(this.app.vault, keys);
     try {
       return await operation();
     } finally {
@@ -1955,7 +1954,7 @@ export class HttpBridge {
         ...HttpBridge.parentVaultFolders(naming.filePath),
         naming.filePath,
       ].map(vaultPathLockKey);
-      const lease = await acquireVaultPathLocks(this.app.vault as object, keys);
+      const lease = await acquireVaultPathLocks(this.app.vault, keys);
       try {
         if (!this.app.vault.getAbstractFileByPath(naming.filePath)) {
           return await operation(naming);
@@ -2050,7 +2049,7 @@ export class HttpBridge {
     const mutation = res && responseMutationContexts.get(res);
     if (!mutation) return;
     if (changes !== undefined) mutation.changes = changes;
-    const expected = this.expectedRevisionForResponse(res!);
+    const expected = this.expectedRevisionForResponse(res);
     if (!mutation.parents?.length && expected && targets.length === 1) mutation.parents = [{ path: targets[0].path, revision: expected }];
     mutation.plannedTargets ??= [];
     for (const target of targets) {
@@ -2058,7 +2057,7 @@ export class HttpBridge {
       if (previous < 0) mutation.plannedTargets.push(target);
       else mutation.plannedTargets[previous] = target;
     }
-    const input = { actor: bridgeActorForResponse(res!), operation: mutation.operation!,
+    const input = { actor: bridgeActorForResponse(res), operation: mutation.operation!,
       summary: mutation.summary ?? `${mutation.method} ${decodeURIComponent(mutation.path)}`,
       parents: mutation.parents ?? [], targets: mutation.plannedTargets,
       ...(mutation.changes ? { changes: mutation.changes } : {}) };
@@ -3991,7 +3990,7 @@ export class HttpBridge {
     const key = JSON.stringify([
       (this.molbioSettingsPlugin() as { settings?: { notebookTemplatesFolder?: string } } | undefined)
         ?.settings?.notebookTemplatesFolder,
-      Boolean((globalThis as any).__molbioIncludeUiFixtures),
+      Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
     ]);
     if (key === this.plasmidScopeKey) return;
     this.plasmidScopeKey = key;
@@ -4124,7 +4123,7 @@ export class HttpBridge {
       }
     }
     return isDefaultScopePath(path, {
-      includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+      includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
       notebookTemplatesFolder: (this.molbioSettingsPlugin() as { settings?: { notebookTemplatesFolder?: string } } | undefined)?.settings?.notebookTemplatesFolder,
     });
   }
@@ -4741,7 +4740,7 @@ export class HttpBridge {
       sendError(res, 400, 'Field "topology" must be "circular" or "linear".', "INVALID_FIELD");
       return;
     }
-    const topology = rawTopology as "circular" | "linear";
+    const topology = rawTopology;
 
     // Validate features (optional)
     const rawFeatures = b["features"];
@@ -4759,7 +4758,7 @@ export class HttpBridge {
           sendError(res, 400, `features[${i}] must be an object.`, "INVALID_FIELD");
           return;
         }
-        if (typeof f["name"] !== "string" || (f["name"] as string).trim().length === 0) {
+        if (typeof f["name"] !== "string" || (f["name"]).trim().length === 0) {
           sendError(res, 400, `features[${i}].name is required.`, "INVALID_FIELD");
           return;
         }
@@ -4786,20 +4785,20 @@ export class HttpBridge {
           sendError(res, 400, `features[${i}]: on linear plasmids, end must be \u2265 start.`, "INVALID_FIELD");
           return;
         }
-        const rawType = typeof f["type"] === "string" ? (f["type"] as string).trim() : "misc_feature";
+        const rawType = typeof f["type"] === "string" ? (f["type"]).trim() : "misc_feature";
         features.push({
-          id: typeof f["id"] === "string" && (f["id"] as string).trim().length > 0
-            ? (f["id"] as string).trim()
+          id: typeof f["id"] === "string" && (f["id"]).trim().length > 0
+            ? (f["id"]).trim()
             : undefined,
-          name: (f["name"] as string).trim(),
+          name: (f["name"]).trim(),
           start: fs,
           end: fe,
           strand,
           type: rawType,
-          color: typeof f["color"] === "string" ? (f["color"] as string).trim() : undefined,
+          color: typeof f["color"] === "string" ? (f["color"]).trim() : undefined,
           shape: normalizeFeatureShape(f["shape"]),
-          uniprot: typeof f["uniprot"] === "string" ? (f["uniprot"] as string).trim() : undefined,
-          notes: typeof f["notes"] === "string" ? (f["notes"] as string) : undefined,
+          uniprot: typeof f["uniprot"] === "string" ? (f["uniprot"]).trim() : undefined,
+          notes: typeof f["notes"] === "string" ? (f["notes"]) : undefined,
         });
       }
     }
@@ -5539,13 +5538,13 @@ export class HttpBridge {
       sendError(res, 400, '"strand" must be "+", "-", "0", 1, -1, or 0.', "INVALID_FIELD");
       return;
     }
-    const strand = strandRaw as "+" | "-" | "0";
+    const strand = strandRaw;
 
-    const type = typeof b["type"] === "string" && (b["type"] as string).trim().length > 0
-      ? (b["type"] as string).trim()
+    const type = typeof b["type"] === "string" && (b["type"]).trim().length > 0
+      ? (b["type"]).trim()
       : "misc_feature";
 
-    const color = typeof b["color"] === "string" ? (b["color"] as string).trim() || undefined : undefined;
+    const color = typeof b["color"] === "string" ? (b["color"]).trim() || undefined : undefined;
     const shape = normalizeFeatureShape(b["shape"]);
     const featureSource = normalizeFeatureSource(b["source"]) ?? "http-bridge";
 
@@ -5785,15 +5784,15 @@ export class HttpBridge {
       sendError(res, 400, '"strand" must be "+", "-", "0", 1, -1, or 0.', "INVALID_FIELD");
       return;
     }
-    const strand = strandRaw as "+" | "-" | "0";
+    const strand = strandRaw;
 
     // Fields the request does not name keep their current values; an empty
     // color string removes the override.
-    const bodyType = typeof b["type"] === "string" && (b["type"] as string).trim().length > 0
-      ? (b["type"] as string).trim()
+    const bodyType = typeof b["type"] === "string" && (b["type"]).trim().length > 0
+      ? (b["type"]).trim()
       : undefined;
     const colorNamed = b["color"] !== undefined;
-    const bodyColor = typeof b["color"] === "string" ? (b["color"] as string).trim() || undefined : undefined;
+    const bodyColor = typeof b["color"] === "string" ? (b["color"]).trim() || undefined : undefined;
     const bodyShape = normalizeFeatureShape(b["shape"]);
     const bodySource = normalizeFeatureSource(b["source"]);
 
@@ -6382,7 +6381,7 @@ export class HttpBridge {
       throw new BridgeHttpError(400, "INVALID_FIELD", "Supply the plasmid path or ID.");
     }
     const url = new URL("http://localhost/primers/design");
-    for (const key of ["path", "id"]) if (typeof body[key] === "string") url.searchParams.set(key, body[key] as string);
+    for (const key of ["path", "id"]) if (typeof body[key] === "string") url.searchParams.set(key, body[key]);
     const file = await this.resolveFileByNameOrPath("", url);
     if (!file) throw new BridgeHttpError(404, "NOT_FOUND", "Plasmid note not found.");
     return file;
@@ -6534,14 +6533,14 @@ export class HttpBridge {
     }
 
     // Validate name
-    const primerName = typeof b["name"] === "string" ? (b["name"] as string).trim() : "";
+    const primerName = typeof b["name"] === "string" ? (b["name"]).trim() : "";
     if (!primerName) {
       sendError(res, 400, 'Field "name" is required and must be a non-empty string.', "INVALID_FIELD");
       return;
     }
 
     // Validate sequence
-    const rawSeq = typeof b["sequence"] === "string" ? (b["sequence"] as string).trim() : "";
+    const rawSeq = typeof b["sequence"] === "string" ? (b["sequence"]).trim() : "";
     if (!rawSeq) {
       sendError(res, 400, 'Field "sequence" is required.', "INVALID_FIELD");
       return;
@@ -6555,7 +6554,7 @@ export class HttpBridge {
       return;
     }
 
-    const purposeRaw = typeof b["purpose"] === "string" ? (b["purpose"] as string).trim() : "forward";
+    const purposeRaw = typeof b["purpose"] === "string" ? (b["purpose"]).trim() : "forward";
     const validPurposes = new Set(["forward", "reverse", "sequencing", "cloning", "other"]);
     if (!validPurposes.has(purposeRaw)) {
       sendError(res, 400, '"purpose" must be one of: forward, reverse, sequencing, cloning, other.', "INVALID_FIELD");
@@ -6563,7 +6562,7 @@ export class HttpBridge {
     }
     const purpose = purposeRaw as "forward" | "reverse" | "sequencing" | "cloning" | "other";
 
-    const note = typeof b["note"] === "string" ? (b["note"] as string) : undefined;
+    const note = typeof b["note"] === "string" ? (b["note"]) : undefined;
 
     const primer = buildLibraryPrimerFromSelection(rawSeq, primerName, purpose, note);
 
@@ -7691,7 +7690,7 @@ export class HttpBridge {
       sendError(res, 400, '"workflow" must be "digest", "subclone", or "overview".', "INVALID_FIELD");
       return;
     }
-    const workflow = rawWorkflow as CloningWorkflowType;
+    const workflow = rawWorkflow;
 
     // Parse enzymes
     const rawEnzymes = b["enzymes"];
@@ -8885,7 +8884,7 @@ export class HttpBridge {
           throw invalid(`${label}.methylationContext must be "unknown", "dam-methylated", or "dam-unmethylated".`);
         }
         const methylationContext: DnaMethylationContext =
-          rawMethylationContext === undefined ? "unknown" : rawMethylationContext as DnaMethylationContext;
+          rawMethylationContext === undefined ? "unknown" : rawMethylationContext;
 
         const indexed = await this.resolveIndexedPlasmid(plasmidName, targetUrl);
         if (!indexed) throw invalid(`${label}: No plasmid note matched the supplied name/path/id target.`);
@@ -9044,7 +9043,7 @@ export class HttpBridge {
     if (body.outputName !== undefined && (typeof body.outputName !== "string" || !body.outputName.trim())) {
       throw new BridgeHttpError(400, "INVALID_FIELD", "outputName must be a non-empty string.");
     }
-    const naming = generatedOutputName(this.app, (body.outputName as string | undefined) ?? product.name, {
+    const naming = generatedOutputName(this.app, (body.outputName) ?? product.name, {
       fallback: operation, folder: generatedOutputFolder(this.app, sources[0]?.snapshot.path),
     });
     const plannedProduct: Plasmid = { ...product, id: createMolBioId("mbp"), name: outputIdentityName(naming),
@@ -9671,11 +9670,11 @@ export class HttpBridge {
       sequence = extracted;
     } else if (hasRawSequence) {
       // Raw sequence mode
-      if (typeof b["sequence"] !== "string" || (b["sequence"] as string).trim().length === 0) {
+      if (typeof b["sequence"] !== "string" || (b["sequence"]).trim().length === 0) {
         sendError(res, 400, '"sequence" must be a non-empty string.', "INVALID_FIELD");
         return;
       }
-      sequence = (b["sequence"] as string).trim();
+      sequence = (b["sequence"]).trim();
     } else {
       sendError(res, 400, 'Either "sequence" or "plasmid"+"featureIndex" is required.', "INVALID_FIELD");
       return;
@@ -9683,8 +9682,8 @@ export class HttpBridge {
 
     try {
       sequence = assertBridgeCodonOptimizeBudget(sequence);
-      const codonOptions: CodonOptimizeOptions = { organism: rawOrganism.trim() as Organism };
-      if (typeof b["avoidRare"] === "boolean") codonOptions.avoidRare = b["avoidRare"] as boolean;
+      const codonOptions: CodonOptimizeOptions = { organism: rawOrganism.trim() };
+      if (typeof b["avoidRare"] === "boolean") codonOptions.avoidRare = b["avoidRare"];
       const optimizer = typeof b["optimizer"] === "string" ? b["optimizer"].trim() : "";
       const preset = typeof b["preset"] === "string" ? b["preset"].trim() : "";
       if (optimizer && preset && optimizer !== preset) {
@@ -9740,7 +9739,7 @@ export class HttpBridge {
           ...(seed ? { seed } : {}),
           ...(hasCandidateCount ? { candidateCount: Number(rawCandidateCount) } : {}),
           ...(externalCandidates ? { candidates: externalCandidates } : {}),
-        } as CodonOptimizationCandidateOptions)
+        })
         : optimizeCodons(sequence, codonOptions);
       sendJson(res, 200, result);
     } catch (err) {
@@ -11431,7 +11430,7 @@ export class HttpBridge {
     }
 
     const vaultRoot = this.activeVaultRoot();
-    const staged = stageLocalModuleAgentDraft(rawConfig as Partial<LocalModuleConfig>, { vaultRoot });
+    const staged = stageLocalModuleAgentDraft(rawConfig, { vaultRoot });
     const modules = this.currentModuleConfigs();
     const existing = modules.find((config) => config.id === staged.id);
     if (existing) {
@@ -12326,7 +12325,7 @@ export class HttpBridge {
       return;
     }
     if (typeof regionRaw === "string" && regionRaw.trim()) {
-      const m = regionRaw.trim().match(/^(\d+)[:\-](\d+)$/);
+      const m = regionRaw.trim().match(/^(\d+)[:-](\d+)$/);
       const start = m ? Number(m[1]) : NaN;
       const end = m ? Number(m[2]) : NaN;
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)

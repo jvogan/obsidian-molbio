@@ -93,7 +93,7 @@ const ORDINARY_ATTACHMENT_EXTENSIONS: Record<string, string> = {
 };
 
 export function entryAttachmentFormat(name: string): { kind: "trace" | "attachment"; label: string } | null {
-  if (!name || name.startsWith(".") || /[\/\\\u0000-\u001f]/.test(name)) return null;
+  if (!name || name.startsWith(".") || /[/\\\u0000-\u001f]/.test(name)) return null;
   const dot = name.lastIndexOf(".");
   if (dot < 1) return null;
   const extension = name.slice(dot + 1).toLowerCase();

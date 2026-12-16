@@ -1,3 +1,22 @@
+/** Preserve native errors and the fields used to recognize cancellation or
+ * retryable I/O failures when an adapter rejects with a plain object. */
+export function asError(reason: unknown, fallback: string): Error {
+  try {
+    if (reason instanceof Error) return reason;
+    const detail = reason && typeof reason === "object" ? reason : null;
+    const message = detail && "message" in detail ? detail.message : reason;
+    const error = new Error(typeof message === "string" && message ? message : fallback, { cause: reason });
+    if (detail && "name" in detail && typeof detail.name === "string") error.name = detail.name;
+    if (detail && "code" in detail && (typeof detail.code === "string" || typeof detail.code === "number")) {
+      Object.assign(error, { code: detail.code });
+    }
+    return error;
+  } catch {
+    // A throwing property getter must not prevent a pending request from settling.
+    return new Error(fallback, { cause: reason });
+  }
+}
+
 /**
  * Convert an unexpected error into bounded, single-line text suitable for a
  * local HTTP response or provenance event. Error messages can contain command

@@ -285,7 +285,7 @@ export class ExportSelectionModal extends MolBioModal {
       });
 
     // ── Preview pane ─────────────────────────────────────────────────────────
-    contentEl.createEl("div", {
+    contentEl.createDiv({
       cls: "molbio-export-preview-label",
       text: "Preview",
     });
@@ -339,7 +339,7 @@ export class ExportSelectionModal extends MolBioModal {
         name: "molbio-export-selection-format",
         value,
       },
-    }) as HTMLInputElement;
+    });
     if (this.format === value) input.checked = true;
     wrap.createSpan({ text: ` ${label}` });
     input.addEventListener("change", () => {

@@ -1393,8 +1393,8 @@ export function plasmidToGenBank(
   const unchanged = !!plasmid.sequence && !!identity?.dnaSha256 && identity.dnaSha256 === sha256HexFromString(plasmid.sequence)
     && /^(PRI|ROD|MAM|VRT|INV|PLN|BCT|VRL|PHG|SYN|UNA|EST|PAT|STS|GSS|HTG|HTC|ENV|CON|TSA)$/.test(identity.division ?? "")
     && retainedDate.length === 11 && +retainedDate.slice(7) > 0 && formatDate(importedDate) === retainedDate;
-  const division = unchanged ? identity!.division : "SYN";
-  const date = unchanged ? identity!.date : genbankDate;
+  const division = unchanged ? identity.division : "SYN";
+  const date = unchanged ? identity.date : genbankDate;
   lines.push(`LOCUS       ${namePadded} ${lengthStr} bp    DNA     ${topologyStr} ${division} ${date}`);
 
   // ── DEFINITION ─────────────────────────────────────────────────────────

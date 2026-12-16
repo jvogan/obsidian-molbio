@@ -890,14 +890,14 @@ export class SangerTraceView extends FileView {
 
     // Sample name
     const sampleName = parsed.sampleName || (this.currentFile?.basename ?? "Unknown sample");
-    info.createEl("span", {
+    info.createSpan({
       cls: "molbio-sanger-header-sample",
       text: sampleName,
       attr: { "aria-label": `Sample: ${sampleName}` },
     });
 
     // Read length
-    info.createEl("span", {
+    info.createSpan({
       cls: "molbio-sanger-header-stat",
       text: ` · ${parsed.baseCalls.length} bp`,
     });
@@ -914,7 +914,7 @@ export class SangerTraceView extends FileView {
       text: "Read trace",
       cls: "molbio-sanger-read-trace-btn",
       attr: { type: "button", "aria-pressed": "false", "aria-label": "Read trace: chromatogram in read coordinates" },
-    }) as HTMLButtonElement;
+    });
     this.readTraceBtn = readTraceBtn;
     readTraceBtn.addEventListener("click", () => {
       this.readTraceVisible = !this.isReadTraceVisible();
@@ -975,7 +975,7 @@ export class SangerTraceView extends FileView {
     const trimBtn = this.headerEl.createEl("button", {
       cls: "molbio-sanger-trim-btn",
       attr: { type: "button", "aria-pressed": "false" },
-    }) as HTMLButtonElement;
+    });
     trimBtn.createSpan({ cls: "molbio-sanger-switch", attr: { "aria-hidden": "true" } });
     trimBtn.createSpan({ cls: "molbio-sanger-trim-name", text: "Quality trim" });
     this.trimBtnRef = trimBtn;
@@ -2107,7 +2107,7 @@ export class SangerTraceView extends FileView {
       if (this.rejectedPickerPaths.size) {
         // A cache eviction alone can still leave the vault's cachedRead stale.
         const refreshed = await Promise.all(plasmids.map((entry) => this.rejectedPickerPaths.has(entry.path)
-          ? loadFreshVaultPlasmidByPath(this.app, entry.path, entry) : entry));
+          ? loadFreshVaultPlasmidByPath(this.app, entry.path, entry) : Promise.resolve(entry)));
         plasmids = refreshed.filter((entry): entry is VaultPlasmid => entry !== null);
       }
     } catch {
@@ -2162,7 +2162,7 @@ export class SangerTraceView extends FileView {
     for (const file of this.app.vault.getMarkdownFiles?.() ?? []) {
       const cache = this.app.metadataCache.getFileCache(file);
       if (!cache) canUseMemory = false;
-      const frontmatter = cache?.frontmatter as Record<string, unknown> | undefined;
+      const frontmatter: Record<string, unknown> | undefined = cache?.frontmatter;
       const trace = frontmatter?.["molbio-verification-trace"];
       if (!frontmatter || typeof trace !== "string" || noteReferencePath(trace, this.app, file.path) !== tracePath) continue;
       canUseMemory = false;
@@ -2709,7 +2709,7 @@ export class SangerTraceView extends FileView {
       cls: "molbio-sanger-protein-consequence-title",
       text: `Protein consequences: ${proteinConsequenceStatusLabel(report.status)}`,
     });
-    section.createEl("span", {
+    section.createSpan({
       cls: "molbio-sanger-protein-consequence-count",
       text: ` · ${report.totals.overlappingCds} overlapping CDS`,
     });

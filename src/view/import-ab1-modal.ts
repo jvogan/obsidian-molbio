@@ -219,7 +219,7 @@ export class ImportAb1Modal extends MolBioModal {
     const fileRow = contentEl.createDiv({ cls: "molbio-import-file-row" });
     const fileInput = fileRow.createEl("input", {
       attr: { type: "file", name: "ab1-file", accept: ".ab1,.abi", multiple: "", "aria-label": "Choose AB1 trace files" },
-    }) as HTMLInputElement;
+    });
     // Visually hide the native file input behind a plugin-family
     // trigger button + filename readout (shared with the GenBank/FASTA
     // import modals — see ui-utils.ts renderFilePickerTrigger).
@@ -597,13 +597,13 @@ export class ImportAb1Modal extends MolBioModal {
     this.previewEl.empty();
     const card = this.previewEl.createDiv({ cls: "molbio-import-card" });
 
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-import-card-title",
       text: parsed.sampleName || filename,
     });
 
     const meanQ = this.computeMeanQ(parsed);
-    const meta = card.createEl("div", { cls: "molbio-import-card-meta" });
+    const meta = card.createDiv({ cls: "molbio-import-card-meta" });
     meta.setText(
       `${parsed.baseCalls.length.toLocaleString()} base calls · Mean Q: ${meanQ.toFixed(1)} · ${parsed.channels.size} channels`,
     );
@@ -612,14 +612,14 @@ export class ImportAb1Modal extends MolBioModal {
     if (parsed.baseCalls.length > 0) {
       const first20 = parsed.baseCalls.slice(0, 20).map((bc) => bc.base).join("");
       const hasMore = parsed.baseCalls.length > 20;
-      card.createEl("div", {
+      card.createDiv({
         cls: "molbio-import-card-seq",
         text: `5' ${first20}${hasMore ? "…" : ""} 3'`,
       });
     }
 
     if (parsed.warnings.length > 0) {
-      const warn = card.createEl("div", { cls: "molbio-import-warnings" });
+      const warn = card.createDiv({ cls: "molbio-import-warnings" });
       warn.setText(`${parsed.warnings.length} warning${parsed.warnings.length === 1 ? "" : "s"}:`);
       const ul = warn.createEl("ul");
       for (const w of parsed.warnings.slice(0, 4)) {
@@ -646,7 +646,7 @@ export class ImportAb1Modal extends MolBioModal {
     // line/column caret formatting from parse-error.ts. Without it the
     // multi-line errors collapse onto one line and the caret loses its
     // alignment to the offending source character.
-    this.previewEl.createEl("div", {
+    this.previewEl.createDiv({
       cls: "molbio-import-error molbio-pre-wrap",
       text: msg,
     });
@@ -1021,13 +1021,13 @@ export class ImportAb1Modal extends MolBioModal {
     if (!traceFile) return null;
     const notes = this.app.vault.getMarkdownFiles();
     const linkedNote = notes.find((file) => {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      const fm: Record<string, unknown> | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
       const trace = fm?.["molbio-verification-trace"];
       return typeof trace === "string" && noteReferencePath(trace, this.app, file.path) === traceFile.path;
     });
     const fm = (linkedNote
       ? this.app.metadataCache.getFileCache(linkedNote)
-      : this.app.metadataCache.getFileCache(traceFile))?.frontmatter as Record<string, unknown> | undefined;
+      : this.app.metadataCache.getFileCache(traceFile))?.frontmatter;
     return this.referenceFileFromMetadata(fm, linkedNote?.path ?? traceFile.path);
   }
 
@@ -1055,7 +1055,7 @@ export class ImportAb1Modal extends MolBioModal {
     const linked = this.findReadLinkedReference(this.existingVaultTrace);
     if (linked || this.existingVaultTrace || !this.sourceFilename) return linked;
     const matchingNotes = this.app.vault.getMarkdownFiles().filter((file) => {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      const fm: Record<string, unknown> | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
       const linkedTrace = fm?.["molbio-verification-trace"];
       return typeof linkedTrace === "string" && noteReferencePath(linkedTrace, this.app, file.path).split("/").pop() === this.sourceFilename;
     });
@@ -1156,12 +1156,12 @@ export class ImportAb1Modal extends MolBioModal {
           "aria-label": `Use ${suggestion.kind === "active" ? "active note" : "linked reference"} ${suggestion.name}, ${suggestion.file.path}`,
         },
       });
-      button.createEl("span", {
+      button.createSpan({
         cls: "molbio-import-ab1-reference-suggestion-kind",
         text: suggestion.kind === "active" ? "Use active note" : "Use linked reference",
       });
-      button.createEl("span", { cls: "molbio-import-ab1-reference-suggestion-name", text: suggestion.name });
-      button.createEl("span", { cls: "molbio-import-ab1-reference-suggestion-path", text: suggestion.file.path });
+      button.createSpan({ cls: "molbio-import-ab1-reference-suggestion-name", text: suggestion.name });
+      button.createSpan({ cls: "molbio-import-ab1-reference-suggestion-path", text: suggestion.file.path });
       button.addEventListener("click", () => this.chooseReference(suggestion.file));
     }
   }
@@ -1179,7 +1179,7 @@ export class ImportAb1Modal extends MolBioModal {
       if (!block) return {};
       const parsed = parsePlasmidBlock(block);
       if (!parsed.ok || !parsed.plasmid.sequence?.trim()) return {};
-      const fm = this.app.metadataCache.getFileCache(candidate)?.frontmatter as Record<string, unknown> | undefined;
+      const fm: Record<string, unknown> | undefined = this.app.metadataCache.getFileCache(candidate)?.frontmatter;
       return {
         referenceName: parsed.plasmid.name,
         referencePath: candidate.path,

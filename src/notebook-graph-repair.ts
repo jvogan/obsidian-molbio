@@ -237,7 +237,7 @@ function cleanTarget(value: string): string {
     .trim()
     // Obsidian heading/block fragments are link metadata, not filesystem
     // names. Strip them before constructing the stub path.
-    .replace(/[\#\^].*$/, "")
+    .replace(/[#^].*$/, "")
     .trim();
 }
 

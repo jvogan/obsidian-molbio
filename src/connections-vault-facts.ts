@@ -25,7 +25,6 @@ import {
   extractLineageParentsFromBody,
 } from "./plasmid/lineage-canvas";
 import {
-  type ConstructDepKind,
   type ConstructDepNote,
   buildConstructDepGraph,
   sequenceNoteDepKind,
@@ -417,7 +416,7 @@ async function collectNotebookGraph(
       if (source) contentByPath.set(file.path, source.content);
       fm = source
         ? source.frontmatter
-        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null);
+        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null));
     }
     frontmatterByPath.set(file.path, fm);
     if (!isNotebookCandidate(fm)) continue;
@@ -628,7 +627,7 @@ async function collectLineageNotes(
       const source = await readSourceSnapshot(app, file);
       fm = source
         ? source.frontmatter
-        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null);
+        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null));
       if (isRepairStubFrontmatter(fm)) continue;
       // Frontmatter fast-path even without a cache — skip the body read
       // when the frontmatter alone resolves at least one parent.
@@ -704,7 +703,7 @@ async function collectConstructDepNotes(
       const source = await readSourceSnapshot(app, file);
       fm = source
         ? source.frontmatter
-        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null);
+        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null));
       cachedBody = source?.content;
     }
 
@@ -724,7 +723,7 @@ async function collectConstructDepNotes(
       : [];
     let operationOutput: string | undefined;
     let operationKind: string | undefined;
-    let kind: ConstructDepKind | string | undefined;
+    let kind: string | undefined;
 
     if (fm) {
       for (const key of PARENT_KEYS) parents.push(...readStringList(fm[key]));
@@ -806,11 +805,11 @@ async function collectConstructDepNotes(
   for (const note of notes) {
     if (note.kind) continue;
     const folder = note.path.split("/")[0]?.toLowerCase() ?? "";
-    if (folder.startsWith("primer")) (note as ConstructDepNote).kind = "primer";
-    else if (folder.startsWith("source") || folder.startsWith("addgene")) (note as ConstructDepNote).kind = "source";
-    else if (folder.startsWith("part")) (note as ConstructDepNote).kind = "part";
-    else if (folder.startsWith("construct")) (note as ConstructDepNote).kind = "construct";
-    else (note as ConstructDepNote).kind = "plasmid";
+    if (folder.startsWith("primer")) note.kind = "primer";
+    else if (folder.startsWith("source") || folder.startsWith("addgene")) note.kind = "source";
+    else if (folder.startsWith("part")) note.kind = "part";
+    else if (folder.startsWith("construct")) note.kind = "construct";
+    else note.kind = "plasmid";
   }
   return notes;
 }
@@ -852,7 +851,7 @@ async function collectProvenanceEvents(
         f.path,
         source
           ? source.frontmatter
-          : ((app.metadataCache.getFileCache(f)?.frontmatter ?? null) as Record<string, unknown> | null),
+          : ((app.metadataCache.getFileCache(f)?.frontmatter ?? null)),
       );
     }
   }
@@ -890,7 +889,7 @@ async function collectProvenanceEvents(
           const source = await readSourceSnapshot(app, sourceFile);
           const sourceFrontmatter = source
             ? source.frontmatter
-            : ((app.metadataCache.getFileCache(sourceFile)?.frontmatter ?? null) as Record<string, unknown> | null);
+            : ((app.metadataCache.getFileCache(sourceFile)?.frontmatter ?? null));
           const sidecarPath = provenancePathFromFrontmatter(sourceFrontmatter);
           const sidecarFrontmatter = sidecarPath
             ? (sidecarFmByPath.has(sidecarPath) ? sidecarFmByPath.get(sidecarPath) ?? null : null)
@@ -908,8 +907,8 @@ async function collectProvenanceEvents(
           );
         }
       } else {
-        const fm = sidecarFm as Record<string, unknown> | null;
-        const entries = await readActivityAsync(app, file as TFile, { sourceFrontmatter: fm });
+        const fm = sidecarFm;
+        const entries = await readActivityAsync(app, file, { sourceFrontmatter: fm });
         appendEventsForPath(out, seenIds, warnings, sourcePath, file.path, entries);
       }
       continue;
@@ -944,7 +943,7 @@ async function collectProvenanceEvents(
       const source = await readSourceSnapshot(app, file);
       const sourceFrontmatter = source
         ? source.frontmatter
-        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null);
+        : ((app.metadataCache.getFileCache(file)?.frontmatter ?? null));
       const sidecarPath = provenancePathFromFrontmatter(sourceFrontmatter);
       const sidecarFrontmatter = sidecarPath
         ? (sidecarFmByPath.has(sidecarPath) ? sidecarFmByPath.get(sidecarPath) ?? null : null)

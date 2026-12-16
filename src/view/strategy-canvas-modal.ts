@@ -16,6 +16,7 @@
  * visual language stays consistent without new stylesheet entries.
  */
 
+import { reportViewFailure } from "./view-action";
 import { App, FuzzySuggestModal, renderResults, type EventRef, type FuzzyMatch, TFile } from "obsidian";
 import { notify } from "../util/notify";
 import { vaultLocalStorageKey } from "../util/vault-namespace";
@@ -221,8 +222,8 @@ export class StrategyCanvasPlasmidPickerModal extends FuzzySuggestModal<PlasmidP
     }
   }
 
-  onOpen(): void {
-    super.onOpen();
+  onOpen(): void | Promise<void> {
+    const opening = super.onOpen();
     // Inline status band — mounted above the input so the warmup state
     // is visible without firing a transient toast on every ENTER hit.
     // Uses the existing `molbio-inline-status` convention (see
@@ -240,7 +241,8 @@ export class StrategyCanvasPlasmidPickerModal extends FuzzySuggestModal<PlasmidP
     // Gather plasmid files asynchronously so the modal stays responsive
     // on large vaults. The picker shows a "Loading plasmid index…"
     // sentinel row until the scan resolves, then re-renders the list.
-    void this.collectItems();
+    this.collectItems().catch(error => reportViewFailure("Load plasmid index", error));
+    return opening;
   }
 
   /**
@@ -568,7 +570,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         id: "molbio-strategy-insert",
         placeholder: "e.g. GFP, mCherry-PEST",
       },
-    }) as HTMLInputElement;
+    });
     this.insertInput.value = "Insert";
 
     // ── Primers ───────────────────────────────────────────────────────
@@ -586,7 +588,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         rows: "3",
         placeholder: "Choose primers or paste names",
       },
-    }) as HTMLTextAreaElement;
+    });
     const addPrimerBtn = primerRow.createEl("button", {
       text: "Choose primer",
       cls: "molbio-strategy-add-construct-btn",
@@ -618,7 +620,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         id: "molbio-strategy-enzymes",
         placeholder: "e.g. EcoRI, BamHI",
       },
-    }) as HTMLInputElement;
+    });
     // Quick picks toggle a name in the field; the field stays the source of truth.
     const chipRow = enzymeRow.createDiv({ cls: "molbio-cloning-enzyme-chips" });
     for (const name of QUICK_ENZYMES) {
@@ -626,7 +628,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         text: name,
         cls: "molbio-cloning-enzyme-chip",
         attr: { type: "button", "aria-pressed": "false" },
-      }) as HTMLButtonElement;
+      });
       chip.addEventListener("click", () => {
         const names = splitListInput(this.enzymeInput.value);
         const at = names.findIndex((n) => n.toLowerCase() === name.toLowerCase());
@@ -654,7 +656,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
     this.methodSelect = methodRow.createEl("select", {
       cls: "molbio-cloning-select",
       attr: { id: "molbio-strategy-method" },
-    }) as HTMLSelectElement;
+    });
     // "Golden Gate" is offered so Strategy Canvas covers the dedicated Golden Gate
     // modal's assembly method.
     for (const opt of ["Gibson", "Ligation", "PCR", "Golden Gate"] as const) {
@@ -677,7 +679,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         id: "molbio-strategy-output",
         placeholder: "Defaults to <folder>/<name>-strategy.canvas",
       },
-    }) as HTMLInputElement;
+    });
 
     // ── Additional constructs ────────────────────────────────────────
     // Optional list of additional plasmids to lay out on
@@ -766,7 +768,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
     });
     this.previewWarningsEl = this.previewEl.createEl("ol", {
       cls: "molbio-strategy-preview-warnings",
-    }) as HTMLOListElement;
+    });
     this.previewWarningsEl.hide();
 
     // ── Inline status / error region ──────────────────────────────────
@@ -1096,7 +1098,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
         text: "Retry",
         cls: "molbio-strategy-retry-btn",
         attr: { type: "button", "aria-label": "Retry strategy canvas generation" },
-      }) as HTMLButtonElement;
+      });
       this.retryBtn.addEventListener("click", () => {
         // Close + re-open. The factory function reads the persisted
         // state on open and threads it into the new modal instance.
@@ -1666,7 +1668,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
           ...node,
           id: `${prefix}${node.id}`,
           y: node.y + dy,
-        } as CanvasNode);
+        });
       }
       for (const edge of stripe.edges) {
         mergedEdges.push({
@@ -1750,7 +1752,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
     const plasmidFm = a.metadataCache?.getFileCache(plasmidFile)?.frontmatter ?? null;
     const primerRawList = resolvePrimerInputs(
       opts.primerPathsCommon.length > 0 ? opts.primerPathsCommon : undefined,
-      plasmidFm as Record<string, unknown> | null,
+      plasmidFm,
     );
     const primers: PrimerSpec[] = [];
     const unresolvedPrimerNames: string[] = [];
@@ -1792,14 +1794,14 @@ export class StrategyCanvasFormModal extends MolBioModal {
     const targetPathNoExt = targetPathLower.replace(/\.md$/i, "");
     for (const f of allFiles) {
       if (f.path === plasmidPath) continue;
-      const fm = a.metadataCache?.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+      const fm: Record<string, unknown> | undefined = a.metadataCache?.getFileCache(f)?.frontmatter;
       if (!fm) continue;
       if (!isOperationReportFrontmatter(fm)) continue;
       const link = (
-        (fm.target as unknown)
-        ?? (fm["linked-plasmid"] as unknown)
-        ?? (fm["plasmid-path"] as unknown)
-        ?? (fm.plasmid as unknown)
+        (fm.target)
+        ?? (fm["linked-plasmid"])
+        ?? (fm["plasmid-path"])
+        ?? (fm.plasmid)
       );
       if (typeof link !== "string") continue;
       const linkClean = link.trim()

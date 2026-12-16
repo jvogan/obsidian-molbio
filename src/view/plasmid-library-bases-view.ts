@@ -42,7 +42,7 @@
  *   - `onunload` bumps `renderToken` to defeat in-flight paints.
  */
 
-import type { App, Plugin, TFile } from "obsidian";
+import type { App, BasesEntryGroup, BasesView, EventRef, Plugin, QueryController, TFile } from "obsidian";
 import * as obsidianModule from "obsidian";
 import { setIcon } from "obsidian";
 import type { Plasmid, Topology } from "../plasmid/types";
@@ -113,11 +113,10 @@ export function duplicatePlasmidNames(models: readonly CardModel[]): Set<string>
  * versions — pre-1.10.0 builds never hit this code path because
  * `tryRegisterPlasmidLibraryBasesView` returns early before the call.
  *
- * The shape of the returned class matches the one Obsidian's Bases API
- * expects (lifecycle hooks + `type` field). The `any` on the controller
- * mirrors the protected base-class constructor signature.
+ * The type-only Bases imports keep the constructor and lifecycle hooks
+ * checked without requiring the runtime class on older hosts.
  */
-function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
+function buildPlasmidLibraryBasesViewClass(BasesViewCtor: typeof BasesView) {
   return class PlasmidLibraryBasesView extends BasesViewCtor {
     type = PLASMID_LIBRARY_BASES_VIEW_TYPE;
 
@@ -125,10 +124,10 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
     private srRegionEl: HTMLDivElement | null = null;
     private cache = new Map<string, CachedParse>();
     private renderToken = 0;
-    private vaultModifyEventRef: unknown = null;
+    private vaultModifyEventRef: EventRef | null = null;
     private lastSrAnnouncement = "";
 
-    constructor(controller: any, containerEl: HTMLElement) {
+    constructor(controller: QueryController, containerEl: HTMLElement) {
       super(controller);
       this.root = containerEl.createDiv({ cls: "molbio-plasmid-library-bases" });
 
@@ -146,12 +145,12 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
       // mtime equality alone misses same-millisecond writes (rare but real
       // when an MCP / HTTP-bridge programmatic edit lands).
       try {
-        this.vaultModifyEventRef = this.app.vault.on("modify", (file: any) => {
+        this.vaultModifyEventRef = this.app.vault.on("modify", (file) => {
           if (file && typeof file.path === "string") {
             this.cache.delete(file.path);
           }
         });
-        this.registerEvent?.(this.vaultModifyEventRef as any);
+        this.registerEvent?.(this.vaultModifyEventRef);
       } catch {
         /* vault hook unavailable — no-op */
       }
@@ -169,7 +168,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
       this.cache.clear();
       if (this.vaultModifyEventRef) {
         try {
-          this.app.vault.offref(this.vaultModifyEventRef as any);
+          this.app.vault.offref(this.vaultModifyEventRef);
         } catch {
           /* offref unavailable */
         }
@@ -217,9 +216,9 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
       this.announceRenderSummary(models);
     }
 
-    private maybeGetGroupedData(): { key?: any; entries: any[] }[] | null {
+    private maybeGetGroupedData(): BasesEntryGroup[] | null {
       try {
-        const groups = (this.data as any).groupedData as { key?: any; entries: any[] }[] | undefined;
+        const groups = (this.data).groupedData;
         if (!Array.isArray(groups)) return null;
         // Confirm the user actually configured a groupBy (otherwise Obsidian
         // returns one group with no key, which we'd render flat anyway).
@@ -276,7 +275,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
       // block. Synthesize a stub Plasmid so the row still renders the
       // thumbnail + length + topology, even though we don't have per-feature
       // coordinates.
-      const rawFrontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      const rawFrontmatter: Record<string, unknown> | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
       const frontmatter = rawFrontmatter ? readCloningNoteMetadata(content, rawFrontmatter) : undefined;
       if (frontmatter) {
         const synth = synthesizePlasmidFromFrontmatter(file.basename, frontmatter);
@@ -368,7 +367,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
     }
 
     private renderGrouped(
-      groups: { key?: any; entries: any[] }[],
+      groups: BasesEntryGroup[],
       models: CardModel[],
     ): void {
       this.preserveSrRegion();
@@ -385,7 +384,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
 
         const list = this.renderListShell(section, `Plasmids in ${groupKeyLabel(group.key)}`);
         for (const entry of group.entries) {
-          const file = entry?.file as TFile | undefined;
+          const file = entry?.file;
           if (!file) continue;
           const model = modelByPath.get(file.path);
           if (!model) continue;
@@ -394,7 +393,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
       }
     }
 
-    private renderCards(models: CardModel[], _group: any): void {
+    private renderCards(models: CardModel[], _group: BasesEntryGroup | null): void {
       this.preserveSrRegion();
       this.renderAllErrorsBanner(models);
       const list = this.renderListShell(this.root, "Plasmid library");
@@ -450,7 +449,7 @@ function buildPlasmidLibraryBasesViewClass(BasesViewCtor: any): any {
         ? model.file.path.slice(0, model.file.path.lastIndexOf("/")) : "Vault root";
       row.setAttribute("aria-label", `Open ${displayName}${duplicateNames.has(displayName.toLowerCase()) ? ` in ${folder}` : ""}${ariaSummary}${noSequence ? ", No sequence" : ""}${ariaSuffix}`);
       row.addEventListener("click", (evt) => {
-        const mod = (evt as MouseEvent).metaKey || (evt as MouseEvent).ctrlKey;
+        const mod = evt.metaKey || evt.ctrlKey;
         void openMolecularWorkbenchFile(this.app, model.file, "sequence", undefined, mod);
       });
 
@@ -685,15 +684,13 @@ export function tryRegisterPlasmidLibraryBasesView(plugin: Plugin): boolean {
   // BasesView is read off the module namespace when this runs, not named in
   // an import, so a host without Bases support yields undefined instead of an
   // error at load.
-  const BasesViewCtor: any = (obsidianModule as { BasesView?: unknown }).BasesView;
+  const BasesViewCtor = obsidianModule.BasesView;
   if (!BasesViewCtor) return false;
 
-  const register = (plugin as Plugin & {
-    registerBasesView?: (id: string, reg: unknown) => boolean;
-  }).registerBasesView;
+  const register = plugin.registerBasesView;
   if (typeof register !== "function") return false;
 
-  let PlasmidLibraryBasesViewClass: any;
+  let PlasmidLibraryBasesViewClass: ReturnType<typeof buildPlasmidLibraryBasesViewClass>;
   try {
     PlasmidLibraryBasesViewClass = buildPlasmidLibraryBasesViewClass(BasesViewCtor);
   } catch (err) {
@@ -705,7 +702,7 @@ export function tryRegisterPlasmidLibraryBasesView(plugin: Plugin): boolean {
     return register.call(plugin, PLASMID_LIBRARY_BASES_VIEW_TYPE, {
       name: "Plasmid library",
       icon: "circle-dot",
-      factory: (controller: any, containerEl: HTMLElement) =>
+      factory: (controller: QueryController, containerEl: HTMLElement) =>
         new PlasmidLibraryBasesViewClass(controller, containerEl),
     });
   } catch (err) {

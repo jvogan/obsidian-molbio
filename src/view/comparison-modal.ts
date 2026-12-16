@@ -9,6 +9,7 @@ import { formatAmbiguousPositions, msaCompareResidues } from "../plasmid/msa-con
  */
 
 import { App, TFile, normalizePath, setIcon } from "obsidian";
+import type { VaultScopeHost } from "../vault-scope";
 import { loadVaultPlasmids, loadVaultPlasmidsFromCandidates, type VaultPlasmid } from "../vault-utils";
 import { getVaultNoteIndex } from "../vault-note-index";
 import { gcContent } from "../plasmid/bio";
@@ -464,7 +465,7 @@ export class ComparisonModal extends MolBioModal {
         await noteIndex.settle();
         if (!this.isModalSessionCurrent(session)) return;
         const candidates = noteIndex.query({
-          includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+          includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
         }).filter((entry) => entry.hasPlasmidBlock).map((entry) => ({
           file: entry.file,
           mtime: entry.mtime,

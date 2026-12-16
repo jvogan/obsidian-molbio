@@ -30,6 +30,7 @@ import { persistedMultipart } from "./multipart";
  * Obsidian Notice.
  */
 
+import type { CST, Document, ParsedNode, YAMLMap, YAMLSeq } from "yaml";
 import { parseDocument, isAlias, isMap, isScalar, isSeq } from "./yaml-browser";
 import {
   ensurePlasmidFeatureIds,
@@ -38,7 +39,7 @@ import {
 } from "./identity";
 import { canonicalType, normalizeFeatureColor } from "./colors";
 import { normalizeFeatureShape } from "./feature-shapes";
-import { normalizeFeatureSource, parseStrand, type Feature, type Plasmid, type FeatureShape, type FeatureSource } from "./types";
+import { normalizeFeatureSource, parseStrand, type Feature, type Plasmid, type FeatureShape } from "./types";
 import { genBankCodingPlacementUnchanged, genBankClaimRequiresRecheck, sanitizeRetainedGenBankTranslation, sanitizeRetainedGenBankTranslations } from "./genbank-qualifiers";
 import { markdownBodyLines } from "../util/markdown-body-lines";
 
@@ -348,17 +349,19 @@ interface IncomingFeature {
   fields: Map<string, IncomingFeatureField>;
 }
 
+type ParsedPair = YAMLMap.Parsed["items"][number];
+
 interface MutationContext {
   loc: PlasmidBlockLocation;
   body: string;
-  root: any;
-  document: any;
-  featuresPair: any | null;
-  features: any | null;
+  root: YAMLMap.Parsed;
+  document: Document.Parsed;
+  featuresPair: ParsedPair | null;
+  features: YAMLSeq.Parsed | null;
 }
 
 interface MapPairInfo {
-  pair: any;
+  pair: ParsedPair;
   key: string;
   keyText: string;
 }
@@ -383,9 +386,9 @@ export function yamlParseSource(source: string): string {
   );
 }
 
-function parseYamlOrThrow(source: string, context: string): { document: any; parsedSource: string } {
+function parseYamlOrThrow(source: string, context: string): { document: Document.Parsed; parsedSource: string } {
   let parsedSource = source;
-  let document: any;
+  let document: Document.Parsed;
   try {
     document = parseDocument(parsedSource, {
       version: "1.2",
@@ -424,19 +427,19 @@ function parseYamlOrThrow(source: string, context: string): { document: any; par
   return { document, parsedSource };
 }
 
-function nodeRange(node: any, context: string): [number, number, number] {
+function nodeRange(node: { range?: [number, number, number] | null } | null | undefined, context: string): [number, number, number] {
   const range = node?.range;
   if (!Array.isArray(range) || range.length !== 3 || range.some((value: unknown) => typeof value !== "number")) {
     throw mutationError(`Cannot safely change ${context}: YAML source range is unavailable.`);
   }
-  return range as [number, number, number];
+  return range;
 }
 
-function scalarKey(node: any): string | null {
+function scalarKey(node: unknown): string | null {
   return isScalar(node) && typeof node.value === "string" ? node.value : null;
 }
 
-function mapPairs(map: any, context: string): MapPairInfo[] {
+function mapPairs(map: ParsedNode | null | undefined, context: string): MapPairInfo[] {
   if (!isMap(map) || !Array.isArray(map.items)) {
     throw mutationError(`Cannot safely change ${context}: expected a YAML mapping.`);
   }
@@ -469,14 +472,26 @@ function detectEol(source: string): "\n" | "\r\n" {
   return source.includes("\r\n") ? "\r\n" : "\n";
 }
 
-/** Walk AST children only: source tokens and alias targets are not children. */
-function yamlNodes(node: any): any[] {
-  if (!node || typeof node !== "object") return [];
+// The walker also visits pairs and scalar payloads. Only collections expose
+// items, and only pairs expose a key. Scalar content remains untrusted.
+type AnchorNode = {
+  anchor?: unknown;
+  items?: AnchorNode[];
+  key?: unknown;
+  value?: unknown;
+};
+
+/** Walk children without following aliases or source tokens. */
+function yamlNodes(value: unknown): unknown[] {
+  if (!value || typeof value !== "object") return [];
+  const node: AnchorNode = value;
   return [node, ...(node.items ?? []).flatMap(yamlNodes),
     ...yamlNodes(node.key), ...yamlNodes(node.value)];
 }
 
-function assertUnanchored(node: any, context: string, root?: any): void {
+function assertUnanchored(value: unknown, context: string, root?: unknown): void {
+  if (!value || typeof value !== "object") return;
+  const node: AnchorNode = value;
   if (typeof node?.anchor === "string" && node.anchor.length > 0
     && (!root || yamlNodes(root).some(candidate => isAlias(candidate) && candidate.source === node.anchor))) {
     throw mutationError(
@@ -497,8 +512,9 @@ function assertUnanchored(node: any, context: string, root?: any): void {
  * not followed; resolving them here would re-enter an anchored node that is
  * already represented elsewhere in the document.
  */
-function assertNoAnchoredDescendant(node: any, context: string, root?: any, seen = new Set<any>()): void {
-  if (!node || typeof node !== "object" || seen.has(node)) return;
+function assertNoAnchoredDescendant(value: unknown, context: string, root?: unknown, seen = new Set<object>()): void {
+  if (!value || typeof value !== "object" || seen.has(value)) return;
+  const node: AnchorNode = value;
   seen.add(node);
   assertUnanchored(node, context, root);
   if (Array.isArray(node.items)) {
@@ -524,8 +540,9 @@ function assertNoAnchoredDescendant(node: any, context: string, root?: any, seen
  * preserving edit must not make that ambiguity part of a new persisted note,
  * so reject it before applying any patch (and again on the candidate).
  */
-function assertUniqueAnchors(node: any, context: string, seen = new Set<any>(), anchors = new Map<string, any>()): void {
-  if (!node || typeof node !== "object" || seen.has(node)) return;
+function assertUniqueAnchors(value: unknown, context: string, seen = new Set<object>(), anchors = new Map<string, object>()): void {
+  if (!value || typeof value !== "object" || seen.has(value)) return;
+  const node: AnchorNode = value;
   seen.add(node);
   if (typeof node.anchor === "string" && node.anchor.length > 0) {
     const previous = anchors.get(node.anchor);
@@ -551,7 +568,7 @@ function assertUniqueAnchors(node: any, context: string, seen = new Set<any>(), 
   if (node.value) assertUniqueAnchors(node.value, `${context} value`, seen, anchors);
 }
 
-function assertFeatureSequenceMutationSafe(sequence: any, operation: string, root?: any): void {
+function assertFeatureSequenceMutationSafe(sequence: YAMLSeq.Parsed | null, operation: string, root?: unknown): void {
   if (!sequence) return;
   assertUnanchored(sequence, `features sequence during ${operation}`, root);
   if (isSeq(sequence) && sequence.srcToken?.type === "flow-collection" && sequence.items.length > 0) {
@@ -654,7 +671,7 @@ function getMutationContext(source: string): MutationContext {
     throw mutationError("Cannot safely change the plasmid block: its YAML root is not a mapping.");
   }
   assertUniqueAnchors(root, "the plasmid block");
-  const featuresPair = root.items.find((pair: any) => scalarKey(pair?.key) === "features") ?? null;
+  const featuresPair = root.items.find((pair) => scalarKey(pair?.key) === "features") ?? null;
   const rawFeatures = featuresPair?.value ?? null;
   // `yaml` represents a bare `features:` as a null Scalar node rather than
   // JavaScript null. Treat that as an empty list header for insertion.
@@ -671,7 +688,7 @@ function parseIncomingFeatureLine(featureLine: string): IncomingFeature {
     throw mutationError("Feature line must contain one YAML sequence item.", "INVALID_FEATURE_LINE");
   }
   const wrapper = `features:\n${stripped}\n`;
-  let document: any;
+  let document: Document.Parsed;
   try {
     ({ document } = parseYamlOrThrow(wrapper, "reading the replacement feature"));
   } catch (error) {
@@ -686,7 +703,7 @@ function parseIncomingFeatureLine(featureLine: string): IncomingFeature {
   }
   const root = document.contents;
   const pair = isMap(root)
-    ? root.items.find((candidate: any) => scalarKey(candidate?.key) === "features")
+    ? root.items.find((candidate) => scalarKey(candidate?.key) === "features")
     : undefined;
   const sequence = pair?.value;
   if (!isSeq(sequence) || sequence.items.length !== 1 || !isMap(sequence.items[0])) {
@@ -738,7 +755,7 @@ function parseIncomingFeatureLine(featureLine: string): IncomingFeature {
   return { fields };
 }
 
-function mapPairInfos(map: any, body: string, context: string): MapPairInfo[] {
+function mapPairInfos(map: YAMLMap.Parsed, body: string, context: string): MapPairInfo[] {
   const pairs = mapPairs(map, context);
   return pairs.map((info) => {
     const keyRange = nodeRange(info.pair.key, `${context} key ${JSON.stringify(info.key)}`);
@@ -746,7 +763,7 @@ function mapPairInfos(map: any, body: string, context: string): MapPairInfo[] {
   });
 }
 
-function mapPairByKey(map: any, body: string, context: string): Map<string, MapPairInfo> {
+function mapPairByKey(map: YAMLMap.Parsed, body: string, context: string): Map<string, MapPairInfo> {
   return new Map(mapPairInfos(map, body, context).map((info) => [info.key, info]));
 }
 
@@ -770,8 +787,8 @@ function featureLineParts(featureLine: string): { prefix: string; content: strin
   return { prefix: marker[1], content: firstLine.slice(marker[1].length), eol };
 }
 
-function sequenceItemPrefix(body: string, sequence: any): string {
-  const token = sequence?.srcToken?.items?.[0]?.start?.find((entry: any) => entry?.type === "seq-item-ind");
+function sequenceItemPrefix(body: string, sequence: YAMLSeq.Parsed): string {
+  const token = sequence?.srcToken?.items?.[0]?.start?.find((entry) => entry?.type === "seq-item-ind");
   if (token && typeof token.offset === "number") {
     const start = body.lastIndexOf("\n", token.offset - 1) + 1;
     return body.slice(start, token.offset);
@@ -782,21 +799,23 @@ function sequenceItemPrefix(body: string, sequence: any): string {
   return linePrefix + "  ";
 }
 
-function featureLineForSequence(body: string, sequence: any, featureLine: string, eol: string): string {
+function featureLineForSequence(body: string, sequence: YAMLSeq.Parsed, featureLine: string, eol: string): string {
   const parts = featureLineParts(featureLine);
   const prefix = sequenceItemPrefix(body, sequence);
   const normalized = parts.content.replace(/\r?\n/g, eol);
   return prefix + normalized;
 }
 
-function featureKeyIndent(body: string, pair: any): string {
+function featureKeyIndent(body: string, pair: ParsedPair): string {
   const range = nodeRange(pair.key, "features key");
   const start = body.lastIndexOf("\n", range[0] - 1) + 1;
   return /^[ \t]*/.exec(body.slice(start, range[0]))?.[0] ?? "";
 }
 
-function flowEndOffset(map: any, context: string): number {
-  const end = map?.srcToken?.end?.find((token: any) => token?.type === "flow-map-end");
+function flowEndOffset(map: YAMLMap.Parsed, context: string): number {
+  const end = map.srcToken?.type === "flow-collection"
+    ? map.srcToken.end?.find(token => token.type === "flow-map-end")
+    : undefined;
   if (!end || typeof end.offset !== "number") {
     throw mutationError(`Cannot safely change ${context}: the inline YAML mapping has no readable closing brace.`);
   }
@@ -804,34 +823,34 @@ function flowEndOffset(map: any, context: string): number {
 }
 
 function flowMapInsertPatches(
-  map: any,
+  map: YAMLMap.Parsed,
   body: string,
   incoming: IncomingFeature,
   existing: Map<string, MapPairInfo>,
   context: string,
-  removed: Set<any>,
+  removed: Set<ParsedPair>,
 ): SourcePatch[] {
   flowEndOffset(map, context);
-  const open = map?.srcToken?.start?.offset;
+  const open = map.srcToken?.type === "flow-collection" ? map.srcToken.start?.offset : undefined;
   if (typeof open !== "number") throw mutationError(`Cannot safely change ${context}: flow-map opening token is unavailable.`);
   const missing = [...incoming.fields.entries()].filter(([key]) => !existing.has(key));
   if (missing.length === 0) return [];
   const rendered = missing.map(([, field]) => `${field.keyText}: ${field.valueText}`).join(", ");
-  const last = map.items.filter((pair: any) => !removed.has(pair)).at(-1);
+  const last = map.items.filter((pair) => !removed.has(pair)).at(-1);
   // Insert next to an actual pair, before its trailing comma/comments. The
   // enclosing list and every existing separator/comment keep their bytes.
   const insertionAt = last ? nodeRange(last.value, `${context} last value`)[1] : open + 1;
   return [{ start: insertionAt, end: insertionAt, text: last ? `, ${rendered}` : ` ${rendered} ` }];
 }
 
-function flowMapDeletePatches(map: any, body: string, removed: Set<any>, context: string): SourcePatch[] {
+function flowMapDeletePatches(map: YAMLMap.Parsed, body: string, removed: Set<ParsedPair>, context: string): SourcePatch[] {
   if (!removed.size) return [];
   const patches: SourcePatch[] = [];
   let kept = false;
   for (const pair of map.items) {
     const deleting = removed.has(pair);
     const tokens = pair.srcToken?.start ?? [];
-    const comma = tokens.find((token: any) => token.type === "comma");
+    const comma = tokens.find((token) => token.type === "comma");
     // Keep exactly one comma before each surviving pair after the first.
     // Whitespace/comments between pairs never belong to the deleted value.
     if (comma && (deleting || !kept)) {
@@ -843,8 +862,8 @@ function flowMapDeletePatches(map: any, body: string, removed: Set<any>, context
     }
     if (!deleting) { kept = true; continue; }
     const keyStart = nodeRange(pair.key, `${context} key`)[0];
-    const start = Math.min(keyStart, ...tokens.filter((token: any) =>
-      ["anchor", "tag", "explicit-key-ind"].includes(token.type)).map((token: any) => token.offset));
+    const start = Math.min(keyStart, ...tokens.filter((token) =>
+      ["anchor", "tag", "explicit-key-ind"].includes(token.type)).map((token) => token.offset));
     const end = nodeRange(pair.value, `${context} value`)[1];
     const comments = commentTokens(pair.srcToken).filter(token => token.offset >= start && token.offset < end);
     const column = nodeRange(map.items[0].key, `${context} first key`)[0];
@@ -865,7 +884,7 @@ function flowMapDeletePatches(map: any, body: string, removed: Set<any>, context
 }
 
 function blockMapInsertPatches(
-  map: any,
+  map: YAMLMap.Parsed,
   body: string,
   incoming: IncomingFeature,
   existing: Map<string, MapPairInfo>,
@@ -889,14 +908,14 @@ function blockMapInsertPatches(
 }
 
 /** Actual comment tokens only: '#' inside scalar content belongs to the value. */
-function commentTokens(token: any): any[] {
+function commentTokens(token: unknown): CST.SourceToken[] {
   if (!token || typeof token !== "object") return [];
-  if (token.type === "comment") return [token];
-  return Object.entries(token).flatMap(([key, value]) => key === "source" ? []
+  if ("type" in token && token.type === "comment") return [token as CST.SourceToken];
+  return Object.entries<unknown>(token as Record<string, unknown>).flatMap(([key, value]) => key === "source" ? []
     : Array.isArray(value) ? value.flatMap(commentTokens) : commentTokens(value));
 }
 
-function blockMapDeletePatch(map: any, body: string, pairInfo: MapPairInfo, context: string, root?: any): SourcePatch {
+function blockMapDeletePatch(map: YAMLMap.Parsed, body: string, pairInfo: MapPairInfo, context: string, root?: unknown): SourcePatch {
   if (!map.items.includes(pairInfo.pair)) throw mutationError(`Cannot safely change ${context}: the YAML field could not be found in its mapping.`);
   const keyRange = nodeRange(pairInfo.pair.key, `${context} key`);
   const value = pairInfo.pair.value;
@@ -911,8 +930,8 @@ function blockMapDeletePatch(map: any, body: string, pairInfo: MapPairInfo, cont
   const end = body[valueEnd - 1] === "\n" ? valueEnd : lineEnd(body, valueEnd).newlineEnd;
   const eol = detectEol(body);
   const propertyStart = Math.min(keyRange[0], ...(pairInfo.pair.srcToken?.start ?? [])
-    .filter((token: any) => ["anchor", "tag", "explicit-key-ind"].includes(token.type))
-    .map((token: any) => token.offset));
+    .filter((token) => ["anchor", "tag", "explicit-key-ind"].includes(token.type))
+    .map((token) => token.offset));
   const prefix = body.slice(lineStart, propertyStart);
   const indent = " ".repeat(Math.max(0, Number(map.srcToken?.indent) || 0));
   const comments = commentTokens(pairInfo.pair.srcToken)
@@ -938,7 +957,7 @@ function featureScalarValue(key: string, value: unknown, text: string): unknown 
   return typeof value === "string" ? value.trim() : value;
 }
 
-function featureScalarPatch(body: string, node: any, key: string, field: IncomingFeatureField, context: string, document?: any): SourcePatch | undefined {
+function featureScalarPatch(body: string, node: ParsedNode, key: string, field: IncomingFeatureField, context: string, document: Document.Parsed): SourcePatch | undefined {
   const valueRange = nodeRange(node, `${context} value ${JSON.stringify(key)}`);
   const original = body.slice(valueRange[0], valueRange[1]);
   const scalar = isAlias(node) ? node.resolve(document) : node;
@@ -946,7 +965,7 @@ function featureScalarPatch(body: string, node: any, key: string, field: Incomin
   const resolvedRange = nodeRange(scalar, `${context} scalar`);
   const resolvedText = body.slice(resolvedRange[0], resolvedRange[1]);
   if (Object.is(featureScalarValue(key, scalar.value, resolvedText), featureScalarValue(key, field.value, field.valueText))) return;
-  const suffix = /^BLOCK_/.test(node.type)
+  const suffix = isScalar(node) && /^BLOCK_/.test(node.type ?? "")
     ? (original.split(/\r?\n/, 1)[0].match(/[ \t]+#.*$/)?.[0] ?? "")
       + (original.match(/(?:\r?\n)+$/)?.[0] ?? "")
     // Empty scalars end at the comment marker, with no trailing separator.
@@ -955,12 +974,12 @@ function featureScalarPatch(body: string, node: any, key: string, field: Incomin
 }
 
 function mapMutationPatches(
-  map: any,
+  map: YAMLMap.Parsed,
   body: string,
   incoming: IncomingFeature,
   context: string,
   managedKeys: ReadonlySet<string> = MANAGED_FEATURE_KEYS,
-  document?: any,
+  document: Document.Parsed,
 ): SourcePatch[] {
   const target = mapPairInfos(map, body, context);
   const existing = new Map(target.map((info) => [info.key, info]));
@@ -983,7 +1002,7 @@ function mapMutationPatches(
     }
   }
 
-  const removed = new Set<any>();
+  const removed = new Set<ParsedPair>();
   for (const info of target) {
     if (managedKeys.has(info.key) && !incoming.fields.has(info.key)) {
       assertNoAnchoredDescendant(info.pair, `${context} key ${JSON.stringify(info.key)}`, document?.contents);
@@ -1001,16 +1020,16 @@ function mapMutationPatches(
   return patches;
 }
 
-function featureItemStart(body: string, sequence: any, index: number): number {
+function featureItemStart(body: string, sequence: YAMLSeq.Parsed, index: number): number {
   const item = sequence?.srcToken?.items?.[index];
-  const marker = item?.start?.find((token: any) => token?.type === "seq-item-ind");
+  const marker = item?.start?.find((token) => token?.type === "seq-item-ind");
   if (!marker || typeof marker.offset !== "number") {
     throw mutationError(`Cannot safely change feature index ${index}: sequence item range is unavailable.`);
   }
   return marker.offset;
 }
 
-function removeFeatureItemPatch(body: string, sequence: any, index: number, item: any): SourcePatch {
+function removeFeatureItemPatch(body: string, sequence: YAMLSeq.Parsed, index: number, item: ParsedNode): SourcePatch {
   const markerStart = featureItemStart(body, sequence, index);
   const start = body.lastIndexOf("\n", markerStart - 1) + 1;
   const range = nodeRange(item, `feature index ${index}`);
@@ -1241,8 +1260,8 @@ export interface GenBankReconcileScope {
  * the coding-claim checks need them, from the original lexical text. */
 function codingSourceReader(source: string) {
   const { root, body, features, document } = getMutationContext(source);
-  const values = (map: any, context: string) => new Map(mapPairs(map, context).map(({ key, pair }) => [key, pair.value]));
-  const scalar = (fields: Map<string, any>, key: string): unknown => {
+  const values = (map: ParsedNode | undefined, context: string) => new Map(mapPairs(map, context).map(({ key, pair }) => [key, pair.value]));
+  const scalar = (fields: Map<string, ParsedNode | null>, key: string): unknown => {
     const raw = fields.get(key);
     const node = isAlias(raw) ? raw.resolve(document) : raw;
     if (node === undefined) return undefined;
@@ -1270,7 +1289,7 @@ function codingSourceReader(source: string) {
     return plasmid;
   };
   const feature = (index: number, notes: string | undefined): Feature => {
-    const fields = values(features.items[index], `feature index ${index}`);
+    const fields = values(features?.items[index], `feature index ${index}`);
     const strandNode = fields.get("strand");
     const strandValue = scalar(fields, "strand");
     // Recover a legacy bare '-' from the original text, not its same-width
@@ -1406,8 +1425,8 @@ export interface FeatureLineFields {
   color?: string;
   shape?: FeatureShape;
   uniprot?: string;
-  source?: FeatureSource | string;
-  provenance?: FeatureSource | string;
+  source?: string;
+  provenance?: string;
   notes?: string;
 }
 

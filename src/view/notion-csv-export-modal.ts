@@ -242,7 +242,7 @@ export class NotionCsvExportModal extends MolBioModal {
           const content = current[table].csv;
           const parsed = parseCsv(content);
           const rows = privacy.records(parsed.rows, row => Object.values(row.raw).join("\n"));
-          const cell = (value: string) => `"${value.replace(/"/g, '\"\"')}"`;
+          const cell = (value: string) => `"${value.replace(/"/g, '""')}"`;
           const projected = rows.length === parsed.rows.length ? content
             : [parsed.headers, ...rows.map(row => parsed.headers.map(header => row.raw[header] ?? ""))].map(row => row.map(cell).join(",")).join("\r\n");
           await privacy.assertCurrent();

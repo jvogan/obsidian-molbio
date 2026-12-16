@@ -367,9 +367,11 @@ function continuationLine(line, containers) {
   return { line, column };
 }
 
-/** CommonMark fences, including quote/list containers; offsets use source bytes.
+/** CommonMark fences, including quote/list containers. Offsets index the source string.
  * YAML frontmatter is not Markdown. Unclosed ranges stop at their container's
  * boundary (or EOF for a top-level fence), never at an unrelated closing fence.
+ * @param {string} source
+ * @returns {Array<{ start: number, end: number, info: string, closed: boolean, containerDepth: number, unwrapped: string }>}
  */
 export function fencedCodeRanges(source) {
   const ranges = [];
@@ -418,6 +420,9 @@ export function fencedCodeRanges(source) {
 /** Indented Markdown code after accounting for list/quote containers.
  * Indentation cannot interrupt an existing paragraph; list continuation prose
  * uses its container's indentation before the four code columns are counted.
+ * @param {string} source
+ * @param {ReadonlyArray<{ start: number, end: number }>} [fences]
+ * @returns {Array<{ start: number, end: number }>}
  */
 export function indentedCodeRanges(source, fences = fencedCodeRanges(source)) {
   const ranges = [];
@@ -441,7 +446,10 @@ export function indentedCodeRanges(source, fences = fencedCodeRanges(source)) {
   return ranges;
 }
 
-/** Hide code from marker scans while preserving line endings and offsets. */
+/** Hide code from marker scans while preserving line endings and offsets.
+ * @param {string} source
+ * @returns {string}
+ */
 export function maskFencedCode(source) {
   let output = source;
   for (const range of fencedCodeRanges(source).reverse()) {

@@ -594,7 +594,7 @@ function createSimilarityGraphSession(): SimilarityGraphSession {
     const safe = input ?? ({} as SimilarityGraphInput);
     const sequences = Array.isArray(safe.sequences) ? safe.sequences : [];
     const type = safe.type === "protein" ? "protein" : "dna";
-    const k = resolveK({ ...safe, type } as SimilarityGraphInput);
+    const k = resolveK({ ...safe, type });
     const metric = safe.metric === "query-identity" ? "query-identity" : "jaccard";
     const threshold = clampThreshold(safe.threshold);
     const keyParts: string[] = [type, String(k), metric];

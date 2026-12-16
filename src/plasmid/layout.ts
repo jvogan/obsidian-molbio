@@ -158,7 +158,7 @@ const DEFAULTS: Required<LayoutOptions> = {
   completeCircularLabels: false,
   cutMoreSites: false,
   labelScale: 1,
-  primerSites: Object.freeze([]) as readonly MapPrimerSite[],
+  primerSites: Object.freeze([]),
 };
 
 // ── Viewport-adaptive tick density ──────────────────────────────────────────

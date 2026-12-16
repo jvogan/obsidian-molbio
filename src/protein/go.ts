@@ -18,14 +18,11 @@ export interface GoTerm {
   obsolete?: boolean;
 }
 
-export type GoRelation =
-  | "is_a"
-  | "part_of"
-  | "regulates"
-  | "positively_regulates"
-  | "negatively_regulates"
-  | "occurs_in"
-  | string;
+/**
+ * Relations include is_a, part_of, regulates, positively_regulates,
+ * negatively_regulates and occurs_in. Additional names are preserved.
+ */
+export type GoRelation = string;
 
 export interface GoEdge {
   fromId: string; // child
@@ -416,7 +413,7 @@ function parseGoTermRecord(raw: unknown): GoTermRecord | null {
     const childObj = c as Record<string, unknown>;
     const childId = readString(childObj, "id");
     if (!childId) continue;
-    const relation = (readOptionalString(childObj, "relation") ?? "is_a") as GoRelation;
+    const relation = (readOptionalString(childObj, "relation") ?? "is_a");
     children.push({ id: childId, relation });
   }
   return { term, children };

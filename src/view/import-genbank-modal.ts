@@ -110,7 +110,7 @@ export class ImportGenBankModal extends MolBioModal {
     const fileRow = contentEl.createDiv({ cls: "molbio-import-file-row" });
     const fileInput = fileRow.createEl("input", {
       attr: { type: "file", name: "genbank-file", accept: GENBANK_IMPORT_EXTENSIONS.map(ext => "." + ext).join(","), "aria-label": "Choose GenBank file" },
-    }) as HTMLInputElement;
+    });
     // The native "Choose File | No file chosen" control is unstyled
     // browser chrome. Keep the input for its file-picking behavior; render
     // a plugin-family trigger button + filename readout beside it instead.
@@ -150,7 +150,7 @@ export class ImportGenBankModal extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLTextAreaElement;
+    });
     textarea.addEventListener("input", () => {
       fileInput.value = "";
       filenameEl.setText("No file chosen");
@@ -362,7 +362,7 @@ export class ImportGenBankModal extends MolBioModal {
       cls: "molbio-import-placeholder",
       text: "Parsing GenBank…",
     });
-    this.announce(parsing.textContent!);
+    this.announce(parsing.textContent);
     // The record is parsed here, once the Parsing line has painted, when no background parser is on or when the
     // background parse fails or times out. Only up to a million characters, which parse here in well under a fifth of
     // a second; a larger record shows an error instead of stalling the window.
@@ -408,11 +408,11 @@ export class ImportGenBankModal extends MolBioModal {
       // `pre-wrap` class makes the newlines render visually so
       // the caret lines up with the source — without it the message would
       // collapse onto a single line and the pointer would be useless.
-      const errorEl = this.previewEl.createEl("div", {
+      const errorEl = this.previewEl.createDiv({
         cls: "molbio-import-error molbio-pre-wrap",
       });
       errorEl.setText(`Parse error: ${res.errors.join("\n\n")}`);
-      this.announce(errorEl.textContent!);
+      this.announce(errorEl.textContent);
       setButtonDisabledReason(
         this.createBtn,
         true,
@@ -444,7 +444,7 @@ export class ImportGenBankModal extends MolBioModal {
     this.previewEl.toggleClass("is-empty", allWarnings.length === 0);
     if (allWarnings.length > 0) {
       const card = this.previewEl.createDiv({ cls: "molbio-import-card" });
-      const warn = card.createEl("div", { cls: "molbio-import-warnings" });
+      const warn = card.createDiv({ cls: "molbio-import-warnings" });
       warn.setText(`⚠ ${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}:`);
       const ul = warn.createEl("ul");
       for (const w of allWarnings) {
@@ -506,7 +506,7 @@ export class ImportGenBankModal extends MolBioModal {
     this.summaryEl.toggleClass("is-empty", !parsed);
     if (!parsed) return;
 
-    this.summaryEl.createEl("div", {
+    this.summaryEl.createDiv({
       cls: "molbio-import-summary-title", text: this.constructName, attr: { role: "heading", "aria-level": "3" },
     });
 

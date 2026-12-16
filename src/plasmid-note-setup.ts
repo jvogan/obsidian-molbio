@@ -12,7 +12,7 @@ import { parseDocument } from "./plasmid/yaml-browser.ts";
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
 import { classifyNotebookKind } from "./notebook-classify.ts";
 
-const FRONTMATTER = /^﻿?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 import { extractFirstPlasmidBlock } from "./vault-utils";
 
 /**

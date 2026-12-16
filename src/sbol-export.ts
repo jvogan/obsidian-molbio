@@ -15,7 +15,8 @@ export interface SbolExportInput {
   id: string;
   name?: string;
   sequence: string;
-  topology?: "circular" | "linear" | string;
+  /** Source topology, usually circular or linear. */
+  topology?: string;
   features?: readonly SbolFeatureInput[];
   namespace?: string;
 }
@@ -240,7 +241,7 @@ function normalizeTopology(value: unknown): "circular" | "linear" {
 }
 
 function joinIri(namespace: string, localId: string): string {
-  return `${namespace}${/[\/#]$/.test(namespace) ? "" : "/"}${localId}`;
+  return `${namespace}${/[/#]$/.test(namespace) ? "" : "/"}${localId}`;
 }
 
 function uniqueId(base: string, used: Set<string>): string {

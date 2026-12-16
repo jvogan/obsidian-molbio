@@ -130,7 +130,7 @@ export class PrimerLibraryBlock extends MarkdownRenderChild {
     let sortSelect: HTMLSelectElement | null = null;
     if (primers.length > 1) {
       const sortBar = scroll.createEl("label", { cls: "molbio-primer-note-sort" });
-      sortBar.createEl("span", { text: "Sort by" });
+      sortBar.createSpan({ text: "Sort by" });
       const select = sortBar.createEl("select", { cls: "dropdown" });
       for (const [column] of columns) {
         const [name, up, down] = SORT_WORDS[column];
@@ -147,7 +147,7 @@ export class PrimerLibraryBlock extends MarkdownRenderChild {
     }
     const table = scroll.createEl("table");
     const caption = table.createEl("caption", { text: "Primer library" });
-    caption.createEl("span", { cls: "molbio-primer-note-count", text: `${primers.length} ${primers.length === 1 ? "primer" : "primers"}` });
+    caption.createSpan({ cls: "molbio-primer-note-count", text: `${primers.length} ${primers.length === 1 ? "primer" : "primers"}` });
     const headers = table.createEl("thead").createEl("tr");
     const body = table.createEl("tbody");
     const value = (p: LibraryPrimer, column: Column): string | number | undefined => column === "length" ? p.sequence.length

@@ -30,7 +30,10 @@ function decodePercentEscapes(text) {
 }
 
 /** Decode recipient-visible percent escapes, with a fixed work/depth limit.
- * Malformed UTF-8 must not hide adjacent ASCII URL syntax. */
+ * Malformed UTF-8 must not hide adjacent ASCII URL syntax.
+ * @param {string} text
+ * @returns {string}
+ */
 export function decodeCredentialUrlText(text) {
   for (let round = 0; round < 3; round++) {
     const decoded = decodePercentEscapes(text);
@@ -89,7 +92,11 @@ function urlStartView(text) {
   return { text, rawOffset };
 }
 
-/** A decoded structured value has no prose quote boundaries inside its URL. */
+/** A decoded structured value has no prose quote boundaries inside its URL.
+ * @param {string} value
+ * @param {() => void} [onRedaction]
+ * @returns {string}
+ */
 export function redactCredentialUrlValue(value, onRedaction = () => {}) {
   const decoded = decodeHTMLAttribute(value);
   const normalized = decodeCredentialUrlText(decoded).replace(/[ \t]*(?:\r\n|[\r\n])[ \t]*/g, "").trim();
@@ -99,7 +106,11 @@ export function redactCredentialUrlValue(value, onRedaction = () => {}) {
 }
 
 /** Shared by the standalone projection and notebook exports. Never serialize
- * URL userinfo or signing/authentication parameters into a recipient copy. */
+ * URL userinfo or signing/authentication parameters into a recipient copy.
+ * @param {string} text
+ * @param {() => void} [onRedaction]
+ * @returns {string}
+ */
 export function redactCredentialUrls(text, onRedaction = () => {}) {
   let result = "";
   let copiedThrough = 0;

@@ -164,17 +164,17 @@ async function _renderSangerBlock(
 
   // Mini header
   const header = host.createDiv({ cls: "molbio-sanger-block-header" });
-  header.createEl("span", {
+  header.createSpan({
     cls: "molbio-sanger-block-filename",
     text: ab1File.name,
   });
   if (parsed.sampleName) {
-    header.createEl("span", {
+    header.createSpan({
       cls: "molbio-sanger-block-sample",
       text: ` · ${parsed.sampleName}`,
     });
   }
-  header.createEl("span", {
+  header.createSpan({
     cls: "molbio-sanger-block-stat",
     text: ` · ${parsed.baseCalls.length} bp`,
   });
@@ -343,7 +343,7 @@ function extractPlasmidBlock(content: string): string | null {
 
 /** Parse a "start:end" or "start-end" region string (1-based inclusive). */
 function parseRegion(s: string): { start: number; end: number } | null {
-  const m = s.trim().match(/^(\d+)\s*[:\-]\s*(\d+)$/);
+  const m = s.trim().match(/^(\d+)\s*[:-]\s*(\d+)$/);
   if (!m) return null;
   const start = parseInt(m[1], 10);
   const end   = parseInt(m[2], 10);

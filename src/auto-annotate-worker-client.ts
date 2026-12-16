@@ -52,9 +52,11 @@ interface WorkerResponse {
   cacheMiss?: boolean;
 }
 
+class WorkerCacheMiss extends Error {}
+
 interface Pending {
   resolve: (hits: FoundFeature[]) => void;
-  reject: (err: unknown) => void;
+  reject: (err: Error | DOMException) => void;
   timeout?: ReturnType<typeof setTimeout>;
   signal?: AbortSignal;
   onAbort?: () => void;
@@ -287,18 +289,17 @@ export class AutoAnnotateWorkerClient {
         }
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      const wrappedReject = (err: unknown): void => {
+      const wrappedReject = (err: Error | DOMException): void => {
         // Cache miss path: the worker forgot our library (LRU eviction or
         // a fresh worker post-abort). Retry exactly once with the full
         // payload so callers never see this internal protocol detail.
-        const errAny = err as { cacheMiss?: boolean } | undefined;
-        if (errAny && errAny.cacheMiss === true && !sendFullPayload) {
+        if (err instanceof WorkerCacheMiss && !sendFullPayload) {
           this.knownLibraryHash = null;
           this.scanWithProtocol(sequence, topology, customFeatures, customFeaturesHash, true, false, signal)
             .then(resolve, reject);
           return;
         }
-        reject(err as Error);
+        reject(err);
       };
       this.pending.set(id, {
         resolve,
@@ -437,7 +438,7 @@ export class AutoAnnotateWorkerClient {
     } else if (msg.cacheMiss) {
       // Worker forgot our library — let the wrapped rejecter
       // intercept this and transparently retry with the full payload.
-      pending.reject({ cacheMiss: true, error: msg.error } as unknown as Error);
+      pending.reject(new WorkerCacheMiss(msg.error ?? "Worker cache miss"));
     } else {
       pending.reject(new Error(msg.error ?? "Worker scan failed"));
     }
@@ -454,7 +455,7 @@ export class AutoAnnotateWorkerClient {
       this.pending.set(id, {
         timeout,
         resolve: () => resolve(),
-        reject: (e) => reject(e),
+        reject,
       });
       const req: WorkerRequest = { id, type: "ping" };
       // Ping must go via the same channel used for scan responses.

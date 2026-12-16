@@ -1,6 +1,11 @@
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
 import { isManagedExportPath } from "./notebook-export-root.ts";
 
+/** A host can opt in to showing fixture notes alongside ordinary vault notes. */
+export interface VaultScopeHost {
+  readonly __molbioIncludeUiFixtures?: unknown;
+}
+
 const TEST_PREFIXES = ["__test_", "__fixture_", "fixture_ui_", "__write_check"];
 const SHARE_EXPORT_FOLDER = /^(?:share|sharing|shared|export|exported)[-_ ].*\d{8}T\d{6,9}Z$/i;
 

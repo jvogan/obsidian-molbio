@@ -264,7 +264,7 @@ export function buildWorkbenchPlasmidNote(
 function escapeImportDiagnostic(text: string): string {
   // Entities prevent source locations from becoming Markdown, wikilinks,
   // HTML, or code fences when an imported record contains hostile text.
-  return text.replace(/[&<>"'\\`*_{}\[\]~|$=%]/g, (char) => `&#${char.charCodeAt(0)};`);
+  return text.replace(/[&<>"'\\`*_{}[\]~|$=%]/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
 export function formatSequenceImportWarnings(warnings: string[]): string {

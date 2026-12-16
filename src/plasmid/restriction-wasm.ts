@@ -333,7 +333,7 @@ export async function findRestrictionSitesWasm(
       sites[i] = {
         enzyme: enzymeRef,
         position,
-        strand: strand as 1 | -1,
+        strand: strand,
       };
     }
 

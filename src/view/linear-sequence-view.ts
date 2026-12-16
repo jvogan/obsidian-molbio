@@ -19,6 +19,7 @@
  * Export: `renderSequenceBlock` (named).
  */
 
+import { viewAction } from "./view-action";
 import { featureDisplayKey, resolveDisplayedFeatureIndex } from "../plasmid/feature-display-identity";
 import { App, MarkdownPostProcessorContext, MarkdownRenderChild, Menu, parseYaml, setIcon, TFile, type Events } from "obsidian";
 import { MOLBIO_PALETTE_CHANGE_EVENT } from "../molbio-theme";
@@ -615,7 +616,7 @@ function normalizeTranslationOption(value: unknown): LinearLayoutOptions["transl
   if (s === "3forward" || s === "6frame") return s;
   const n = typeof value === "number" ? value : parseInt(s, 10);
   if (n === 1 || n === 2 || n === 3 || n === -1 || n === -2 || n === -3) {
-    return n as 1 | 2 | 3 | -1 | -2 | -3;
+    return n;
   }
   return undefined;
 }
@@ -1158,7 +1159,7 @@ async function _renderSequenceBlock(
   let bookmarks: LayoutBookmark[] = [];
   const loadBookmarks = (source?: string): LayoutBookmark[] => {
     const raw = source === undefined
-      ? app.metadataCache.getFileCache(plasmidFile!)?.frontmatter?.bookmarks
+      ? app.metadataCache.getFileCache(plasmidFile)?.frontmatter?.bookmarks
       : parseSourceFrontmatter(source).frontmatter?.bookmarks;
     if (!Array.isArray(raw)) return [];
     const result: LayoutBookmark[] = [];
@@ -1409,6 +1410,8 @@ async function _renderSequenceBlock(
   // Search bar handle — created once on initial render, then updated on rerender.
   let searchBarHandle: { setRangeSeq: (seq: string, circular?: boolean) => void } | null = null;
 
+  const requestRerender = viewAction("Refresh sequence view", () => rerender());
+
   // Capture both sides of the mutation inside one vault.process callback, then
   // push only after the atomic write succeeds.
   // Defined at _renderSequenceBlock scope (not inside rerender) so mutation
@@ -1443,7 +1446,7 @@ async function _renderSequenceBlock(
       // Refresh the in-memory plasmid from vault so the view stays in sync
       // with the YAML on disk (prevents yamlIndex mismatch on next CRUD op).
       await refreshPlasmid();
-      rerender();
+      requestRerender();
     });
   }
 
@@ -2013,8 +2016,8 @@ async function _renderSequenceBlock(
         let newEnd = feature.end;
         if (which === "start") newStart = feature.start + delta;
         else newEnd = feature.end + delta;
-        const pLen = plasmid!.length;
-        const isCirc = plasmid!.topology === "circular";
+        const pLen = plasmid.length;
+        const isCirc = plasmid.topology === "circular";
         if (isCirc) {
           newStart = ((newStart - 1) % pLen + pLen) % pLen + 1;
           newEnd = ((newEnd - 1) % pLen + pLen) % pLen + 1;
@@ -2027,7 +2030,7 @@ async function _renderSequenceBlock(
         try {
           await captureSnapshotThen("Nudge " + feature.name, (src) =>
             replaceFeatureLineForMutation(src, {
-              filePath: plasmidFile!.path,
+              filePath: plasmidFile.path,
               fallbackYamlIndex: yamlIndex,
               expectedFeature: feature,
               fields: { [which]: which === "start" ? newStart : newEnd },
@@ -2044,7 +2047,7 @@ async function _renderSequenceBlock(
         try {
           await captureSnapshotThen("Reverse strand " + feature.name, (src) =>
             replaceFeatureLineForMutation(src, {
-              filePath: plasmidFile!.path,
+              filePath: plasmidFile.path,
               fallbackYamlIndex: yamlIndex,
               expectedFeature: feature,
               fields: { strand: newStrand },
@@ -2086,7 +2089,7 @@ async function _renderSequenceBlock(
               label: "Create protein note",
               cta: true,
               onClick: () => {
-                void createProteinNoteFromLinearFeature(app, plasmidFile!, plasmid!, feature, seq, protein, rules);
+                void createProteinNoteFromLinearFeature(app, plasmidFile, plasmid, feature, seq, protein, rules);
               },
             },
           ],
@@ -2134,7 +2137,7 @@ async function _renderSequenceBlock(
         try {
           await captureSnapshotThen("Change color " + feature.name, (src) =>
             replaceFeatureLineForMutation(src, {
-              filePath: plasmidFile!.path,
+              filePath: plasmidFile.path,
               fallbackYamlIndex: yamlIndex,
               expectedFeature: feature,
               fields: { color: newColor },
@@ -2150,7 +2153,7 @@ async function _renderSequenceBlock(
         try {
           await captureSnapshotThen("Delete feature " + feature.name, (src) =>
             removeFeatureLineForMutation(src, {
-              filePath: plasmidFile!.path,
+              filePath: plasmidFile.path,
               fallbackYamlIndex: yamlIndex,
               expectedFeature: feature,
             }),
@@ -2162,8 +2165,8 @@ async function _renderSequenceBlock(
 
       onResizeFeature: async (feature: Feature, yamlIndex: number, which: "start" | "end", newAbsPos: number) => {
         if (!plasmidFile) return;
-        const pLen = plasmid!.length;
-        const isCirc = plasmid!.topology === "circular";
+        const pLen = plasmid.length;
+        const isCirc = plasmid.topology === "circular";
         let pos = newAbsPos;
         if (isCirc) {
           pos = ((pos - 1) % pLen + pLen) % pLen + 1;
@@ -2179,7 +2182,7 @@ async function _renderSequenceBlock(
         try {
           await captureSnapshotThen("Resize " + feature.name, (src) =>
             replaceFeatureLineForMutation(src, {
-              filePath: plasmidFile!.path,
+              filePath: plasmidFile.path,
               fallbackYamlIndex: yamlIndex,
               expectedFeature: feature,
               fields: { [which]: which === "start" ? newStart : newEnd },
@@ -2498,10 +2501,10 @@ async function _renderSequenceBlock(
     // Snapshot mtime at the click moment so rapid
     // remove-clicks can't clobber each other, and external rewrites
     // surface as a retry prompt instead of being silently overwritten.
-    const expectedMtime = plasmidFile!.stat.mtime;
+    const expectedMtime = plasmidFile.stat.mtime;
     safeProcessFrontMatter(
       app,
-      plasmidFile!,
+      plasmidFile,
       (fm) => {
         if (Array.isArray(fm.bookmarks)) {
           fm.bookmarks = (fm.bookmarks as Array<{ pos: number; name: string }>)
@@ -2515,7 +2518,7 @@ async function _renderSequenceBlock(
       }
       /* otherwise non-fatal */
     });
-  }) as EventListener);
+  }));
 
   // Sync annotation panel active row when a feature is selected or revealed.
   const onFeatureEvent = ((e: Event) => {
@@ -2553,7 +2556,7 @@ async function _renderSequenceBlock(
         }).open();
       })
       .catch((error) => notify.error("Open restriction digest", error));
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-select-primer-binding", ((e: Event) => {
     const detail = (e as CustomEvent<{ primerName?: string }>).detail;
@@ -2564,7 +2567,7 @@ async function _renderSequenceBlock(
         new PrimerLibraryModal(app, { initialQuery }).open();
       })
       .catch((error) => notify.error("Open primer library", error));
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-annotation-create-new", (() => {
     if (!plasmidFile || !plasmid) return;
@@ -2595,7 +2598,7 @@ async function _renderSequenceBlock(
         }).open();
       })
       .catch((error) => notify.error("Create feature", error));
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-annotation-auto-annotate", (() => {
     if (!plasmidFile) return;
@@ -2610,7 +2613,7 @@ async function _renderSequenceBlock(
         new AutoAnnotateModal({ app, file: targetFile, plasmid: targetPlasmid }).open();
       })
       .catch((error) => notify.error("Open auto-annotate", error));
-  }) as EventListener);
+  }));
 
   const handoffListener = ((e: Event) => {
     const detail = (e as CustomEvent<SelectionHandoff>).detail;
@@ -2848,7 +2851,7 @@ async function _renderSequenceBlock(
   // change, so a ResizeObserver also drives this same idempotent transition.
   // Observe the host (not the rows we remove): its width becomes non-zero even
   // when its sequence body is empty. IntersectionObserver can miss display:none.
-  const myLeafEl = el.closest(".workspace-leaf") as HTMLElement | null;
+  const myLeafEl = el.closest<HTMLElement>(".workspace-leaf");
   let lastVisibleScroll: { root: HTMLElement; top: number } | null = null;
   // ResizeObserver runs after display:none has already made scrollTop read 0.
   // Capture scrolls from the block or its ancestor scrollport while visible;
@@ -2891,7 +2894,7 @@ async function _renderSequenceBlock(
       // Mounts made while this mode was hidden could not yet be deduplicated.
       runVisibilityDedup();
       if (pendingHiddenRefresh) queueVaultRefresh();
-      else void rerender();
+      else requestRerender();
     }
   };
   const leafChangeRef = app.workspace.on("active-leaf-change", () => syncTabVisibility());
@@ -2929,8 +2932,8 @@ async function _renderSequenceBlock(
   // keeps `data-active-tracks~="translation"` in sync — otherwise selecting
   // a frame other than "None" leaves the pre-built `.molbio-seq-translation`
   // DOM hidden by CSS even though `liveOpts.translation` is set.
-  attachFrameSelector(controlsStack, liveOpts, options, rerender, frameChipsRef, updateTrackVisibility, persistChipState);
-  attachTrackChips(controlsStack, liveOpts, liveOpts, rerender, frameChipsRef, miniMapEnabled, (active) => {
+  attachFrameSelector(controlsStack, liveOpts, options, requestRerender, frameChipsRef, updateTrackVisibility, persistChipState);
+  attachTrackChips(controlsStack, liveOpts, liveOpts, requestRerender, frameChipsRef, miniMapEnabled, (active) => {
     miniMapEnabled = active;
   }, (active) => {
     annotationPanelVisible = active;
@@ -2967,14 +2970,14 @@ async function _renderSequenceBlock(
   mountLifecycle.add(() => scrollRootCache.delete(seqContainer));
   seqWrapper.appendChild(annotationPanel.el);
   el.querySelectorAll<HTMLElement>('[data-sequence-track="annotations"]').forEach((chip) => {
-    chip.setAttribute("aria-controls", annotationPanel!.el.id);
+    chip.setAttribute("aria-controls", annotationPanel.el.id);
     chip.setAttribute("aria-expanded", String(annotationPanelVisible));
   });
 
   // ── 10. Initial render ────────────────────────────────────────────────────
   syncTabVisibility();
   initialRenderReady = true;
-  void rerender();
+  requestRerender();
   if (typeof ResizeObserver !== "undefined") {
     // Applied a frame later: emptying or refilling the rows inside the callback resizes the observed
     // block, which would end the delivery with undelivered notifications.
@@ -3627,7 +3630,7 @@ export function attachFrameSelector(
   }
 
   select.addEventListener("change", () => {
-    const v = select.value as string;
+    const v = select.value;
     let needsContentRefresh = true;
     if (v === "none" || v === "undefined") {
       liveOpts.translation = undefined;
@@ -3648,7 +3651,7 @@ export function attachFrameSelector(
       onTrackVisibilityChange?.("translation", true);
     } else if (v === "3forward" || v === "6frame") {
       liveOpts.cdsTranslation = false;
-      liveOpts.translation = v as "3forward" | "6frame";
+      liveOpts.translation = v;
       frameChipsRef.setTranslationChipActive?.(true);
       frameChipsRef.setSixFrameChipActive?.(v === "6frame");
       // Ensure data-active-tracks~="translation" so
@@ -3658,7 +3661,7 @@ export function attachFrameSelector(
       const n = parseInt(v, 10);
       if (n === 1 || n === 2 || n === 3 || n === -1 || n === -2 || n === -3) {
         liveOpts.cdsTranslation = false;
-        liveOpts.translation = n as 1 | 2 | 3 | -1 | -2 | -3;
+        liveOpts.translation = n;
         frameChipsRef.setTranslationChipActive?.(true);
         frameChipsRef.setSixFrameChipActive?.(false);
         // Same as above for explicit single frames.
@@ -5746,7 +5749,7 @@ export function findScrollRoot(el: HTMLElement): HTMLElement {
   }
   // Only the definitive hit above is cached: the fallback is taken while the
   // content has not filled its scroller yet, and would pin the wrong root.
-  return firstOverflowEl ?? (document.documentElement as HTMLElement);
+  return firstOverflowEl ?? (document.documentElement);
 }
 
 function captureVisibleRowAnchor(
@@ -5838,7 +5841,7 @@ function buildLayoutOptions(yaml: SequenceBlockYaml): LinearLayoutOptions {
     } else {
       const n = typeof t === "number" ? t : parseInt(s, 10);
       if (n === 1 || n === 2 || n === 3 || n === -1 || n === -2 || n === -3) {
-        opts.translation = n as 1 | 2 | 3 | -1 | -2 | -3;
+        opts.translation = n;
       }
     }
   }

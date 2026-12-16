@@ -445,7 +445,7 @@ export function validatePlasmidLink(
   knownPlasmidPaths: ReadonlyArray<string>,
 ): PlasmidLinkValidation {
   const c = item ?? ({} as { plasmidPath?: string; kind: InventoryItemKind });
-  const kind = (c.kind ?? "other") as InventoryItemKind;
+  const kind = c.kind ?? "other";
   const rawPath = typeof c.plasmidPath === "string" ? c.plasmidPath.trim() : "";
 
   if (!rawPath) {
@@ -580,7 +580,7 @@ export function buildInventoryDriftReport(
     const path = typeof note.path === "string" ? note.path.trim() : "";
     if (!path) continue;
     const fm = note.frontmatter && typeof note.frontmatter === "object" && !Array.isArray(note.frontmatter)
-      ? (note.frontmatter as Record<string, unknown>)
+      ? (note.frontmatter)
       : null;
     if (!fm) continue;
     const claimed = parseStockIds(fm["inventory-stocks"] ?? fm["inventoryStocks"] ?? fm["inventory_stocks"]);

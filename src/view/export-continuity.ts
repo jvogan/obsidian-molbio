@@ -202,7 +202,7 @@ export async function createExportContinuityReport(
 }
 
 function sourceFrontmatter(opts: ExportContinuityReportOptions): Record<string, string> {
-  const fm = opts.app.metadataCache.getFileCache(opts.sourceFile)?.frontmatter as Record<string, unknown> | undefined;
+  const fm = opts.app.metadataCache.getFileCache(opts.sourceFile)?.frontmatter;
   const out: Record<string, string> = {};
   const sourceId = asString(fm?.["molbio_id"]);
   if (sourceId) out["source_plasmid_id"] = sourceId;
@@ -274,7 +274,7 @@ export async function computeArtifactSha256(
   input: ArrayBuffer | Uint8Array | string,
 ): Promise<string> {
   const bytes: ArrayBuffer = typeof input === "string"
-    ? new TextEncoder().encode(input).buffer as ArrayBuffer
+    ? new TextEncoder().encode(input).buffer
     : input instanceof Uint8Array
       ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength) as ArrayBuffer
       : input;

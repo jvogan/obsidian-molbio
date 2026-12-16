@@ -671,8 +671,11 @@ export abstract class IndexBase<TResult> {
     this.staleWhileIdle = false;
     this.buildPromise = (async () => {
       const start = performance.now();
+      let result: TResult;
+      let completed = false;
+      let retry = false;
       try {
-        const result = await this.computeFacts(app);
+        result = await this.computeFacts(app);
         // ─────────── NO-AWAIT-AFTER-TOKEN-CHECK INVARIANT ───────────
         //
         // The stale-build check below is correct ONLY when no `await`
@@ -715,9 +718,8 @@ export abstract class IndexBase<TResult> {
         this.onBuildSuccess(result);
         // STALE-SKIP GUARD —
         // stale-cache window fix. If invalidate fired during
-        // the build, don't cache the now-stale result. `finally` runs an
-        // immediate follow-up and resolves this shared promise with that
-        // authoritative result.
+        // the build, don't cache the now-stale result. An immediate follow-up
+        // resolves this shared promise with the authoritative result.
         if (this.dirtySinceBuildStart) {
           this.baseMetrics.staleSkipCount += 1;
         } else {
@@ -726,11 +728,11 @@ export abstract class IndexBase<TResult> {
           // state must never publish a result that was not cached.
           this.onCacheCommit(result);
         }
-        return result;
+        completed = true;
       } catch (err) {
         // stale-build is expected on mid-build reset;
         // don't pollute `lastBuildError`.
-        if (err instanceof Error && err.message === STALE_BUILD_SENTINEL) {
+        if (myToken !== this.buildToken || (err instanceof Error && err.message === STALE_BUILD_SENTINEL)) {
           throw err;
         }
         // record failure but keep the prior cache.
@@ -743,11 +745,8 @@ export abstract class IndexBase<TResult> {
         if (myToken === this.buildToken) {
           this.buildPromise = null;
         }
-        // immediately rebuild when an edit landed during this
-        // build. Returning that result from `finally` makes every caller
-        // waiting on this buildPromise receive the authoritative facts,
-        // rather than the stale result whose cache write was skipped.
-        // Skip for stale builds — the post-reset state has its own timer.
+        // Callers share a follow-up for a dirty result. On failure let the
+        // original exception reach all callers and refresh in the background.
         if (myToken === this.buildToken && this.dirtySinceBuildStart && !this.disposed) {
           this.dirtySinceBuildStart = false;
           if (this.refreshTimer !== null) {
@@ -759,15 +758,13 @@ export abstract class IndexBase<TResult> {
           // gap between clearing this buildPromise and installing its
           // follow-up. `rebuild()` clears the marker when it starts.
           this.staleWhileIdle = true;
-          if (followUps < MAX_DIRTY_FOLLOW_UPS) {
-            return await this.rebuildWithFollowUps(followUps + 1);
-          }
+          retry = completed && followUps < MAX_DIRTY_FOLLOW_UPS;
           // Edits keep landing mid-build: release the waiting callers with
           // the latest (uncached) facts. The next consumer call rebuilds, or
           // a background follow-up does while the index is being read.
-          if (this.autoRebuildActive()) {
+          if (!retry && this.autoRebuildActive()) {
             void Promise.resolve().then(() => {
-              if (this.disposed || !this.app) return;
+              if (myToken !== this.buildToken || this.disposed || !this.app) return;
               void this.rebuild().catch((err) => {
                 console.warn(`[molbio] ${this.indexName} follow-up rebuild failed:`, err);
               });
@@ -775,6 +772,7 @@ export abstract class IndexBase<TResult> {
           }
         }
       }
+      return retry ? this.rebuildWithFollowUps(followUps + 1) : result;
     })();
     return this.buildPromise;
   }

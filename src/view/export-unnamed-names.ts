@@ -230,7 +230,7 @@ export function appendUnnamedNamesNote(svg: SVGSVGElement, plan: UnnamedNamesNot
   const fill = reference?.getAttribute("fill") || computed?.fill || "#2a2a2f";
   const family = reference?.style.fontFamily || reference?.getAttribute("font-family") || computed?.fontFamily || "";
   plan.lines.forEach((line, index) => {
-    const text = doc.createElementNS(ns, "text") as SVGTextElement;
+    const text = doc.createElementNS(ns, "text");
     text.setAttribute("x", String(plan.x));
     text.setAttribute("y", String(plan.firstBaseline + index * (plan.lineHeight ?? NOTE_LINE_HEIGHT)));
     text.setAttribute("fill", fill);

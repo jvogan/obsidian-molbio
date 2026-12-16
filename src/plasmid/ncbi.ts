@@ -41,7 +41,7 @@ export interface FetchNcbiOptions {
 // ────────────────────────────────────────────────────────────────────────────
 
 /** Regex that permits only the characters valid in NCBI accessions / version strings. */
-const ACCESSION_PATTERN = /^[A-Za-z0-9_.\-]+$/;
+const ACCESSION_PATTERN = /^[A-Za-z0-9_.-]+$/;
 
 /**
  * UniProt accession regex (UniProtKB documented pattern). Matches Swiss-Prot

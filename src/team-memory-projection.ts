@@ -241,7 +241,7 @@ export function teamMemoryVaultBasePath(app: App): string | null {
   return base ? base : null;
 }
 
-const FRONTMATTER_FENCE = /^﻿?---[ \t]*\r?\n(?:---[ \t]*(?:\r?\n|$)|[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$))/;
+const FRONTMATTER_FENCE = /^\uFEFF?---[ \t]*\r?\n(?:---[ \t]*(?:\r?\n|$)|[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$))/;
 
 /**
  * Read every Markdown note into a projection record.

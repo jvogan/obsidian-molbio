@@ -17,7 +17,7 @@ export interface SangerTraceFact {
   meanQuality?: number;
   alignedIdentity?: number;
   coverage?: number;
-  status?: SangerConfirmationStatus | string;
+  status?: string;
   warnings?: readonly string[];
   reviewedAt?: string;
   reviewer?: string;

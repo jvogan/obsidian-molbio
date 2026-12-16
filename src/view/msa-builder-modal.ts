@@ -662,7 +662,7 @@ export class MSABuilderModal extends MolBioModal {
       cls: "molbio-msa-builder-paste-text",
       // No stylesheet rule yet, so the box sizes itself: full width, monospace, like the other sequence boxes.
       attr: { rows: "6", spellcheck: "false", placeholder: ">read-name (optional)\nACGTACGT…", "aria-label": "Pasted sequence, FASTA or bare bases", style: "width: 100%; box-sizing: border-box; font-family: var(--font-monospace);" },
-    }) as HTMLTextAreaElement;
+    });
     const pasteActions = panel.createDiv({ cls: "molbio-msa-builder-paste-actions" });
     const addPasted = pasteActions.createEl("button", { text: "Add pasted sequence", cls: "mod-cta", attr: { type: "button" } });
     addPasted.addEventListener("click", () => {
@@ -1033,8 +1033,8 @@ export class MSABuilderModal extends MolBioModal {
         sourceRevision: s.sourceRevision,
       };
       if (this.addRow(parsed)) {
-        this.rows[this.rows.length - 1]!.fileName = s.notePath.split("/").pop() || s.notePath;
-        if (parsed.vaultFilePath) void this.loadTraceStats(this.rows[this.rows.length - 1]!);
+        this.rows[this.rows.length - 1].fileName = s.notePath.split("/").pop() || s.notePath;
+        if (parsed.vaultFilePath) void this.loadTraceStats(this.rows[this.rows.length - 1]);
       }
     }
     if (asFirstRead) this.rows.unshift(...this.rows.splice(start));
@@ -1049,7 +1049,7 @@ export class MSABuilderModal extends MolBioModal {
   private sortVaultReadsByFileName(): void {
     const slots = this.rows.flatMap((row, index) => (row.fileName ? [index] : []));
     const sorted = slots
-      .map((index) => this.rows[index]!)
+      .map((index) => this.rows[index])
       .sort((a, b) => a.fileName!.localeCompare(b.fileName!, undefined, { numeric: true }));
     slots.forEach((index, k) => { this.rows[index] = sorted[k]!; });
   }
@@ -1126,18 +1126,18 @@ export class MSABuilderModal extends MolBioModal {
     setIcon(iconEl, row.error ? "alert-circle" : this.iconForType(row.seq.type));
 
     const info = left.createDiv({ cls: "molbio-msa-builder-row-info" });
-    info.createEl("span", {
+    info.createSpan({
       cls: "molbio-msa-builder-row-name",
       text: row.seq.name,
     });
 
     if (row.error) {
-      info.createEl("span", {
+      info.createSpan({
         cls: "molbio-msa-builder-row-error",
         text: row.error,
       });
     } else {
-      const meta = info.createEl("span", { cls: "molbio-msa-builder-row-meta" });
+      const meta = info.createSpan({ cls: "molbio-msa-builder-row-meta" });
       const effectiveLength = effectiveSequenceOf(row.seq).length;
       const sourceLength = row.seq.sequence.length;
       meta.createSpan({
@@ -1166,7 +1166,7 @@ export class MSABuilderModal extends MolBioModal {
     const center = el.createDiv({ cls: "molbio-msa-builder-row-center" });
 
     if (!row.error) {
-      center.createEl("span", {
+      center.createSpan({
         cls: `molbio-msa-builder-type-badge is-${row.seq.type.toLowerCase().replace("genbank", "gb")}`,
         text: row.seq.type,
       });
@@ -1242,13 +1242,13 @@ export class MSABuilderModal extends MolBioModal {
       const last  = seq.slice(-PREVIEW_BP);
       const hasMiddle = seq.length > PREVIEW_BP * 2;
 
-      preview.createEl("span", { cls: "molbio-msa-builder-preview-label", text: "5′ " });
+      preview.createSpan({ cls: "molbio-msa-builder-preview-label", text: "5′ " });
       preview.createEl("code", { cls: "molbio-msa-builder-preview-seq", text: first });
       if (hasMiddle) {
-        preview.createEl("span", { cls: "molbio-msa-builder-preview-ellipsis", text: " … " });
+        preview.createSpan({ cls: "molbio-msa-builder-preview-ellipsis", text: " … " });
         preview.createEl("code", { cls: "molbio-msa-builder-preview-seq", text: last });
       }
-      preview.createEl("span", { cls: "molbio-msa-builder-preview-label", text: " 3′" });
+      preview.createSpan({ cls: "molbio-msa-builder-preview-label", text: " 3′" });
     }
   }
 
@@ -1569,9 +1569,9 @@ export class MSABuilderModal extends MolBioModal {
       const labelEl = item.createEl("label", { cls: "molbio-msa-chooser-option-label" });
       const radio = labelEl.createEl("input", {
         attr: { type: "radio", name: "msa-anchor", value },
-      }) as HTMLInputElement;
+      });
       if (value === selectedType) radio.checked = true;
-      labelEl.createEl("span", {
+      labelEl.createSpan({
         cls:  "molbio-msa-chooser-option-text",
         text: label,
       });
@@ -1633,7 +1633,7 @@ export class MSABuilderModal extends MolBioModal {
       text: "Browse",
       attr: { type: "button" },
     });
-    const vaultPickedLabel = vaultArea.createEl("div", {
+    const vaultPickedLabel = vaultArea.createDiv({
       cls: "molbio-msa-chooser-vault-picked-label",
       text: loadActivePlasmid ? "Loading active plasmid…" : "None selected",
     });
@@ -1721,7 +1721,7 @@ export class MSABuilderModal extends MolBioModal {
     const extNameInput = externalArea.createEl("input", {
       cls:  "molbio-msa-chooser-ext-name",
       attr: { id: `${chooserId}-template-name`, type: "text", placeholder: "e.g. my-vector-FASTA" },
-    }) as HTMLInputElement;
+    });
     let automaticReferenceName: string | null = null;
     // The default note name follows a named reference until the note's own name is edited.
     extNameInput.addEventListener("input", () => { automaticReferenceName = null; refreshChooserBuildEnabled(); });
@@ -1734,7 +1734,7 @@ export class MSABuilderModal extends MolBioModal {
     const extTextarea = externalArea.createEl("textarea", {
       cls:  "molbio-msa-chooser-ext-textarea",
       attr: { id: `${chooserId}-template-sequence`, placeholder: ">header (optional)\nATCGATCG…", rows: "6", spellcheck: "false" },
-    }) as HTMLTextAreaElement;
+    });
     if (initialAnchor?.type === "external" && !initialAnchor.templateReference) {
       // A pasted external anchor is still an external anchor on Re-anchor;
       // restore its source text only to that branch, never to the vault picker.
@@ -1753,7 +1753,7 @@ export class MSABuilderModal extends MolBioModal {
 
     // The hidden native picker and the drop target commit through one reader.
     const dropLabel = externalArea.createDiv({ cls: "molbio-msa-chooser-ext-drop" });
-    dropLabel.createEl("span", { text: "Drop a FASTA or GenBank file, or " });
+    dropLabel.createSpan({ text: "Drop a FASTA or GenBank file, or " });
     const anchorPicker = dropLabel.createEl("input", { attr: { type: "file", accept: ANCHOR_FILE_EXTS, hidden: "" } });
     const anchorPick = dropLabel.createEl("button", { text: "Choose reference file", attr: { type: "button" } });
     anchorPick.addEventListener("click", () => anchorPicker.click());
@@ -1841,7 +1841,7 @@ export class MSABuilderModal extends MolBioModal {
     const readDropdown = readOption.createEl("select", {
       cls: "molbio-msa-chooser-read-dropdown",
       attr: { "aria-label": "Anchor read" },
-    }) as HTMLSelectElement;
+    });
     for (const seq of seqs) {
       const opt = document.createElement("option");
       opt.value = seq.id!;
@@ -1929,7 +1929,7 @@ export class MSABuilderModal extends MolBioModal {
       const row = destGroup.createDiv({ cls: "molbio-msa-chooser-destination-option" });
       const radio = row.createEl("label").createEl("input", {
         attr: { type: "radio", name: "msa-destination", value },
-      }) as HTMLInputElement;
+      });
       radio.checked = value === destinationValue;
       radio.parentElement!.createSpan({ text: label });
       radio.addEventListener("change", () => {
@@ -1946,12 +1946,12 @@ export class MSABuilderModal extends MolBioModal {
     const destNameInput = newFields.createEl("input", {
       cls: "molbio-msa-chooser-dest-name",
       attr: { id: `${chooserId}-note-name`, type: "text", autocomplete: "off" },
-    }) as HTMLInputElement;
+    });
     newFields.createEl("label", { attr: { for: `${chooserId}-note-folder` }, text: "Folder" });
     const destFolderInput = newFields.createEl("input", {
       cls: "molbio-msa-chooser-dest-folder",
       attr: { id: `${chooserId}-note-folder`, type: "text", autocomplete: "off", placeholder: "Vault root" },
-    }) as HTMLInputElement;
+    });
     let nameEdited = memory?.nameEdited ?? false;
     let folderEdited = memory?.folderEdited ?? false;
     if (nameEdited && memory) destNameInput.value = memory.destName;
@@ -1986,7 +1986,7 @@ export class MSABuilderModal extends MolBioModal {
     const optionCheckbox = (label: string, key: "autoTrim" | "showTraces"): void => {
       const initial = this.initialOptions?.[key] ?? true;
       const box = optionsEl.createEl("label", { cls: "molbio-msa-chooser-option-check" })
-        .createEl("input", { attr: { type: "checkbox" } }) as HTMLInputElement;
+        .createEl("input", { attr: { type: "checkbox" } });
       box.checked = optionOverrides[key] ?? initial;
       box.parentElement!.createSpan({ text: label });
       box.addEventListener("change", () => {
@@ -3005,7 +3005,7 @@ export class MSABuilderModal extends MolBioModal {
         out.push(seq);  // Fallback to inline — at least the MSA still builds.
         continue;
       }
-      const targetPath = await findUnusedVaultPath(this.app, `${FOLDER}/${safeStem(/\.(ab1|abi)$/i.test(seq.sourceLabel) ? seq.sourceLabel : seq.name)}.ab1`);
+      const targetPath = findUnusedVaultPath(this.app, `${FOLDER}/${safeStem(/\.(ab1|abi)$/i.test(seq.sourceLabel) ? seq.sourceLabel : seq.name)}.ab1`);
       if (!this.isModalSessionCurrent(attempt.session)) break;
       let savedPath: string | undefined;
       let payloadStarted = false;
@@ -3064,7 +3064,7 @@ export class MSABuilderModal extends MolBioModal {
       attempt.createdFolders ??= [];
       if (!(await ensureGeneratedOutputFolder(this.app, folder, () => this.isModalSessionCurrent(session), attempt.createdFolders))) return false;
     }
-    const basePath = await findUnusedVaultPath(this.app, `${folder ? `${folder}/` : ""}${stem}.md`);
+    const basePath = findUnusedVaultPath(this.app, `${folder ? `${folder}/` : ""}${stem}.md`);
     if (!this.isModalSessionCurrent(session)) return false;
 
     await assertSangerSourceRevisions(this.app, attempt.referenceRevisions ?? []);

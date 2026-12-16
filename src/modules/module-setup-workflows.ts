@@ -53,7 +53,7 @@ export async function readOpenPlasmid(app: App): Promise<OpenPlasmidSource | Mod
   if (!file) {
     return { ok: false, message: "Open a plasmid note first, then click this button again." };
   }
-  const source = await app.vault.read(file as never);
+  const source = await app.vault.read(file);
   const parsed = parsePlasmidBlock(extractPlasmidBlockBody(source));
   if (!parsed.ok || !parsed.plasmid.sequence) {
     return { ok: false, message: `${file.basename} has no plasmid sequence. Open a plasmid note and try again.` };
@@ -116,7 +116,7 @@ export async function saveModuleRunBesidePlasmid(app: App, config: LocalModuleCo
   const { file, revision, plasmid } = run.source;
   const folder = file.path.split("/").slice(0, -1).join("/");
   const title = `${config.label} · ${plasmid.name}`;
-  const lease = await acquireVaultPathLocks(app.vault as object, [vaultPathLockKey(file.path), vaultPathLockKey(folder)]);
+  const lease = await acquireVaultPathLocks(app.vault, [vaultPathLockKey(file.path), vaultPathLockKey(folder)]);
   try {
     await ensureGeneratedOutputFolder(app, folder);
     const naming = generatedOutputName(app, title, { folder, fallback: "module-result" });

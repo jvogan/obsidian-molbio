@@ -575,7 +575,7 @@ export class CodonOptimizeModal extends MolBioModal {
       if (Array.from(this.organismSelectEl.options).some((option) => option.value === normalized)) {
         this.organismSelectEl.value = normalized;
       }
-      this.organism = normalizeModalOrganismId(this.organismSelectEl.value as Organism);
+      this.organism = normalizeModalOrganismId(this.organismSelectEl.value);
       this.updateOrganismHelp();
     }
     if (this.presetSelectEl) this.presetSelectEl.value = this.preset;
@@ -599,12 +599,12 @@ export class CodonOptimizeModal extends MolBioModal {
 
     const modeRow = parent.createDiv({ cls: "molbio-codon-mode-row" });
     const modeRaw = modeRow.createEl("label", { cls: "molbio-codon-mode-label" });
-    const radioRaw = modeRaw.createEl("input", { attr: { type: "radio", name: "codon-mode", value: "raw" } }) as HTMLInputElement;
+    const radioRaw = modeRaw.createEl("input", { attr: { type: "radio", name: "codon-mode", value: "raw" } });
     radioRaw.checked = this.inputMode === "raw";
     modeRaw.appendText(" Paste DNA sequence");
 
     const modeVault = modeRow.createEl("label", { cls: "molbio-codon-mode-label" });
-    const radioVault = modeVault.createEl("input", { attr: { type: "radio", name: "codon-mode", value: "vault" } }) as HTMLInputElement;
+    const radioVault = modeVault.createEl("input", { attr: { type: "radio", name: "codon-mode", value: "vault" } });
     radioVault.checked = this.inputMode === "vault";
     modeVault.appendText(" Pick from vault plasmid");
 
@@ -623,7 +623,7 @@ export class CodonOptimizeModal extends MolBioModal {
         placeholder: "ATGAAA…TAA",
         "aria-label": "DNA sequence to optimize",
       },
-    }) as HTMLTextAreaElement;
+    });
     // Seed from persisted draft so the textarea paints with the recovery text.
     this.rawTextArea.value = this.rawDnaInput;
     this.rawTextArea.addEventListener("input", () => {
@@ -653,7 +653,7 @@ export class CodonOptimizeModal extends MolBioModal {
       this.plasmidSelectEl = plasmidRow.createEl("select", {
         cls: "molbio-ligation-select",
         attr: { id: "molbio-codon-plasmid-select", "aria-label": "Plasmid" },
-      }) as HTMLSelectElement;
+      });
       this.plasmidSelectEl.createEl("option", { text: "\u2014 Select plasmid \u2014", value: "" });
       for (const vp of this.availablePlasmids) {
         this.plasmidSelectEl.createEl("option", { text: vp.name, value: vp.path });
@@ -678,7 +678,7 @@ export class CodonOptimizeModal extends MolBioModal {
       this.featureSelectEl = featureRow.createEl("select", {
         cls: "molbio-ligation-select",
         attr: { id: "molbio-codon-feature-select", "aria-label": "CDS feature" },
-      }) as HTMLSelectElement;
+      });
       this.featureSelectEl.createEl("option", { text: "\u2014 Select plasmid first \u2014", value: "" });
       // If a plasmid was already restored, populate the feature dropdown now
       // so the restored feature index can be selected.
@@ -744,7 +744,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const orgSelect = orgRow.createEl("select", {
       cls: "molbio-ligation-select",
       attr: { id: "molbio-codon-organism-select", "aria-label": "Target organism" },
-    }) as HTMLSelectElement;
+    });
     this.organismSelectEl = orgSelect;
     const codonUsageTables = listCodonUsageTables();
     const selectedOrganism = normalizeModalOrganismId(this.organism);
@@ -778,7 +778,7 @@ export class CodonOptimizeModal extends MolBioModal {
     orgSelect.setAttribute("aria-describedby", "molbio-codon-organism-help");
     this.updateOrganismHelp();
     orgSelect.addEventListener("change", () => {
-      this.organism = normalizeModalOrganismId(orgSelect.value as Organism);
+      this.organism = normalizeModalOrganismId(orgSelect.value);
       this.updateOrganismHelp();
       this.markUserChangedForm();
     });
@@ -790,7 +790,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const presetSelect = presetRow.createEl("select", {
       cls: "molbio-ligation-select",
       attr: { id: "molbio-codon-optimizer-select", "aria-label": "Codon optimizer" },
-    }) as HTMLSelectElement;
+    });
     this.presetSelectEl = presetSelect;
     for (const preset of listCodonOptimizationPresets()) {
       const opt = presetSelect.createEl("option", { text: preset.label, value: preset.id });
@@ -805,7 +805,7 @@ export class CodonOptimizeModal extends MolBioModal {
       text: this.optimizerDescription(this.preset),
     });
     presetSelect.addEventListener("change", () => {
-      this.preset = presetSelect.value as CodonOptimizationPresetId;
+      this.preset = presetSelect.value;
       const selectedPreset = listCodonOptimizationPresets().find((candidate) => candidate.id === this.preset);
       if (selectedPreset) {
         this.candidateCount = selectedPreset.candidateCount;
@@ -823,7 +823,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const candidateInput = candidateRow.createEl("input", {
       cls: "molbio-codon-number-input",
       attr: { id: "molbio-codon-candidate-count", type: "number", min: "1", max: "512", step: "1", value: String(this.candidateCount), "aria-label": "Optimization candidate count" },
-    }) as HTMLInputElement;
+    });
     this.candidateInputEl = candidateInput;
     candidateInput.addEventListener("input", () => {
       const parsed = parseInt(candidateInput.value, 10);
@@ -835,7 +835,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const seedInput = candidateRow.createEl("input", {
       cls: "molbio-codon-seed-input",
       attr: { id: "molbio-codon-seed", type: "text", placeholder: "auto", "aria-label": "Codon optimization random seed" },
-    }) as HTMLInputElement;
+    });
     this.seedInputEl = seedInput;
     seedInput.value = this.seed;
     seedInput.addEventListener("input", () => {
@@ -847,7 +847,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const rareLabel = optRow.createEl("label", { cls: "molbio-codon-label" });
     const rareCheck = rareLabel.createEl("input", {
       attr: { type: "checkbox" },
-    }) as HTMLInputElement;
+    });
     this.avoidRareInputEl = rareCheck;
     rareCheck.checked = this.avoidRare;
     rareLabel.appendText(" Avoid rare codons (< 10% usage frequency)");
@@ -1144,13 +1144,13 @@ export class CodonOptimizeModal extends MolBioModal {
 
     if (result.metrics && result.score != null) {
       const metricsEl = summaryEl.createDiv({ cls: "molbio-codon-metrics" });
-      metricsEl.createEl("span", { text: `Score ${Math.round(result.score * 100)}` });
-      metricsEl.createEl("span", { text: `GC ${result.metrics.gcPercent.toFixed(1)}%` });
-      metricsEl.createEl("span", { text: `Window ${result.metrics.gcWindowMinPercent.toFixed(0)}-${result.metrics.gcWindowMaxPercent.toFixed(0)}%` });
-      metricsEl.createEl("span", { text: `Usage ${result.metrics.codonUsageDistance.toFixed(2)}` });
-      metricsEl.createEl("span", { text: `Rare ${result.metrics.rareCodonCount}` });
-      metricsEl.createEl("span", { text: `Repeats ${result.metrics.maxHomopolymer}/${result.metrics.maxDinucleotideRepeat}/${result.metrics.maxCodonRepeat}` });
-      metricsEl.createEl("span", { text: `Sites ${result.metrics.restrictionSiteCount}` });
+      metricsEl.createSpan({ text: `Score ${Math.round(result.score * 100)}` });
+      metricsEl.createSpan({ text: `GC ${result.metrics.gcPercent.toFixed(1)}%` });
+      metricsEl.createSpan({ text: `Window ${result.metrics.gcWindowMinPercent.toFixed(0)}-${result.metrics.gcWindowMaxPercent.toFixed(0)}%` });
+      metricsEl.createSpan({ text: `Usage ${result.metrics.codonUsageDistance.toFixed(2)}` });
+      metricsEl.createSpan({ text: `Rare ${result.metrics.rareCodonCount}` });
+      metricsEl.createSpan({ text: `Repeats ${result.metrics.maxHomopolymer}/${result.metrics.maxDinucleotideRepeat}/${result.metrics.maxCodonRepeat}` });
+      metricsEl.createSpan({ text: `Sites ${result.metrics.restrictionSiteCount}` });
       summaryEl.createEl("p", {
         cls: "molbio-codon-hint",
         text: "Window: lowest to highest GC in any 60-base stretch (the whole sequence if it is shorter). Usage: distance from the host's codon use, lower is closer. "
@@ -1169,8 +1169,8 @@ export class CodonOptimizeModal extends MolBioModal {
     // Protein.
     const proteinStr = result.protein.replace(/\*$/, ""); // trim trailing stop for display
     const protEl = summaryEl.createDiv({ cls: "molbio-codon-protein" });
-    protEl.createEl("span", { cls: "molbio-codon-label", text: "Protein: " });
-    const protSpan = protEl.createEl("span", { cls: "molbio-codon-protein-seq", text: proteinStr.slice(0, 60) });
+    protEl.createSpan({ cls: "molbio-codon-label", text: "Protein: " });
+    const protSpan = protEl.createSpan({ cls: "molbio-codon-protein-seq", text: proteinStr.slice(0, 60) });
     if (proteinStr.length > 60) {
       protSpan.appendText(`\u2026 (${proteinStr.length} aa total)`);
     }
@@ -1350,7 +1350,7 @@ export class CodonOptimizeModal extends MolBioModal {
       const rankCell = tr.createEl("td");
       const radio = rankCell.createEl("input", {
         attr: { type: "radio", name: "molbio-codon-candidate", value: candidate.id, "aria-label": `Use candidate ${candidate.rank}` },
-      }) as HTMLInputElement;
+      });
       radio.checked = selected;
       rankCell.appendText(` ${candidate.rank}`);
       const status = tr.createEl("td", {
@@ -1365,7 +1365,7 @@ export class CodonOptimizeModal extends MolBioModal {
       });
       const warningCell = tr.createEl("td", { cls: "molbio-codon-warning-cell" });
       if (warnings.length > 0) {
-        warningCell.createEl("span", {
+        warningCell.createSpan({
           cls: "molbio-codon-warning-primary",
           text: warnings[0],
         });
@@ -1381,7 +1381,7 @@ export class CodonOptimizeModal extends MolBioModal {
           }
         }
       } else {
-        warningCell.createEl("span", {
+        warningCell.createSpan({
           cls: "molbio-codon-warning-none",
           text: "None",
         });
@@ -1403,10 +1403,10 @@ export class CodonOptimizeModal extends MolBioModal {
   private renderFreqCell(tr: HTMLTableRowElement, freq: number): void {
     const pct = Math.max(0, Math.min(100, Math.round(freq * 100)));
     const cell = tr.createEl("td", { cls: "molbio-codon-freq-cell" });
-    const barWrap = cell.createEl("span", { cls: "molbio-codon-freq-bar-wrap" });
-    const bar = barWrap.createEl("span", { cls: "molbio-codon-freq-bar" });
+    const barWrap = cell.createSpan({ cls: "molbio-codon-freq-bar-wrap" });
+    const bar = barWrap.createSpan({ cls: "molbio-codon-freq-bar" });
     bar.style.width = `${pct}%`;
-    cell.createEl("span", {
+    cell.createSpan({
       cls: "molbio-codon-freq-pct",
       text: `${pct}%`,
     });
@@ -1418,11 +1418,11 @@ export class CodonOptimizeModal extends MolBioModal {
 
   private renderCAIRow(parent: HTMLElement, label: string, cai: number): void {
     const row = parent.createDiv({ cls: "molbio-codon-cai-row" });
-    row.createEl("span", { cls: "molbio-codon-cai-label", text: label });
+    row.createSpan({ cls: "molbio-codon-cai-label", text: label });
     const barWrap = row.createDiv({ cls: "molbio-codon-cai-bar-wrap" });
     const bar = barWrap.createDiv({ cls: "molbio-codon-cai-bar" });
     bar.style.width = `${Math.round(cai * 100)}%`;
-    row.createEl("span", {
+    row.createSpan({
       cls: "molbio-codon-cai-value",
       text: cai.toFixed(3),
     });
@@ -1537,7 +1537,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const orgLabel = organismDisplayName(organism);
     const replace = replaceCds && !!sourcePlasmid?.sequence && !!sourceFeature;
     const baseName = !sourcePlasmid ? `codon-optimized-${organism}`
-      : replace ? `${sourcePlasmid.name}-${sourceFeature!.name}-codon-opt-${organism}`
+      : replace ? `${sourcePlasmid.name}-${sourceFeature.name}-codon-opt-${organism}`
       : `${sourcePlasmid.name}-codon-opt-${organism}`;
     let builtPlasmid: Plasmid | null = null;
 
@@ -1566,14 +1566,14 @@ export class CodonOptimizeModal extends MolBioModal {
           let newPlasmid: Plasmid;
           if (replace) {
             // Same length, so every coordinate and annotation stays where it was.
-            const sequence = replaceCdsInSequence(sourcePlasmid!.sequence!, sourcePlasmid!.topology, sourceFeature!, bases);
-            const { genbank: _genbank, ...backbone } = sourcePlasmid!;
+            const sequence = replaceCdsInSequence(sourcePlasmid.sequence!, sourcePlasmid.topology, sourceFeature, bases);
+            const { genbank: _genbank, ...backbone } = sourcePlasmid;
             newPlasmid = {
               ...backbone,
               id: createMolBioId("mbp"),
               name: outputIdentityName(naming),
               sequence,
-              features: sourcePlasmid!.features.map(({ id: _id, ...feature }) => feature),
+              features: sourcePlasmid.features.map(({ id: _id, ...feature }) => feature),
             };
           } else {
             const feature: Feature = { name: sourceFeature?.name ?? "CDS", start: 1, end: bases.length, strand: 1, type: "CDS" };
@@ -1617,7 +1617,7 @@ export class CodonOptimizeModal extends MolBioModal {
               ...(parent?.isPrivate ? { private: true } : {}),
             },
             aboutNotes: [
-              `${replace ? `Codon-optimized ${sourceFeature!.name} for ${orgLabel}; the rest of the plasmid is unchanged` : `Codon-optimized for ${orgLabel}`} using ${result.presetId ?? "classic-best"}${result.score != null ? ` (score ${Math.round(result.score * 100)})` : ""}. Full requested output name: ${naming.provenanceName}. Protein identity matched the input before saving this note.`,
+              `${replace ? `Codon-optimized ${sourceFeature.name} for ${orgLabel}; the rest of the plasmid is unchanged` : `Codon-optimized for ${orgLabel}`} using ${result.presetId ?? "classic-best"}${result.score != null ? ` (score ${Math.round(result.score * 100)})` : ""}. Full requested output name: ${naming.provenanceName}. Protein identity matched the input before saving this note.`,
             ],
           });
         },

@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { mountStripReview, type SchemeVisual, type StripReviewRecord } from "./scheme-visual";
 import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
 import { copyStandaloneExport } from "../standalone-export-privacy";
@@ -60,6 +61,7 @@ import { localDate } from "../util/local-date.ts";
  */
 
 import { App, Modal, TFile, setIcon } from "obsidian";
+import { isSelectionControl } from "./redraw-focus";
 import { MolBioModal } from "./molbio-modal";
 import { anchorModalTop, holdStepHeight, releaseStepHeight } from "./modal-layout-stability";
 import {
@@ -2064,7 +2066,7 @@ export class GoldenGateModal extends MolBioModal {
           type: "button",
           "aria-controls": `${this.validationId}-panel-${i + 1}`,
         },
-      }) as HTMLButtonElement,
+      }),
     );
 
     const step1El = parent.createDiv({
@@ -2225,7 +2227,7 @@ export class GoldenGateModal extends MolBioModal {
         name: "golden-gate-enzyme",
         "aria-label": "Type IIS enzyme",
       },
-    }) as HTMLSelectElement;
+    });
     for (const e of this.enzymeChoices) {
       const recommended = e.name === "BsaI" ? " (recommended)" : "";
       const label = `${e.name}${recommended} · ${e.recognition} · ${e.overhangLength} nt`;
@@ -2257,7 +2259,7 @@ export class GoldenGateModal extends MolBioModal {
     // ── Golden Braid mode toggle ────────────────────────────────────────────
     const braidRow = parent.createDiv({ cls: "molbio-ligation-row molbio-golden-gate-braid-row" });
     const braidLabel = braidRow.createEl("label", { cls: "molbio-ligation-label" });
-    const braidToggle = braidLabel.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+    const braidToggle = braidLabel.createEl("input", { type: "checkbox" });
     let addFragmentBtn: HTMLButtonElement | null = null;
     let addFragmentLabel: HTMLElement | null = null;
     const syncAddFragmentAffordance = (): void => {
@@ -2417,7 +2419,7 @@ export class GoldenGateModal extends MolBioModal {
                 "data-focus": `gg-item-${key}`,
                 "aria-label": `${this.fragmentRef(idx)} ${label}`,
               },
-            }) as HTMLInputElement;
+            });
             inp.value = val;
             inp.disabled = locked;
             inp.addEventListener("change", () => this.setEntryOverhang(idx, key, inp.value));
@@ -2451,7 +2453,7 @@ export class GoldenGateModal extends MolBioModal {
                 "data-focus": `gg-junc-${key}`,
                 "aria-label": `${label} overhang`,
               },
-            }) as HTMLInputElement;
+            });
             inp.value = value;
             inp.disabled = disabled;
             inp.addEventListener("change", () => this.setEntryOverhang(targetIdx, key, inp.value));
@@ -2564,7 +2566,7 @@ export class GoldenGateModal extends MolBioModal {
       text: "Preview assembly",
       cls: "molbio-batch-run-btn molbio-golden-gate-preview-btn mod-cta",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     this.previewBtn.addEventListener("click", () => {
       this.flushPendingValidationRefresh();
       const validation = validateOverhangs(this.entries, this.enzymeChoice.overhangLength);
@@ -2901,7 +2903,7 @@ export class GoldenGateModal extends MolBioModal {
       const srcSelect = srcRow.createEl("select", {
         cls: "molbio-ligation-select",
         attr: { name: `fragment-${idx + 1}-source`, "aria-label": `Fragment ${idx + 1} source` },
-      }) as HTMLSelectElement;
+      });
       srcSelect.dataset.molbioFragmentSource = "true";
       // Keep initial DOM bounded: only the selected source + fixed actions are
       // present until the user opens this picker. At most one row owns the
@@ -2981,7 +2983,7 @@ export class GoldenGateModal extends MolBioModal {
         const nameInput = nameRow.createEl("input", {
           cls: "molbio-ligation-name-input",
           attr: { id: nameId, name: `fragment-${idx + 1}-name`, type: "text", autocomplete: "off", "aria-label": `Fragment ${idx + 1} name` },
-        }) as HTMLInputElement;
+        });
         nameInput.value = entry.customName;
         nameInput.placeholder = `e.g. insert ${idx + 1}…`;
         nameInput.addEventListener("input", () => {
@@ -3020,7 +3022,7 @@ export class GoldenGateModal extends MolBioModal {
             "aria-label": `Fragment ${idx + 1} sequence`,
             "aria-describedby": sourceStatusEl.id,
           },
-        }) as HTMLTextAreaElement;
+        });
         seqArea.value = entry.customSeq;
         seqArea.rows = 3;
         seqArea.placeholder = "Paste DNA sequence…";
@@ -3070,7 +3072,7 @@ export class GoldenGateModal extends MolBioModal {
         if (choiceOptions) {
           const choiceRow = entryEl.createDiv({ cls: "molbio-ligation-row molbio-golden-gate-range-row" });
           const choiceLabelId = this.fragmentControlId(idx, "range-choice");
-          choiceRow.createEl("span", { text: "Use", cls: "molbio-ligation-label", attr: { id: choiceLabelId } });
+          choiceRow.createSpan({ text: "Use", cls: "molbio-ligation-label", attr: { id: choiceLabelId } });
           const group = choiceRow.createDiv({
             cls: "molbio-modal-segmented molbio-golden-gate-choice",
             attr: { role: "group", "aria-labelledby": choiceLabelId },
@@ -3151,7 +3153,7 @@ export class GoldenGateModal extends MolBioModal {
             "aria-label": `Fragment ${idx + 1} sub-range start`,
             "aria-describedby": `${rangeHintId} ${sourceStatusEl.id}`,
           },
-        }) as HTMLInputElement;
+        });
         startInput.placeholder = "1";
         startInput.min = "1";
         if (entry.rangeStart > 0) startInput.value = String(entry.rangeStart);
@@ -3185,7 +3187,7 @@ export class GoldenGateModal extends MolBioModal {
             "aria-label": `Fragment ${idx + 1} sub-range end`,
             "aria-describedby": `${rangeHintId} ${sourceStatusEl.id}`,
           },
-        }) as HTMLInputElement;
+        });
         endInput.placeholder = "Full";
         endInput.min = "1";
         if (entry.rangeEnd > 0) endInput.value = String(entry.rangeEnd);
@@ -3330,7 +3332,7 @@ export class GoldenGateModal extends MolBioModal {
           const roleSelect = metadataRow.createEl("select", {
             cls: "molbio-ligation-select",
             attr: { id: roleId, name: `fragment-${idx + 1}-role`, "aria-label": `Fragment ${idx + 1} role` },
-          }) as HTMLSelectElement;
+          });
           for (const role of GOLDEN_GATE_ROLE_CHOICES) {
             roleSelect.createEl("option", { value: role.value, text: role.label });
           }
@@ -3358,7 +3360,7 @@ export class GoldenGateModal extends MolBioModal {
       const fiveInput = ohRow.createEl("input", {
         cls: "molbio-ligation-name-input",
         attr: { id: fiveId, name: `fragment-${idx + 1}-five-overhang`, type: "text", autocomplete: "off", spellcheck: "false", inputmode: "text", pattern: "[ACGTacgt]*", title: `Edit 5′ overhang (${this.enzymeChoice.overhangLength} bp) — matching colors join adjacent parts`, "aria-label": `Fragment ${idx + 1} 5 prime overhang` },
-      }) as HTMLInputElement;
+      });
       fiveInput.value = entry.fivePrime;
       tintOverhang(fiveInput, entry.fivePrime);
       fiveInput.maxLength = this.enzymeChoice.overhangLength;
@@ -3388,7 +3390,7 @@ export class GoldenGateModal extends MolBioModal {
       const threeInput = ohRow.createEl("input", {
         cls: "molbio-ligation-name-input",
         attr: { id: threeId, name: `fragment-${idx + 1}-three-overhang`, type: "text", autocomplete: "off", spellcheck: "false", inputmode: "text", pattern: "[ACGTacgt]*", title: `Edit 3′ overhang (${this.enzymeChoice.overhangLength} bp) — must match the next part's 5′ overhang`, "aria-label": `Fragment ${idx + 1} 3 prime overhang` },
-      }) as HTMLInputElement;
+      });
       threeInput.value = entry.threePrime;
       tintOverhang(threeInput, entry.threePrime);
       threeInput.maxLength = this.enzymeChoice.overhangLength;
@@ -3808,7 +3810,7 @@ export class GoldenGateModal extends MolBioModal {
           openTarget();
           resolve();
         } catch (err) {
-          reject(err);
+          reject(err instanceof Error ? err : new Error(String(err)));
         }
       }, 0);
     });
@@ -3874,7 +3876,7 @@ export class GoldenGateModal extends MolBioModal {
     const button = parent.createEl("button", {
       cls: `molbio-golden-gate-fragment-control molbio-golden-gate-icon-btn ${extraClass}`.trim(),
       attr: { id, type: "button", "aria-label": label, "data-full-text": label },
-    }) as HTMLButtonElement;
+    });
     setIcon(button.createSpan({ cls: "molbio-golden-gate-icon" }), icon);
     return button;
   }
@@ -4686,10 +4688,10 @@ export class GoldenGateModal extends MolBioModal {
     // Vault scan completed after initial render — rebuild fragment rows so
     // the source dropdowns include the newly discovered plasmids.
     const active = this.contentEl.ownerDocument.activeElement;
-    const activeId = active instanceof HTMLElement && this.contentEl.contains(active)
+    const activeId = active && this.contentEl.contains(active)
       ? active.id
       : "";
-    const selection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    const selection = isSelectionControl(active)
       ? { start: active.selectionStart, end: active.selectionEnd }
       : null;
     this.sourceStatusCache = new WeakMap<FragmentEntry, FragmentSourceStatusCache>();
@@ -4697,13 +4699,13 @@ export class GoldenGateModal extends MolBioModal {
     // The rebuilt inputs carry no marks yet: re-mark a mismatched junction, as every other re-render does.
     this.refreshValidation();
     if (activeId) {
-      window.setTimeout(() => {
+      this.contentEl.ownerDocument.defaultView?.setTimeout(() => {
         const next = this.contentEl.ownerDocument.getElementById(activeId);
-        if (!(next instanceof HTMLElement)) return;
+        if (!next || !this.contentEl.contains(next)) return;
         next.focus();
         if (
           selection &&
-          (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement) &&
+          isSelectionControl(next) &&
           selection.start !== null &&
           selection.end !== null
         ) {
@@ -5920,7 +5922,7 @@ export class GoldenGateModal extends MolBioModal {
 
     const junctionDetails = shell.createEl("details", {
       cls: "molbio-golden-gate-junction-contexts",
-    }) as HTMLDetailsElement;
+    });
     junctionDetails.createEl("summary", {
       text: `Junction sequence context (${predicted.junctions.length})`,
     });
@@ -6144,7 +6146,7 @@ export class GoldenGateModal extends MolBioModal {
     if (safety.warnings.length > 0) {
       const details = section.createEl("details", {
         cls: "molbio-golden-gate-qc-warning-details",
-      }) as HTMLDetailsElement;
+      });
       details.open = true;
       const detailsSummary = details.createEl("summary", {
         text: `Review ${safety.warnings.length} sequence, junction, and primer warning${safety.warnings.length === 1 ? "" : "s"}`,
@@ -6160,7 +6162,7 @@ export class GoldenGateModal extends MolBioModal {
           id: "molbio-golden-gate-warning-ack",
           type: "checkbox",
         },
-      }) as HTMLInputElement;
+      });
       this.previewAcknowledgementControl = checkbox;
       acknowledgement.createSpan({
         text: "I reviewed the QC warnings.",
@@ -6248,7 +6250,7 @@ export class GoldenGateModal extends MolBioModal {
     if (!product) this.primerCopyControls.push(control);
     if (this.savedPrimerSet?.key === key) { markSaved(this.savedPrimerSet.path); return; }
     setButtonDisabledReason(button, !control.copyAllowed, control.blockedReason);
-    button.addEventListener("click", async () => {
+    button.addEventListener("click", viewAction("Save primers", async () => {
       let savedPath: string | undefined;
       const save = async () => {
         try {
@@ -6296,7 +6298,7 @@ export class GoldenGateModal extends MolBioModal {
       if (product) await withBusyButton(button, "Saving…", save);
       else await this.runExclusivePreviewAction(button, "Saving…", save);
       if (savedPath) markSaved(savedPath);
-    });
+    }));
   }
 
   private renderAssemblyPrimers(parent: HTMLElement, primers: readonly GoldenGatePrimerPair[],
@@ -6304,7 +6306,7 @@ export class GoldenGateModal extends MolBioModal {
     if (primers.length === 0) return;
     const section = parent.createEl("details", {
       cls: "molbio-golden-gate-primer-details",
-    }) as HTMLDetailsElement;
+    });
     const summary = section.createEl("summary");
     section.open = true;
     summary.createSpan({ text: `Suggested primers (${primers.length * 2})` });
@@ -6319,7 +6321,7 @@ export class GoldenGateModal extends MolBioModal {
     const copyAll = intro.createEl("button", {
       text: "Copy all primers",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     const allCopyAllowed = primers.every((pair) => pair.copyAllowed);
     this.primerCopyControls.push({
       button: copyAll,
@@ -6397,7 +6399,7 @@ export class GoldenGateModal extends MolBioModal {
         const button = row.createEl("button", {
           text: "Copy",
           attr: { type: "button", "aria-label": `Copy ${primer.name}` },
-        }) as HTMLButtonElement;
+        });
         this.primerCopyControls.push({
           button,
           copyAllowed: primer.copyAllowed,
@@ -6865,7 +6867,7 @@ export class GoldenGateModal extends MolBioModal {
           autocomplete: "off",
           placeholder: defaultName,
         },
-      }) as HTMLInputElement;
+      });
       nameInput.value = this.typedConstructName ?? defaultName;
       const saveDestEl = parent.createDiv({ cls: "molbio-modal-hint molbio-golden-gate-save-dest" });
       const syncSaveDest = () => {
@@ -6892,12 +6894,12 @@ export class GoldenGateModal extends MolBioModal {
         const hasOverlap = j.overlapLength > 0;
         const icon = hasOverlap ? "✔" : "✖";
         const cls = hasOverlap ? "molbio-ligation-icon--ok" : "molbio-ligation-icon--fail";
-        row.createEl("span", { text: icon, cls });
+        row.createSpan({ text: icon, cls });
         const upName = guardedFragments[j.upstreamIdx]?.name ?? `Fragment ${j.upstreamIdx + 1}`;
         const downName = guardedFragments[j.downstreamIdx]?.name ?? `Fragment ${j.downstreamIdx + 1}`;
         const upRef = this.fragmentRef(j.upstreamIdx);
         const downRef = this.fragmentRef(j.downstreamIdx);
-        row.createEl("span", {
+        row.createSpan({
           text: hasOverlap
             ? ` ${upRef} ${upName} → ${downRef} ${downName} via ${j.overlapSequence} (${j.overlapLength} bp)`
             : ` ${upRef} ${upName} → ${downRef} ${downName} — overhangs incompatible`,
@@ -6924,7 +6926,7 @@ export class GoldenGateModal extends MolBioModal {
         attr: { role: "note" },
       });
       linearizationHint.createEl("strong", { text: "Continuing into another assembly:" });
-      linearizationHint.createEl("span", {
+      linearizationHint.createSpan({
         text: " Create this circular construct first, then use Plan digest (or PCR) to make an explicit linear fragment with known ends before opening Ligation or Gibson.",
       });
     }
@@ -6939,7 +6941,7 @@ export class GoldenGateModal extends MolBioModal {
     const backBtn = navRow.createEl("button", {
       text: "Back",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     backBtn.addEventListener("click", onBack);
     this.previewTransitionControls.push(backBtn);
     const footerHint = navRow.createDiv({
@@ -6961,7 +6963,7 @@ export class GoldenGateModal extends MolBioModal {
       text: "Create construct",
       cls: "molbio-ligation-create-btn mod-cta",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     createBtn.addEventListener("click", () => {
       this.flushPendingValidationRefresh();
       if (this.previewSafety?.needsAcknowledgement && !this.previewWarningsAcknowledged) {
@@ -7026,11 +7028,11 @@ export class GoldenGateModal extends MolBioModal {
       const target = this.contentEl.ownerDocument.getElementById(
         this.fragmentControlId(recovery.index, recovery.control),
       );
-      if (target instanceof HTMLElement) {
+      if (target && this.contentEl.contains(target)) {
         target.setAttribute("aria-invalid", "true");
         target.scrollIntoView({ block: "center", inline: "nearest" });
         target.focus();
-        if (target instanceof HTMLInputElement) target.select();
+        if (isSelectionControl(target) && target.localName === "input") target.select();
         return;
       }
     }
@@ -7390,7 +7392,7 @@ export class GoldenGateModal extends MolBioModal {
     const sourcePath = typeof part.sourcePath === "string" ? part.sourcePath.trim() : "";
     if (sourcePath) {
       const plasmidName = this.availablePlasmidByPath.get(sourcePath)?.name.trim();
-      const alias = plasmidName?.replace(/[\[\]|]/g, " ").trim();
+      const alias = plasmidName?.replace(/[[\]|]/g, " ").trim();
       return alias ? `[[${sourcePath}|${alias}]]` : sourcePath;
     }
     const sourceNoteName = typeof part.sourceNoteName === "string" ? part.sourceNoteName.trim() : "";

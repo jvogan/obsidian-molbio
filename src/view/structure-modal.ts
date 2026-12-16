@@ -177,7 +177,7 @@ export class StructureModal extends MolBioModal {
   /** PDB text for the current source (undefined = not yet fetched). */
   private currentPdbText: string | undefined;
   /** Currently displayed 3Dmol viewer instance. */
-  private currentViewer: any = null;
+  private currentViewer: ReturnType<typeof createProteinViewer> | null = null;
   /** Currently displayed Mol* viewer instance (mutually exclusive w/ 3Dmol). */
   private currentMolstarViewer: MolstarViewerInstance | null = null;
   /** Active viewer engine — re-read from prefs at modal open. */
@@ -654,7 +654,7 @@ export class StructureModal extends MolBioModal {
       text: "Open in ChimeraX",
     });
     chimeraXBtn.addEventListener("click", () =>
-      void this.handleOpenInChimeraX(sources[this.activeSourceIndex], chimeraXBtn as HTMLButtonElement),
+      void this.handleOpenInChimeraX(sources[this.activeSourceIndex], chimeraXBtn),
     );
 
     const copyUrlBtn = footer.createEl("button", {
@@ -859,7 +859,7 @@ export class StructureModal extends MolBioModal {
           this.app,
           sourceFile,
           (fm) => {
-            const existing = (fm as Record<string, unknown>)["mvsj_views"];
+            const existing = (fm)["mvsj_views"];
             const list: string[] = [];
             if (Array.isArray(existing)) {
               for (const entry of existing) {
@@ -872,7 +872,7 @@ export class StructureModal extends MolBioModal {
               list.push(existing.trim());
             }
             if (!list.includes(created.path)) list.push(created.path);
-            (fm as Record<string, unknown>)["mvsj_views"] = list;
+            (fm)["mvsj_views"] = list;
           },
           { expectedMtime },
         );
@@ -959,12 +959,12 @@ export class StructureModal extends MolBioModal {
         text: `${hit.accession} — ${hit.geneName || "(no gene name)"}`,
       });
       item.createEl("br");
-      item.createEl("span", {
+      item.createSpan({
         text: `${hit.organism} · ${hit.description || "no description"}`,
         cls: "molbio-structure-stats",
       });
       if (hit.pdbIds.length > 0) {
-        item.createEl("span", {
+        item.createSpan({
           text: ` · PDB: ${hit.pdbIds.slice(0, 4).join(", ")}${hit.pdbIds.length > 4 ? "…" : ""}`,
           cls: "molbio-structure-stats",
         });

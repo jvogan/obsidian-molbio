@@ -6,6 +6,12 @@ MolBio stores plasmids, features, sequences, activity metadata, and verification
 
 MolBio counts how often you open some dialogs, and whether you opened each from the Graphs and lineage dialog or the command palette. The counts stay on your computer and are never sent.
 
+When you use the Library or another view that needs the vault index, MolBio lists vault files and reads Markdown and Canvas text into memory. The index applies folder and export filters when a view requests results. Hiding a folder or export from a view still allows local indexing.
+
+Some forms save unfinished work in device storage so you can restore it after closing Obsidian. These drafts can include names, sequences, pasted inventory rows and paths. Most form drafts expire after seven days. MolBio checks a draft when you reopen its form. Up to once a day, opening a form also checks other drafts in the same vault that have a stored expiry date. Expired data can remain on disk until a check runs. Notebook entry drafts are separate. They can include field values, links and attachment paths, and have no automatic expiry. Saving or discarding the entry clears its draft.
+
+**Paste from clipboard** reads text only when you press the button. You can also paste directly into the text box. Opening the BLAST paste dialog does not read the clipboard or start a search. Review the text and choose **Submit to NCBI** to send it. Copy actions put text on your system clipboard, where other apps and clipboard history may retain it.
+
 The 3Dmol structure viewer is embedded in `main.js`. The plugin does not fetch or execute viewer JavaScript from a CDN or a vault cache at runtime.
 
 By default **Agent terminal** saves commands, vault paths, selections and output in `<configDir>/plugins/molbio/agent-runs/`. These files can sync with your plugin folder. To keep new runs in memory, open **Agent runs → Run settings and storage**, turn off **Save run history** and select **Save**. This leaves past and active runs unchanged. Source notes still record status. Temporary launch files and files written by a command have their own lifetimes.
@@ -52,8 +58,9 @@ surface rather than a remote service.
 
 ## When data leaves the vault
 
-Only user-invoked network workflows send data to third-party services. Opening
-an ordinary note does not submit its contents. These are the built-in services:
+Opening an ordinary note does not submit its contents. You can start a network
+request in the plugin. Agents you authorize can also make supported requests
+through the bridge. The table lists the built-in services and what each receives.
 
 | Service | When and what leaves the machine | Purpose |
 | --- | --- | --- |

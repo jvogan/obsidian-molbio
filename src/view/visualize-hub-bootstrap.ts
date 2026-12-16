@@ -36,7 +36,7 @@ import { graphIndex } from "../molbio-graph-index";
 import { similarityIndex } from "../similarity-index";
 import { StructuralSimilarityPostings } from "../similarity-compute";
 import type { SimilarityGraph } from "../plasmid/similarity-graph";
-import { sequenceNoteDepKind, type ConstructDepKind, type ConstructDepNote } from "../construct-deps";
+import { sequenceNoteDepKind, type ConstructDepNote } from "../construct-deps";
 import { isRepairStubFrontmatter } from "../notebook-repair-policy";
 import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import { resolveActivePlasmidFile } from "./active-plasmid-file";
@@ -473,7 +473,7 @@ function resolveDefaultTab(
 
 function frontmatterAt(app: App, path: string): Record<string, unknown> | null {
   const file = app.vault.getAbstractFileByPath(path);
-  return file instanceof TFile ? (app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null : null;
+  return file instanceof TFile ? (app.metadataCache.getFileCache(file)?.frontmatter ?? null) : null;
 }
 
 async function collectNotebookFactsSafe(app: App): Promise<HubCollectorResult<readonly NotebookNoteFact[]>> {
@@ -690,7 +690,7 @@ async function collectConstructDepNotes(
     if (!isDefaultScopePath(file.path, { exportRoots })) continue;
     try {
       const cache = app.metadataCache.getFileCache(file);
-      const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+      const fm = cache?.frontmatter ?? null;
       if (isRepairStubFrontmatter(fm)) continue;
 
       const parents: string[] = [];
@@ -707,7 +707,7 @@ async function collectConstructDepNotes(
         : [];
       let operationOutput: string | undefined;
       let operationKind: string | undefined;
-      let kind: ConstructDepKind | string | undefined;
+      let kind: string | undefined;
       let bodyReadFailed = false;
 
       if (fm) {
@@ -821,11 +821,11 @@ async function collectConstructDepNotes(
   for (const note of notes) {
     if (note.kind) continue;
     const folder = note.path.split("/")[0]?.toLowerCase() ?? "";
-    if (folder.startsWith("primer")) (note as ConstructDepNote).kind = "primer";
-    else if (folder.startsWith("source") || folder.startsWith("addgene")) (note as ConstructDepNote).kind = "source";
-    else if (folder.startsWith("part")) (note as ConstructDepNote).kind = "part";
-    else if (folder.startsWith("construct")) (note as ConstructDepNote).kind = "construct";
-    else (note as ConstructDepNote).kind = "plasmid";
+    if (folder.startsWith("primer")) note.kind = "primer";
+    else if (folder.startsWith("source") || folder.startsWith("addgene")) note.kind = "source";
+    else if (folder.startsWith("part")) note.kind = "part";
+    else if (folder.startsWith("construct")) note.kind = "construct";
+    else note.kind = "plasmid";
   }
   return notes;
 }

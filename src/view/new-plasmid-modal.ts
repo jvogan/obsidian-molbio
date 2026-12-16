@@ -184,7 +184,7 @@ export class NewPlasmidModal extends MolBioModal {
       text.createEl("strong", { text: opt.title });
       text.createEl("small", { text: opt.desc });
       if (showMeta) {
-        text.createEl("span", { cls: "molbio-new-plasmid-card-meta", text: opt.meta });
+        text.createSpan({ cls: "molbio-new-plasmid-card-meta", text: opt.meta });
       }
       card.addEventListener("click", () => {
         this.closeNow();

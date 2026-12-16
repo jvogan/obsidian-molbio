@@ -473,7 +473,7 @@ export function buildNotebookExportPackagePlan(
     // closure; do not scan the caller's complete vault-wide noteContents map.
     const collected = collectCitationKeys(noteCopies, operationReportCopies, plan, noteContents);
     const citationNotes = new Map<string, string>();
-    const library = Object.assign(Object.create(null), collected.length ? includedNoteCslLibrary(pandocNoteCopies, plan, noteContents, citationNotes) : {}, options.cslLibrary);
+    const library = Object.assign(Object.create(null) as Record<string, CslJsonEntry>, collected.length ? includedNoteCslLibrary(pandocNoteCopies, plan, noteContents, citationNotes) : {}, options.cslLibrary);
     const references = buildCslReferences(collected, library);
     const metadataKeys = new Set(Object.keys(library).map((key) => key.toLowerCase()));
     for (const reference of references) {
@@ -776,7 +776,7 @@ export function verifyNotebookExportPackageMaterialization(
     byPath.set(key, { packagePath: packagePathValue, bytes });
   };
   if (materialized instanceof Map) {
-    for (const [packagePathValue, bytes] of materialized) registerMaterializedPath(packagePathValue, bytes);
+    for (const [packagePathValue, bytes] of materialized as ReadonlyMap<string, ArrayBuffer | Uint8Array>) registerMaterializedPath(packagePathValue, bytes);
   } else {
     for (const file of materialized as readonly NotebookExportMaterializedFile[]) {
       registerMaterializedPath(file.packagePath, file.bytes);
@@ -950,14 +950,14 @@ function verifyRoCrateInternalPaths(plan: NotebookExportPackagePlan, text: strin
     return 0;
   }
   const graph = (parsed as { "@graph": Array<Record<string, unknown>> })["@graph"];
-  const ids = new Set(graph.map((node) => typeof node?.["@id"] === "string" ? node["@id"] as string : ""));
+  const ids = new Set(graph.map((node) => typeof node?.["@id"] === "string" ? node["@id"] : ""));
   const artifactCopiesByRelativePath = new Map(
     plan.artifactCopies.map((entry) => [packageRelativeCopyPath(entry.packagePath, plan.packageFolder), entry]),
   );
   const artifactRelativePaths = new Set(artifactCopiesByRelativePath.keys());
   let checked = 0;
   for (const node of graph) {
-    const id = typeof node?.["@id"] === "string" ? node["@id"] as string : "";
+    const id = typeof node?.["@id"] === "string" ? node["@id"] : "";
     if (isRoCrateFileEntity(node) && id) {
       checked++;
       if (!isSafeRelativePath(id) || !artifactRelativePaths.has(normalizePath(id))) {
@@ -1000,7 +1000,7 @@ function isRoCrateFileEntity(node: Record<string, unknown>): boolean {
     return true;
   }
   if (!types.includes("ScholarlyArticle")) return false;
-  const id = typeof node?.["@id"] === "string" ? node["@id"] as string : "";
+  const id = typeof node?.["@id"] === "string" ? node["@id"] : "";
   if (!id || id.startsWith("#")) return false;
   return node.sha256 !== undefined || node.contentSize !== undefined || node.encodingFormat !== undefined;
 }
@@ -1152,7 +1152,7 @@ function safePandocImages(source: string, currentPath = "", written?: ReadonlySe
   const paths = new Map([...written ?? []].map(file => [key(file), file]));
   return mapNotebookExportNoteLinks(source, (target, _label, image) => {
     if (!image) return;
-    const path: string = decodedPrivacyText(target.replace(/\\([!-\/:-@[-`{-~])/g, "$1")).text.replace(/\\/g, "/").replace(/[\x00-\x1f\x7f]/g, "");
+    const path: string = decodedPrivacyText(target.replace(/\\([!-/:-@[-`{-~])/g, "$1")).text.replace(/\\/g, "/").replace(/[\x00-\x1f\x7f]/g, "");
     const folder = currentPath.split("/").slice(0, -1);
     const from = (base: string[]): string | undefined => {
       const parts = [...base];
@@ -1163,7 +1163,7 @@ function safePandocImages(source: string, currentPath = "", written?: ReadonlySe
     const named = exact.length ? exact : written && !path.includes("/") ? [...written].filter(file => key(file.split("/").pop()!) === key(path)) : [];
     const found = from(folder) ?? (folder.length && written && !/^\.\.?\//.test(path) ? from([]) : undefined) ?? (named.length === 1 ? from(named[0].split("/").slice(0, -1)) : undefined);
     if (found !== undefined) return target === found ? undefined : `![${_label}](${encodeForLink(found)})`;
-    return (target || _label).replace(/[!-\/:-@[-`{-~]/g, "\\$&") + "\u0000";
+    return (target || _label).replace(/[!-/:-@[-`{-~]/g, "\\$&") + "\u0000";
   }, true).replace(/\u0000(?:\{[^}\n]*\})?/g, "");
 }
 
@@ -1404,7 +1404,7 @@ function assertPackageCredentialsAbsent(entries: readonly NotebookExportPackageE
     if (redactCredentialUrls(text) !== text) return true;
     // Portable path components collapse URL delimiters to underscores. Reuse
     // the URL redactor's key policy on assignments in those normalized URLs.
-    for (const match of text.matchAll(/(?:[a-z][a-z0-9+.-]*_+|_)[^\s"'<>`\\{}\[\]]+/gi)) {
+    for (const match of text.matchAll(/(?:[a-z][a-z0-9+.-]*_+|_)[^\s"'<>`\\{}[\]]+/gi)) {
       const candidate = match[0];
       if (!/[a-z0-9-]\.[a-z]/i.test(candidate)) continue;
       // Userinfo only after a normalized scheme: jane_doe@example.com is an address.
@@ -2040,7 +2040,7 @@ function artifactNodeMatchScore(
   source: string,
 ): number {
   let score = 0;
-  const nodeId = typeof node["@id"] === "string" ? normalizePath(node["@id"] as string) : "";
+  const nodeId = typeof node["@id"] === "string" ? normalizePath(node["@id"]) : "";
   const nodeName = typeof node.name === "string" ? node.name : "";
   const hasArtifactMetadata = node["@type"] === "File"
     || node.sha256 !== undefined
@@ -2345,10 +2345,10 @@ function rewriteUnsharedNoteLinks(
       // A left-out file keeps its name as text instead of a broken link.
       if (leftOut.has(key(destination))) {
         const name = /^\s*(?:\d+(?:x\d+)?)?\s*$/.test(label) ? basename(destination) : label;
-        return `${name.replace(/[\[\]]/g, "\\$&")} (not shared)`;
+        return `${name.replace(/[[\]]/g, "\\$&")} (not shared)`;
       }
       if (!/\.md$/i.test(destination)) return undefined;
-      return `${label.replace(/[\[\]]/g, "\\$&")} (not shared)`;
+      return `${label.replace(/[[\]]/g, "\\$&")} (not shared)`;
     });
     if (rewritten === original) continue;
     copy.sourceChecksum ??= copy.bytes != null ? sha256Bytes(copy.bytes) : copy.checksum ?? sha256Text(original);
@@ -2594,7 +2594,7 @@ function includedNoteCslLibrary(
   noteContents: Record<string, string>,
   sources: Map<string, string> = new Map(),
 ): Record<string, CslJsonEntry> {
-  const library: Record<string, CslJsonEntry> = Object.create(null);
+  const library = Object.create(null) as Record<string, CslJsonEntry>;
   const text = (value: unknown): string | undefined => typeof value === "string" && value.trim()
     ? value.trim()
     : typeof value === "number" && Number.isFinite(value) ? String(value) : undefined;
@@ -2696,7 +2696,7 @@ function buildPandocDefaultsYaml(
   const safeVariableValue = (value: unknown): boolean => {
     if (Array.isArray(value)) return value.length > 0 && value.every(child => !Array.isArray(child) && safeVariableValue(child));
     return (typeof value === "string" || (typeof value === "number" && Number.isFinite(value)))
-      && /^[\p{L}\p{N} .,:=+\/-]+$/u.test(String(value));
+      && /^[\p{L}\p{N} .,:=+/-]+$/u.test(String(value));
   };
   for (const [key, value] of Object.entries(customVariables)) {
     if (key === "header-includes") continue;
@@ -2719,7 +2719,7 @@ function buildPandocDefaultsYaml(
   delete metadata["header-includes"];
   // Match the reading copy's title projection before it enters PDF metadata.
   const safeTitle = projectText(title)
-    .replace(/[\r\n]+/g, " ").replace(/[\\`*_{}\[\]<>#!|]/g, "\\$&") || "Research project";
+    .replace(/[\r\n]+/g, " ").replace(/[\\`*_{}[\]<>#!|]/g, "\\$&") || "Research project";
   const writer = safePandocWriter(safeCustom.to, drop);
   const defaults: Record<string, unknown> = {
     from: safePandocReader(safeCustom.from, drop),

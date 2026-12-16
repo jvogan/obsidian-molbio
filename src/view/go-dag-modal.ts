@@ -45,8 +45,7 @@ export interface PersistedGoDagViewerState {
 
 /** Minimal plugin shape needed to persist viewer state, declared
  *  locally so the modal never imports main.ts. */
-export interface GoDagModalPlugin
-  extends PersistedModalPlugin<"goDagViewerState", PersistedGoDagViewerState> {}
+export type GoDagModalPlugin = PersistedModalPlugin<"goDagViewerState", PersistedGoDagViewerState>;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Public layout function (pure; safe to test without Obsidian)
@@ -394,7 +393,7 @@ export class GoDagModal extends MolBioModal {
     saveBtn.addEventListener("click", () => void this.saveGoTermsToActiveNote());
     this.saveBtnEl = saveBtn;
 
-    const saveHint = header.createEl("span", {
+    const saveHint = header.createSpan({
       cls: "molbio-go-dag-save-hint",
       text: "Open a CDS note to enable saving.",
     });
@@ -817,7 +816,7 @@ export class GoDagModal extends MolBioModal {
   // ──────────────────────────────────────────────────────────────────────
 
   private buildSvg(layout: GoLayout): SVGSVGElement {
-    const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
+    const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "molbio-go-dag-svg");
     svg.setAttribute(
       "viewBox",
@@ -840,7 +839,7 @@ export class GoDagModal extends MolBioModal {
     svg.appendChild(titleEl);
 
     // Edges first so nodes paint above them.
-    const edgesGroup = document.createElementNS(SVG_NS, "g") as SVGGElement;
+    const edgesGroup = document.createElementNS(SVG_NS, "g");
     edgesGroup.setAttribute("class", "molbio-go-dag-edges");
     for (const edge of layout.edges) {
       const path = document.createElementNS(SVG_NS, "path");
@@ -859,10 +858,10 @@ export class GoDagModal extends MolBioModal {
 
     // Nodes.
     const seedSet = new Set(this.dag?.seedIds ?? []);
-    const nodesGroup = document.createElementNS(SVG_NS, "g") as SVGGElement;
+    const nodesGroup = document.createElementNS(SVG_NS, "g");
     nodesGroup.setAttribute("class", "molbio-go-dag-nodes");
     for (const node of layout.nodes) {
-      const group = document.createElementNS(SVG_NS, "g") as SVGGElement;
+      const group = document.createElementNS(SVG_NS, "g");
       group.setAttribute(
         "class",
         `molbio-go-dag-node${seedSet.has(node.id) ? " is-seed" : ""}` +
@@ -1239,7 +1238,7 @@ function readGoTermsFromActiveFile(app: App): string[] {
   const file = app.workspace.getActiveFile();
   if (!file) return [];
   const cache = app.metadataCache.getFileCache(file);
-  const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+  const fm: Record<string, unknown> | null = cache?.frontmatter ?? null;
   if (!fm) return [];
   const raw = fm["molbio-go-terms"];
   return collectGoIds(raw);

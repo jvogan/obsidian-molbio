@@ -341,7 +341,7 @@ export function digestGelExportPdf(svg: string): string {
         const symbol = GREEK_GLYPHS[char];
         if (symbol) usesGreek = true;
         const font = symbol ? 3 : attr(tag, "font-weight") ? 2 : 1;
-        const code = symbol?.[0] ?? (char.charCodeAt(0) < 0x7f && char.length === 1 ? char.charCodeAt(0) : WIN_ANSI[char] ?? (/^[ -ÿ]$/.test(char) ? char.charCodeAt(0) : 63));
+        const code = symbol?.[0] ?? (char.charCodeAt(0) < 0x7f && char.length === 1 ? char.charCodeAt(0) : WIN_ANSI[char] ?? (/^[\u00A0-ÿ]$/.test(char) ? char.charCodeAt(0) : 63));
         advance += (symbol?.[1] ?? (code >= 32 && code < 127 ? HELVETICA_WIDTHS[code - 32] : 556)) * size / 1000;
         const encoded = String.fromCharCode(code);
         const literal = symbol ? hex(code, 4) : code < 32 || code > 126 ? `\\${code.toString(8).padStart(3, "0")}` : /[\\()]/.test(encoded) ? `\\${encoded}` : encoded;

@@ -1,3 +1,4 @@
+import { reportViewFailure, viewAction } from "./view-action";
 import { mountSchemeSequence, type MountedSchemeSequence } from "./scheme-sequence";
 import { SchemeVisual, schemeSwitch, type SchemeViewMode } from "./scheme-visual";
 import { cloningRecordView } from "./cloning-record-view";
@@ -1261,7 +1262,7 @@ export class MolecularWorkbenchView extends ItemView {
     if (filePath === undefined) {
       if (chromeChanged && this.snapshot) {
         this.persistWorkbenchState();
-        this.renderWorkbench(this.snapshot);
+        await this.renderWorkbench(this.snapshot);
       }
       return;
     }
@@ -1283,7 +1284,7 @@ export class MolecularWorkbenchView extends ItemView {
     if (alreadyShowingRequestedFile) {
       if (chromeChanged && this.snapshot) {
         this.persistWorkbenchState();
-        this.renderWorkbench(this.snapshot);
+        await this.renderWorkbench(this.snapshot);
       }
       if (readingAnchorChanged && this.snapshot?.plasmid) {
         this.restorePendingLinearViewportAnchor(this.snapshot.plasmid);
@@ -2530,7 +2531,7 @@ export class MolecularWorkbenchView extends ItemView {
         plasmidBlockText: null,
       };
       if (hasSangerMsa) {
-        this.renderWorkbench(this.snapshot);
+        await this.renderWorkbench(this.snapshot);
         return;
       }
       this.renderEmptyState("no-plasmid-block");
@@ -2583,7 +2584,7 @@ export class MolecularWorkbenchView extends ItemView {
           plasmidBlockText: block,
         };
         if (hasSangerMsa) {
-          this.renderWorkbench(this.snapshot);
+          await this.renderWorkbench(this.snapshot);
           return;
         }
         this.renderEmptyState("parse-error");
@@ -2974,7 +2975,7 @@ export class MolecularWorkbenchView extends ItemView {
       warningBody.createSpan({ text: snapshot.parseErrors.join(" · ") });
       if (snapshot.file) {
         this.renderToolbarButton(warning, "Open source", "file-warning", () => {
-          void revealWorkbenchFile(this.app, snapshot.file!);
+          this.openSourceNote(snapshot.file);
         }, { actionId: "open-parse-error-source" });
       }
     }
@@ -3010,7 +3011,7 @@ export class MolecularWorkbenchView extends ItemView {
         picker.createEl("option", { value: String(index), text: `Block ${index + 1}: open source` });
       }
       picker.addEventListener("change", () => {
-        if (picker.value !== "0" && snapshot.file) void revealWorkbenchFile(this.app, snapshot.file);
+        if (picker.value !== "0") this.openSourceNote(snapshot.file);
         picker.value = "0";
       });
     }
@@ -3061,7 +3062,7 @@ export class MolecularWorkbenchView extends ItemView {
     }, "refresh");
     if (snapshot.file) {
       this.renderToolbarButton(headerActions, "Open source", "file-text", () => {
-        void revealWorkbenchFile(this.app, snapshot.file!);
+        this.openSourceNote(snapshot.file);
       }, "open-source");
     }
     const focusCanvasToggle = this.renderToolbarButton(
@@ -3906,7 +3907,7 @@ export class MolecularWorkbenchView extends ItemView {
     }
     // And notes that only hold a plasmid block, whatever their properties say; the index's default scope leaves out exports and templates.
     for (const entry of getVaultNoteIndex(this.app)?.query() ?? []) {
-      if (entry.hasPlasmidBlock && entry.file.extension === "md") plasmidFiles.set(entry.path, entry.file as TFile);
+      if (entry.hasPlasmidBlock && entry.file.extension === "md") plasmidFiles.set(entry.path, entry.file);
     }
     const choices = [...plasmidFiles.values()].map((file) => ({
       value: file.path,
@@ -4034,7 +4035,7 @@ export class MolecularWorkbenchView extends ItemView {
         const link = actions.createEl("button", {
           text: "Link to entry…", attr: { type: "button" },
         });
-        link.addEventListener("click", async () => {
+        link.addEventListener("click", viewAction("Link to entry", async () => {
           if (link.disabled) return;
           link.disabled = true;
           try {
@@ -4042,12 +4043,12 @@ export class MolecularWorkbenchView extends ItemView {
             if (link.isConnected) await chooseSchemeEntry(this.app, file);
           } catch (err) { notify.error("Link to entry", err); }
           finally { link.disabled = false; }
-        });
+        }));
         if (plasmid.sequence && !plasmid.multipart) {
           const copy = actions.createEl("button", {
             text: "New sequence copy…", attr: { type: "button" },
           });
-          copy.addEventListener("click", async () => {
+          copy.addEventListener("click", viewAction("Copy saved sequence", async () => {
             if (copy.disabled) return;
             copy.disabled = true;
             try {
@@ -4068,7 +4069,7 @@ export class MolecularWorkbenchView extends ItemView {
               }
             } catch (err) { notify.error("Copy saved sequence", err); }
             finally { copy.disabled = false; }
-          });
+          }));
         }
       }
       schemeSwitch(top, "Tools", graphical => {
@@ -7391,7 +7392,7 @@ export class MolecularWorkbenchView extends ItemView {
     bulkOpen.addEventListener("click", () => {
       for (const r of selectedRows()) void this.openWorkbenchRelationItem(r.item);
     });
-    bulkCopy.addEventListener("click", async () => {
+    bulkCopy.addEventListener("click", viewAction("Copy paths", async () => {
       const selected = selectedRows();
       if (selected.length === 0) return;
       const clipboardNavigator = this.getClipboardNavigator();
@@ -7413,7 +7414,7 @@ export class MolecularWorkbenchView extends ItemView {
       } finally {
         bulkCopy.disabled = false;
       }
-    });
+    }));
     bulkClear.addEventListener("click", () => {
       for (const r of rows) r.check.checked = false;
       updateSelection();
@@ -8497,7 +8498,7 @@ export class MolecularWorkbenchView extends ItemView {
     });
     if (snapshot.file) {
       this.renderToolbarButton(workbenchActions, "Open source", "file-text", () => {
-        void revealWorkbenchFile(this.app, snapshot.file!);
+        this.openSourceNote(snapshot.file);
       });
     }
     this.renderMissingSequenceAction(workbenchActions, snapshot);
@@ -9124,6 +9125,9 @@ export class MolecularWorkbenchView extends ItemView {
         if (!workflowHost.isConnected || this.snapshot?.file?.path !== targetFile.path) return;
         workflowHost.empty();
         renderWorkflowInto(workflowHost, loadedEntries);
+      }).catch(() => {
+        if (!workflowHost.isConnected || this.snapshot?.file?.path !== targetFile.path) return;
+        workflowHost.setText("Workflow history unavailable.");
       });
     }
 
@@ -9159,9 +9163,14 @@ export class MolecularWorkbenchView extends ItemView {
     });
     if (snapshot.file) {
       this.renderToolbarButton(actions, "Open source", "file-text", () => {
-        void revealWorkbenchFile(this.app, snapshot.file!);
+        this.openSourceNote(snapshot.file);
       });
     }
+  }
+
+  private openSourceNote(file: TFile | null): void {
+    if (!file) return;
+    revealWorkbenchFile(this.app, file).catch((error: unknown) => notify.error("Open source", error));
   }
 
   private openWorkflowReviewOutput(path: string): void {
@@ -11552,7 +11561,7 @@ export class MolecularWorkbenchView extends ItemView {
   private broadcastSelectionHandoff(selection: WorkbenchSelectionContract | SelectionHandoff): void {
     const handoff = "filePath" in selection && "source" in selection && "kind" in selection
       && (selection.kind === "clear" || selection.kind === "restriction" || selection.kind === "primer")
-      ? selection as SelectionHandoff
+      ? selection
       : workbenchSelectionToHandoff(selection as WorkbenchSelectionContract);
     this.dispatchingSelectionHandoff = true;
     try {
@@ -12911,7 +12920,7 @@ export class MolecularWorkbenchView extends ItemView {
     if (options.persist !== false) this.persistWorkbenchState();
     this.updateRightRailToggleButton();
     this.syncSequenceMapCollapsedDom();
-    if (!updated && snapshot) this.renderWorkbench(snapshot);
+    if (!updated && snapshot) this.renderWorkbench(snapshot)?.catch(error => reportViewFailure("Refresh workbench", error));
   }
 
   /**
@@ -13854,7 +13863,7 @@ export class MolecularWorkbenchView extends ItemView {
         "data-feature-editor-mode": editor.mode,
         novalidate: "",
       },
-    }) as HTMLFormElement;
+    });
     form.setAttribute("aria-busy", String(editor.saving));
     const header = form.createDiv({ cls: "molbio-molecular-workbench-inline-feature-header" });
     const titleWrap = header.createDiv({ cls: "molbio-molecular-workbench-inline-feature-title" });
@@ -14516,19 +14525,19 @@ export class MolecularWorkbenchView extends ItemView {
         if (session !== this.directFeatureMutationSession || this.currentFile?.path !== file.path) return;
         const updated = await this.performDirectWorkbenchFeatureMutation(
           snapshot,
-          queue!.latestFeature,
+          queue.latestFeature,
           yamlIndex,
           mutation,
           session,
         );
-        if (updated) queue!.latestFeature = updated;
+        if (updated) queue.latestFeature = updated;
       });
     queue.tail = run;
 
     return run.finally(() => {
       reservation.release();
-      queue!.pending--;
-      if (queue!.pending === 0 && this.directFeatureMutationQueues.get(queueKey) === queue) {
+      queue.pending--;
+      if (queue.pending === 0 && this.directFeatureMutationQueues.get(queueKey) === queue) {
         this.directFeatureMutationQueues.delete(queueKey);
       }
     });
@@ -16048,7 +16057,7 @@ export class MolecularWorkbenchView extends ItemView {
       body.setText(errors.length > 0 ? errors.join("\n") : "The plasmid block could not be parsed.");
       if (this.currentFile) {
         this.renderToolbarButton(actions, "Open source", "file-text", () => {
-          void revealWorkbenchFile(this.app, this.currentFile!);
+          this.openSourceNote(this.currentFile);
         });
       }
       return;
@@ -16073,7 +16082,7 @@ export class MolecularWorkbenchView extends ItemView {
     renderCloningLaunchers();
     if (this.currentFile) {
       this.renderToolbarButton(actions, "Open source", "file-text", () => {
-        void revealWorkbenchFile(this.app, this.currentFile!);
+        this.openSourceNote(this.currentFile);
       });
     }
   }

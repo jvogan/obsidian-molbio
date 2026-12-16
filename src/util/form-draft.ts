@@ -6,9 +6,8 @@
  * accidental Esc-close and Cmd-Q, which would otherwise silently drop
  * typed input.
  *
- * Drafts auto-expire after `ttlMs` (default 7 days) so localStorage
- * doesn't grow unbounded across vaults that never see a clean Save /
- * Run / Create.
+ * Check expiry on read and periodically when another form in this vault
+ * opens. No background timer or vault-wide draft history is required.
  *
  * Pattern (per modal):
  *   1. Build a `FormDraftStorage<T>` keyed per logical context (e.g.
@@ -107,6 +106,43 @@ interface DraftPayload<T> {
   state: T;
   savedAt: number;
   sessionId?: string;
+  expiresAt?: number;
+}
+
+const lastDraftCleanup = new WeakMap<App, number>();
+
+function pastDeadline(draft: Partial<DraftPayload<unknown>>, now: number): boolean {
+  return typeof draft?.expiresAt === "number" && Number.isFinite(draft.expiresAt)
+    && typeof draft.savedAt === "number" && draft.savedAt <= draft.expiresAt
+    && now > draft.expiresAt;
+}
+
+/** Other forms may use a different lifetime. Only clean up records carrying
+ * their own expiry. Older records still expire when their own form loads. */
+function removeExpiredDrafts(app: App): void {
+  const now = Date.now();
+  const previous = lastDraftCleanup.get(app);
+  if (previous !== undefined && now >= previous && now - previous < 24 * 60 * 60 * 1000) return;
+  try {
+    const store = localStorage;
+    const suffix = vaultLocalStorageKey(app, "");
+    const inventory = vaultLocalStorageKey(app, "inventory-bulk-import");
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
+      if (key && (key === inventory || (key.startsWith("molbio.draft.") && key.endsWith(suffix)))) keys.push(key);
+    }
+    for (const key of keys) {
+      try {
+        const raw = store.getItem(key);
+        if (!raw) continue;
+        const draft = JSON.parse(raw) as Partial<DraftPayload<unknown>>;
+        if (!pastDeadline(draft, now) || !Object.hasOwn(draft, "state")) continue;
+        if (store.getItem(key) === raw) store.removeItem(key);
+      } catch { /* Leave unreadable entries to the owning form. */ }
+    }
+    lastDraftCleanup.set(app, now);
+  } catch { /* Draft storage is optional. */ }
 }
 
 /**
@@ -119,6 +155,7 @@ export function createFormDraft<T>(
   app: App,
   opts: FormDraftOptions,
 ): FormDraftStorage<T> {
+  removeExpiredDrafts(app);
   const key = vaultLocalStorageKey(app, opts.key);
   const ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
   const expectedVersion = opts.expectedVersion;
@@ -141,7 +178,8 @@ export function createFormDraft<T>(
           if (expected !== undefined && !matches(current, expected)) return false;
           if (written && current?.sessionId !== sessionId) return false;
         }
-        const payload: DraftPayload<T> = { state, savedAt: Date.now(), sessionId };
+        const savedAt = Date.now();
+        const payload: DraftPayload<T> = { state, savedAt, sessionId, expiresAt: savedAt + ttlMs };
         localStorage.setItem(key, JSON.stringify(payload));
         written = true;
         try { localStorage.removeItem(defaultKey); } catch { /* ignore */ }
@@ -158,17 +196,23 @@ export function createFormDraft<T>(
       return meta === null ? null : meta.state;
     },
     loadWithMeta(): FormDraftLoadResult<T> | null {
+      let store: Storage;
+      let raw: string | null;
       try {
-        const raw = localStorage.getItem(key);
-        if (raw === null || raw === "") return null;
+        store = localStorage;
+        raw = store.getItem(key);
+      } catch { return null; }
+      if (raw === null || raw === "") return null;
+      try {
         const parsed = JSON.parse(raw) as DraftPayload<T>;
         if (
           !parsed
           || typeof parsed.savedAt !== "number"
           || Date.now() - parsed.savedAt > ttlMs
+          || pastDeadline(parsed, Date.now())
         ) {
-          try { localStorage.removeItem(key); } catch { /* ignore */ }
-          try { localStorage.removeItem(defaultKey); } catch { /* ignore */ }
+          try { store.removeItem(key); } catch { /* ignore */ }
+          try { store.removeItem(defaultKey); } catch { /* ignore */ }
           return null;
         }
         // Version-drift guard: if the caller declared an expectedVersion
@@ -179,13 +223,13 @@ export function createFormDraft<T>(
         if (expectedVersion !== undefined) {
           const stateVersion = (parsed.state as { version?: unknown } | null)?.version;
           if (stateVersion !== expectedVersion) {
-            try { localStorage.removeItem(key); } catch { /* ignore */ }
-            try { localStorage.removeItem(defaultKey); } catch { /* ignore */ }
+            try { store.removeItem(key); } catch { /* ignore */ }
+            try { store.removeItem(defaultKey); } catch { /* ignore */ }
             return null;
           }
         }
         let openingDefault = false;
-        try { openingDefault = localStorage.getItem(defaultKey) === raw; } catch { /* ignore */ }
+        try { openingDefault = store.getItem(defaultKey) === raw; } catch { /* ignore */ }
         return {
           state: parsed.state,
           savedAt: parsed.savedAt,
@@ -194,11 +238,11 @@ export function createFormDraft<T>(
           ...(openingDefault ? { openingDefault: true } : {}),
         };
       } catch {
-        // Corrupt JSON or localStorage unavailable. Treat as "no draft".
+        // Corrupt JSON. Treat as "no draft".
         // Best-effort removal keeps one permanently malformed payload from
         // occupying the slot forever (and from being re-parsed on every open).
-        try { localStorage.removeItem(key); } catch { /* ignore */ }
-        try { localStorage.removeItem(defaultKey); } catch { /* ignore */ }
+        try { store.removeItem(key); } catch { /* ignore */ }
+        try { store.removeItem(defaultKey); } catch { /* ignore */ }
         return null;
       }
     },

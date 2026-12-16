@@ -311,7 +311,7 @@ export class AllActionsModal extends MolBioModal {
         autocomplete: "off",
         spellcheck: "false",
       },
-    }) as HTMLInputElement;
+    });
     this.searchEl = search;
     search.disabled = true;
     search.setAttribute("aria-busy", "true");
@@ -501,9 +501,9 @@ export class AllActionsModal extends MolBioModal {
           // as unavailable) instead of repeating that reason on every line.
           // Other reasons ("Add a sequence to this plasmid first.") stay.
           if (btn.dataset.disabledReason === "Open a plasmid note first." && action.description) {
-            const descEl = btn.querySelector(
+            const descEl = btn.querySelector<HTMLElement>(
               ".molbio-workbench-btn-desc",
-            ) as HTMLElement | null;
+            );
             if (descEl) {
               descEl.textContent = action.description;
               descEl.classList.remove("molbio-workbench-btn-desc--reason");
@@ -535,11 +535,11 @@ export class AllActionsModal extends MolBioModal {
       attr: { role: "status" },
     });
     this.emptyEl.hide();
-    this.emptyTitleEl = this.emptyEl.createEl("div", {
+    this.emptyTitleEl = this.emptyEl.createDiv({
       cls: "molbio-modal-empty-state-title",
       text: "No actions available.",
     });
-    this.emptyEl.createEl("div", {
+    this.emptyEl.createDiv({
       cls: "molbio-modal-empty-state-desc",
       text:
         "Try a different search term, or open the command palette (Cmd/Ctrl + P) for every MolBio command.",

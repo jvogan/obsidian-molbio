@@ -1820,7 +1820,9 @@ function projectMarkdownPlainText(source, mapped) {
   flushDiagram(fence);
   // Full outgoing projection keeps literal pipes, while private indexing consumes
   // individual data-cell blocks. Heading/rule/definition syntax is never prose.
-  const chars = [], offsets = [], ends = [], links = [];
+  const chars = [], offsets = [], ends = [],
+    /** @type {Array<{ start: number, end: number, destination: string, image?: boolean, source?: string }>} */
+    links = [];
   let length = 0;
   for (const block of rows) {
     if (!block.text) continue;
@@ -1859,7 +1861,10 @@ export function stripMarkdownComments(source) {
 
 /** Literal outgoing text, including syntax a renderer hides. Decode ordinary
  * HTML/URL spellings without losing the emitted ranges used for withholding.
- * Comments are removed by the copy transform, not by this byte boundary. */
+ * Comments are removed by the copy transform, not by this byte boundary.
+ * @param {string} source
+ * @returns {{ text: string, originalOffset: (at: number, end?: boolean) => number }}
+ */
 export function decodedPrivacyText(source) {
   let text = source, offsets, ends;
   for (let round = 0; round < 3 && /&|%[0-9a-f]{2}/i.test(text); round++) {

@@ -1403,10 +1403,10 @@ export function renderWorkbenchCircularMap(
     const controlRects = geometry && workbenchCircularControlRects(geometry.controls);
     frame();
     if (!geometry) return;
-    const box = svg!.getBoundingClientRect();
+    const box = svg.getBoundingClientRect();
     geometry.svgRect = { left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: box.width, height: box.height };
     geometry.controlRects = controlRects!;
-    cullWorkbenchCircularControlCollisions(mapHost, svg!, { layout: state.layout ?? undefined, duringPan: true });
+    cullWorkbenchCircularControlCollisions(mapHost, svg, { layout: state.layout ?? undefined, duringPan: true });
     scheduleLabelRecompute(false);
   };
   // The drawn frame, centred at x, y, shows the stored pan times k. Its shift keeps the view where it shows as k
@@ -3476,12 +3476,12 @@ function* cullWorkbenchCircularControlCollisionSteps(
           // Only a "+N" line on show counts for its cuts; those out of view are not counted anyway.
           new Set(geometry.moreLines.flatMap((item) => hidden.has(item.element) ? [] : item.element.getAttribute("data-restriction-overflow-ids")!.split(" "))),
           new Set([...hidden, ...named] as string[]));
-        const was = notice.hidden + notice.textContent!;
+        const was = notice.hidden + notice.textContent;
         syncWorkbenchCircularHiddenLabelNotice(host.parentElement, base.names, base.counts);
         // A note this pass showed, hid or reworded moves a control: measure the controls again and cull once more,
         // until the note stops changing, so it never covers a name left painted. What a pass hid stays hidden in the
         // next: a note whose text gets shorter as it hides more ("2 labels hidden") never brings back a name it covered.
-        if ((opts.again ?? 0) < 4 && was !== notice.hidden + notice.textContent!) {
+        if ((opts.again ?? 0) < 4 && was !== notice.hidden + notice.textContent) {
           geometry.controlRects = workbenchCircularControlRects(geometry.controls);
           geometry.appliedKey = null;
           yield* cullWorkbenchCircularControlCollisionSteps(host, svg, { ...opts, again: (opts.again ?? 0) + 1, keep: hidden });

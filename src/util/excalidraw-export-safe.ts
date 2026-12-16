@@ -109,7 +109,7 @@ export async function writeExcalidrawSceneSafely(
     // Fresh export — stamp the body and create.
     const body = buildBody(Date.now());
     const created = await app.vault.create(path, body);
-    return isTFile(created) ? (created as TFile) : null;
+    return isTFile(created) ? created : null;
   }
 
   const existing = app.vault.getAbstractFileByPath(path);
@@ -128,13 +128,13 @@ export async function writeExcalidrawSceneSafely(
   // compare the existing file's prior `last-export-at` stamp to
   // its current mtime. If mtime is significantly newer, the user edited
   // the scene since the prior export and we must prompt before clobbering.
-  const lastExportAt = readExcalidrawLastExportAt(app, existing as TFile);
+  const lastExportAt = readExcalidrawLastExportAt(app, existing);
   const userEditedSinceLastExport =
     lastExportAt !== null
-    && (existing as TFile).stat.mtime > lastExportAt + EXCALIDRAW_EXPORT_MTIME_SLACK_MS;
+    && existing.stat.mtime > lastExportAt + EXCALIDRAW_EXPORT_MTIME_SLACK_MS;
 
   if (userEditedSinceLastExport) {
-    const confirmed = await confirmOverwrite(existing as TFile, lastExportAt as number);
+    const confirmed = await confirmOverwrite(existing, lastExportAt);
     if (!confirmed) {
       // User cancelled — leave the file as-is, no Notice spam.
       return null;
@@ -142,11 +142,11 @@ export async function writeExcalidrawSceneSafely(
   }
 
   const body = buildBody(Date.now());
-  await atomicProcessVaultText(app, existing as TFile, (source) => {
+  await atomicProcessVaultText(app, existing, (source) => {
     assertNonInventoryOutputTarget(app.vault, path, source);
     return body;
   });
-  return existing as TFile;
+  return existing;
 }
 
 /**

@@ -18,7 +18,7 @@ export interface PlateWellInput {
   inventoryId?: string;
   constructPath?: string;
   tracePath?: string;
-  status?: PlateWellStatus | string;
+  status?: string;
   barcode?: string;
   notes?: string;
 }
@@ -33,7 +33,7 @@ export interface PlateWell extends PlateWellInput {
 export interface PlateMapInput {
   id: string;
   title?: string;
-  format?: PlateFormat | string;
+  format?: string;
   wells?: readonly PlateWellInput[];
   createdAt?: string;
 }
@@ -75,13 +75,13 @@ export interface PlateMapNotionRow {
   notes?: string;
 }
 
-export function plateDimensions(format: PlateFormat | string | undefined): { format: PlateFormat; rows: number; columns: number } {
+export function plateDimensions(format: string | undefined): { format: PlateFormat; rows: number; columns: number } {
   const clean = String(format ?? "96").trim();
   if (clean === "384") return { format: "384", rows: 16, columns: 24 };
   return { format: "96", rows: 8, columns: 12 };
 }
 
-export function positionToWell(rowIndex: number, column: number, format: PlateFormat | string = "96"): string {
+export function positionToWell(rowIndex: number, column: number, format: string = "96"): string {
   const dims = plateDimensions(format);
   if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= dims.rows) {
     throw new Error(`rowIndex must be 0..${dims.rows - 1}`);
@@ -92,7 +92,7 @@ export function positionToWell(rowIndex: number, column: number, format: PlateFo
   return `${String.fromCharCode(65 + rowIndex)}${column}`;
 }
 
-export function wellToPosition(well: string, format: PlateFormat | string = "96"): { row: string; rowIndex: number; column: number; well: string } {
+export function wellToPosition(well: string, format: string = "96"): { row: string; rowIndex: number; column: number; well: string } {
   const dims = plateDimensions(format);
   const match = String(well ?? "").trim().toUpperCase().match(/^([A-Z])0*([1-9][0-9]?)$/);
   if (!match) throw new Error(`Invalid well address "${String(well)}"`);

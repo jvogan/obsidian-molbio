@@ -155,16 +155,16 @@ export function calculateOligo(input: {
     length(lengthNt!, 1e6, "oligo length (nt)");
     if (!counts) throw new Error("Enter a sequence or the A, C, G and T base counts.");
     const bases = ["a", "c", "g", "t"] as const;
-    if (bases.some(base => !Number.isInteger(counts![base]) || counts![base] < 0 || counts![base] > 1e6)) {
+    if (bases.some(base => !Number.isInteger(counts[base]) || counts[base] < 0 || counts[base] > 1e6)) {
       throw new Error("Enter whole-number base counts from 0 to 1,000,000.");
     }
-    if (bases.reduce((sum, base) => sum + counts![base], 0) !== lengthNt) throw new Error("Base counts must add up to the oligo length.");
+    if (bases.reduce((sum, base) => sum + counts[base], 0) !== lengthNt) throw new Error("Base counts must add up to the oligo length.");
     positive(input.amount, `oligo amount (${input.amountUnit})`);
     if (input.amountUnit !== "nmol" && input.amountUnit !== "ug") throw new Error("Choose nmol or ug for the oligo amount.");
     const stockM = scaled(input.stock, concentrationScale, "target stock concentration", 100);
     const molecularWeightGPerMol = counts.a * 313.21 + counts.c * 289.18 + counts.g * 329.21 + counts.t * 304.20 - 61.96;
     const amountNmol = input.amountUnit === "nmol" ? input.amount : input.amount * 1000 / molecularWeightGPerMol;
-    return { lengthNt: lengthNt!, molecularWeightGPerMol, amountNmol, massUg: amountNmol * molecularWeightGPerMol / 1000,
+    return { lengthNt: lengthNt, molecularWeightGPerMol, amountNmol, massUg: amountNmol * molecularWeightGPerMol / 1000,
       stockVolumeUl: amountNmol / stockM / 1000, convention: OLIGO_CONVENTION };
   });
 }

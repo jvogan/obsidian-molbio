@@ -1,3 +1,4 @@
+import { reportViewFailure, viewAction } from "./view-action";
 import { prepareStandaloneExport } from "../standalone-export-privacy";
 import { inspectFeatureLibraryTable, isFeatureLibraryColumn, serializeFeatureLibraryCsv } from "../plasmid/feature-library-table";
 import { readTabularFile, worksheetColumnView, worksheetToCsv } from "../util/tabular-import";
@@ -281,7 +282,7 @@ export class EditFeatureModal extends MolBioModal {
     const form = contentEl.createEl("form");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      this.attemptSave();
+      this.attemptSave().catch(error => reportViewFailure("Save annotation", error));
     });
 
     // ── Name ──────────────────────────────────────────────────────────────
@@ -474,7 +475,7 @@ export class EditFeatureModal extends MolBioModal {
     const saveBtn = createActionButton(footer, {
       text: "Save",
       cta: true,
-      onClick: () => { void this.attemptSave(); },
+      onClick: () => { void this.attemptSave().catch(error => reportViewFailure("Save annotation", error)); },
     });
     saveBtn.type = "submit";
     this.saveBtn = saveBtn;
@@ -639,12 +640,12 @@ export class FeatureLibraryModal extends MolBioModal {
       text: `Built-in (${BUILT_IN_FEATURES.length})`,
       cls: "molbio-batch-tab-btn",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     const customBtn = tabBar.createEl("button", {
       text: "Custom",
       cls: "molbio-batch-tab-btn",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
 
     let tabController: AccessibleTablistController<"builtin" | "custom"> | null = null;
     tabController = setupAccessibleTablist<"builtin" | "custom">(
@@ -846,7 +847,7 @@ export class FeatureLibraryModal extends MolBioModal {
           if (valid.length === 0)
             throw new Error("No valid feature entries found in file");
 
-          if (!(this.plugin as any)?.settings) return;
+          if (!(this.plugin)?.settings) return;
           // Resolve duplicate decisions against a private snapshot. Mutating
           // live settings one entry at a time while awaiting conflict dialogs
           // would leave a partially applied, unsaved library in memory if the
@@ -925,14 +926,14 @@ export class FeatureLibraryModal extends MolBioModal {
             return;
           }
 
-          (this.plugin as any).settings.customFeatures = committedLibrary;
+          (this.plugin).settings.customFeatures = committedLibrary;
           try {
-            await (this.plugin as any).saveSettings();
+            await (this.plugin).saveSettings();
           } catch (err) {
             // Roll back only while our staged array is still authoritative;
             // never overwrite a newer operation that replaced it meanwhile.
-            if ((this.plugin as any).settings.customFeatures === committedLibrary) {
-              (this.plugin as any).settings.customFeatures = current;
+            if ((this.plugin).settings.customFeatures === committedLibrary) {
+              (this.plugin).settings.customFeatures = current;
               // A tab switch or an earlier import may have drawn the unsaved records.
               if (this.isModalSessionCurrent(session)) this.refresh();
             }
@@ -1145,8 +1146,8 @@ export class FeatureLibraryModal extends MolBioModal {
 
     // buildTable sets their disabled state on each render.
     this.exportBtns = [
-      createActionButton(toolbar, { text: "Export JSON", onClick: () => this.exportJson() }),
-      createActionButton(toolbar, { text: "Export CSV", onClick: () => { void this.exportCsv(); } }),
+      createActionButton(toolbar, { text: "Export JSON", onClick: viewAction("Export JSON", () => this.exportJson()) }),
+      createActionButton(toolbar, { text: "Export CSV", onClick: viewAction("Export CSV", () => this.exportCsv()) }),
     ];
 
     // ── Table / empty state ────────────────────────────────────────────────
@@ -1412,13 +1413,13 @@ export class FeatureLibraryModal extends MolBioModal {
    * mutation (add/edit/delete/import/export) will save again anyway.
    */
   private async ensureFeatureUuidsMigrated(): Promise<void> {
-    if (!(this.plugin as any)?.settings) return;
-    const lib = ((this.plugin as any).settings.customFeatures as LibraryFeature[] | undefined) ?? [];
+    if (!(this.plugin)?.settings) return;
+    const lib = ((this.plugin).settings.customFeatures as LibraryFeature[] | undefined) ?? [];
     if (lib.length === 0) return;
     const migrated = ensureFeatureUuids(lib);
     if (migrated) {
       try {
-        await (this.plugin as any).saveSettings();
+        await (this.plugin).saveSettings();
       } catch (err) {
         // Don't block the UI on this; log the failure.
         console.warn("[molbio] could not save custom feature ids:", err);
@@ -1428,10 +1429,10 @@ export class FeatureLibraryModal extends MolBioModal {
 
   private openAddDialog(): void {
     new EditFeatureModal(this.app, this.plugin, null, async (feature) => {
-      if (!(this.plugin as any)?.settings) return false;
-      if (!(this.plugin as any).settings.customFeatures)
-        (this.plugin as any).settings.customFeatures = [];
-      const lib = (this.plugin as any).settings.customFeatures as LibraryFeature[];
+      if (!(this.plugin)?.settings) return false;
+      if (!(this.plugin).settings.customFeatures)
+        (this.plugin).settings.customFeatures = [];
+      const lib = (this.plugin).settings.customFeatures as LibraryFeature[];
 
       // Block silent duplicate-name additions. Routes
       // through the shared `resolveDuplicateName` helper so this modal,
@@ -1473,11 +1474,11 @@ export class FeatureLibraryModal extends MolBioModal {
         // Make sure every entry (including the new one)
         // has a stable uuid before persisting.
         ensureFeatureUuids(lib);
-        await (this.plugin as any).saveSettings();
+        await (this.plugin).saveSettings();
         this.refresh();
         return true;
       } catch (err) {
-        (this.plugin as any).settings.customFeatures = before;
+        (this.plugin).settings.customFeatures = before;
         throw err;
       }
     }).open();
@@ -1564,7 +1565,7 @@ export class FeatureLibraryModal extends MolBioModal {
       }
       current[idx] = merged;
       try {
-        await (this.plugin as any).saveSettings();
+        await (this.plugin).saveSettings();
         this.refresh();
         return true;
       } catch (err) {
@@ -1605,14 +1606,14 @@ export class FeatureLibraryModal extends MolBioModal {
       return false;
     }
     const [removed] = features.splice(idx, 1);
-    (this.plugin as any).settings.customFeatures = features;
+    (this.plugin).settings.customFeatures = features;
     try {
-      await (this.plugin as any).saveSettings();
+      await (this.plugin).saveSettings();
       this.refresh();
       return true;
     } catch (err) {
       features.splice(idx, 0, removed);
-      (this.plugin as any).settings.customFeatures = features;
+      (this.plugin).settings.customFeatures = features;
       notify.error("Delete annotation", err);
       this.refresh();
       return false;

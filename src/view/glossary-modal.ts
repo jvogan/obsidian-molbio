@@ -376,7 +376,7 @@ export class GlossaryModal extends MolBioModal {
     for (const entry of GLOSSARY_ENTRIES) {
       const details = listEl.createEl("details", {
         cls: "molbio-glossary-entry",
-      }) as HTMLDetailsElement;
+      });
       const summary = details.createEl("summary", {
         cls: "molbio-glossary-term",
         text: entry.term,

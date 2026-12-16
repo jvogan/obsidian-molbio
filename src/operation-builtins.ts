@@ -59,43 +59,22 @@ const [
   OP_GOLDEN_GATE_SPLITSET,
 ] = NATIVE_WORKFLOW_OPERATION_NAMES;
 
+/**
+ * Registered write operations use collision-safe output semantics: an
+ * omitted/false legacy `overwrite` flag creates an auto-suffixed sibling
+ * rather than silently dropping the requested output. Keep this wording in
+ * the live schemas so HTTP/MCP callers see the same contract as the writer.
+ */
 function outputCollisionDescription(noun: string): string {
-  return `Overwrite an existing ${noun} in place. Defaults to false; when false or omitted, a collision writes to an auto-suffixed path and returns action=\"renamed\" with the requested path.`;
+  return `Overwrite an existing ${noun} in place. Defaults to false; when false or omitted, a collision writes to an auto-suffixed path and returns action="renamed" with the requested path.`;
 }
-
 
 const MAX_OPERATION_CRISPR_GUIDE_RESULTS = 1_000;
 const MAX_GOLDEN_GATE_OPERATION_PARTS = 100;
 const MAX_GOLDEN_GATE_OPERATION_PART_BASES = 50_000;
 const MAX_GOLDEN_GATE_OPERATION_TOTAL_BASES = 200_000;
 const MAX_GOLDEN_GATE_DOMESTICATE_ENZYMES = 16;
-const MAX_OPERATION_SEQUENCE_LENGTH = 250_000;
-const MAX_OPERATION_TRANSLATE_SEQUENCE_LENGTH = 60_000;
-const MAX_OPERATION_RESTRICTION_SCAN_WORK = 8_000_000;
-const MAX_OPERATION_RESTRICTION_SITE_RESULTS = 20_000;
 const MAX_GOLDEN_GATE_OPERATION_FEATURES = 1_000;
-const MAX_RESEARCH_OPERATION_JSON_BYTES = 2_000_000;
-const MAX_RESEARCH_OPERATION_OBJECTS = 200;
-const MAX_RESEARCH_OPERATION_ARTIFACTS = 2_000;
-const MAX_GRAPH_OPERATION_NODES = 5_000;
-const MAX_GRAPH_OPERATION_SEQUENCES = 1_000;
-const MAX_GRAPH_OPERATION_RAW_BYTES = 8_000_000;
-const MAX_CODON_CLUSTER_SEQUENCES = 1_000;
-const MAX_RESTRICTION_HEATMAP_PLASMIDS = 500;
-const MAX_RESTRICTION_HEATMAP_ENZYMES = 100;
-const MAX_PROVENANCE_TIMELINE_EVENTS = 10_000;
-const MAX_FEATURE_INVENTORY_PLASMIDS = 5_000;
-const MAX_NOTEBOOK_CONNECTIONS_NODES = 5_000;
-const MAX_INVENTORY_CANDIDATES = 10_000;
-const MAX_INVENTORY_LOOKUP_ITEMS = 10_000;
-const MAX_INVENTORY_LINK_ITEMS = 10_000;
-const MAX_INVENTORY_LINK_PLASMID_NOTES = 5_000;
-const MAX_INVENTORY_BULK_IMPORT_BYTES = 4_000_000;
-const MAX_EXCALIDRAW_GRAPH_NODES = 2_000;
-const MAX_EXCALIDRAW_GRAPH_EDGES = 4_000;
-const MAX_EXCALIDRAW_PLASMID_FEATURES = 2_000;
-const MAX_EXCALIDRAW_INVENTORY_ITEMS = 2_000;
-const MAX_SANKEY_OPERATION_EVENTS = 10_000;
 
 const GOLDEN_GATE_PART_SCHEMA = {
   type: "object",
@@ -190,7 +169,7 @@ const GOLDEN_GATE_COMMON_SCHEMA = {
 };
 
 
-type Implementation = Pick<RegisterableOperation<any, any>, "execute" | "summarize">;
+type Implementation = Pick<RegisterableOperation<unknown, unknown>, "execute" | "summarize">;
 const implementations = new Map<string, Implementation>();
 let implementationModule: Promise<typeof import("./operations")> | undefined;
 async function loadImplementation(name: string): Promise<Implementation> {

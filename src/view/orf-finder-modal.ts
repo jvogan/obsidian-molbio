@@ -207,7 +207,7 @@ export class OrfFinderModal extends MolBioModal {
         "aria-valuetext": `${this.minLengthAa} amino acids`,
         title: "Minimum ORF length in amino acids",
       },
-    }) as HTMLInputElement;
+    });
     slider.value = String(this.minLengthAa);
 
     const minValueEl = controls.createSpan({
@@ -260,7 +260,7 @@ export class OrfFinderModal extends MolBioModal {
     const altStartsCheckbox = altStartsLabel.createEl("input", {
       cls: "molbio-orf-alt-starts",
       attr: { type: "checkbox", "aria-describedby": altStartsHintId },
-    }) as HTMLInputElement;
+    });
     altStartsCheckbox.checked = this.allowAlternativeStarts;
     altStartsLabel.createSpan({ text: "Alternative start codons" });
     const altStartsHint = altStartsRow.createEl("p", {

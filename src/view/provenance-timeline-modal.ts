@@ -47,8 +47,7 @@ export interface PersistedProvenanceTimelineViewerState {
   savedAt: number;
 }
 
-export interface ProvenanceTimelineModalPlugin
-  extends PersistedModalPlugin<"provenanceTimelineViewerState", PersistedProvenanceTimelineViewerState> {}
+export type ProvenanceTimelineModalPlugin = PersistedModalPlugin<"provenanceTimelineViewerState", PersistedProvenanceTimelineViewerState>;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -623,7 +622,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       const activeKinds = [...this.kindFilter].sort();
       plugin.settings.provenanceTimelineViewerState = {
         targetPath: this.targetPath || undefined,
-        dateRangeId: dateRangeId as "7" | "30" | "90" | "all",
+        dateRangeId: dateRangeId,
         activeKinds,
         version: 1,
         savedAt: Date.now(),
@@ -732,7 +731,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       ariaLabel: "Date range filter",
       onSelect: (id) => {
         if (this.dateRangeId === id) return;
-        this.dateRangeId = id as typeof this.dateRangeId;
+        this.dateRangeId = id;
         this.refreshRangeChips();
         this.refreshAll();
       },
@@ -941,7 +940,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       attr: { role: "complementary", "aria-label": "Selected event detail" },
     });
     this.detailEl = detail;
-    detail.createEl("div", {
+    detail.createDiv({
       cls: "molbio-prov-timeline-detail-title",
       text: "Event details",
     });
@@ -1126,7 +1125,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
   }
 
   private buildSvg(layout: RenderedLayout, timeline: ProvenanceTimeline): SVGSVGElement {
-    const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
+    const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "molbio-prov-timeline-svg");
     const w = Math.max(SVG_MIN_W, layout.width);
     const h = Math.max(SVG_MIN_H, layout.height);
@@ -1412,7 +1411,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
     void height;
 
     const SVG = SVG_NS;
-    const group = document.createElementNS(SVG, "g") as SVGGElement;
+    const group = document.createElementNS(SVG, "g");
     group.setAttribute("class", "molbio-prov-timeline-date-axis");
     for (const tick of displayed) {
       const y = yFor(tick);

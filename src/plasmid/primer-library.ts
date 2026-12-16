@@ -28,7 +28,7 @@ function formatYamlValue(v: unknown): string {
   if (
     isYamlKeyword ||
     isNumber ||
-    /^[\[\]{}!,&*?|>@`%-]/.test(s) ||
+    /^[[\]{}!,&*?|>@`%-]/.test(s) ||
     s.includes(":") ||
     s.includes("#") ||
     s.includes("'") ||
@@ -167,13 +167,13 @@ export function buildGibsonPrimerLibraryBatch(
       && Number.isSafeInteger(sourceLength)
       && sourceLength! > 0;
     if (hasSourceRange) {
-      if (region!.start! > region!.end! && sourceTopology !== "circular") {
+      if (region.start! > region.end! && sourceTopology !== "circular") {
         throw new Error(`Gibson primer range is invalid for linear template ${pair.templateName}.`);
       }
-      const selectedLength = region!.start! <= region!.end!
-        ? region!.end! - region!.start! + 1
-        : sourceLength! - region!.start! + 1 + region!.end!;
-      if (region!.start! < 1 || region!.end! < 1 || region!.start! > sourceLength! || region!.end! > sourceLength!
+      const selectedLength = region.start! <= region.end!
+        ? region.end! - region.start! + 1
+        : sourceLength! - region.start! + 1 + region.end!;
+      if (region.start! < 1 || region.end! < 1 || region.start! > sourceLength! || region.end! > sourceLength!
         || selectedLength !== pair.templateLength) {
         throw new Error(`Gibson primer range does not match template ${pair.templateName}.`);
       }
@@ -186,9 +186,9 @@ export function buildGibsonPrimerLibraryBatch(
           : { start: pair.templateLength - annealingLength + 1, end: pair.templateLength };
       }
       if (isForward) {
-        return { start: region!.start!, end: sourceCoordinate(region!.start! - 1 + annealingLength - 1) };
+        return { start: region.start!, end: sourceCoordinate(region.start! - 1 + annealingLength - 1) };
       }
-      return { start: sourceCoordinate(region!.end! - annealingLength), end: region!.end! };
+      return { start: sourceCoordinate(region.end! - annealingLength), end: region.end! };
     };
     for (const direction of ["forward", "reverse"] as const) {
       const sequence = direction === "forward" ? pair.forwardPrimer : pair.reversePrimer;
@@ -316,7 +316,7 @@ export function primersFromVaultNote(input: {
 
   const title = noteDisplayName({ path, frontmatter: fm }).title;
   const direct = typeof fm?.sequence === "string" ? fm.sequence
-    : typeof fm?.["primer-sequence"] === "string" ? fm["primer-sequence"] as string : "";
+    : typeof fm?.["primer-sequence"] === "string" ? fm["primer-sequence"] : "";
   const primerOf = (name: string, bases: string, tm?: number, gc?: number): SourcedPrimer => {
     const sequence = bases.replace(/\s+/g, "").toUpperCase();
     const calculable = /^[ACGT]{2,}$/.test(sequence);

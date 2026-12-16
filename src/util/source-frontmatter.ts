@@ -94,7 +94,11 @@ async function assertSafeDesktopVaultPath(vaultRoot: string, targetPath: string)
     const entry = await lstat(cursor) as DesktopFsEntry;
     if (hasUnsafeDesktopLink(entry)) {
       let reason = "links outside the vault";
-      try { if (isContainedDesktopPath(realVaultRoot, await realpath(cursor))) reason = "is a link"; } catch {}
+      try {
+        if (isContainedDesktopPath(realVaultRoot, await realpath(cursor))) reason = "is a link";
+      } catch {
+        reason = "is a link that cannot be resolved";
+      }
       throw new OperationRefusalError(422, "UNSAFE_OUTPUT_PATH", `Output path "${relativeTarget.replace(/\\/g, "/")}" is not a safe vault-relative path: it or a folder in it ${reason}.`);
     }
     const realCursor = await realpath(cursor);

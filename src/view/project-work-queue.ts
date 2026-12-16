@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { parseYaml, type App, type TFile } from "obsidian";
 import { collectInventoryFromIndexedNotes, collectInventoryIndex } from "../inventory-index-collector";
 import { effectiveCanonicalDirectVerification } from "../notebook-bases-metadata";
@@ -44,7 +45,7 @@ interface QueueRow {
   verifiedWith?(checked: (path: string) => CheckedAlignment | undefined): boolean;
   /** True once Evidence has shown this construct's saved direct verdict to be current. */
   verifiedDirectly?(current: (path: string) => boolean | undefined): boolean;
-  run(event: MouseEvent): void;
+  run(event: MouseEvent): void | Promise<void>;
 }
 
 export function projectWorkQueue(
@@ -66,11 +67,13 @@ export function projectWorkQueue(
     const draft = status.toLowerCase() === "draft";
     if (!needsReview && !draft) continue;
     rows.push({ file, name: file.basename, reason: draft ? "Draft" : "Needs review", label: draft ? "Open draft" : "Review entry",
-      run: (event) => {
-        if (draft) void openMolBioNote(app, file, event);
-        else void import("./notebook-index-modal").then(({ openNotebookIndexModal }) => {
+      run: async (event) => {
+        if (draft) {
+          await openMolBioNote(app, file, event);
+        } else {
+          const { openNotebookIndexModal } = await import("./notebook-index-modal");
           openNotebookIndexModal(app).showProjectEntryReview(file);
-        });
+        }
       } });
   }
 
@@ -168,9 +171,9 @@ export function projectWorkQueue(
             const plugins = (app as App & { plugins?: { plugins?: Record<string, {
               openTeamInventoryModal?: (target?: { stock: { path: string; kind: "restock" } }) => Promise<void>;
             }> } }).plugins?.plugins;
-            void getMolBioPlugin(plugins)?.openTeamInventoryModal?.(mode === "follower" ? { stock: { path: file.path, kind: "restock" } } : undefined);
+            return getMolBioPlugin(plugins)?.openTeamInventoryModal?.(mode === "follower" ? { stock: { path: file.path, kind: "restock" } } : undefined);
           } else {
-            void activatePersistentPageView(app.workspace, "molbio-inventory-view").then((leaf) => {
+            return activatePersistentPageView(app.workspace, "molbio-inventory-view").then((leaf) => {
               (leaf as { view?: { updateStock?: (path: string, id: string) => void } }).view?.updateStock?.(file.path, item.id);
             });
           }
@@ -190,12 +193,13 @@ export function renderProjectWorkQueue(el: HTMLElement, rows: readonly QueueRow[
   const names = new Map<string, number>();
   for (const { name } of rows) names.set(name, (names.get(name) ?? 0) + 1);
   const list = section.createEl("ul");
-  for (const { file, name, reason, label, run } of rows) {
+  for (const item of rows) {
+    const { file, name, reason, label } = item;
     const row = list.createEl("li");
     const subject = names.get(name) === 1 ? name : file.path;
     row.createSpan({ text: `${subject} · ${reason}` });
     const button = row.createEl("button", { text: label, attr: { type: "button", "aria-label": `${label} — ${subject}` } });
     button.dataset.projectFocus = `queue:${file.path}:${reason}`;
-    button.addEventListener("click", run);
+    button.addEventListener("click", viewAction(label, (event: MouseEvent) => item.run(event)));
   }
 }

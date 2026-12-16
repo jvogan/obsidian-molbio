@@ -294,7 +294,7 @@ function observeImportLookup(app: App) {
 }
 
 function statOf(file: TFile): { mtime?: number; size?: number } {
-  return (file.stat as { mtime?: number; size?: number } | undefined) ?? {};
+  return (file.stat) ?? {};
 }
 
 // Fresh reads already locate the block for the negative cache. Keep that

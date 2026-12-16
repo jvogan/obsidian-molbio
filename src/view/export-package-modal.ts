@@ -62,7 +62,6 @@ import {
   omitNotebookExportPrivateReferenceFromValue,
   notebookExportLinkpathResolver,
   type NotebookExportPrivacyDecision,
-  type NotebookExportPublicSequenceSource,
   type NotebookExportReferenceOmission,
   type NotebookExportLinkpathResolver,
   type NotebookExportPrivateReference,
@@ -354,7 +353,7 @@ export class ExportPackageModal extends MolBioModal {
     scopeRow.createEl("label", { text: "Package scope" });
     this.scopeSelectEl = scopeRow.createEl("select", {
       attr: { "aria-label": "Package scope" },
-    }) as HTMLSelectElement;
+    });
     for (const [value, label] of [
       ["active-note", "Active note"],
       ["library-selection", `Library selection (${this.librarySelectionPaths.length})`],
@@ -372,7 +371,7 @@ export class ExportPackageModal extends MolBioModal {
     });
     this.tagSelectEl = scopeRow.createEl("select", {
       attr: { "aria-label": "Package tag" },
-    }) as HTMLSelectElement;
+    });
     this.tagSelectEl.addEventListener("change", () => {
       this.scopeTag = this.tagSelectEl?.value ?? "";
       void this.refresh();
@@ -386,7 +385,7 @@ export class ExportPackageModal extends MolBioModal {
     const privateLabel = optionsRow.createEl("label", { cls: "molbio-export-package-option" });
     const privateCheckbox = privateLabel.createEl("input", {
       attr: { type: "checkbox", "aria-label": "Include private notes" },
-    }) as HTMLInputElement;
+    });
     privateCheckbox.checked = this.includePrivate;
     privateCheckbox.addEventListener("change", () => {
       this.includePrivate = privateCheckbox.checked;
@@ -398,7 +397,7 @@ export class ExportPackageModal extends MolBioModal {
       const kindLabel = optionsRow.createEl("label", { cls: "molbio-export-package-option" });
       const checkbox = kindLabel.createEl("input", {
         attr: { type: "checkbox", "aria-label": `Include ${label.toLocaleLowerCase("en-US")}` },
-      }) as HTMLInputElement;
+      });
       checkbox.id = `molbio-export-package-${id}-${this.instanceId}`;
       checkbox.checked = checked;
       checkbox.addEventListener("change", () => {
@@ -420,7 +419,7 @@ export class ExportPackageModal extends MolBioModal {
     const pandocHintId = `molbio-export-package-pandoc-hint-${this.instanceId}`;
     const pandocCheckbox = pandocLabel.createEl("input", {
       attr: { type: "checkbox", "aria-label": "DOCX files", "aria-describedby": pandocHintId },
-    }) as HTMLInputElement;
+    });
     pandocCheckbox.checked = this.pandocFriendly;
     pandocCheckbox.addEventListener("change", () => {
       this.pandocFriendly = pandocCheckbox.checked;
@@ -1903,7 +1902,7 @@ export class ExportPackageModal extends MolBioModal {
       if (isResearchFrontmatterPrivate(parseSourceFrontmatter(content).frontmatter ?? {})) traceReferences.push({ path: file.path, privateText: content });
     }
     const traces = await new PrivateTraceDigests(traceReferences, knownPrivateArtifacts, this.app.vault.getFiles(), notebookExportLinkpathResolver(this.app.metadataCache))
-      .build(file => this.app.vault.readBinary(file as TFile));
+      .build(file => this.app.vault.readBinary(file));
     const keepDigestChecksums = notes.some(note => note.operationReport?.operationName === "restriction-digest");
     // A private-only or privately owned shared file is retained as a private
     // fact for closure accounting, but it cannot reach a public package. Avoid
@@ -2246,7 +2245,7 @@ export class ExportPackageModal extends MolBioModal {
               value: choice,
               "aria-label": `${choice === "include" ? "Include" : "Withhold"} ${occurrence.matchedText}`,
             },
-          }) as HTMLInputElement;
+          });
           radio.checked = choice === "include"
             ? selectedDecision === "include-public-sequence" || selectedDecision === "include-mentioned-text"
             : selectedDecision === "withhold";
@@ -2625,7 +2624,7 @@ export class ExportPackageModal extends MolBioModal {
       row.dataset.sourcePath = inclusion.path;
       const key = normalizeExportPath(inclusion.path).toLocaleLowerCase("en-US");
       const required = inclusion.required;
-      const checkbox = row.createEl("input", { attr: { type: "checkbox", "aria-label": `Include ${inclusion.path}` } }) as HTMLInputElement;
+      const checkbox = row.createEl("input", { attr: { type: "checkbox", "aria-label": `Include ${inclusion.path}` } });
       checkbox.checked = true;
       checkbox.disabled = required;
       row.createSpan({ text: `${inclusion.path} · ${inclusion.reason}${required ? " (required)" : ""}` });
@@ -2640,7 +2639,7 @@ export class ExportPackageModal extends MolBioModal {
     for (const path of this.lastPlanInputs?.scope.excludedNotePaths ?? []) {
       if (plan.noteInclusions?.some(note => normalizeExportPath(note.path).toLocaleLowerCase("en-US") === path.toLocaleLowerCase("en-US"))) continue;
       const row = list.createEl("label", { cls: "molbio-export-package-optional-item" });
-      const checkbox = row.createEl("input", { attr: { type: "checkbox", "aria-label": `Include ${path}` } }) as HTMLInputElement;
+      const checkbox = row.createEl("input", { attr: { type: "checkbox", "aria-label": `Include ${path}` } });
       row.createSpan({ text: `${path} · Not included by you` });
       checkbox.addEventListener("change", () => {
         this.excludedNotePaths.delete(path);
@@ -2660,7 +2659,7 @@ export class ExportPackageModal extends MolBioModal {
     });
     const search = disclosure.createEl("input", {
       attr: { type: "search", placeholder: "Find a note to add", "aria-label": "Find an optional note to add" },
-    }) as HTMLInputElement;
+    });
     search.value = this.optionalSearch;
     const list = disclosure.createDiv({ cls: "molbio-export-package-optional-list" });
     const update = (): void => {
@@ -2673,7 +2672,7 @@ export class ExportPackageModal extends MolBioModal {
       const visible = filtered.slice(0, 30);
       for (const candidate of visible) {
         const label = list.createEl("label", { cls: "molbio-export-package-optional-item" });
-        const checkbox = label.createEl("input", { attr: { type: "checkbox", "aria-label": `Add ${candidate.title} to package` } }) as HTMLInputElement;
+        const checkbox = label.createEl("input", { attr: { type: "checkbox", "aria-label": `Add ${candidate.title} to package` } });
         const key = normalizeExportPath(candidate.path).toLocaleLowerCase("en-US");
         checkbox.checked = this.optionalPaths.has(key);
         checkbox.addEventListener("change", () => {
@@ -3055,7 +3054,7 @@ export class ExportPackageModal extends MolBioModal {
     const previewByPath = new Map(preview.notes.map((note) => [normalizeExportPath(note.path), note]));
     const currentNotes: Array<Pick<NotebookExportNoteFact, "path" | "object" | "private" | "frontmatter">> = current?.notes ?? [...this.exportNoteFacts].map(([path, facts]) => ({
       path,
-      object: { kind: "artifact", title: facts.candidate?.title ?? basenameOf(path) } as ResearchObject,
+      object: { kind: "artifact", title: facts.candidate?.title ?? basenameOf(path) },
       private: facts.private,
     }));
     for (const note of currentNotes) {
@@ -3529,7 +3528,7 @@ function frontmatterParentLinks(fm: Record<string, unknown> | undefined): Resear
       return;
     }
     const target = scalar
-      .replace(/^(\"|')(.*)\1$/, "$2")
+      .replace(/^("|')(.*)\1$/, "$2")
       .replace(/^\[\[/, "")
       .replace(/\]\]$/, "")
       .split("|", 1)[0]
@@ -4264,14 +4263,14 @@ function selectedPrimerRecords(
 }
 
 function primerSelectorKey(value: string): string {
-  return value.normalize("NFC").toLocaleLowerCase("en-US").replace(/[\s_\-]+/g, "").trim();
+  return value.normalize("NFC").toLocaleLowerCase("en-US").replace(/[\s_-]+/g, "").trim();
 }
 
 function serializePrimerLibraryNote(records: readonly LibraryPrimer[]): string {
   const table = serializePrimerLibrary({ primers: [...records] });
   if (records.length === 0) return table;
   const details = records.map((record) => [
-    `## ${record.name.replace(/[\r\n]+/g, " ").replace(/[\\`*_{}\[\]<>#+.!|]/g, "\\$&")}`,
+    `## ${record.name.replace(/[\r\n]+/g, " ").replace(/[\\`*_{}[\]<>#+.!|]/g, "\\$&")}`,
     "",
     `Sequence: \`${record.sequence}\``,
     `Purpose: ${record.purpose}`,
@@ -4452,7 +4451,7 @@ function exportNoteIdentityKey(value: string | undefined): string {
     .replace(/^\[\[/, "")
     .replace(/\]\]$/, "")
     .split("|", 1)[0]
-    .split(/[\#^]/, 1)[0]
+    .split(/[#^]/, 1)[0]
     .replace(/\.md$/i, "")
     .replace(/\\/g, "/")
     .normalize("NFC")

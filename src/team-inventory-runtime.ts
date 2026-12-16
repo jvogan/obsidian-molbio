@@ -1,6 +1,6 @@
 /** Desktop authority host. Device proof and credentials never enter synced settings. */
 import { watchInventoryOwners,stockRetry } from "./inventory-stock-constraints";
-import type { App, TFile } from "obsidian";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import {requestUrl} from "obsidian";
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "crypto";
@@ -8,10 +8,12 @@ import { constants as fsConstants, promises as fs, realpathSync, openSync, write
 import { promisify } from "util";
 import { homedir } from "os";
 import { dirname, join, resolve, sep } from "path";
-import { TEAM_INVENTORY_MARKER, TEAM_INVENTORY_REBIND_CONFIRM, TeamInventoryAccessError, teamInventoryWriteRefusal, pinTeamInventoryVault, unpinTeamInventoryVault, teamInventoryClosed, registerTeamInventoryAccess, refreshTeamInventoryKnownStockPaths, teamInventoryDevicePinKey, isTeamInventoryKnownStockPath, teamInventoryKnownPath, type TeamInventoryAccessMode } from "./team-inventory-access";
+import { TEAM_INVENTORY_MARKER, TEAM_INVENTORY_REBIND_CONFIRM, TeamInventoryAccessError, teamInventoryWriteRefusal, pinTeamInventoryVault, unpinTeamInventoryVault, teamInventoryClosed, teamInventoryHost, registerTeamInventoryAccess, refreshTeamInventoryKnownStockPaths, teamInventoryDevicePinKey, isTeamInventoryKnownStockPath, teamInventoryKnownPath, type TeamInventoryAccessMode } from "./team-inventory-access";
 import {isCanonicalInventoryStockPath} from "./inventory-canonical-scope";
 import {vaultExportRoots} from "./vault-scope";
-import { FileTeamInventoryStore, staleLockFile, syncTeamInventoryDirectory } from "./team-inventory-store";
+import type { TeamInventoryNotionService } from "./team-inventory-notion";
+import type { HostArchiveEvidence, HostPublicationLookup, InventoryRequestDraft } from "../addons/notion-sync/src/durable";
+import { FileTeamInventoryStore, staleLockFile, syncTeamInventoryDirectory, type TeamInventoryEvidenceReview, type TeamInventoryPersistenceReview } from "./team-inventory-store";
 import { TEAM_INVENTORY_OTHER_HUB as OTHER_HUB, TeamInventoryCoordinator, TeamInventoryFinalRefusal, TeamInventoryRequestError, type TeamInventoryCommand, type TeamInventoryPrincipal, type TeamInventoryRecord, type TeamInventoryStatus } from "./team-inventory";
 import { createTeamInventoryVaultExecutor, INTERRUPTED_APPLY } from "./team-inventory-vault";
 import { parseInventoryItemMarkdown } from "./notebook-inventory";
@@ -47,6 +49,78 @@ const MARKER_MISSING_MEMBER = "The team file is missing from this vault, and no 
 const HUB_STILL_RUNNING = "This computer is the team hub and the team is still running. Put the team file back, or turn team inventory off for the team.";
 /** "Nov 12, 2026", as the rest of Team inventory writes a date. */
 const day = (time: string) => { const at = new Date(time); return Number.isNaN(at.getTime()) ? time.slice(0, 10) : at.toLocaleDateString(undefined, { dateStyle: "medium" }); };
+function isTeamFile(file: TAbstractFile | null): file is TFile {
+  return !!file && "stat" in file && "extension" in file;
+}
+// The bridge and dashboard both pass action payloads here. Check their shape before handing
+// them to a service, keeping the original objects intact for signed host observations.
+type TeamInput = Record<string, unknown>;
+function isTeamInput(value: unknown): value is TeamInput {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function requireInput<T>(value: unknown, valid: (entry: unknown) => entry is T, field: string): T {
+  if (!valid(value)) throw new TeamInventoryRequestError("bad-request", `Invalid team inventory ${field}.`);
+  return value;
+}
+function isText(value: unknown): value is string { return typeof value === "string"; }
+function optionalText(value: unknown): value is string | undefined { return value === undefined || isText(value); }
+function isTextMap(value: unknown): value is Record<string, string> {
+  return isTeamInput(value) && Object.values(value).every(isText);
+}
+function isListOf<T>(valid: (entry: unknown) => entry is T) {
+  return (value: unknown): value is T[] => Array.isArray(value) && value.every(valid);
+}
+function isRevision(value: unknown): value is VaultRevision { return validVaultRevision(value); }
+function isPersistenceReview(value: unknown): value is TeamInventoryPersistenceReview {
+  return isTeamInput(value) && isRevision(value.ledgerRevision) && (value.head === null || isText(value.head))
+    && typeof value.incompleteTail === "boolean" && typeof value.events === "number"
+    && (value.past == null || typeof value.past === "number") && optionalText(value.refusal);
+}
+function isEvidenceReview(value: unknown): value is TeamInventoryEvidenceReview {
+  return isTeamInput(value) && isRevision(value.revision) && isRevision(value.actualRevision)
+    && isText(value.source) && typeof value.valid === "boolean";
+}
+function isCredentialRequest(value: unknown): value is Parameters<TeamInventoryRuntime["issuePrincipal"]>[0] {
+  return isTeamInput(value) && isText(value.id) && isText(value.displayName)
+    && (value.role === "requester" || value.role === "operator" || value.role === "admin")
+    && (value.notionCreatorIds === undefined || isListOf(isText)(value.notionCreatorIds))
+    && (value.notionHost === undefined || typeof value.notionHost === "boolean");
+}
+function isConnection(value: unknown): value is Parameters<TeamInventoryNotionService["connect"]>[0] {
+  return isTeamInput(value) && optionalText(value.token) && optionalText(value.parentPageId)
+    && optionalText(value.queueOnlySourceId) && optionalText(value.expectedConnectionId) && optionalText(value.expectedWorkspaceId);
+}
+function isHostConnection(value: unknown): value is Parameters<TeamInventoryNotionService["configureHostConnection"]>[0] {
+  return isTeamInput(value) && isTeamInput(value.identity) && isText(value.identity.connectionId)
+    && optionalText(value.identity.workspaceId) && optionalText(value.identity.workspaceName)
+    && optionalText(value.parentPageId) && optionalText(value.queueOnlySourceId) && isText(value.nonce)
+    && isTextMap(value.mappings) && isTeamInput(value.schemas) && Object.values(value.schemas).every(isTextMap);
+}
+function isPublicationLookup(value: unknown): value is HostPublicationLookup {
+  return isTeamInput(value) && isText(value.dataSourceId) && isText(value.molbioId) && value.hasMore === false
+    && Array.isArray(value.rows) && value.rows.every((row: unknown) => isTeamInput(row)
+      && isText(row.notionPageId) && isText(row.molbioId) && isText(row.dataSourceId) && isTeamInput(row.fields)
+      && optionalText(row.sourceHash) && optionalText(row.lastEditedAt));
+}
+function isArchiveEvidence(value: unknown): value is HostArchiveEvidence {
+  return isTeamInput(value) && isText(value.pageId) && isText(value.dataSourceId) && value.archived === true;
+}
+function isConnectorBatch(value: unknown): value is Parameters<TeamInventoryNotionService["stageHostConnectorRows"]>[0] {
+  return isTeamInput(value) && isText(value.dataSourceId) && isListOf(isTeamInput)(value.rows);
+}
+function isRequestDraft(value: unknown): value is InventoryRequestDraft {
+  return isTeamInput(value) && isText(value.requestId) && isText(value.itemId) && isText(value.amount)
+    && (value.intent === "delta" || value.intent === "absolute") && isText(value.reason) && optionalText(value.expectedRevision);
+}
+function isSubmissionLookup(value: unknown): value is Parameters<TeamInventoryNotionService["prepareHostSubmission"]>[1] {
+  return isTeamInput(value) && isText(value.dataSourceId) && isText(value.requestId)
+    && Array.isArray(value.results) && typeof value.hasMore === "boolean";
+}
+function isPullback(value: unknown): value is Parameters<TeamInventoryNotionService["applyPullback"]>[0] {
+  return isTeamInput(value) && isText(value.itemId) && isText(value.path)
+    && isText(value.sourceRevision) && isText(value.pageId) && isText(value.status);
+}
+
 function validClosedRecord(value: unknown): value is ClosedRecord {
   const record = value as ClosedRecord;
   return typeof record?.teamId === "string" && typeof record.authorityId === "string" && typeof record.teamName === "string"
@@ -201,15 +275,16 @@ export function readVaultRequestFile(path: string, max = VAULT_REQUEST_MAX_BYTES
   if (pending || vaultReadsGivenUp.size > 1) return pending ?? Promise.resolve({ problem: "later" });
   const work = readVaultFileNow(path, max).catch((): VaultFileRead => ({ problem: "later" }));
   void work.then(() => { vaultReadsPending.delete(path); vaultReadsGivenUp.delete(path); });
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timers = teamInventoryHost();
+  let timer: number | ReturnType<typeof setTimeout> | undefined;
   return vaultReadsPending.set(path, Promise.race([work, new Promise<VaultFileRead>(done => {
-    timer = setTimeout(() => {
+    timer = timers.setTimeout(() => {
       vaultReadsGivenUp.add(path);
       if (!vaultReadSlowSaid) console.warn("[molbio] a shared-folder file is taking too long to read; the team hub will try again.");
       vaultReadSlowSaid = true;
       done({ problem: "later" });
     }, 5000);
-  })]).finally(() => clearTimeout(timer))).get(path)!;
+  })]).finally(() => timers.clearTimeout(timer))).get(path)!;
 }
 async function readVaultFileNow(path: string, max: number): Promise<VaultFileRead> {
   let stat: import("fs").Stats;
@@ -257,7 +332,11 @@ async function writeVaultRequestFile(folder: string, name: string, data: unknown
 }
 async function removeVaultRequestFile(path: string): Promise<void> {
   if (!await vaultFolderIsReal(dirname(path))) return;
-  await fs.unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+  await unlinkIfPresent(path);
+}
+async function unlinkIfPresent(path: string): Promise<void> {
+  try { await fs.unlink(path); }
+  catch (error) { if (!isTeamInput(error) || error.code !== "ENOENT") throw error; }
 }
 /** Removes an empty folder; a folder that still holds anything stays. */
 async function removeVaultRequestFolder(folder: string): Promise<void> {
@@ -316,9 +395,10 @@ const vaultStep = (what: string, run: () => Promise<unknown>): Promise<boolean> 
 });
 /** A 60-second tick, for a file a sync service wrote that Obsidian's watcher missed. Node does not wait for it. */
 const everyMinute = (run: () => unknown): (() => void) => {
-  const tick = setInterval(run, 60_000) as unknown as { unref?: () => void };
-  tick.unref?.();
-  return () => clearInterval(tick as never);
+  const timers = teamInventoryHost();
+  const tick = timers.setInterval(run, 60_000);
+  if (typeof tick !== "number") tick.unref?.();
+  return () => timers.clearInterval(tick);
 };
 /** A file or a link where the folder should be reads as nothing there. */
 const vaultFolderOrNone = (vaultDirectory: string, parts: string[]) =>
@@ -400,12 +480,16 @@ export class TeamInventoryRuntime {
   private vaultScanAgain = false;
   private readonly vaultWatch: Array<() => void> = [];
   /** A member's watch on its answers, and the Notice it shows for each new final answer (tests replace it). */
-  private memberWatch?: { stop(): void; timer?: ReturnType<typeof setTimeout>; run: Promise<void> };
+  private memberWatch?: { stop(): void; timer?: number | ReturnType<typeof setTimeout>; run: Promise<void> };
   readonly teamFilesChecked = new Set<() => void>();
   answerNotice: (message: string) => void = message => {
-    // Through the house helper, which owns the Notice constructor. It is loaded on use, so a test host whose "obsidian"
-    // has no Notice still loads this module. The message is set as text and stays eight seconds: nobody asked for it.
-    void import("./util/notify").then(({ notify }) => { const text = document.createDocumentFragment(); text.append(message); notify.actionable(text); }).catch(() => {});
+    // Some hosts provide a document before Obsidian's fragment helper is available.
+    void import("./util/notify").then(({ notify }) => {
+      const text = typeof createFragment === "function" ? createFragment() : teamInventoryHost().document?.createDocumentFragment();
+      if (!text) return;
+      text.append(message);
+      notify.actionable(text);
+    }).catch(() => {});
   };
   /** When each inbox file that did not parse was first seen; it is answered unreadable after ten minutes. */
   private readonly vaultUnparsed = new Map<string, number>();
@@ -425,7 +509,7 @@ export class TeamInventoryRuntime {
   private unregister?: () => void;
   private stopped = false;
   private problem?: string;
-  private notionService?: import("./team-inventory-notion").TeamInventoryNotionService;
+  private notionService?: TeamInventoryNotionService;
   private readonly actions = new AsyncLocalStorage<unknown>();
   private readonly hostProofs = new WeakMap<object, {digest:string;expires:number}>();
   private readonly hostChallenges = new Map<string, {principalId:string;expires:number}>();
@@ -739,7 +823,10 @@ export class TeamInventoryRuntime {
     try { raw = await fs.readFile(join(this.directory, "coordinator", "receipts.jsonl"), "utf8"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     return raw.split("\n").some(line => {
-      try { return closedEvent(JSON.parse(line)?.event); } catch { return false; }
+      try {
+        const entry: unknown = JSON.parse(line);
+        return isTeamInput(entry) && closedEvent(entry.event);
+      } catch { return false; }
     });
   }
   /** Local dashboard only. On the team hub, after its marker went missing without a turn off, writes the marker back
@@ -772,7 +859,7 @@ export class TeamInventoryRuntime {
     if (!this.marker || !this.isStale()) throw new TeamInventoryRequestError("bad-request", "This vault's team file belongs to a running team, so it was not removed.");
     if (this.policy) throw new TeamInventoryAccessError("This computer still holds settings for the old team. Leave the team in Team inventory first, then remove the old team file.");
     const file = this.app.vault.getAbstractFileByPath(TEAM_INVENTORY_MARKER);
-    if (file) await this.app.vault.delete(file as never);
+    if (file) await this.app.vault.delete(file);
     this.marker = null;
     this.stale = null;
     this.forgetPin();
@@ -804,7 +891,7 @@ export class TeamInventoryRuntime {
   }
   private pin(): void {
     pinTeamInventoryVault(this.app.vault);
-    try { globalThis.localStorage?.setItem(teamInventoryDevicePinKey(this.app), "1"); } catch { /* Private device policy remains the authorization record. */ }
+    try { teamInventoryHost().localStorage?.setItem(teamInventoryDevicePinKey(this.app), "1"); } catch { /* Private device policy remains the authorization record. */ }
   }
   private savePolicy(): Promise<void> { refreshTeamInventoryKnownStockPaths(this.app.vault); return writePrivateJson(join(this.directory, "device.json"), this.policy && { ...this.policy, marker: cleanMarker(this.policy.marker) }); }
   private async readTeamFile(file: TFile): Promise<string> {
@@ -827,22 +914,23 @@ export class TeamInventoryRuntime {
     // One that is listed and cannot be read (not downloaded, read offline) reads as not here yet.
     // A computer with saved settings keeps the team file it already trusts, so a team hub goes on answering.
     let text: string, value: unknown = null, parsed = false;
-    try { text = await this.readTeamFile(file as TFile); } catch { this.marker ??= this.policy?.marker ?? null; return; }
+    if (!isTeamFile(file)) throw new Error(`The team file ${TEAM_INVENTORY_MARKER} in this vault is damaged, so stock changes are paused. Ask the person who runs the team hub to replace it.`);
+    try { text = await this.readTeamFile(file); } catch { this.marker ??= this.policy?.marker ?? null; return; }
     try { value = JSON.parse(text); parsed = true; } catch { /* damaged, as below */ }
-    if (!parsed && retry) { await new Promise(resolve => setTimeout(resolve, 500)); return this.refreshMarker(false); }
+    if (!parsed && retry) { await new Promise<void>(resolve => teamInventoryHost().setTimeout(resolve, 500)); return this.refreshMarker(false); }
     if (!validMarker(value)) throw new Error(`The team file ${TEAM_INVENTORY_MARKER} in this vault is damaged, so stock changes are paused. Ask the person who runs the team hub to replace it.`);
     this.marker = cleanMarker(value);
   }
   /** A damaged or unreadable closed record counts as none: a member then needs the team name to leave. */
   private async readClosedRecord(): Promise<ClosedRecord | null> {
     const file = this.app.vault.getAbstractFileByPath(CLOSED_RECORD);
-    if (!file) return null;
+    if (!file || !isTeamFile(file)) return null;
     try {
-      const value: unknown = JSON.parse(await this.readTeamFile(file as TFile));
+      const value: unknown = JSON.parse(await this.readTeamFile(file));
       if (!validClosedRecord(value)) return null;
       const policy = this.policy;
       if (!this.stopped && policy?.role === "authority" && value.teamId === policy.marker.teamId && value.authorityId === policy.marker.authorityId && !await this.ledgerClosed()) {
-        await this.writing(() => this.app.vault.delete(file as never));
+        await this.writing(() => this.app.vault.delete(file));
         console.warn("[molbio] removed a false team turn-off record");
         return null;
       }
@@ -1170,7 +1258,7 @@ export class TeamInventoryRuntime {
       await this.savePolicy();
       if (!existed || typeof id !== "string" || !/^[a-zA-Z0-9._@-]{1,128}$/.test(id) || id === "." || id === "..") return;
       // A token is a secret: unlink it rather than keep a copy in the system trash.
-      await fs.unlink(join(this.directory, "credentials", `${id}.token`)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      await unlinkIfPresent(join(this.directory, "credentials", `${id}.token`));
     });
   }
   /** Invoked only by a local app command, never by the bridge credential. */
@@ -1201,7 +1289,7 @@ export class TeamInventoryRuntime {
       if(!/^follower-agent-[0-9a-f-]{36}$/i.test(principalId))throw new Error("Name one of this computer's agent tokens to revoke.");
       const grant=this.policy!.grants.find(entry=>entry.id===principalId && entry.role==="requester");if(!grant)throw new Error("That agent token is not on this computer.");
       this.policy!.grants=this.policy!.grants.filter(entry=>entry!==grant);await this.savePolicy();
-      await fs.unlink(join(this.directory,"credentials",`${principalId}.token`)).catch(error=>{if(error?.code!=="ENOENT")throw error;});
+      await unlinkIfPresent(join(this.directory,"credentials",`${principalId}.token`));
     });
   }
   /** Admin-only selection. The marker shares a queue identifier, never credentials. */
@@ -1210,10 +1298,12 @@ export class TeamInventoryRuntime {
       await this.verifyAuthorityUnlocked();if(this.authenticate(context).role!=="admin")throw new Error("Only a team admin can choose the team's Notion queue.");
       const match=typeof notionQueueUrl==="string"?notionQueueUrl.match(/^collection:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i):null;
       if(!match)throw new Error("Select a canonical Notion data source URL (collection://UUID).");
-      const path=TEAM_INVENTORY_MARKER,file=this.app.vault.getAbstractFileByPath(path);if(!file || !("extension" in file))throw new Error("The vault's team file is missing. Open Team inventory to check this computer's connection.");
-      const before=await this.app.vault.read(file as never),revision=computeVaultRevision(before),next={...this.marker!,notionQueueUrl:`collection://${match[1].toLowerCase()}`};
-      const shared=Buffer.byteLength(before,"utf8")<=VAULT_REQUEST_MAX_BYTES?{...JSON.parse(before),...next}:next,text=JSON.stringify(shared,null,2)+"\n";
-      await this.writing(()=>this.app.vault.process(file as never,latest=>{if(computeVaultRevision(latest)!==revision)throw new Error("The vault's team file changed while the queue was being saved. Choose the queue again.");return Buffer.byteLength(text,"utf8")<=VAULT_REQUEST_MAX_BYTES?text:JSON.stringify(next,null,2)+"\n";}));
+      const path=TEAM_INVENTORY_MARKER,file=this.app.vault.getAbstractFileByPath(path);if(!isTeamFile(file))throw new Error("The vault's team file is missing. Open Team inventory to check this computer's connection.");
+      const before=await this.app.vault.read(file),revision=computeVaultRevision(before),next={...this.marker!,notionQueueUrl:`collection://${match[1].toLowerCase()}`};
+      const stored: unknown = Buffer.byteLength(before, "utf8") <= VAULT_REQUEST_MAX_BYTES ? JSON.parse(before) : null;
+      const shared = isTeamInput(stored) ? { ...stored, ...next } : next;
+      const text = JSON.stringify(shared, null, 2) + "\n";
+      await this.writing(()=>this.app.vault.process(file,latest=>{if(computeVaultRevision(latest)!==revision)throw new Error("The vault's team file changed while the queue was being saved. Choose the queue again.");return Buffer.byteLength(text,"utf8")<=VAULT_REQUEST_MAX_BYTES?text:JSON.stringify(next,null,2)+"\n";}));
       this.marker=next;this.policy!.marker=next;await this.savePolicy();return {notionQueueUrl:next.notionQueueUrl};
     });
   }
@@ -1230,10 +1320,12 @@ export class TeamInventoryRuntime {
     catch(error){await this.revokePrincipal(id);throw error;}
     return {path,principalId:id};
   }
-  async managePrincipal(context:unknown,action:"issue"|"revoke",input:any) {
+  async managePrincipal(context:unknown,action:"issue"|"revoke",input:unknown) {
     await this.verifyAuthority();if(this.authenticate(context).role!=="admin")throw new Error("Only a team admin can add or revoke team tokens.");
-    if(action==="issue")return this.persistCredential(input);
-    await this.revokePrincipal(input.id);return {revoked:input.id};
+    if (action === "issue") return this.persistCredential(requireInput(input, isCredentialRequest, "credential request"));
+    const id = requireInput(requireInput(input, isTeamInput, "request").id, isText, "id");
+    await this.revokePrincipal(id);
+    return { revoked: id };
   }
   async reviewEnrollment(context:unknown) {
     await this.verifyAuthority();if(this.authenticate(context).role!=="admin")throw new Error("Only a team admin can review setup.");
@@ -1273,10 +1365,14 @@ export class TeamInventoryRuntime {
     this.hostChallenges.set(nonce, { principalId: principal.id, expires });
     return { nonce, expiresAt: new Date(expires).toISOString(), attestation: "trusted-host", independentProviderVerification: false };
   }
-  private hostContext(context:unknown,nonce:string,pages:unknown[]):object {
+  private hostContext(context: unknown, nonce: string, pages: unknown): object {
     const principal=this.authenticate(context),challenge=this.hostChallenges.get(nonce);this.hostChallenges.delete(nonce);
     if(!challenge || challenge.expires<Date.now() || challenge.principalId!==principal.id)throw new Error("This Notion check expired, was already used or belongs to another person or agent. Start the check again.");
-    const proof={};this.hostProofs.set(proof,{digest:hash(JSON.stringify(pages)),expires:challenge.expires});return proof;
+    const observation = JSON.stringify(pages);
+    if (observation === undefined) throw new TeamInventoryRequestError("bad-request", "Invalid team inventory pages.");
+    const proof = {};
+    this.hostProofs.set(proof, { digest: hash(observation), expires: challenge.expires });
+    return proof;
   }
   private async notion() {
     if(this.notionService)return this.notionService;
@@ -1284,20 +1380,20 @@ export class TeamInventoryRuntime {
     const secretId=`molbio-notion-${hash(this.vaultDirectory).slice(0,32)}`;
     const secrets=this.app.secretStorage;
     this.notionService=new TeamInventoryNotionService({app:this.app,stateDir:join(this.directory,"notion"),coordinator:this.mode()==="authority"?this.authority():undefined,
-      fetchImpl:(async(url,init)=>{
+      fetchImpl:async(url,init)=>{
         const target=new URL(String(url));if(target.origin!=="https://api.notion.com")throw new Error("Notion transport refuses another origin.");
         if(init?.signal?.aborted)throw new Error("Notion request was cancelled before sending.");
         const headers:Record<string,string>={};new Headers(init?.headers).forEach((value,key)=>{headers[key]=value;});
         const result=await requestUrl({url:target.href,method:init?.method??"GET",headers,...(typeof init?.body==="string"?{body:init.body}:{}),throw:false});
-        return {status:result.status,ok:result.status>=200&&result.status<300,headers:new Headers(result.headers),text:async()=>result.text,json:async()=>JSON.parse(result.text)} as Response;
-      }) as typeof fetch,
+        return {status:result.status,ok:result.status>=200&&result.status<300,headers:new Headers(result.headers),text:async()=>result.text,json:async(): Promise<unknown> => JSON.parse(result.text)} as Response;
+      },
       operatorContext:()=>this.actions.getStore(),contextForCreator:id=>this.contextForCreator(id),
       findStockPath:async id=>{const matches=(await this.stockPaths()).filter(stock=>stock.id.trim().toLowerCase()===id.trim().toLowerCase());if(matches.length!==1)throw new Error("No single stock note has this ID: it is missing or used twice.");return matches[0].path;},
       secretProvider:{get:()=>secrets?.getSecret(secretId),...(secrets?{set:(_key:string,value:string)=>secrets.setSecret(secretId,value)}:{})},
       verifyHostBatch:(context,pages)=>{if(!context || typeof context!=="object")return false;const proof=this.hostProofs.get(context);this.hostProofs.delete(context);return !!proof && proof.expires>=Date.now() && proof.digest===hash(JSON.stringify(pages));}});
     return this.notionService;
   }
-  async notionAction(context:unknown,action:string,input:any={}) {
+  async notionAction(context:unknown,action:string,payload:unknown={}) {
     if(this.policy?.role==="follower")await this.configuration(()=>this.verifyFollowerUnlocked());
     else if(this.policy?.role==="authority")await this.verifyAuthority();
     else throw new TeamInventoryAccessError();
@@ -1309,6 +1405,7 @@ export class TeamInventoryRuntime {
     if (!follower && !requesterActions.has(action) && principal.role === "requester") {
       throw new TeamInventoryRequestError("forbidden", "An operator is required for this Notion action.");
     }
+    const input = requireInput(payload, isTeamInput, "Notion action input");
     if(follower && action==="connect" && input.token && context!==this.localSession)throw new Error("Set the Notion credential in Obsidian on this computer.");
     if (action === "rewrite-acknowledgement" && input.acknowledgeChanged !== true) {
       throw new TeamInventoryRequestError("bad-request", "Acknowledge that the row was changed or the acknowledgement abandoned (acknowledgeChanged: true).");
@@ -1322,50 +1419,108 @@ export class TeamInventoryRuntime {
     return this.actions.run(context,async()=>{
       await this.clearStaleNotionLock();
       const service=(await this.notion()).withOperator(context);
-      const proof=(pages:unknown[])=>this.hostContext(context,input.nonce,pages);
+      const nonce = isText(input.nonce) ? input.nonce : "";
+      const proof = (pages: unknown) => this.hostContext(context, nonce, pages);
       if(follower && action!=="status") {
         const expected=queueSource(this.marker);
         if(action==="configure-queue" && input.dataSourceId!==expected)throw new Error("This Notion database is not the queue the team hub chose. Use the team's queue.");
-        if(action==="configure-host" && (Object.keys(input.mappings??{}).length!==1 || input.mappings?.["inventory-requests"]!==expected))throw new Error("These Notion settings do not match the queue the team hub chose.");
+        if(action==="configure-host" && (!isTeamInput(input.mappings) || Object.keys(input.mappings).length!==1 || input.mappings["inventory-requests"]!==expected))throw new Error("These Notion settings do not match the queue the team hub chose.");
         if(!["status","connect","configure-queue","configure-host"].includes(action)) {const state=await service.status();if(state.mappings?.["inventory-requests"]!==expected)throw new Error("This computer's Notion queue is no longer the one the team hub chose. Choose the team's queue again.");}
       }
-      switch(action){
-        case "connect": return service.connect(follower && !input.parentPageId?{...input,queueOnlySourceId:queueSource(this.marker)}:input);
-        case "configure-host": {const selected=follower && !input.parentPageId?{...input,queueOnlySourceId:queueSource(this.marker)}:input;return service.configureHostConnection(selected,proof([{type:"notion-connection-metadata",...selected}]));}
-        case "configure-queue": return service.configureQueue(input.dataSourceId);
-        case "setup":return service.setup();
-        case "reconcile-setup":return service.reconcileSetup(input.mappings);
-        case "status":return service.status();case "browse":return service.browseRequests();case "submit":return service.submitRemoteRequest(input);
-        case "preview-publish":return service.previewPublish();case "publish":return service.applyPublish(input.runId);
-        case "host-publication-sources":return service.hostPublicationSources();
-        case "host-publication-preview":return service.previewHostPublication(input.lookups,proof([input.lookups]));
-        case "host-publication-prepare":return service.prepareHostPublication(input.runId,input.index,input.lookup,input.schema,proof([{lookup:input.lookup,schema:input.schema}]));
-        case "host-publication-observe":return service.observeHostPublication(input.runId,input.index,input.lookup,input.observedPageId,proof([{lookup:input.lookup,observedPageId:input.observedPageId,archiveEvidence:input.archiveEvidence}]),input.archiveEvidence);
-        case "host-publication-recover":return service.recoverHostPublication(input.runId,input.index,input.lookup,proof([input.lookup]));
-        case "host-publication-finalize": {const archiveEvidence=input.archiveEvidence??[];return service.finalizeHostPublication(input.runId,input.lookups,proof([{lookups:input.lookups,archiveEvidence}]),archiveEvidence);}
-        case "pullback-preview":return service.pullbackPreview();case "pullback":return service.applyPullback(input);
-        case "sync-requests":return service.syncRequests({apply:input.apply===true,expectedReview:input.expectedReview});
-        case "stage-host":return service.stageHostRequests(input.pages,proof(input.pages),{apply:input.apply===true,stage:input.stage===true});
-        case "stage-connector":return service.stageHostConnectorRows(input.batch,proof([input.batch]),{apply:input.apply===true,stage:input.stage===true});
-        case "browse-host-connector":return service.browseHostConnectorRows(input.batch,proof([input.batch]));
-        case "prepare-connector-ack":return service.prepareHostConnectorAcknowledgement(input.batch,proof([input.batch]));
-        case "observe-connector-ack":return service.observeHostConnectorAcknowledgement(input.batch,proof([input.batch]));
-        case "prepare-submission":return service.prepareHostSubmission(input.request,input.lookup,proof([input.lookup]));
-        case "observe-submission":return service.observeHostSubmission(input.page,proof([input.page]));
-        case "prepare-acknowledgement":return service.prepareHostAcknowledgement(input.page,proof([input.page]));
-        case "observe-acknowledgement":return service.observeHostAcknowledgement(input.page,proof([input.page]));
-        case "recover":return service.recover(input.runId);case "recover-submissions":return service.recoverSubmissions();case "confirm-submission":return service.confirmSubmission(input.requestId,input.pageId);
-        case "recover-acknowledgements":return service.recoverAcknowledgements();case "confirm-acknowledgement":return service.confirmAcknowledgement(input.requestId);
-        case "abandon-submission":return service.abandonSubmission(input.requestId,input.acknowledgeUncertain===true);
-        case "abandon-acknowledgement": return service.abandonAcknowledgement(input.requestId, true, principal.id);
-        case "rewrite-acknowledgement": return service.rewriteAcknowledgement(input.requestId, true, principal.id);
-        case "confirm-publication-create":return service.confirmPublicationCreate(input.runId,input.index,input.pageId);
-        case "abandon-publication":return service.abandonPublication(input.runId,input.acknowledgeUncertain===true);
+      const text = (key: string) => requireInput(input[key], isText, key);
+      const index = () => requireInput(input.index, (value): value is number => Number.isInteger(value), "index");
+      const lookup = () => requireInput(input.lookup, isPublicationLookup, "lookup");
+      const lookups = () => requireInput(input.lookups, isListOf(isPublicationLookup), "lookups");
+      const batch = () => requireInput(input.batch, isConnectorBatch, "batch");
+      const staging = { apply: input.apply === true, stage: input.stage === true };
+      switch (action) {
+        case "connect": {
+          const selected = follower && !input.parentPageId ? { ...input, queueOnlySourceId: queueSource(this.marker) } : input;
+          return service.connect(requireInput(selected, isConnection, "connection"));
+        }
+        case "configure-host": {
+          const selected = follower && !input.parentPageId ? { ...input, queueOnlySourceId: queueSource(this.marker) } : input;
+          const host = proof([{ type: "notion-connection-metadata", ...selected }]);
+          return service.configureHostConnection(requireInput(selected, isHostConnection, "host connection"), host);
+        }
+        case "configure-queue": return service.configureQueue(text("dataSourceId"));
+        case "setup": return service.setup();
+        case "reconcile-setup": return service.reconcileSetup(requireInput(input.mappings, isTextMap, "mappings"));
+        case "status": return service.status();
+        case "browse": return service.browseRequests();
+        case "submit": return service.submitRemoteRequest(requireInput(input, isRequestDraft, "request"));
+        case "preview-publish": return service.previewPublish();
+        case "publish": return service.applyPublish(text("runId"));
+        case "host-publication-sources": return service.hostPublicationSources();
+        case "host-publication-preview": {
+          const host = proof([input.lookups]);
+          return service.previewHostPublication(lookups(), host);
+        }
+        case "host-publication-prepare": {
+          const host = proof([{ lookup: input.lookup, schema: input.schema }]);
+          return service.prepareHostPublication(text("runId"), index(), lookup(), requireInput(input.schema, isTextMap, "schema"), host);
+        }
+        case "host-publication-observe": {
+          const host = proof([{ lookup: input.lookup, observedPageId: input.observedPageId, archiveEvidence: input.archiveEvidence }]);
+          const evidence = input.archiveEvidence === undefined ? undefined : requireInput(input.archiveEvidence, isArchiveEvidence, "archiveEvidence");
+          return service.observeHostPublication(text("runId"), index(), lookup(), text("observedPageId"), host, evidence);
+        }
+        case "host-publication-recover": {
+          const host = proof([input.lookup]);
+          return service.recoverHostPublication(text("runId"), index(), lookup(), host);
+        }
+        case "host-publication-finalize": {
+          const archiveEvidence = input.archiveEvidence ?? [];
+          const host = proof([{ lookups: input.lookups, archiveEvidence }]);
+          return service.finalizeHostPublication(text("runId"), lookups(), host, requireInput(archiveEvidence, isListOf(isArchiveEvidence), "archiveEvidence"));
+        }
+        case "pullback-preview": return service.pullbackPreview();
+        case "pullback": return service.applyPullback(requireInput(input, isPullback, "proposal"));
+        case "sync-requests": {
+          const review = input.expectedReview;
+          const expectedReview = isTeamInput(review) && review.version === 1 && isText(review.token)
+            ? { version: 1 as const, token: review.token } : undefined;
+          return service.syncRequests({ apply: input.apply === true, expectedReview });
+        }
+        case "stage-host": {
+          const host = proof(input.pages);
+          if (!Array.isArray(input.pages)) throw new TeamInventoryRequestError("bad-request", "Invalid team inventory pages.");
+          return service.stageHostRequests(input.pages, host, staging);
+        }
+        case "stage-connector":
+        case "browse-host-connector":
+        case "prepare-connector-ack":
+        case "observe-connector-ack": {
+          const host = proof([input.batch]);
+          if (action === "stage-connector") return service.stageHostConnectorRows(batch(), host, staging);
+          if (action === "browse-host-connector") return service.browseHostConnectorRows(batch(), host);
+          if (action === "prepare-connector-ack") return service.prepareHostConnectorAcknowledgement(batch(), host);
+          return service.observeHostConnectorAcknowledgement(batch(), host);
+        }
+        case "prepare-submission": {
+          const host = proof([input.lookup]);
+          return service.prepareHostSubmission(requireInput(input.request, isRequestDraft, "request"),
+            requireInput(input.lookup, isSubmissionLookup, "lookup"), host);
+        }
+        case "observe-submission": return service.observeHostSubmission(input.page, proof([input.page]));
+        case "prepare-acknowledgement": return service.prepareHostAcknowledgement(input.page, proof([input.page]));
+        case "observe-acknowledgement": return service.observeHostAcknowledgement(input.page, proof([input.page]));
+        case "recover": return service.recover(text("runId"));
+        case "recover-submissions": return service.recoverSubmissions();
+        case "confirm-submission": return service.confirmSubmission(text("requestId"), text("pageId"));
+        case "recover-acknowledgements": return service.recoverAcknowledgements();
+        case "confirm-acknowledgement": return service.confirmAcknowledgement(text("requestId"));
+        case "abandon-submission": return service.abandonSubmission(text("requestId"), input.acknowledgeUncertain === true);
+        case "abandon-acknowledgement": return service.abandonAcknowledgement(text("requestId"), true, principal.id);
+        case "rewrite-acknowledgement": return service.rewriteAcknowledgement(text("requestId"), true, principal.id);
+        case "confirm-publication-create": return service.confirmPublicationCreate(text("runId"), index(), text("pageId"));
+        case "abandon-publication": return service.abandonPublication(text("runId"), input.acknowledgeUncertain === true);
         case "retire-published-reference": {
-          const retirement = {molbioId: input.molbioId, pageId: input.pageId, acknowledgeUnknown: true, reason: input.reason};
+          const retirement = { molbioId: text("molbioId"), pageId: text("pageId"), acknowledgeUnknown: true,
+            reason: requireInput(input.reason, optionalText, "reason") };
           return service.retirePublishedReference(retirement, principal.id);
         }
-        default:throw new Error("Unknown Notion team action.");
+        default: throw new Error("Unknown Notion team action.");
       }
     });
   }
@@ -1399,7 +1554,7 @@ export class TeamInventoryRuntime {
       // may then leave without typing the team name, and a marker that syncs back later is recognised as old.
       await this.writeClosedRecord();
       const marker = this.app.vault.getAbstractFileByPath(TEAM_INVENTORY_MARKER);
-      if (marker) await this.writing(() => this.app.vault.delete(marker as never));
+      if (marker) await this.writing(() => this.app.vault.delete(marker));
       return { declined, folder: await this.retire("closed") };
     } finally {
       this.closingWithoutMarker = false;
@@ -1419,8 +1574,25 @@ export class TeamInventoryRuntime {
     await this.writing(async () => {
       if (!this.app.vault.getAbstractFileByPath("_molbio")) await this.app.vault.createFolder("_molbio");
       const earlier = this.app.vault.getAbstractFileByPath(CLOSED_RECORD);
-      if (earlier) await this.app.vault.delete(earlier as never);
-      await this.app.vault.create(CLOSED_RECORD, JSON.stringify(closed, null, 2));
+      const text = JSON.stringify(closed, null, 2);
+      let saved: TFile;
+      if (earlier) {
+        if (!isTeamFile(earlier)) throw new Error("A folder is in the way of the team turn-off record.");
+        const prior = await this.readTeamFile(earlier);
+        await this.app.vault.process(earlier, current => {
+          if (current !== prior || this.app.vault.getAbstractFileByPath(CLOSED_RECORD) !== earlier) {
+            throw new Error("The team turn-off record changed. Wait for sync to finish and try again.");
+          }
+          return text;
+        });
+        saved = earlier;
+      } else {
+        saved = await this.app.vault.create(CLOSED_RECORD, text);
+      }
+      // Keep the team marker until the signed replacement can be read back.
+      if (await this.readTeamFile(saved) !== text || this.app.vault.getAbstractFileByPath(CLOSED_RECORD) !== saved) {
+        throw new Error("Could not verify the team turn-off record. Check the shared folder and try again.");
+      }
     });
     return closed;
   }
@@ -1470,7 +1642,7 @@ export class TeamInventoryRuntime {
     const file = this.app.vault.getAbstractFileByPath(TEAM_INVENTORY_MARKER);
     this.endingLostTeam = true;
     try {
-      if (file) await this.writing(() => this.app.vault.delete(file as never));
+      if (file) await this.writing(() => this.app.vault.delete(file));
     } finally {
       this.endingLostTeam = false;
     }
@@ -1503,7 +1675,7 @@ export class TeamInventoryRuntime {
   }
   private forgetPin(): void {
     unpinTeamInventoryVault(this.app.vault);
-    try { globalThis.localStorage?.removeItem(teamInventoryDevicePinKey(this.app)); } catch { /* Nothing else holds the pin. */ }
+    try { teamInventoryHost().localStorage?.removeItem(teamInventoryDevicePinKey(this.app)); } catch { /* Nothing else holds the pin. */ }
   }
   private async retire(kind: "closed" | "left"): Promise<string> {
     this.stopped = true;
@@ -1517,11 +1689,11 @@ export class TeamInventoryRuntime {
     // A token is a secret: unlink each one, as revoke does, rather than keep it in the renamed folder.
     const credentials = join(this.directory, "credentials");
     for (const name of await fs.readdir(credentials).catch(() => [] as string[])) {
-      if (name.endsWith(".token")) await fs.unlink(join(credentials, name)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      if (name.endsWith(".token")) await unlinkIfPresent(join(credentials, name));
     }
     // The shared-folder request key is a secret too, and the record of sent requests is private.
     for (const name of [VAULT_KEY_FILE, VAULT_SENT_FILE, VAULT_JOIN_COPY]) {
-      await fs.unlink(join(this.directory, name)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      await unlinkIfPresent(join(this.directory, name));
     }
     const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
     const folder = `${this.directory}.${kind}-${stamp}`;
@@ -1680,7 +1852,7 @@ export class TeamInventoryRuntime {
       this.policy = { ...this.policy!, hubKey: undefined, hubAnswer: undefined };
       await this.savePolicy();
       for (const file of [VAULT_KEY_FILE, VAULT_JOIN_COPY]) {
-        await fs.unlink(join(this.directory, file)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+        await unlinkIfPresent(join(this.directory, file));
       }
       const devices = await vaultRequestFolder(this.vaultDirectory, ["devices"], false);
       if (devices) await removeVaultRequestFile(join(devices, `${deviceId}.json`));
@@ -1702,12 +1874,12 @@ export class TeamInventoryRuntime {
       const read = root ? await readVaultRequestFile(join(root, VAULT_HUB_FILE), 1024) : null;
       const hub = read && "text" in read ? parseVaultHubFile(read.text) : null;
       if (!hub || hub.teamId !== teamId || hub.hubId !== hubId) throw new TeamInventoryAccessError(NO_HUB_FILE);
-      await fs.unlink(join(this.directory, VAULT_KEY_FILE)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      await unlinkIfPresent(join(this.directory, VAULT_KEY_FILE));
       this.policy = { ...this.policy!, hubKey: hub.hubKey, hubAnswer: undefined };
       await this.savePolicy();
     }
     if (again) {
-      await fs.unlink(join(this.directory, VAULT_KEY_FILE)).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      await unlinkIfPresent(join(this.directory, VAULT_KEY_FILE));
       const devices = await vaultRequestFolder(this.vaultDirectory, ["devices"], false);
       if (devices) await removeVaultRequestFile(join(devices, `${deviceId}.json`));
     }
@@ -1758,15 +1930,16 @@ export class TeamInventoryRuntime {
     const deviceId = this.policy?.deviceId;
     if (this.memberWatch || typeof vault.on !== "function" || !validVaultDeviceId(deviceId)) return;
     const pass = () => { watch.run = watch.run.then(() => this.refreshVaultMember().catch(() => {})).then(() => this.memberAnswers("notice")).then(() => this.noticeTurnedOff()).then(() => { for (const checked of this.teamFilesChecked) checked(); }); };
+    const timers = teamInventoryHost();
     const refs = ["create", "modify", "rename"].map(name => vault.on!(name, file => {
       if (typeof file?.path !== "string" || !file.path.startsWith(`${VAULT_REQUESTS_ROOT}/outbox/${deviceId}/`)) return;
-      clearTimeout(watch.timer);
-      watch.timer = setTimeout(pass, 2000);
+      timers.clearTimeout(watch.timer);
+      watch.timer = timers.setTimeout(pass, 2000);
     }));
     // The same check every 60 seconds.
     const tick = everyMinute(pass);
     const watch: NonNullable<TeamInventoryRuntime["memberWatch"]> = { run: Promise.resolve(),
-      stop: () => { clearTimeout(watch.timer); tick(); for (const ref of refs) vault.offref?.(ref); } };
+      stop: () => { timers.clearTimeout(watch.timer); tick(); for (const ref of refs) vault.offref?.(ref); } };
     this.memberWatch = watch;
     this.vaultWatch.push(() => { watch.stop(); this.memberWatch = undefined; });
     await (watch.run = this.memberAnswers("summary").then(() => this.noticeTurnedOff()));
@@ -1819,11 +1992,11 @@ export class TeamInventoryRuntime {
   /** The newest 500 entries sent in the last 30 days (keptSent); an unreadable record reads as empty. */
   private async readSentRecord(): Promise<VaultSentFile> {
     const file = await privateJson<VaultSentFile>(join(this.directory, VAULT_SENT_FILE)).catch(() => null);
-    const text = (value: unknown) => typeof value === "string", answered = (Array.isArray(file?.answered) ? file!.answered : []).filter(text);
-    const sent = (Array.isArray(file?.sent) ? file!.sent : []).filter(entry => entry && text(entry.requestId) && text(entry.kind)
+    const text = (value: unknown) => typeof value === "string", answered = (Array.isArray(file?.answered) ? file.answered : []).filter(text);
+    const sent = (Array.isArray(file?.sent) ? file.sent : []).filter(entry => entry && text(entry.requestId) && text(entry.kind)
       && text(entry.path) && text(entry.amount) && text(entry.sentAt));
     return { version: 1, sent: keptSent(sent, answered, Date.now() - VAULT_OUTCOME_KEEP_MS), answered,
-      noticed: (Array.isArray(file?.noticed) ? file!.noticed : []).filter(text) };
+      noticed: (Array.isArray(file?.noticed) ? file.noticed : []).filter(text) };
   }
   private async writeSentRecord(record: VaultSentFile): Promise<void> {
     const sent = keptSent(record.sent, record.answered), kept = new Set(sent.map(entry => entry.requestId));
@@ -2436,14 +2609,19 @@ export class TeamInventoryRuntime {
   }
   async persistenceReview() { if (!this.store) throw new TeamInventoryAccessError(this.stateProblem() ?? HUB_STOPPED); return this.store.inspectPersistence(); }
   async repairPersistence(review: Parameters<FileTeamInventoryStore["repairPersistence"]>[0]) { await this.verifyAuthority(); if (!this.store) throw new Error(HUB_STOPPED); await this.store.repairPersistence(review); this.problem = undefined; }
-  async persistenceAction(context:unknown,action:string,input:any={}) {
+  async persistenceAction(context:unknown,action:string,payload:unknown={}) {
     await this.verifyAuthority();if(this.authenticate(context).role!=="admin")throw new Error("Only a team admin can review or repair the team record.");
     if(!this.store)throw new Error(HUB_STOPPED);
+    const input = requireInput(payload, isTeamInput, "persistence action input");
     switch(action){
       case "review":return this.store.inspectPersistence();
-      case "repair":await this.store.repairPersistence(input.review);return {repaired:true};
-      case "review-evidence":return this.store.inspectEvidence(input.revision);
-      case "repair-evidence":await this.store.repairEvidence(input.review,input.source);return {repaired:true};
+      case "repair":
+        await this.store.repairPersistence(requireInput(input.review, isPersistenceReview, "persistence review"));
+        return {repaired:true};
+      case "review-evidence": return this.store.inspectEvidence(requireInput(input.revision, isRevision, "revision"));
+      case "repair-evidence":
+        await this.store.repairEvidence(requireInput(input.review, isEvidenceReview, "evidence review"), requireInput(input.source, isText, "source"));
+        return {repaired:true};
       default:throw new Error("Unknown persistence review action.");
     }
   }
@@ -2454,7 +2632,7 @@ export class TeamInventoryRuntime {
     const writer=await import("../addons/gbrain/src/projection-writer.mjs");
     switch(action){
       case "status":return writer.inspectProjection(output.path);
-      case "recover":return {...await writer.recoverProjection(output.path),sourceFreshness:"unverified; refresh the team hub's projection before ingestion"};
+      case "recover":return {...requireInput(await writer.recoverProjection(output.path), isTeamInput, "recovery result"),sourceFreshness:"unverified; refresh the team hub's projection before ingestion"};
       case "revoke":if(!input.expectedGeneration)throw new Error("Revoke needs the generation from the reviewed publication status.");return writer.revokeProjection(output.path,{expectedGeneration:input.expectedGeneration});
       default:throw new Error("Unknown team memory action.");
     }
@@ -2464,7 +2642,7 @@ export class TeamInventoryRuntime {
   private writing<T>(run: () => Promise<T>): Promise<T> {
     return this.writes.run(this.execution, async () => {
       this.writeRuns++;
-      try { await 0; const lost = this.writes.getStore() !== this.execution; this.writesLost = lost || (this.writesLost && this.writeRuns > 1); return await run(); }
+      try { await Promise.resolve(); const lost = this.writes.getStore() !== this.execution; this.writesLost = lost || (this.writesLost && this.writeRuns > 1); return await run(); }
       finally { this.writeRuns--; }
     });
   }

@@ -133,7 +133,7 @@ export interface Feature {
   /** +1 forward, -1 reverse, 0 unstranded. Defaults to +1 in parser. */
   strand: Strand;
   /** Canonical feature type, used for color lookup. */
-  type: FeatureType | string;
+  type: string;
   /** Optional explicit color override (any valid CSS color). */
   color?: string;
   /** Optional visual glyph override. Omitted or "auto" lets type/name infer the shape. */

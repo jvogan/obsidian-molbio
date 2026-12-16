@@ -37,7 +37,7 @@ export function generatedPropertyUpdate(
   const hasInternalValue = internalMetadata != null && Object.prototype.hasOwnProperty.call(internalMetadata, key);
   const hasValue = hasAliasValue || hasFrontmatterValue || (!userFacingAlias && hasInternalValue);
   const currentValue = hasAliasValue
-    ? frontmatter[userFacingAlias!]
+    ? frontmatter[userFacingAlias]
     : hasFrontmatterValue ? frontmatter[key] : userFacingAlias ? undefined : internalMetadata?.[key];
   const generatedKey = userFacingAlias && Object.prototype.hasOwnProperty.call(generated, userFacingAlias)
     ? userFacingAlias

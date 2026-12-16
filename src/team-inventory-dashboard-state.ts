@@ -31,7 +31,7 @@ export function normalizeTeamInventoryDashboardSavedState(value: unknown): TeamI
   const seen = new Set<string>();
   const drafts: TeamInventoryDashboardDraft[] = [];
   for (const candidate of state.drafts) {
-    const draft = candidate as TeamInventoryDashboardDraft, command = draft?.command;
+    const draft = candidate, command = draft?.command;
     if (!draft || typeof draft.requestId !== "string" || !draft.requestId || typeof draft.sealed !== "boolean"
       || !command || !["use", "restock", "edit", "register", "adopt", "revert"].includes(command.kind)
       || typeof command.reason !== "string"
@@ -54,7 +54,7 @@ export function normalizeTeamInventoryDashboardSavedState(value: unknown): TeamI
   }
   const reviews: TeamInventoryDashboardForkReview[] = [];
   for (const candidate of state.reviews) {
-    const review = candidate as TeamInventoryDashboardForkReview;
+    const review = candidate;
     if (!review || typeof review.requestId !== "string" || !review.requestId || seen.has(review.requestId)
       || !review.input || typeof review.input.path !== "string" || typeof review.input.reason !== "string"
       || typeof review.input.reviewedRevision !== "string" || !Array.isArray(review.input.operationIds)

@@ -91,11 +91,15 @@ Obsidian, you can also install it there.
   directly, even when bridge writes are off.
 - The Agent terminal runs each command that you type through your login shell
   (`$SHELL -lc`, macOS and Linux only), in the vault folder, with your normal OS
-  permissions. It saves commands, paths, selections and transcripts by default
+  permissions. The shell inherits Obsidian's environment, which can include
+  credentials. The terminal saves commands, paths, selections and transcripts by default
   under `<configDir>/plugins/molbio/agent-runs/`. Turn off **Save run history**
   under **Agent runs → Run settings and storage** to keep future run records
   in memory. Status entries, temporary launch files and command-created files
-  are separate. Use only trusted commands. The built-in **Model preview**
+  are separate. Launch folders contain context and prompt files. MolBio checks
+  for launch folders older than 72 hours the next time it creates one. Closing
+  the terminal dialog leaves commands running. Use **Stop** to end a command.
+  Use only trusted commands. The built-in **Model preview**
   preset asks for confirmation. An edited or pasted shell command can
   contact services directly.
 - The Team inventory hub keeps plaintext recovery records, including linked
@@ -132,7 +136,10 @@ Obsidian, you can also install it there.
 
 ## Network-backed features
 
-Most plugin operations are local. The following workflows contact third-party services only when you invoke them:
+Most plugin operations are local. You or an authorized agent can initiate a
+network request. The bridge switches govern agents' access through MolBio.
+They do not restrict commands you run directly or the network access of
+programs you approve. The following integrations can contact third-party services.
 
 - NCBI BLAST (`blast.ncbi.nlm.nih.gov`)
 - NCBI E-utilities (`eutils.ncbi.nlm.nih.gov`: accession fetch, taxonomy, operon context)

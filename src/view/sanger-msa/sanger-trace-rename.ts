@@ -43,7 +43,7 @@ export function rewriteSangerTracePaths(source: string, changes: readonly PathRe
         || !/^[ \t]*\r?$/.test(source.slice(end, newline < 0 ? source.length : newline))) continue;
       let encoded = JSON.stringify(value);
       if (node.type === "QUOTE_SINGLE" && !/[\r\n]/.test(value)) encoded = `'${value.replace(/'/g, "''")}'`;
-      else if (node.type === "PLAIN" && !/[\r\n,:#\[\]{}'"]/.test(value)) {
+      else if (node.type === "PLAIN" && !/[\r\n,:#[\]{}'"]/.test(value)) {
         const plain = parseDocument(value);
         if (!plain.errors.length && isScalar(plain.contents) && plain.contents.value === value) encoded = value;
       }

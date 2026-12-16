@@ -300,7 +300,7 @@ export class GatewayModal extends MolBioModal {
           "aria-description": title,
           "data-full-text": title,
         },
-      }) as HTMLButtonElement;
+      });
 
       const panel = panelContainer.createDiv({
         cls: "molbio-gateway-panel" + (isActive ? "" : " is-hidden"),
@@ -399,7 +399,7 @@ export class GatewayModal extends MolBioModal {
       control: (row, inputId) => row.createEl("select", {
         cls: "molbio-ligation-select",
         attr: { id: inputId, name, "aria-label": label.replace(/:\s*$/, "") },
-      }) as HTMLSelectElement,
+      }),
     });
     sel.createEl("option", { value: "", text: "— Select plasmid —" });
     for (const vp of this.availablePlasmids) {
@@ -586,13 +586,13 @@ export class GatewayModal extends MolBioModal {
     section.createEl("strong", { text: label });
     if (hits.length === 0) {
       section.addClass("is-missing");
-      section.createEl("span", {
+      section.createSpan({
         cls: "molbio-gateway-sites-missing",
         text: " none found — select a sequence carrying matching att sites or add flanks by PCR",
       });
       return;
     }
-    section.createEl("span", {
+    section.createSpan({
       text: " " + hits
         .map((h) => `${h.name} ${h.position}–${h.position + h.length - 1} (${h.strand === 1 ? "+" : "-"})`)
         .join(", "),

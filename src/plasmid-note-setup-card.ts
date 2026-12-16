@@ -18,7 +18,7 @@ import { drawPlasmidSetupCard } from "./view/ui-utils";
 
 export { drawPlasmidSetupCard } from "./view/ui-utils";
 
-const FRONTMATTER = /^﻿?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/;
+const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/;
 
 /** Where the note's body starts (after its front matter), or null when the card does not belong. */
 export function plasmidSetupCardOffset(text: string): number | null {
@@ -65,7 +65,7 @@ class SetupCardWidget extends WidgetType {
 
 // Cheap check first: only a note that opens with properties can say it is a plasmid.
 function cardOffset(state: EditorState): number | null {
-  return /^﻿?---/.test(state.doc.sliceString(0, 8)) ? plasmidSetupCardOffset(state.doc.toString()) : null;
+  return /^\uFEFF?---/.test(state.doc.sliceString(0, 8)) ? plasmidSetupCardOffset(state.doc.toString()) : null;
 }
 
 /** In Live Preview, a plasmid note without a map opens with the card. Source mode shows the text alone. */

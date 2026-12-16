@@ -50,8 +50,7 @@ export interface PersistedRestrictionHeatmapViewerState {
   savedAt: number;
 }
 
-export interface RestrictionHeatmapModalPlugin
-  extends PersistedModalPlugin<"restrictionHeatmapViewerState", PersistedRestrictionHeatmapViewerState> {}
+export type RestrictionHeatmapModalPlugin = PersistedModalPlugin<"restrictionHeatmapViewerState", PersistedRestrictionHeatmapViewerState>;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -377,7 +376,7 @@ export class RestrictionHeatmapModal extends MolBioModal {
       const cb = row.createEl("input", {
         type: "checkbox",
         cls: "molbio-rxh-plasmid-checkbox",
-      }) as HTMLInputElement;
+      });
       cb.checked = this.selectedPlasmids.has(p.name);
       cb.addEventListener("change", () => {
         if (cb.checked) this.selectedPlasmids.add(p.name);
@@ -457,7 +456,7 @@ export class RestrictionHeatmapModal extends MolBioModal {
       type: "text",
       placeholder: "Search enzymes…",
       cls: "molbio-rxh-enzyme-add-input",
-    }) as HTMLInputElement;
+    });
     this.enzymeAddSearchEl.setAttribute("aria-label", "Search additional enzymes");
 
     this.enzymeAddResultsEl = addRow.createDiv({ cls: "molbio-rxh-enzyme-add-results" });
@@ -623,8 +622,8 @@ export class RestrictionHeatmapModal extends MolBioModal {
     if (matches.length === 0) {
       this.enzymeAddResultsEl.style.removeProperty("display");
       const empty = this.enzymeAddResultsEl.createDiv({ cls: "molbio-rxh-enzyme-add-empty" });
-      empty.createEl("div", { cls: "molbio-modal-empty-state-title", text: "No matches." });
-      empty.createEl("div", { cls: "molbio-modal-empty-state-desc", text: "Try a different search term." });
+      empty.createDiv({ cls: "molbio-modal-empty-state-title", text: "No matches." });
+      empty.createDiv({ cls: "molbio-modal-empty-state-desc", text: "Try a different search term." });
       return;
     }
 

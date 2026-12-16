@@ -9,7 +9,7 @@
  */
 
 import { prepareImportedPlasmidIdentity, withImportedPlasmidWrite } from "../vault-utils";
-import { FileView, type TAbstractFile, TFile, WorkspaceLeaf } from "obsidian";
+import { FileView, TFile, WorkspaceLeaf } from "obsidian";
 import { openCreatedPlasmidNote } from "./molbio-note-navigation";
 import { notify } from "../util/notify";
 import { parseSnapGeneDna } from "../plasmid/snapgene";
@@ -121,8 +121,8 @@ export class SnapGeneView extends FileView {
 
     for (const [label, value] of rows) {
       const row = meta.createDiv({ cls: "molbio-snapgene-meta-row" });
-      row.createEl("span", { cls: "molbio-snapgene-meta-label", text: label });
-      row.createEl("span", { cls: "molbio-snapgene-meta-value", text: value });
+      row.createSpan({ cls: "molbio-snapgene-meta-label", text: label });
+      row.createSpan({ cls: "molbio-snapgene-meta-value", text: value });
     }
 
     // ── Warnings ─────────────────────────────────────────────────────────────
@@ -220,10 +220,8 @@ export class SnapGeneView extends FileView {
     const folder = importFolder || (sourceFolder === "/" ? "" : sourceFolder);
     const desiredPath = folder ? `${folder}/${safe}.md` : `${safe}.md`;
     const sourceChanged = new Error("Conversion source changed.");
-    // Folders this conversion makes for the import folder. If no note ends up
-    // there they go again, and only those: an existing folder is never touched.
+    // The folder helper tracks ownership by the identity of this array.
     const createdFolders: string[] = [];
-    const folderEntries = new Map<string, TAbstractFile | null>();
 
     let wroteNote = false;
     let identityNotice = "";
@@ -248,7 +246,6 @@ export class SnapGeneView extends FileView {
           createdFolders.length = 0;
           return;
         }
-        for (const path of createdFolders) folderEntries.set(path, this.app.vault.getAbstractFileByPath(path));
       }
       const target = await withImportedPlasmidWrite(this.app, plasmid, async () => {
         return await writeVaultTextWithCollisionPromptBuilt(this.app, desiredPath, async (resolvedPath) => {
@@ -283,9 +280,7 @@ export class SnapGeneView extends FileView {
     } finally {
       if (!wroteNote && createdFolders.length) {
         try {
-          const owned = createdFolders.filter(path =>
-            !folderEntries.has(path) || this.app.vault.getAbstractFileByPath(path) === folderEntries.get(path));
-          await removeEmptyGeneratedOutputFolders(this.app, owned);
+          await removeEmptyGeneratedOutputFolders(this.app, createdFolders);
         } catch {
           // Keep the original failure or cancellation if an empty folder cannot be removed.
         }

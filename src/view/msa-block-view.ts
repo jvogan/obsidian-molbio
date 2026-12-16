@@ -391,7 +391,7 @@ export function renderAlignmentGrid(
         if (!blockEl) {
           blockEl = doc.createElement("div");
           blockEl.className = "molbio-msa-block";
-          blockEl.createEl("div", {
+          blockEl.createDiv({
             text: `pos ${chunk + 1}-${chunkEnd}`,
             cls: "molbio-msa-pos-label",
           });
@@ -405,7 +405,7 @@ export function renderAlignmentGrid(
             : "molbio-msa-seq-row molbio-msa-consensus-row",
         });
         if (seq) rowEl.dataset.msaFindRow = String(rowIndex);
-        const labelEl = rowEl.createEl("span", {
+        const labelEl = rowEl.createSpan({
           cls: seq ? "molbio-msa-seq-label" : "molbio-msa-seq-label molbio-msa-consensus-label",
         });
         if (seq) {
@@ -415,7 +415,7 @@ export function renderAlignmentGrid(
         } else {
           labelEl.textContent = "Consensus";
         }
-        const seqEl = rowEl.createEl("span", { cls: "molbio-msa-seq-chars" });
+        const seqEl = rowEl.createSpan({ cls: "molbio-msa-seq-chars" });
         for (let col = chunk; col < chunkEnd; col++) {
           const ch = seq ? (seq.sequence[col] ?? "-") : (result.consensus[col] ?? "-");
           const isGap = ch === "-" || ch === ".";
@@ -436,7 +436,7 @@ export function renderAlignmentGrid(
           } else if (colorMode === "residues") {
             extraCls = msaResidueColorClass(ch, result.alphabet);
           }
-          const span = seqEl.createEl("span", {
+          const span = seqEl.createSpan({
             text: showDot ? "." : ch,
             cls: `molbio-msa-char ${colorMode === "residues" ? "" : consCls}${extraCls ? ` ${extraCls}` : ""}${showDot ? " is-match-dot" : ""}`.replace(/\s+/g, " ").trim(),
             attr: { "data-msa-column": String(col + 1) },

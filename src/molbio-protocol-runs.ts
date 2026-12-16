@@ -252,7 +252,7 @@ function unique(values: readonly string[]): string[] {
 }
 
 function safeFileName(value: string): string {
-  return value.replace(/[\\/:*?"<>|#^\[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160) || "Untitled";
+  return value.replace(/[\\/:*?"<>|#^[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160) || "Untitled";
 }
 
 function dropUndefined(input: Record<string, MolBioFrontmatterInputValue | undefined>): Record<string, MolBioFrontmatterInputValue> {

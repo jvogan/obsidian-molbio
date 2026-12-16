@@ -225,7 +225,7 @@ export function applyCloningNoteMetadataUpdates(
   let next = touchesHiddenMetadata ? migrateMachineNoteProperties(source).source : source;
   const stored = readStoredCloningNoteMetadata(next);
   const generated = record(stored["molbio-generated-property-values"])
-    ? stored["molbio-generated-property-values"] as Record<string, unknown>
+    ? stored["molbio-generated-property-values"]
     : {};
   const hiddenUpdates: Record<string, unknown> = {};
   const visibleUpdates: Record<string, unknown> = {};
@@ -249,7 +249,7 @@ export function applyCloningNoteMetadataUpdates(
   }
 
   const timestampDisplays = record(stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY])
-    ? { ...stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY] as Record<string, unknown> }
+    ? { ...stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY] }
     : {};
   let timestampDisplaysChanged = false;
   for (const key of INVENTORY_TIMESTAMP_KEYS) {
@@ -339,14 +339,14 @@ export function inspectMachineNotePropertyMigration(source: string): MachineProp
   const skipped: MachinePropertyTidyInspection["skipped"] = [];
   const inlineCommentKeys = sourceFrontmatterInlineCommentKeys(source);
   const storedGeneratedMarkers = record(stored["molbio-generated-property-values"])
-    ? stored["molbio-generated-property-values"] as Record<string, unknown>
+    ? stored["molbio-generated-property-values"]
     : {};
   const visibleGeneratedMarkers = record(frontmatter["molbio-generated-property-values"])
-    ? frontmatter["molbio-generated-property-values"] as Record<string, unknown>
+    ? frontmatter["molbio-generated-property-values"]
     : {};
   const generated = { ...storedGeneratedMarkers, ...visibleGeneratedMarkers };
   const storedTimestampDisplays = record(stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY])
-    ? { ...stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY] as Record<string, unknown> }
+    ? { ...stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY] }
     : {};
   const migrationConflicts = Array.isArray(stored[MIGRATION_CONFLICTS_KEY])
     ? [...stored[MIGRATION_CONFLICTS_KEY] as unknown[]]

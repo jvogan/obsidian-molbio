@@ -26,13 +26,17 @@ Your Obsidian vault is a plain folder, so a team shares projects and inventory b
 
 ## Install
 
-**MolBio 0.1.2 is an alpha release.** Try it in a new vault before using it with existing notes.
+**MolBio 0.1.3 is an alpha release.** Try it in a new vault first. It requires Obsidian desktop 1.12.7 or later.
 
-**Using Obsidian Sync Standard?** Install MolBio on each computer. The plugin’s `main.js` exceeds the [5 MB per-file limit](https://obsidian.md/help/sync/faq). You can still sync your Markdown notes.
+### From Obsidian Community plugins
 
-MolBio runs on Obsidian desktop, version 1.12.7 or later. It does not run on Obsidian mobile.
+1. Open [MolBio in the Obsidian directory](https://community.obsidian.md/plugins/molbio) and select **Add to Obsidian**. You can also search for **MolBio** under **Settings → Community plugins → Browse**.
+2. If **Restricted mode** is on, turn it off to use community plugins. Select **Install**, then **Enable**.
+3. Close Settings and follow the [quick start](#quick-start) to explore the samples.
 
-Install MolBio from the release zip, with your AI agent, or with BRAT. You can also install it from Obsidian Community plugins if a search under **Browse** finds MolBio.
+**Using Obsidian Sync Standard?** Install and update MolBio on each computer. The plugin’s `main.js` exceeds the [5 MB per-file limit](https://obsidian.md/help/sync/faq). You can still sync your Markdown notes.
+
+Other options include [manual installation](#manual-install), [an AI agent](#ask-your-ai-agent) and [BRAT](#install-with-brat).
 
 ### Manual install
 
@@ -40,7 +44,7 @@ Install MolBio from the release zip, with your AI agent, or with BRAT. You can a
 
 To install from the release zip, which also holds an offline copy of the reference data and the optional [MCP server](#working-with-ai-agents):
 
-1. Download `obsidian-molbio-0.1.2.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
+1. Download `obsidian-molbio-0.1.3.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
 2. Extract the zip file. It contains two folders: `molbio/` (the plugin, licenses, CRISPR reference indexes, and *E. coli* regulatory data) and `mcp-server/` (the optional MCP server).
 3. Open your vault folder and find its `.obsidian/` folder. If you cannot see it, show hidden files: in Finder, press Command-Shift-Period; in Windows 11 File Explorer, select **View → Show → Hidden items**. If `.obsidian/` has no `plugins/` folder, create one.
 4. Copy the `molbio/` folder into `<vault>/.obsidian/plugins/`. If you plan to use `mcp-server/` later, keep it outside your vault.
@@ -66,7 +70,7 @@ After your agent copies the files, open **Settings → Community plugins** in Ob
 If you are an AI agent installing MolBio from the latest GitHub release, follow these steps in sequence:
 
 1. Confirm the user's vault folder. An Obsidian vault is a folder that contains a `.obsidian/` subfolder. If the given path does not contain `.obsidian/`, ask the user for the vault path and stop.
-2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.2`). Release tags use bare version numbers with no `v` prefix.
+2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.3`). Release tags use bare version numbers with no `v` prefix.
 3. Replace `<version>` with that version string and download four files from `https://github.com/jvogan/obsidian-molbio/releases/download/<version>/` (following HTTP redirects) into the same temporary folder: `main.js`, `manifest.json`, `styles.css`, and `obsidian-molbio-<version>-checksums.txt`.
 4. Check `main.js`, `manifest.json`, and `styles.css` against `obsidian-molbio-<version>-checksums.txt`:
    1. Ignore blank lines and lines starting with `#`. Each remaining line has three fields separated by two spaces: `<64-hex SHA-256>  <path>  <bytes>`. Use the three lines whose `<path>` is `main.js`, `manifest.json`, or `styles.css`, and ignore the lines for other release files. Do not pass the checksums file straight to `sha256sum -c`, because it includes the byte-size column.
@@ -79,15 +83,6 @@ If you are an AI agent installing MolBio from the latest GitHub release, follow 
 ### Install with BRAT
 
 If you use the [BRAT](https://github.com/TfTHacker/obsidian42-brat) plugin, add `https://github.com/jvogan/obsidian-molbio` as a beta plugin, and select **Latest version** when BRAT asks for a version. BRAT installs `main.js`, `manifest.json`, and `styles.css` from that release and enables MolBio by default. If MolBio is not enabled, enable it in **Settings → Community plugins**. Then close Settings, and continue with [Quick start](#quick-start).
-
-### From Obsidian Community plugins
-
-To install MolBio from Obsidian Community plugins:
-
-1. In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off.
-2. Select **Browse** and search for **MolBio**.
-3. Select **Install**, and then select **Enable**.
-4. Close Settings, and continue with [Quick start](#quick-start).
 
 ## Quick start
 
@@ -410,7 +405,7 @@ To support ongoing development, you can sponsor Jacob Vogan on [GitHub Sponsors]
 
 MolBio is free under the MIT License. Citing it is a request, not a license condition. If MolBio helps your research, please cite it using the metadata in [CITATION.cff](CITATION.cff) or the GitHub **Cite this repository** button:
 
-> Vogan, J. (2026). *MolBio* (Version 0.1.2) [Computer software]. https://github.com/jvogan/obsidian-molbio
+> Vogan, J. (2026). *MolBio* (Version 0.1.3) [Computer software]. https://github.com/jvogan/obsidian-molbio
 
 ## Third-party notices
 

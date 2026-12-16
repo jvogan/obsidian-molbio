@@ -4,7 +4,7 @@
  *
  * Each modal declares its own settings key + state shape:
  *
- *   interface FooModalPlugin extends PersistedModalPlugin<"fooState", PersistedFooState> {}
+ *   type FooModalPlugin = PersistedModalPlugin<"fooState", PersistedFooState>;
  *
  * The modal then takes `plugin?: FooModalPlugin | null` and saves/loads
  * state through `plugin.settings.fooState` + `plugin.saveSettings()`.

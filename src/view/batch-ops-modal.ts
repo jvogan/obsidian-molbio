@@ -185,7 +185,7 @@ export class BatchOpsModal extends MolBioModal {
     const buttons: HTMLButtonElement[] = [];
 
     for (let i = 0; i < tabs.length; i++) {
-      const btn = tabBar.createEl("button", { text: tabs[i].label, cls: "molbio-batch-tab-btn" }) as HTMLButtonElement;
+      const btn = tabBar.createEl("button", { text: tabs[i].label, cls: "molbio-batch-tab-btn" });
       if (i === 0) btn.addClass("is-active");
 
       const pane = tabContent.createDiv({ cls: "molbio-batch-tab-pane" });
@@ -241,7 +241,7 @@ export class BatchOpsModal extends MolBioModal {
     const filter = parent.createEl("input", {
       cls: "molbio-batch-plasmid-filter",
       attr: { type: "search", placeholder: "Filter plasmids", "aria-label": "Filter plasmids" },
-    }) as HTMLInputElement;
+    });
     const count = parent.createDiv({ cls: "molbio-batch-hint", attr: { role: "status", "aria-live": "polite" } });
     const update = (): void => {
       const query = filter.value.trim().toLowerCase();
@@ -269,8 +269,8 @@ export class BatchOpsModal extends MolBioModal {
 
     // Enzyme set selector.
     const setRow = parent.createDiv({ cls: "molbio-batch-enzyme-set-row" });
-    setRow.createEl("span", { text: "Enzyme set" });
-    const radioCommon = setRow.createEl("input", { type: "radio" }) as HTMLInputElement;
+    setRow.createSpan({ text: "Enzyme set" });
+    const radioCommon = setRow.createEl("input", { type: "radio" });
     radioCommon.id = "molbio-batch-compare-common";
     radioCommon.name = "compare-enzyme-set";
     radioCommon.value = "common";
@@ -281,7 +281,7 @@ export class BatchOpsModal extends MolBioModal {
       cls: "molbio-batch-radio-label",
       attr: { for: radioCommon.id },
     });
-    const radioAll = setRow.createEl("input", { type: "radio" }) as HTMLInputElement;
+    const radioAll = setRow.createEl("input", { type: "radio" });
     radioAll.id = "molbio-batch-compare-all";
     radioAll.name = "compare-enzyme-set";
     radioAll.value = "all";
@@ -305,7 +305,7 @@ export class BatchOpsModal extends MolBioModal {
       for (const plasmid of this.availablePlasmids) {
         const { path } = plasmid;
         const row = listWrap.createDiv({ cls: "molbio-batch-plasmid-row" });
-        const cb = row.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+        const cb = row.createEl("input", { type: "checkbox" });
         const cbId = `cmp-plasmid-${path}`;
         cb.id = cbId;
         row.createEl("label", { text: this.plasmidLabel(plasmid), attr: { for: cbId } });
@@ -384,7 +384,7 @@ export class BatchOpsModal extends MolBioModal {
       container.createEl("h4", { text: "Cuts all selected plasmids" });
       const commonEl = container.createDiv({ cls: "molbio-batch-enzyme-list" });
       for (const e of cmp.common) {
-        commonEl.createEl("span", { text: e, cls: "molbio-batch-enzyme-tag molbio-batch-enzyme-tag--common" });
+        commonEl.createSpan({ text: e, cls: "molbio-batch-enzyme-tag molbio-batch-enzyme-tag--common" });
       }
     }
 
@@ -398,10 +398,10 @@ export class BatchOpsModal extends MolBioModal {
         const uniq = cmp.uniquePerPlasmid[key];
         if (uniq.length === 0) continue;
         const row = container.createDiv({ cls: "molbio-batch-unique-row" });
-        row.createEl("span", { text: `${key}:`, cls: "molbio-batch-plasmid-label" });
+        row.createSpan({ text: `${key}:`, cls: "molbio-batch-plasmid-label" });
         const tagWrap = row.createDiv({ cls: "molbio-batch-enzyme-list" });
         for (const e of uniq) {
-          tagWrap.createEl("span", { text: e, cls: "molbio-batch-enzyme-tag molbio-batch-enzyme-tag--unique" });
+          tagWrap.createSpan({ text: e, cls: "molbio-batch-enzyme-tag molbio-batch-enzyme-tag--unique" });
         }
       }
     }
@@ -470,7 +470,7 @@ export class BatchOpsModal extends MolBioModal {
       for (const plasmid of this.availablePlasmids) {
         const { path } = plasmid;
         const row = listWrap.createDiv({ cls: "molbio-batch-plasmid-row" });
-        const cb = row.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+        const cb = row.createEl("input", { type: "checkbox" });
         const cbId = `dig-plasmid-${path}`;
         cb.id = cbId;
         row.createEl("label", { text: this.plasmidLabel(plasmid), attr: { for: cbId } });
@@ -501,8 +501,8 @@ export class BatchOpsModal extends MolBioModal {
       // would briefly leak 200+ tab stops before the helper syncs.
       chip.setAttribute("tabindex", "-1");
       chip.setAttribute("aria-selected", "false");
-      chip.createEl("span", { cls: "molbio-digest-chip-name", text: enz.name });
-      chip.createEl("span", { cls: "molbio-digest-chip-reco", text: enz.recognition });
+      chip.createSpan({ cls: "molbio-digest-chip-name", text: enz.name });
+      chip.createSpan({ cls: "molbio-digest-chip-reco", text: enz.recognition });
       const toggleChip = () => {
         if (selectedEnzymes.has(enz.name)) {
           selectedEnzymes.delete(enz.name);
@@ -649,7 +649,7 @@ export class BatchOpsModal extends MolBioModal {
         "aria-controls": suggestId,
         "aria-expanded": "false",
       },
-    }) as HTMLInputElement;
+    });
 
     const suggestEl = parent.createDiv({ cls: "molbio-batch-suggestions is-hidden" });
     suggestEl.id = suggestId;

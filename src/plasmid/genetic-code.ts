@@ -7,7 +7,7 @@
 
 export type GeneticCodeId = 1 | 2 | 4 | 11;
 export type GeneticCodeAlias = "standard" | "ncbi-1" | "ncbi-2" | "ncbi-4" | "ncbi-11";
-export type GeneticCodeLookup = GeneticCodeId | number | string | undefined;
+export type GeneticCodeLookup = number | string | undefined;
 export const DEFAULT_SDM_GENETIC_CODE_ID: GeneticCodeId = 11;
 
 export interface GeneticCode {

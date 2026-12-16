@@ -2,7 +2,7 @@
  * shortcuts-registry.ts — Pure data layer for the live keyboard-shortcuts
  * cheatsheet.
  *
- * The cheatsheet ("MolBio: Help: Keyboard shortcuts and commands") reads from
+ * The cheatsheet ("MolBio: Help: Keyboard shortcuts") reads from
  * `app.commands.commands` and `app.hotkeyManager` at render time, so it always
  * matches the actual command and hotkey registry. The data shape is plain
  * POJOs so tests can synthesise a fake registry without an Obsidian-aware

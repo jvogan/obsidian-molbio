@@ -46,7 +46,7 @@ function badRequest(message: string): TeamInventoryRequestError {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
@@ -91,7 +91,7 @@ async function statusFor(runtime: TeamInventoryRuntime, principal: TeamInventory
 
 /** The bridge bearer grants access to the bridge. A separately issued team
  * credential determines the principal; body actor/role fields are never used. */
-export async function teamInventoryApi(app: App, token: string | undefined, action: string, input: any = {}) {
+export async function teamInventoryApi(app: App, token: string | undefined, action: string, input: unknown = {}) {
   const execute = await prepareTeamInventoryAction(app, token, action, input);
   return execute();
 }

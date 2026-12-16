@@ -259,7 +259,7 @@ export class AlignmentModal extends MolBioModal {
     this.populateSelect(this.selectA, sourceOptions);
     this.selectA.selectedIndex = defaults.a;
     const pickerA = this.pickerA = attachFuzzySourcePicker(this.app, this.selectA, {label: "Sequence A plasmid"});
-    this.selectAErrorEl = contentEl.createEl("span", {
+    this.selectAErrorEl = contentEl.createSpan({
       // Visible, in the error colour: an empty inline span takes no room.
       cls: "molbio-align-modal-input-error",
       attr: { style: "color: var(--text-error);", id: selectAErrId, role: "alert", "aria-live": "polite" },
@@ -285,7 +285,7 @@ export class AlignmentModal extends MolBioModal {
     this.regionAInput.setAttribute("aria-label", "Sequence A region");
     this.regionAInput.setAttribute("aria-describedby", regionAErrId);
     this.regionAInput.setAttribute("aria-invalid", "false");
-    this.regionAErrorEl = contentEl.createEl("span", {
+    this.regionAErrorEl = contentEl.createSpan({
       // Visible, in the error colour: an empty inline span takes no room.
       cls: "molbio-align-modal-input-error",
       attr: { style: "color: var(--text-error);", id: regionAErrId, role: "alert", "aria-live": "polite" },
@@ -316,7 +316,7 @@ export class AlignmentModal extends MolBioModal {
     this.populateSelect(this.selectB, sourceOptions);
     this.selectB.selectedIndex = defaults.b;
     const pickerB = this.pickerB = attachFuzzySourcePicker(this.app, this.selectB, {label: "Sequence B plasmid"});
-    this.selectBErrorEl = contentEl.createEl("span", {
+    this.selectBErrorEl = contentEl.createSpan({
       // Visible, in the error colour: an empty inline span takes no room.
       cls: "molbio-align-modal-input-error",
       attr: { style: "color: var(--text-error);", id: selectBErrId, role: "alert", "aria-live": "polite" },
@@ -341,7 +341,7 @@ export class AlignmentModal extends MolBioModal {
     this.regionBInput.setAttribute("aria-label", "Sequence B region");
     this.regionBInput.setAttribute("aria-describedby", regionBErrId);
     this.regionBInput.setAttribute("aria-invalid", "false");
-    this.regionBErrorEl = contentEl.createEl("span", {
+    this.regionBErrorEl = contentEl.createSpan({
       // Visible, in the error colour: an empty inline span takes no room.
       cls: "molbio-align-modal-input-error",
       attr: { style: "color: var(--text-error);", id: regionBErrId, role: "alert", "aria-live": "polite" },
@@ -358,7 +358,7 @@ export class AlignmentModal extends MolBioModal {
     // ── Mode toggle ───────────────────────────────────────────────────────
     const modeLabelId = nextAlignmentControlId("mode-label");
     const modeRow = contentEl.createDiv({ cls: "molbio-align-modal-row molbio-align-modal-mode-row" });
-    modeRow.createEl("span", {
+    modeRow.createSpan({
       text: "Alignment mode",
       cls: "molbio-align-modal-label molbio-align-modal-mode-label",
       attr: { id: modeLabelId },
@@ -947,7 +947,7 @@ export class AlignmentModal extends MolBioModal {
       const lenLabelA = regionAStr ? `${labelA} [${regionAStr}]` : labelA;
       const lenLabelB = (regionBStr ? `${labelB} [${regionBStr}]` : labelB) + (reverseB ? " (reverse complement)" : "");
       headerEl.createEl("strong", { text: `${lenLabelA} vs ${lenLabelB}` });
-      headerEl.createEl("span", {
+      headerEl.createSpan({
         text: ` \u2014 ${modeLabel}`,
         cls: "molbio-align-modal-result-mode",
       });

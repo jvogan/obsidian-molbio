@@ -958,7 +958,7 @@ export async function mountMolecularWorkbenchLinearPane(
       opts.onFeatureSelect?.(feature, detail?.source, detail?.yamlIndex);
     }
     (annotationPanel?.el as unknown as { _setActiveRow?: (feature: Feature | string | null, yamlIndex?: number) => void })._setActiveRow?.(feature, detail?.yamlIndex);
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-reveal-feature", ((event: Event) => {
     const detail = (event as CustomEvent<{ feature?: Feature; source?: string; yamlIndex?: number }>).detail;
@@ -968,7 +968,7 @@ export async function mountMolecularWorkbenchLinearPane(
       opts.onFeatureSelect?.(feature, detail?.source, detail?.yamlIndex);
     }
     (annotationPanel?.el as unknown as { _setActiveRow?: (feature: Feature | string | null, yamlIndex?: number) => void })._setActiveRow?.(feature, detail?.yamlIndex);
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-annotation-toggle-visibility", ((event: Event) => {
     const detail = (event as CustomEvent<{
@@ -986,7 +986,7 @@ export async function mountMolecularWorkbenchLinearPane(
       yamlIndex: detail.yamlIndex,
       hidden: detail.hidden,
     });
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-select-restriction-site", ((event: Event) => {
     const detail = (event as CustomEvent<{
@@ -1007,7 +1007,7 @@ export async function mountMolecularWorkbenchLinearPane(
       _setActiveRow?: (feature: Feature | string | null) => void;
     })._setActiveRow?.(null);
     opts.onRestrictionSelect?.(detail ?? {});
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-select-primer-binding", ((event: Event) => {
     const detail = (event as CustomEvent<{ primerName?: string; startBp?: number; endBp?: number }>).detail;
@@ -1016,18 +1016,18 @@ export async function mountMolecularWorkbenchLinearPane(
       _setActiveRow?: (feature: Feature | string | null) => void;
     })._setActiveRow?.(null);
     opts.onPrimerSelect?.({ primerName: detail.primerName, startBp: detail.startBp, endBp: detail.endBp });
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-annotation-create-new", (() => {
     opts.onCreateFeature?.(persistedSelection ? {
       start: Math.min(persistedSelection.start, persistedSelection.end) + 1,
       end: (persistedSelection.wrapTail?.hi ?? Math.max(persistedSelection.start, persistedSelection.end)) + 1,
     } : null);
-  }) as EventListener);
+  }));
 
   seqContainer.addEventListener("molbio-annotation-auto-annotate", (() => {
     opts.onAutoAnnotate?.();
-  }) as EventListener);
+  }));
 
   try {
     pendingInitialLayout = await getLayout();

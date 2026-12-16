@@ -1096,7 +1096,7 @@ function parseCellEnvelopeHeader(line: string): MolBioNotebookCellEnvelope {
   if (raw.created_at !== undefined && typeof raw.created_at !== "string") throw new Error("MolBio notebook cell envelope created_at must be a string.");
   let metadata: MolBioNotebookFrontmatterEntry[];
   try {
-    metadata = normalizeFrontmatterInput(raw.metadata as MolBioNotebookFrontmatterEntry[]);
+    metadata = normalizeFrontmatterInput(raw.metadata);
   } catch (error) {
     throw new Error(`MolBio notebook cell envelope metadata is invalid: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1701,7 +1701,7 @@ function serializeYamlKeyValue(key: string, value: unknown, indent: number): str
     if (keys.length === 0) return [`${pad}${renderedKey}: {}`];
     const lines = [`${pad}${renderedKey}:`];
     for (const childKey of keys) {
-      lines.push(...serializeYamlKeyValue(childKey, (value as Record<string, unknown>)[childKey], indent + 2));
+      lines.push(...serializeYamlKeyValue(childKey, (value)[childKey], indent + 2));
     }
     return lines;
   }
@@ -1722,7 +1722,7 @@ function serializeYamlArrayItem(value: unknown, indent: number): string[] {
     const keys = Object.keys(value);
     if (keys.length === 0) return [`${pad}- {}`];
     const firstKey = keys[0];
-    const firstValue = (value as Record<string, unknown>)[firstKey];
+    const firstValue = (value)[firstKey];
     // Keep the compact inline form for a scalar first field (existing
     // activity YAML and human-authored notes rely on this shape), but switch
     // to block form whenever that first value is nested.
@@ -1731,7 +1731,7 @@ function serializeYamlArrayItem(value: unknown, indent: number): string[] {
       : [`${pad}- ${serializeYamlKey(firstKey)}: ${serializeYamlScalar(firstValue)}`];
     const remainingKeys = lines.length === 1 && lines[0] === `${pad}-` ? keys : keys.slice(1);
     for (const childKey of remainingKeys) {
-      lines.push(...serializeYamlKeyValue(childKey, (value as Record<string, unknown>)[childKey], indent + 2));
+      lines.push(...serializeYamlKeyValue(childKey, (value)[childKey], indent + 2));
     }
     return lines;
   }

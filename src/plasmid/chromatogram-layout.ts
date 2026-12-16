@@ -277,7 +277,7 @@ export function computeAlignedChromatogramLayout(
   circularReferenceLength?: number,
   gain?: number | { yGain?: number },
 ): ChromatogramLayout {
-  const yGain = clampYGain(gain && typeof gain === "object" ? gain.yGain : (gain as number | undefined));
+  const yGain = clampYGain(gain && typeof gain === "object" ? gain.yGain : (gain));
   // Circular reference projection has a discontinuity in X at the origin.
   // Interpolate each side separately; joining them would paint peaks across
   // every unreviewed reference base between the two halves of the read.

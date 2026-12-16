@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { ItemView, Keymap, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
 import { isGeneratedFolderPath } from "../molbio-folders";
 import { noteDisplayName } from "../notebook-classify";
@@ -102,10 +103,7 @@ function button(parent: HTMLElement, icon: string, label: string, key: string, a
   el.dataset.navKey = key;
   setIcon(el.createSpan({ cls: "molbio-nav-icon", attr: { "aria-hidden": "true" } }), icon);
   el.createSpan({ cls: "molbio-nav-label", text: label });
-  if (action) el.addEventListener("click", async () => {
-    try { await action(); }
-    catch (error) { notify.error(label, error); }
-  });
+  if (action) el.addEventListener("click", viewAction(label, action));
   return el;
 }
 

@@ -1,3 +1,4 @@
+import { viewAction } from "../view-action";
 import { writeWithPrivateOwnership, prepareStandaloneExport, prepareStandaloneReportSave, StandaloneExportCancelled, type StandaloneExportPrivacy } from "../../standalone-export-privacy";
 /**
  * sanger-msa/index.ts — Entry point for the molbio-sanger-msa codeblock.
@@ -86,7 +87,7 @@ import {
   planSangerFullCoordinateTextExports,
 } from "./sanger-msa-copy";
 import { alignAllReadsAsync, applyManualOffsetView } from "./sanger-msa-aligner";
-import { buildMismatchDensityBins, renderAssemblyView } from "./sanger-msa-assembly-view";
+import { buildMismatchDensityBins, renderAssemblyView, type AssemblyViewport } from "./sanger-msa-assembly-view";
 import { logActivity, readActivityAsync } from "../activity-log";
 import {
   applySangerMsaTrackVisibility,
@@ -298,7 +299,7 @@ function visitAlignedCells(
 }
 
 function addPassiveSangerMsaRegionLabel(root: HTMLElement, label: string): void {
-  const labelEl = root.createEl("span", {
+  const labelEl = root.createSpan({
     cls: "molbio-sr-only molbio-smsa-root-label",
     text: label,
   });
@@ -314,6 +315,16 @@ function setPassiveSangerHint(el: HTMLElement, label: string | undefined): void 
   el.removeAttribute("title");
 }
 
+/** Optional hooks installed as the viewer's panels mount. */
+type ViewerBody = AssemblyViewport & {
+  __jumpToMismatch?: (index: number, options?: { scroll?: boolean }) => void;
+  __rebuildReadTracks?: () => void;
+  __rebuildTranslation?: () => void;
+  __rebuildCustomTranslations?: () => void;
+  __persistCustomTranslations?: () => Promise<void>;
+  __setAssemblyVisible?: (visible: boolean) => void;
+};
+
 /** One delayed readout for the viewer and its open toolbar panels. */
 function bindSangerHoverHint(root: HTMLElement, cleanups: (() => void)[]): void {
   const hint = root.ownerDocument.createElement("div");
@@ -321,22 +332,35 @@ function bindSangerHoverHint(root: HTMLElement, cleanups: (() => void)[]): void 
   hint.setAttribute("aria-hidden", "true");
   hint.hidden = true;
   root.appendChild(hint);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: number | undefined;
   let active: HTMLElement | null = null;
-  const clear = (): void => { clearTimeout(timer); active = null; hint.hidden = true; };
+  const clear = (): void => {
+    if (timer !== undefined) doc.defaultView?.clearTimeout(timer);
+    timer = undefined;
+    active = null;
+    hint.hidden = true;
+  };
+  const ownsTarget = (target: HTMLElement): boolean => {
+    if (target.ownerDocument !== root.ownerDocument) return false;
+    if (root.contains(target)) return true;
+    const panel = target.closest("[role=dialog][id], [role=menu][id]");
+    return !!panel && !!root.querySelector(`[aria-controls="${cssEscape(panel.id)}"]`);
+  };
   const show = (event: Event): void => {
     const target = (event.target as Element)?.closest?.<HTMLElement>("[data-passive-hint], button, .molbio-smsa-cell");
-    if (!target || active === target) return;
-    const panel = target.closest("[role=dialog][id], [role=menu][id]");
-    if (!root.contains(target) && !(panel && root.querySelector(`[aria-controls="${cssEscape(panel.id)}"]`))) return;
+    if (!target || active === target || !ownsTarget(target)) return;
     if (event.type === "focusin" && !target.matches(":focus-visible")) return;
     clear();
     const label = target.dataset.passiveHint ?? target.getAttribute("aria-label") ??
       (target.dataset.pos ? `Position ${target.dataset.pos} · ${target.textContent}` : "");
     if (!label) return;
     active = target;
-    timer = setTimeout(() => {
-      if (!target.isConnected || target.closest("[hidden]")) return;
+    timer = doc.defaultView?.setTimeout(() => {
+      timer = undefined;
+      if (!target.isConnected || !ownsTarget(target) || target.closest("[hidden]")) {
+        clear();
+        return;
+      }
       hint.textContent = label;
       hint.hidden = false;
       const rect = target.getBoundingClientRect();
@@ -347,7 +371,8 @@ function bindSangerHoverHint(root: HTMLElement, cleanups: (() => void)[]): void 
     }, 550);
   };
   const leave = (event: Event): void => {
-    if (!active?.contains((event as MouseEvent).relatedTarget as Node | null)) clear();
+    const next = (event as MouseEvent).relatedTarget;
+    if (!next || !("nodeType" in next) || !active?.contains(next as Node)) clear();
   };
   let doc = root.ownerDocument;
   function bind(): void {
@@ -514,7 +539,7 @@ function _injectSangerSelectionChip(
     chip.classList.remove("is-flash");
     void chip.offsetWidth;
     chip.classList.add("is-flash");
-    setTimeout(() => chip.classList.remove("is-flash"), 300);
+    chip.ownerDocument.defaultView?.setTimeout(() => chip.classList.remove("is-flash"), 300);
   });
 
   // Sync chip state in case mode was active when rendered
@@ -886,7 +911,7 @@ function virtualLaneOverscanPx(cellPx: number, viewportWidth: number): number {
 
 function disposeVirtualReferenceLanesIn(root: ParentNode | null | undefined): void {
   if (!root) return;
-  if (root instanceof HTMLElement) {
+  if (VIRTUAL_LANE_DISPOSE_KEY in root) {
     (root as VirtualLaneHostElement)[VIRTUAL_LANE_DISPOSE_KEY]?.();
   }
   root.querySelectorAll<VirtualLaneHostElement>("[data-molbio-virtual-lane='true']").forEach((el) => {
@@ -936,13 +961,15 @@ function resolveRowSelectionEndpoint(
     if (!Number.isFinite(pos) || pos < 1) return null;
     return { inRow: true, pos, offset: 0 };
   }
-  const el = node instanceof Element ? node : node.parentElement;
+  // A moved pane can retain nodes constructed in its former window.
+  const isElement = node.nodeType === 1;
+  const el = isElement ? node as Element : node.parentElement;
   const cell = el?.closest<HTMLElement>(".molbio-smsa-cell[data-pos]");
   if (!cell || !row.contains(cell)) return null;
   const pos = Number(cell.dataset.pos ?? "");
   if (!Number.isFinite(pos) || pos < 1) return null;
   const textLen = cell.textContent?.length ?? 1;
-  const charOffset = node instanceof Element
+  const charOffset = isElement
     ? (offset > 0 ? textLen : 0)
     : Math.max(0, Math.min(offset, textLen));
   return { inRow: true, pos, offset: charOffset };
@@ -1359,15 +1386,15 @@ function evidenceQualityValue(doc: SangerMSADocument): string {
 const VALUE_FIRST_METRICS = new Set(["aligned", "weak", "unaligned", "hidden"]);
 
 function addHeaderMetric(parent: HTMLElement, key: string, label: string, value: string): void {
-  const item = parent.createEl("span", {
+  const item = parent.createSpan({
     cls: "molbio-smsa-header-metric",
     attr: { "data-summary-metric": key },
   });
   const valueFirst = VALUE_FIRST_METRICS.has(key);
   setPassiveSangerHint(item, valueFirst ? `${value} ${label}` : `${label} ${value}`);
-  if (valueFirst) item.createEl("span", { cls: "molbio-smsa-header-metric-value", text: value });
-  item.createEl("span", { cls: "molbio-smsa-header-metric-label", text: label });
-  if (!valueFirst) item.createEl("span", { cls: "molbio-smsa-header-metric-value", text: value });
+  if (valueFirst) item.createSpan({ cls: "molbio-smsa-header-metric-value", text: value });
+  item.createSpan({ cls: "molbio-smsa-header-metric-label", text: label });
+  if (!valueFirst) item.createSpan({ cls: "molbio-smsa-header-metric-value", text: value });
   // The counts line leaves out a count that is zero ("Weak 0").
   item.style.display = value === "0" ? "none" : "";
 }
@@ -2310,8 +2337,9 @@ function focusReadControlAfterRebuild(
     (control ?? track ?? root.querySelector<HTMLElement>(".molbio-smsa-settings-btn"))
       ?.focus({ preventScroll: true });
   };
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
-  else setTimeout(restore, 0);
+  const owner = state.rootEl?.ownerDocument.defaultView;
+  if (owner?.requestAnimationFrame) owner.requestAnimationFrame(restore);
+  else owner?.setTimeout(restore, 0);
 }
 
 function positionFixedPopover(anchor: HTMLElement, panel: HTMLElement, preferredWidth: number): void {
@@ -2435,12 +2463,12 @@ function mountSangerPopover(
 }
 
 function addHeaderButtonLabel(button: HTMLButtonElement, label: { glyph: string; text: string }): HTMLSpanElement {
-  button.createEl("span", {
+  button.createSpan({
     cls: "molbio-smsa-header-btn-icon",
     text: label.glyph,
     attr: { "aria-hidden": "true" },
   });
-  return button.createEl("span", { cls: "molbio-smsa-header-btn-label", text: label.text });
+  return button.createSpan({ cls: "molbio-smsa-header-btn-label", text: label.text });
 }
 
 function renderSangerCommentControl(
@@ -2451,7 +2479,7 @@ function renderSangerCommentControl(
 ): void {
   const source = app && msaSourcePath ? app.vault.getAbstractFileByPath(msaSourcePath) : null;
   const sourceFile = source instanceof TFile ? source : null;
-  const wrapper = parent.createEl("div", { cls: "molbio-smsa-comment-wrapper" });
+  const wrapper = parent.createDiv({ cls: "molbio-smsa-comment-wrapper" });
   const button = wrapper.createEl("button", {
     cls: "molbio-smsa-header-btn molbio-smsa-comment-btn",
     attr: {
@@ -2476,7 +2504,7 @@ function renderSangerCommentControl(
   const panelId = `molbio-smsa-comment-panel-${++sangerMsaCommentPanelId}`;
   const titleId = `${panelId}-title`;
   const inputId = `${panelId}-input`;
-  const panel = button.ownerDocument.body.createEl("div", {
+  const panel = button.ownerDocument.body.createDiv({
     cls: "molbio-smsa-comment-panel",
     attr: {
       id: panelId,
@@ -2487,13 +2515,13 @@ function renderSangerCommentControl(
   });
   button.setAttribute("aria-controls", panelId);
 
-  const header = panel.createEl("div", { cls: "molbio-smsa-comment-header" });
-  header.createEl("span", {
+  const header = panel.createDiv({ cls: "molbio-smsa-comment-header" });
+  header.createSpan({
     cls: "molbio-smsa-comment-title",
     text: "Add review comment",
     attr: { id: titleId },
   });
-  header.createEl("span", { cls: "molbio-smsa-comment-scope", text: "Review notes" });
+  header.createSpan({ cls: "molbio-smsa-comment-scope", text: "Review notes" });
   panel.createEl("label", {
     cls: "molbio-smsa-comment-label",
     text: "Comment",
@@ -2510,12 +2538,12 @@ function renderSangerCommentControl(
       autocomplete: "off",
     },
   });
-  const status = panel.createEl("div", {
+  const status = panel.createDiv({
     cls: "molbio-smsa-comment-status",
     text: "Stored with this note's provenance.",
     attr: { role: "status", "aria-live": "polite" },
   });
-  const actions = panel.createEl("div", { cls: "molbio-smsa-comment-actions" });
+  const actions = panel.createDiv({ cls: "molbio-smsa-comment-actions" });
   const cancel = actions.createEl("button", {
     cls: "molbio-smsa-comment-cancel",
     text: "Cancel",
@@ -3018,13 +3046,13 @@ function scanReadMismatches(
       return;
     }
     const key = `${type}:${quality}`;
-    let bucket = cached!.buckets.get(key);
+    let bucket = cached.buckets.get(key);
     if (!bucket) {
       bucket = { type, quality, totalCount: 0, items: [] };
-      cached!.buckets.set(key, bucket);
+      cached.buckets.set(key, bucket);
     }
     bucket.totalCount++;
-    if (bucket.items.length >= cached!.bucketLimit) return;
+    if (bucket.items.length >= cached.bucketLimit) return;
     bucket.items.push({
       pos,
       readId: read.id,
@@ -3235,7 +3263,7 @@ function renderMSA(
   if (app && reviewFile instanceof TFile) {
     doc.differenceDecisions = readMsaVerificationSnapshot(app, reviewFile)?.differenceDecisions ?? [];
   }
-  const root = el.createEl("div", {
+  const root = el.createDiv({
     cls:  `molbio-smsa-root${surface === "trace-review" ? " is-trace-review" : ""}`,
     attr: {
       role:     "region",
@@ -3326,7 +3354,9 @@ function renderMSA(
   const initialMismatches = initialMismatchIndex.items;
 
   // ── View state ────────────────────────────────────────────────────────────
-  const plugin = getMolBioPlugin<{ settings?: Record<string, unknown> }>((app as any)?.plugins?.plugins);
+  type SettingsReader = { settings?: Record<string, unknown> };
+  const registry = (app as App & { plugins?: { plugins?: Record<string, SettingsReader> } })?.plugins?.plugins;
+  const plugin = getMolBioPlugin(registry);
   const trimDefault = Number(plugin?.settings?.defaultSangerTrimQ ?? 20);
   const state: MSAViewState = {
     trimQ: Number.isFinite(trimDefault) ? Math.max(0, Math.min(40, Math.round(trimDefault))) : 20,
@@ -3398,8 +3428,8 @@ function renderMSA(
   // The slot is the sticky containing block in Workbench. Keeping the class
   // here (rather than only on the nested toolbar) lets the complete control
   // row remain available after mismatch navigation scrolls a read into view.
-  const headerSlot = root.createEl("div", { cls: "molbio-smsa-header-slot" });
-  const selectedStatus = root.createEl("div", {
+  const headerSlot = root.createDiv({ cls: "molbio-smsa-header-slot" });
+  const selectedStatus = root.createDiv({
     cls: "molbio-smsa-selected-read-status",
     attr: {
       role: "status",
@@ -3411,7 +3441,7 @@ function renderMSA(
   // ── Body: the single horizontally-scrollable track container ─────────────
   // Declared before header is populated so header's scroll functions can
   // reference it via closure.
-  const body = root.createEl("div", { cls: "molbio-smsa-body" });
+  const body: ViewerBody = root.createDiv({ cls: "molbio-smsa-body" });
   state.bodyEl = body;
   // The name panel's preferred width fits the read names. CSS narrows it in
   // narrow panes (see --molbio-smsa-panel-w) so the track keeps its bases.
@@ -3734,8 +3764,7 @@ function renderMSA(
         detail.alignmentCol !== undefined ? mm.alignmentCol === detail.alignmentCol : mm.pos === pos
       ))
       : -1;
-    const jump = (body as any).__jumpToMismatch as
-      ((idx: number, jumpOpts?: { scroll?: boolean }) => void) | undefined;
+    const jump = body.__jumpToMismatch;
     if (index >= 0 && jump) {
       jump(index, { scroll: opts.scroll });
       return;
@@ -3903,7 +3932,7 @@ function renderMSA(
   }
 
   // Expose rebuild on body element for header button access
-  (body as any).__rebuildReadTracks = rebuildReadTracks;
+  body.__rebuildReadTracks = rebuildReadTracks;
 
   let assemblyHandle: { destroy: () => void } | null = null;
   let assemblyCleanups: (() => void)[] = [];
@@ -3943,7 +3972,7 @@ function renderMSA(
     }
   }
   cleanups.push(disposeAssembly);
-  (body as any).__setAssemblyVisible = setAssemblyVisible;
+  body.__setAssemblyVisible = setAssemblyVisible;
 
   // ── Header with interaction controls (populates the headerSlot div) ────────
   const setZoom = (size: number): void => {
@@ -3990,7 +4019,7 @@ function renderMSA(
 
   // Expose rebuild for close-button handlers — rebuilds only the custom-lane
   // tracks and re-anchors them right after the template track.
-  (body as any).__rebuildCustomTranslations = () => {
+  body.__rebuildCustomTranslations = () => {
     const existing = Array.from(
       body.querySelectorAll<HTMLElement>(".molbio-smsa-custom-translation-track"),
     );
@@ -4014,7 +4043,7 @@ function renderMSA(
   // given an app + sourcePath + getSectionInfo triplet — that happens for
   // ad-hoc preview surfaces and the build-modal scratch render where there's
   // no codeblock-in-file to patch.
-  (body as any).__persistCustomTranslations = async (): Promise<void> => {
+  body.__persistCustomTranslations = async (): Promise<void> => {
     if (!app || !msaSourcePath || !getSectionInfo || expectedBlockBody === undefined) return;
     const sectionInfo = getSectionInfo();
     if (!sectionInfo) return;
@@ -4124,8 +4153,8 @@ function updateMismatchNavDisplay(container: HTMLElement, state: MSAViewState): 
 // ─────────────────────────────────────────────────────────────────────────────
 
 function renderWarnings(parent: HTMLElement, warnings: string[]): void {
-  const bar = parent.createEl("div", { cls: "molbio-smsa-warnings" });
-  bar.createEl("span", {
+  const bar = parent.createDiv({ cls: "molbio-smsa-warnings" });
+  bar.createSpan({
     cls:  "molbio-smsa-warn-chip",
     text: `⚠ ${warnings.length} warning${warnings.length > 1 ? "s" : ""}`,
   });
@@ -4158,9 +4187,13 @@ function bindShortHeaderOverflowCue(
   setPassiveSangerHint(cue, "Show more review controls");
 
   let atEnd = false;
-  let syncRaf = 0;
+  let frame: { owner: Window; id: number } | undefined;
+  const cancelSync = (): void => {
+    if (frame) frame.owner.cancelAnimationFrame(frame.id);
+    frame = undefined;
+  };
   const sync = (): void => {
-    syncRaf = 0;
+    frame = undefined;
     // Decide whether the controls need scrolling against the slot's full
     // width, not the already-reduced toolbar width. Otherwise the cue gutter
     // can make itself permanently necessary after a resize.
@@ -4179,8 +4212,10 @@ function bindShortHeaderOverflowCue(
     setPassiveSangerHint(cue, label);
   };
   const scheduleSync = (): void => {
-    if (syncRaf !== 0) return;
-    syncRaf = requestAnimationFrame(sync);
+    if (frame) return;
+    const owner = bar.ownerDocument.defaultView;
+    if (owner?.requestAnimationFrame) frame = { owner, id: owner.requestAnimationFrame(sync) };
+    else sync();
   };
 
   cue.addEventListener("pointerdown", (event) => {
@@ -4196,7 +4231,7 @@ function bindShortHeaderOverflowCue(
     const target = atEnd
       ? 0
       : Math.min(maxScroll, bar.scrollLeft + Math.max(220, bar.clientWidth * 0.72));
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    const reducedMotion = bar.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
     bar.scrollTo({ left: target, behavior: reducedMotion ? "auto" : "smooth" });
     scheduleSync();
   });
@@ -4206,22 +4241,27 @@ function bindShortHeaderOverflowCue(
     ? new ResizeObserver(scheduleSync)
     : null;
   resizeObserver?.observe(bar);
+  const stopMigration = bar.onWindowMigrated?.(() => {
+    cancelSync();
+    scheduleSync();
+  });
   scheduleSync();
 
   cleanups.push(() => {
     bar.removeEventListener("scroll", scheduleSync);
     resizeObserver?.disconnect();
-    if (syncRaf !== 0) cancelAnimationFrame(syncRaf);
+    stopMigration?.();
+    cancelSync();
     slot.classList.remove("is-overflowing");
     cue.remove();
   });
 }
 
 function renderHeaderBar(
-  slot:            HTMLElement,
+  slot:            HTMLElement & { __msaHeaderBar?: HTMLElement },
   doc:             SangerMSADocument,
   state:           MSAViewState,
-  body:            HTMLElement,
+  body:            ViewerBody,
   setZoom:         (size: number) => void,
   cleanups:        (() => void)[],
   app?:            App,
@@ -4229,16 +4269,16 @@ function renderHeaderBar(
   renderSignal?:   AbortSignal,
   expectedBlockBody?: string,
 ): void {
-  const bar = slot.createEl("div", { cls: "molbio-smsa-header" });
+  const bar = slot.createDiv({ cls: "molbio-smsa-header" });
   // Store ref on slot so updateMismatchNavDisplay can find it
-  (slot as any).__msaHeaderBar = bar;
+  slot.__msaHeaderBar = bar;
 
   const visibleReads = visibleReadCount(doc);
   const alignedReads = alignedReadCount(doc);
   const counts = confidenceCounts(doc);
   const traceReads = measuredTraceCount(doc);
 
-  const titleWrap = bar.createEl("div", { cls: "molbio-smsa-header-title" });
+  const titleWrap = bar.createDiv({ cls: "molbio-smsa-header-title" });
   const referenceFile = app && doc.template.sourcePath && app.vault.getAbstractFileByPath(doc.template.sourcePath);
   if (app && referenceFile instanceof TFile && !doc.options.consensusOnly) {
     const link = titleWrap.createEl("button", { cls: "molbio-smsa-header-name", text: doc.template.name,
@@ -4247,20 +4287,20 @@ function renderHeaderBar(
       void import("../molecular-workbench-navigation").then(({ openMolecularWorkbenchFile }) =>
         openMolecularWorkbenchFile(app, referenceFile, "metadata")).catch(error => notify.error("Open reference", error));
     });
-  } else titleWrap.createEl("span", { cls: "molbio-smsa-header-name", text: doc.template.name });
-  titleWrap.createEl("div", {
+  } else titleWrap.createSpan({ cls: "molbio-smsa-header-name", text: doc.template.name });
+  titleWrap.createDiv({
     cls: "molbio-smsa-header-verdict",
     attr: { "data-summary-role": "verdict", role: "status", "aria-live": "polite" },
   });
   // The differences statement follows the verdict on its line
   // (created below, in the verdict's colour when the verdict limits the
   // pass), and the read counts share one line.
-  const metricsWrap = titleWrap.createEl("div", {
+  const metricsWrap = titleWrap.createDiv({
     cls: "molbio-smsa-header-metrics",
     attr: { role: "group" },
   });
   addPassiveSangerMsaRegionLabel(metricsWrap, "Sanger review summary");
-  metricsWrap.createEl("span", {
+  metricsWrap.createSpan({
     cls:  "molbio-smsa-header-subtitle",
     text: `${visibleReads} visible of ${doc.reads.length} read${doc.reads.length !== 1 ? "s" : ""} · ${doc.template.sequence.length.toLocaleString()} bp`,
     attr: { "data-summary-role": "subtitle" },
@@ -4273,10 +4313,10 @@ function renderHeaderBar(
   addHeaderMetric(metricsWrap, "quality", `Q${doc.options.qualityThreshold}+`, evidenceQualityValue(doc));
 
   // Spacer
-  bar.createEl("div", { cls: "molbio-smsa-header-spacer" });
-  const reviewGroup = bar.createEl("div", { cls: "molbio-smsa-toolbar-group is-review" });
-  const toolGroup = bar.createEl("div", { cls: "molbio-smsa-toolbar-group is-tools" });
-  const actionGroup = bar.createEl("div", { cls: "molbio-smsa-toolbar-group is-actions" });
+  bar.createDiv({ cls: "molbio-smsa-header-spacer" });
+  const reviewGroup = bar.createDiv({ cls: "molbio-smsa-toolbar-group is-review" });
+  const toolGroup = bar.createDiv({ cls: "molbio-smsa-toolbar-group is-tools" });
+  const actionGroup = bar.createDiv({ cls: "molbio-smsa-toolbar-group is-actions" });
   const zoom = toolGroup.createDiv({ cls: "molbio-smsa-zoom", attr: { role: "group", "aria-label": "Horizontal zoom" } });
   const steps = SANGER_MSA_ZOOM_STEPS;
   const minus = zoom.createEl("button", { text: "−", attr: { type: "button", "aria-label": "Zoom out" } });
@@ -4310,7 +4350,7 @@ function renderHeaderBar(
   };
   body.addEventListener("wheel", onZoomWheel, { passive: false });
   cleanups.push(() => body.removeEventListener("wheel", onZoomWheel));
-  const layoutSaveStatus = actionGroup.createEl("span", {
+  const layoutSaveStatus = actionGroup.createSpan({
     cls: "molbio-smsa-layout-save-status molbio-smsa-header-mm-chip",
     attr: {
       role: "status",
@@ -4357,7 +4397,7 @@ function renderHeaderBar(
   // ── Mismatch summary chip ─────────────────────────────────────────────────
   const shownMismatches = state.allMismatches.length;
   const totalMismatches = state.allMismatchTotal;
-  titleWrap.insertBefore(titleWrap.createEl("span", {
+  titleWrap.insertBefore(titleWrap.createSpan({
     cls:  headerDifferenceChipClass(doc, totalMismatches),
     text: formatDocumentReviewVariantSummary(doc, state.allMismatches, totalMismatches),
     attr: {
@@ -4370,16 +4410,16 @@ function renderHeaderBar(
   }), metricsWrap);
 
   // ── Mismatch navigator ────────────────────────────────────────────
-  const nav = reviewGroup.createEl("div", { cls: "molbio-smsa-mm-nav" });
+  const nav = reviewGroup.createDiv({ cls: "molbio-smsa-mm-nav" });
 
   const prevBtn = nav.createEl("button", {
     cls:  "molbio-smsa-mm-btn molbio-smsa-mm-prev",
     attr: { type: "button", "aria-label": "Previous sequence difference", "aria-keyshortcuts": "P Shift+N" },
   });
   setPassiveSangerHint(prevBtn, "Previous sequence difference (also: p key)");
-  prevBtn.createEl("span", { cls: "molbio-smsa-mm-arrow", text: "◀" });
+  prevBtn.createSpan({ cls: "molbio-smsa-mm-arrow", text: "◀" });
 
-  const countEl = nav.createEl("span", {
+  const countEl = nav.createSpan({
     cls:  "molbio-smsa-mm-nav-count",
     text: "0 / 0",
     attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" },
@@ -4391,7 +4431,7 @@ function renderHeaderBar(
     attr: { type: "button", "aria-label": "Next sequence difference", "aria-keyshortcuts": "N" },
   });
   setPassiveSangerHint(nextBtn, "Next sequence difference (also: n key)");
-  nextBtn.createEl("span", { cls: "molbio-smsa-mm-arrow", text: "▶" });
+  nextBtn.createSpan({ cls: "molbio-smsa-mm-arrow", text: "▶" });
 
   prevBtn.disabled = shownMismatches === 0;
   nextBtn.disabled = shownMismatches === 0;
@@ -4413,7 +4453,7 @@ function renderHeaderBar(
       !read.viewState.showTrace
     ) {
       read.viewState.showTrace = true;
-      const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+      const rebuildFn = body.__rebuildReadTracks;
       if (rebuildFn) {
         rebuildFn();
         rebuiltForTrace = true;
@@ -4441,7 +4481,7 @@ function renderHeaderBar(
         const onEnd = () => el.classList.remove("is-mismatch-pulse");
         el.addEventListener("animationend", onEnd, { once: true });
       }
-      const assemblyHighlighter = (body as any).__assemblyHighlightMismatch as ((pos: number) => void) | undefined;
+      const assemblyHighlighter = body.__assemblyHighlightMismatch;
       assemblyHighlighter?.(mm.pos);
     };
 
@@ -4452,7 +4492,7 @@ function renderHeaderBar(
     }
   }
 
-  (body as any).__jumpToMismatch = jumpToMismatch;
+  body.__jumpToMismatch = jumpToMismatch;
 
   prevBtn.addEventListener("click", () => {
     if (state.mismatchIdx > 0) jumpToMismatch(state.mismatchIdx - 1);
@@ -4478,7 +4518,7 @@ function renderHeaderBar(
   // ── Centralized track settings menu ────────────────────────────
   const settingsTitleId = `molbio-smsa-settings-title-${++sangerMsaSettingsPanelId}`;
   const settingsPanelId = `molbio-smsa-settings-panel-${sangerMsaSettingsPanelId}`;
-  const settingsWrapper = toolGroup.createEl("div", { cls: "molbio-smsa-settings-wrapper" });
+  const settingsWrapper = toolGroup.createDiv({ cls: "molbio-smsa-settings-wrapper" });
   const settingsBtn = settingsWrapper.createEl("button", {
     cls: "molbio-smsa-header-btn molbio-smsa-settings-btn",
     attr: {
@@ -4490,14 +4530,14 @@ function renderHeaderBar(
     },
   });
   setPassiveSangerHint(settingsBtn, "Track settings");
-  const settingsIcon = settingsBtn.createEl("span", {
+  const settingsIcon = settingsBtn.createSpan({
     cls: "molbio-smsa-header-btn-icon",
     attr: { "aria-hidden": "true" },
   });
   setIcon(settingsIcon, "sliders-horizontal");
-  settingsBtn.createEl("span", { cls: "molbio-smsa-header-btn-label", text: "Tracks" });
+  settingsBtn.createSpan({ cls: "molbio-smsa-header-btn-label", text: "Tracks" });
 
-  const settingsPanel = settingsWrapper.createEl("div", {
+  const settingsPanel = settingsWrapper.createDiv({
     cls: "molbio-smsa-settings-panel",
     attr: {
       id: settingsPanelId,
@@ -4506,12 +4546,12 @@ function renderHeaderBar(
       hidden: "",
     },
   });
-  const settingsHeader = settingsPanel.createEl("div", { cls: "molbio-smsa-settings-header" });
-  const settingsTitle = settingsHeader.createEl("span", { cls: "molbio-smsa-settings-title", text: "Tracks" });
+  const settingsHeader = settingsPanel.createDiv({ cls: "molbio-smsa-settings-header" });
+  const settingsTitle = settingsHeader.createSpan({ cls: "molbio-smsa-settings-title", text: "Tracks" });
   settingsTitle.id = settingsTitleId;
 
   function addSettingsState(row: HTMLElement, value: string): HTMLElement {
-    return row.createEl("span", { cls: "molbio-smsa-settings-state", text: value });
+    return row.createSpan({ cls: "molbio-smsa-settings-state", text: value });
   }
 
   function setSettingsState(row: HTMLElement, active: boolean, activeText = "On", inactiveText = "Off"): void {
@@ -4553,7 +4593,7 @@ function renderHeaderBar(
       cls: "molbio-smsa-header-btn molbio-smsa-settings-row molbio-smsa-reload-sources",
       attr: { type: "button", "aria-label": "Reload sources and saved read layout" },
     });
-    reloadBtn.createEl("span", {
+    reloadBtn.createSpan({
       cls: "molbio-smsa-header-btn-label",
       text: "Reload sources",
     });
@@ -4594,7 +4634,7 @@ function renderHeaderBar(
       restored++;
     }
     if (restored === 0) return;
-    const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+    const rebuildFn = body.__rebuildReadTracks;
     rebuildFn?.();
   });
 
@@ -4637,7 +4677,7 @@ function renderHeaderBar(
     }
 
     // Rebuild body to reflect trace visibility changes
-    const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+    const rebuildFn = body.__rebuildReadTracks;
     if (rebuildFn) rebuildFn();
   });
 
@@ -4649,7 +4689,7 @@ function renderHeaderBar(
   gain.value = String(state.yGain);
   gain.onchange = () => {
     state.yGain = Number(gain.value);
-    (body as any).__rebuildReadTracks?.();
+    body.__rebuildReadTracks?.();
   };
   const qualityControl = settingsPanel.createEl("label", {
     cls: "molbio-smsa-settings-quality-control",
@@ -4684,7 +4724,7 @@ function renderHeaderBar(
   qualityInput.addEventListener("change", () => {
     doc.options.qualityThreshold = Math.max(0, Math.min(40, Math.round(Number(qualityInput.value) || 0)));
     persistSangerMsaSessionPatch(state, { qualityThreshold: doc.options.qualityThreshold });
-    const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+    const rebuildFn = body.__rebuildReadTracks;
     rebuildFn?.();
   });
 
@@ -4728,7 +4768,7 @@ function renderHeaderBar(
         }
         if (updates.length) {
           state.persistManualOffsets?.(true, undefined, true);
-          (body as any).__rebuildReadTracks?.();
+          body.__rebuildReadTracks?.();
         }
         notify.ok(`Trimmed ${updates.length} ${updates.length === 1 ? "read" : "reads"}.${skipped ? ` ${skipped} skipped without usable quality scores.` : ""}`);
       } catch (error) { if (!renderSignal?.aborted) notify.error("Trim reads", error); }
@@ -4965,7 +5005,7 @@ function renderHeaderBar(
             });
             state.persistManualOffsets?.(true);
 
-            const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+            const rebuildFn = body.__rebuildReadTracks;
             if (rebuildFn) rebuildFn();
 
             const rootEl = slot.closest(".molbio-smsa-root") as HTMLElement ?? slot;
@@ -5011,7 +5051,7 @@ function renderHeaderBar(
 
   // ── Frame selector chips (translation frame) ─────────────────────────────
   let lastFrame: Exclude<TranslationFrame, "off"> = state.translationFrame === "off" ? 1 : state.translationFrame;
-  const frameSelector = settingsPanel.createEl("div", {
+  const frameSelector = settingsPanel.createDiv({
     cls:  "molbio-smsa-frame-selector",
     attr: { role: "group", "aria-label": "Translation reading frame" },
   });
@@ -5066,7 +5106,7 @@ function renderHeaderBar(
       persistSangerMsaSessionPatch(state, { translationFrame: state.translationFrame });
       syncTranslationControls();
       // Rebuild translation strip
-      const rebuildTransFn = (body as any).__rebuildTranslation as (() => void) | undefined;
+      const rebuildTransFn = body.__rebuildTranslation;
       if (rebuildTransFn) rebuildTransFn();
     });
   }
@@ -5076,7 +5116,7 @@ function renderHeaderBar(
     state.selectedSourceCodon = null;
     persistSangerMsaSessionPatch(state, { translationFrame: state.translationFrame });
     syncTranslationControls();
-    const rebuildTransFn = (body as any).__rebuildTranslation as (() => void) | undefined;
+    const rebuildTransFn = body.__rebuildTranslation;
     if (rebuildTransFn) rebuildTransFn();
   });
 
@@ -5218,8 +5258,8 @@ function renderHeaderBar(
       endBp: selected?.endBp ?? doc.template.sequence.length,
       onDismiss: () => exitAddLaneMode(body, state),
       onAdded: () => {
-        (body as any).__rebuildCustomTranslations?.();
-        const persist = (body as any).__persistCustomTranslations as (() => Promise<void>) | undefined;
+        body.__rebuildCustomTranslations?.();
+        const persist = body.__persistCustomTranslations;
         if (persist) void persist().catch(err => notify.error("Could not save the custom translation lane. It will disappear when you reopen the alignment.", err));
       },
     });
@@ -5315,8 +5355,8 @@ function renderHeaderBar(
   });
 
   // ── Read density modes ─────────────────────────────────────────
-  const densityWrap = settingsPanel.createEl("div", { cls: "molbio-smsa-density-control" });
-  densityWrap.createEl("span", { cls: "molbio-smsa-settings-group-label", text: "Density" });
+  const densityWrap = settingsPanel.createDiv({ cls: "molbio-smsa-density-control" });
+  densityWrap.createSpan({ cls: "molbio-smsa-settings-group-label", text: "Density" });
   const densityButtons = new Map<ReadDensityMode, HTMLButtonElement>();
 
   function applyReadDensity(
@@ -5349,7 +5389,7 @@ function renderHeaderBar(
       button.setAttribute("aria-pressed", String(isActive));
     }
     if (persist) {
-      const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+      const rebuildFn = body.__rebuildReadTracks;
       if (rebuildFn) rebuildFn();
     }
   }
@@ -5378,7 +5418,7 @@ function renderHeaderBar(
     },
   });
   setPassiveSangerHint(compactToggleBtn, "Compact density shrinks read rows and hides traces to fit more reads on screen");
-  compactToggleBtn.createEl("span", { cls: "molbio-smsa-header-btn-label", text: "Compact" });
+  compactToggleBtn.createSpan({ cls: "molbio-smsa-header-btn-label", text: "Compact" });
   densityButtons.set("compact", compactToggleBtn);
 
   compactToggleBtn.addEventListener("click", () => applyReadDensity("compact"));
@@ -5408,7 +5448,7 @@ function renderHeaderBar(
   addHeaderButtonLabel(assemblyToggleBtn, { glyph: "▭", text: "Assembly" });
   addSettingsState(assemblyToggleBtn, state.showAssembly ? "On" : "Off");
   assemblyToggleBtn.addEventListener("click", () => {
-    const setter = (body as any).__setAssemblyVisible as ((visible: boolean) => void) | undefined;
+    const setter = body.__setAssemblyVisible;
     if (setter) setter(!state.showAssembly);
     setSettingsState(assemblyToggleBtn, state.showAssembly);
     assemblyToggleBtn.setAttribute(
@@ -5419,11 +5459,11 @@ function renderHeaderBar(
   });
 
   // ── Export menu ──
-  const exportWrapper = toolGroup.createEl("div", { cls: "molbio-smsa-export-wrapper" });
+  const exportWrapper = toolGroup.createDiv({ cls: "molbio-smsa-export-wrapper" });
   renderExportMenu(exportWrapper, doc, body, state, cleanups, app);
 
   // ── Find Differences panel ─────────────────────────────────
-  const findWrapper = reviewGroup.createEl("div", { cls: "molbio-smsa-find-wrapper" });
+  const findWrapper = reviewGroup.createDiv({ cls: "molbio-smsa-find-wrapper" });
   const findControls = renderFindPanel(findWrapper, doc, state, body, jumpToMismatch, cleanups);
   state.openFindPanelForRead = findControls.openForRead;
   state.refreshFindPanel = findControls.refresh;
@@ -5432,8 +5472,8 @@ function renderHeaderBar(
   });
 
   // ── Sort dropdown ─────────────────────────────────────────
-  const sortWrap = toolGroup.createEl("div", { cls: "molbio-smsa-sort-dropdown" });
-  sortWrap.createEl("span", {
+  const sortWrap = toolGroup.createDiv({ cls: "molbio-smsa-sort-dropdown" });
+  sortWrap.createSpan({
     cls:  "molbio-smsa-sort-label",
     text: "Sort:",
     attr: { "aria-hidden": "true" },
@@ -5467,7 +5507,7 @@ function renderHeaderBar(
     state.sortBy = sortSelect.value as SortBy;
     persistSangerMsaSessionPatch(state, { sortBy: state.sortBy });
     applySortOrder(doc.reads, state.sortBy);
-    const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+    const rebuildFn = body.__rebuildReadTracks;
     if (rebuildFn) rebuildFn();
   });
 
@@ -5482,12 +5522,12 @@ function renderHeaderBar(
       },
     });
     setPassiveSangerHint(reanchorBtn, "Change reference or reads");
-    const reanchorIcon = reanchorBtn.createEl("span", {
+    const reanchorIcon = reanchorBtn.createSpan({
       cls:  "molbio-smsa-header-btn-icon",
       attr: { "aria-hidden": "true" },
     });
     setIcon(reanchorIcon, "anchor");
-    reanchorBtn.createEl("span", { cls: "molbio-smsa-header-btn-label", text: "Reference & reads…" });
+    reanchorBtn.createSpan({ cls: "molbio-smsa-header-btn-label", text: "Reference & reads…" });
 
     const openBuilder = (initialStep: 1 | 2): void => {
       const preloadedReads = mapDocReadsToPreload(doc.reads);
@@ -5627,7 +5667,7 @@ function renderHeaderBar(
         persistSangerMsaSessionPatch(state, { sortBy: state.sortBy });
         sortSelect.value = nextSort;
         applySortOrder(doc.reads, state.sortBy);
-        const rebuildFn = (body as any).__rebuildReadTracks as (() => void) | undefined;
+        const rebuildFn = body.__rebuildReadTracks;
         if (rebuildFn) rebuildFn();
         break;
       }
@@ -5757,12 +5797,12 @@ function renderMarkVerifiedButton(
         ? `Save review of ${plasmidTFile?.basename ?? plasmidPath}: ${verificationGate.scopeSummary}`
         : "Choose Reference & reads to select a vault reference, then save its alignment review.",
   );
-  btn.createEl("span", {
+  btn.createSpan({
     cls: "molbio-smsa-header-btn-icon",
     text: isVerified ? "✓" : savedWarning ? "!" : "",
     attr: { "aria-hidden": "true" },
   });
-  btn.createEl("span", {
+  btn.createSpan({
     cls: "molbio-smsa-header-btn-label",
     text: unsaved
       ? (hidden ? "Reads hidden" : "Unsaved changes")
@@ -5801,7 +5841,7 @@ function renderMarkVerifiedButton(
     btn.querySelector(".molbio-smsa-header-btn-label")!.textContent = isStaleVerification ? "Sources changed: review" : "Save review";
     btn.setAttribute("aria-label", `Save review unavailable. ${reason}`);
     setPassiveSangerHint(btn, reason);
-    bar.createEl("span", { cls: "molbio-smsa-review-disabled-reason", text: reason });
+    bar.createSpan({ cls: "molbio-smsa-review-disabled-reason", text: reason });
     return;
   }
   if (unsaved) {
@@ -5908,15 +5948,15 @@ function renderFindPanel(
     },
   });
   setPassiveSangerHint(btn, "Find differences (press / to open)");
-  btn.createEl("span", {
+  btn.createSpan({
     cls:  "molbio-smsa-header-btn-icon molbio-smsa-find-btn-icon",
     text: "⌕",
     attr: { "aria-hidden": "true" },
   });
-  btn.createEl("span", { cls: "molbio-smsa-header-btn-label", text: "Find" });
+  btn.createSpan({ cls: "molbio-smsa-header-btn-label", text: "Find" });
 
   // ── Dropdown panel ─────────────────────────────────────────────────────────
-  const panel = wrapper.createEl("div", {
+  const panel = wrapper.createDiv({
     cls:  "molbio-smsa-find-panel",
     attr: {
       id:           panelId,
@@ -5975,15 +6015,15 @@ function renderFindPanel(
     requestSangerPosition(state.rootEl, match.start);
   };
   motifInput.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); motifGo.click(); } };
-  const filterSection = differencesPane.createEl("div", { cls: "molbio-smsa-find-filter" });
+  const filterSection = differencesPane.createDiv({ cls: "molbio-smsa-find-filter" });
 
   // Read checkboxes row
-  const readsRow = filterSection.createEl("div", { cls: "molbio-smsa-find-filter-row" });
-  readsRow.createEl("span", {
+  const readsRow = filterSection.createDiv({ cls: "molbio-smsa-find-filter-row" });
+  readsRow.createSpan({
     cls:  "molbio-smsa-find-filter-label",
     text: "Reads:",
   });
-  const readsGroup = readsRow.createEl("div", { cls: "molbio-smsa-find-reads-group" });
+  const readsGroup = readsRow.createDiv({ cls: "molbio-smsa-find-reads-group" });
 
   for (const pick of ["All", "None"]) {
     const choose = readsRow.createEl("button", { text: pick, attr: { type: "button" } });
@@ -6022,13 +6062,13 @@ function renderFindPanel(
   }
 
   // Type select + quality slider row
-  const ctrlRow = filterSection.createEl("div", { cls: "molbio-smsa-find-filter-row" });
+  const ctrlRow = filterSection.createDiv({ cls: "molbio-smsa-find-filter-row" });
 
-  ctrlRow.createEl("span", { cls: "molbio-smsa-find-filter-label", text: "Type:" });
+  ctrlRow.createSpan({ cls: "molbio-smsa-find-filter-label", text: "Type:" });
   const typeSelect = ctrlRow.createEl("select", {
     cls:  "molbio-smsa-find-type-select",
     attr: { "aria-label": "Mismatch type filter" },
-  }) as HTMLSelectElement;
+  });
   const typeOptions: Array<{ value: string; label: string }> = [
     { value: "all",          label: "All" },
     { value: "substitution", label: "Substitutions (SNPs)" },
@@ -6046,7 +6086,7 @@ function renderFindPanel(
     refreshList();
   });
 
-  ctrlRow.createEl("span", { cls: "molbio-smsa-find-filter-label molbio-smsa-find-qlabel", text: "Min Q:" });
+  ctrlRow.createSpan({ cls: "molbio-smsa-find-filter-label molbio-smsa-find-qlabel", text: "Min Q:" });
   const qualSlider = ctrlRow.createEl("input", {
     cls:  "molbio-smsa-find-qual-slider",
     attr: {
@@ -6058,9 +6098,9 @@ function renderFindPanel(
       // SR users hear "Q ≥ 20" rather than bare "20".
       "aria-valuetext": `Q ≥ ${state.filterMinQuality}`,
     },
-  }) as HTMLInputElement;
+  });
   setPassiveSangerHint(qualSlider, "Minimum Phred quality (0-40) - filters mismatches below this score");
-  const qualDisplay = ctrlRow.createEl("span", {
+  const qualDisplay = ctrlRow.createSpan({
     cls:  "molbio-smsa-find-qual-display",
     text: String(state.filterMinQuality),
   });
@@ -6087,14 +6127,14 @@ function renderFindPanel(
   });
 
   // ── Mismatch list (scrollable) ─────────────────────────────────────────────
-  const listEl = differencesPane.createEl("div", {
+  const listEl = differencesPane.createDiv({
     cls:  "molbio-smsa-find-list",
     attr: { role: "listbox", "aria-label": "Matching mismatches" },
   });
 
   // ── Footer (summary + export) ──────────────────────────────────────────────
-  const footer = differencesPane.createEl("div", { cls: "molbio-smsa-find-footer" });
-  const countEl = footer.createEl("span", {
+  const footer = differencesPane.createDiv({ cls: "molbio-smsa-find-footer" });
+  const countEl = footer.createSpan({
     cls:  "molbio-smsa-find-count",
     text: "— mismatches",
   });
@@ -6156,7 +6196,7 @@ function renderFindPanel(
     mount.setAttribute("role", "presentation");
     activeRowEl = null;
     if (filtered.length === 0) {
-      mount.createEl("div", { cls: "molbio-smsa-find-empty", text: "No differences match the filters." });
+      mount.createDiv({ cls: "molbio-smsa-find-empty", text: "No differences match the filters." });
       listEl.replaceChildren(mount);
       return;
     }
@@ -6165,7 +6205,7 @@ function renderFindPanel(
     for (let filteredPosition = start; filteredPosition < end; filteredPosition++) {
       const mm = filtered[filteredPosition];
       const qStr = mm.quality >= 0 ? String(mm.quality) : "–";
-      const row = mount.createEl("div", {
+      const row = mount.createDiv({
         cls: "molbio-smsa-find-row",
         attr: {
           role: "option",
@@ -6190,13 +6230,13 @@ function renderFindPanel(
         }
         for (const text of impacts.get(mm.alignmentCol) ?? []) row.createSpan({ cls: "molbio-smsa-protein-impact", text });
       }
-      row.createEl("span", { cls: "molbio-smsa-find-row-pos", text: mm.type === "insertion" ? differenceLabel(mm) : `pos ${mm.pos}` });
-      row.createEl("span", { cls: "molbio-smsa-find-row-sep", text: " · " });
-      row.createEl("span", { cls: "molbio-smsa-find-row-type", text: `${mm.tBase}→${mm.rBase}` });
-      row.createEl("span", { cls: "molbio-smsa-find-row-sep", text: " · " });
-      row.createEl("span", { cls: "molbio-smsa-find-row-q", text: `Q${qStr}` });
-      row.createEl("span", { cls: "molbio-smsa-find-row-sep", text: " · " });
-      row.createEl("span", { cls: "molbio-smsa-find-row-read", text: mm.readName });
+      row.createSpan({ cls: "molbio-smsa-find-row-pos", text: mm.type === "insertion" ? differenceLabel(mm) : `pos ${mm.pos}` });
+      row.createSpan({ cls: "molbio-smsa-find-row-sep", text: " · " });
+      row.createSpan({ cls: "molbio-smsa-find-row-type", text: `${mm.tBase}→${mm.rBase}` });
+      row.createSpan({ cls: "molbio-smsa-find-row-sep", text: " · " });
+      row.createSpan({ cls: "molbio-smsa-find-row-q", text: `Q${qStr}` });
+      row.createSpan({ cls: "molbio-smsa-find-row-sep", text: " · " });
+      row.createSpan({ cls: "molbio-smsa-find-row-read", text: mm.readName });
 
       const variantKey = primaryReviewVariantKey(mm);
       const idxInAll = primaryIndexByKey.get(variantKey) ?? -1;
@@ -6544,23 +6584,23 @@ function renderReadDetailsPopover(
 
   // ── Helpers ──────────────────────────────────────────────────────────────────
   function addSection(label: string): HTMLElement {
-    const sec = pop.createEl("div", { cls: "molbio-smsa-popover-section-header" });
+    const sec = pop.createDiv({ cls: "molbio-smsa-popover-section-header" });
     sec.textContent = label;
     return sec;
   }
 
   function addFieldRow(label: string, value: string, valueClass?: string): void {
-    const row = pop.createEl("div", { cls: "molbio-smsa-popover-field-row" });
-    row.createEl("span", { cls: "molbio-smsa-popover-field-label", text: label });
-    row.createEl("span", {
+    const row = pop.createDiv({ cls: "molbio-smsa-popover-field-row" });
+    row.createSpan({ cls: "molbio-smsa-popover-field-label", text: label });
+    row.createSpan({
       cls:  `molbio-smsa-popover-field-value${valueClass ? ` ${valueClass}` : ""}`,
       text: value,
     });
   }
 
   // ── Header ───────────────────────────────────────────────────────────────────
-  const header = pop.createEl("div", { cls: "molbio-smsa-popover-header" });
-  const titleEl = header.createEl("span", {
+  const header = pop.createDiv({ cls: "molbio-smsa-popover-header" });
+  const titleEl = header.createSpan({
     cls:  "molbio-smsa-popover-title",
     text: read.name,
   });
@@ -6643,9 +6683,9 @@ function renderReadDetailsPopover(
     }
 
     const mmCount = readDifferenceCount(read);
-    const mmRow = pop.createEl("div", { cls: "molbio-smsa-popover-field-row" });
-    mmRow.createEl("span", { cls: "molbio-smsa-popover-field-label", text: "Differences:" });
-    const mmValueEl = mmRow.createEl("span", { cls: "molbio-smsa-popover-field-value" });
+    const mmRow = pop.createDiv({ cls: "molbio-smsa-popover-field-row" });
+    mmRow.createSpan({ cls: "molbio-smsa-popover-field-label", text: "Differences:" });
+    const mmValueEl = mmRow.createSpan({ cls: "molbio-smsa-popover-field-value" });
     if (mmCount > 0 && state.openFindPanelForRead) {
       const mmLink = mmValueEl.createEl("button", {
         cls:  "molbio-smsa-popover-mm-link",
@@ -6669,17 +6709,17 @@ function renderReadDetailsPopover(
 
   // ── Quality histogram ─────────────────────────────────────────────────────────
   addSection("Quality histogram");
-  const histWrap = pop.createEl("div", { cls: "molbio-smsa-quality-histogram-wrap" });
+  const histWrap = pop.createDiv({ cls: "molbio-smsa-quality-histogram-wrap" });
   const canvas = histWrap.createEl("canvas", {
     cls:  "molbio-smsa-quality-histogram",
     attr: { "aria-label": "Per-base Phred quality bar chart", role: "img" },
-  }) as HTMLCanvasElement;
+  });
   canvas.width  = 280;
   canvas.height = 60;
   renderQualityHistogram(canvas, read.quality);
 
   // ── Actions footer ───────────────────────────────────────────────────────────
-  const footer = pop.createEl("div", { cls: "molbio-smsa-popover-footer" });
+  const footer = pop.createDiv({ cls: "molbio-smsa-popover-footer" });
 
   const flipBtn = footer.createEl("button", {
     cls:  "molbio-smsa-popover-action-btn",
@@ -6706,13 +6746,13 @@ function renderReadDetailsPopover(
     setPassiveSangerHint(duplicateBtn, "Duplicate read");
     duplicateBtn.textContent = "Duplicate read";
     footer.appendChild(duplicateBtn);
-    duplicateBtn.addEventListener("click", async () => {
+    duplicateBtn.addEventListener("click", viewAction("Duplicate read", async () => {
       if (duplicateBtn.disabled) return;
       duplicateBtn.disabled = true;
       try { await state.duplicateRead?.(read); }
       catch (error) { notify.error("Duplicating read", error); }
       finally { duplicateBtn.disabled = false; }
-    });
+    }));
   }
 
   const copyBtn = footer.createEl("button", {
@@ -6790,20 +6830,20 @@ function renderTemplateTrack(
   state:  MSAViewState,
   cleanups?: (() => void)[],
 ): void {
-  const track = parent.createEl("div", { cls: "molbio-smsa-track molbio-smsa-template-track" });
+  const track = parent.createDiv({ cls: "molbio-smsa-track molbio-smsa-template-track" });
   // min-width ensures the track (containing block for sticky panel) spans the full
   // content width even though it's a block-displayed flex container.
   track.style.minWidth = trackMinWidth(cw);
 
   // Non-interactive spacer: keeps read/template rails aligned without implying a drag/status control.
-  track.createEl("div", {
+  track.createDiv({
     cls:  "molbio-smsa-drag-handle is-template-spacer",
     attr: { "aria-hidden": "true" },
   });
 
   // Left sticky panel
-  const panel = track.createEl("div", { cls: "molbio-smsa-name-panel is-template" });
-  panel.createEl("span", { cls: "molbio-smsa-template-label", text: "Template" });
+  const panel = track.createDiv({ cls: "molbio-smsa-name-panel is-template" });
+  panel.createSpan({ cls: "molbio-smsa-template-label", text: "Template" });
   const templateNameEl = panel.createEl("small", {
     cls:  "molbio-smsa-template-name",
     text: doc.template.name,
@@ -6815,9 +6855,9 @@ function renderTemplateTrack(
   // flex inline overrides the CSS `flex:1; min-width:0` shorthand so the track
   // expands to full content width — required for position:sticky on the name
   // panel to have a wide enough containing block for left-stick to work.
-  const seqWrap = track.createEl("div", { cls: "molbio-smsa-seq-wrap" });
+  const seqWrap = track.createDiv({ cls: "molbio-smsa-seq-wrap" });
   seqWrap.style.flex = `0 0 ${cw}px`;
-  const seqArea = seqWrap.createEl("div", { cls: "molbio-smsa-seq-area" });
+  const seqArea = seqWrap.createDiv({ cls: "molbio-smsa-seq-area" });
   seqArea.style.width = `${cw}px`;
 
   renderTemplateOverviewStrip(seqArea, doc, state.cellPx);
@@ -6831,7 +6871,7 @@ function renderTemplateTrack(
   }
 
   // Expose a rebuild fn so header frame-selector chips can swap the strip
-  (parent as any).__rebuildTranslation = () => {
+  (parent as ViewerBody).__rebuildTranslation = () => {
     // Only the frame strip is a direct child; CDS rows live in a feature lane.
     const old = seqArea.querySelector<HTMLElement>(":scope > .molbio-smsa-translation-lane");
     if (old) {
@@ -6866,7 +6906,7 @@ function renderTemplateTrack(
 function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument, cellPx = BASE_CELL_PX): void {
   const template = doc.template;
   const templateLen = template.sequence.length;
-  const overview = parent.createEl("div", {
+  const overview = parent.createDiv({
     cls: "molbio-smsa-template-overview molbio-smsa-template-overview-strip",
     attr: {
       "aria-hidden": "true",
@@ -6876,10 +6916,10 @@ function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument
   overview.style.width = `${templateLen * cellPx}px`;
   if (templateLen === 0) return;
 
-  const featureLayer = overview.createEl("div", { cls: "molbio-smsa-template-overview-feature-layer" });
+  const featureLayer = overview.createDiv({ cls: "molbio-smsa-template-overview-feature-layer" });
   for (const feature of template.features) {
     for (const featureSeg of buildTemplateFeatureSegments(feature, templateLen, cellPx)) {
-      const segmentEl = featureLayer.createEl("div", {
+      const segmentEl = featureLayer.createDiv({
         cls: "molbio-smsa-template-overview-feature",
         attr: {
           "data-name": feature.name,
@@ -6898,9 +6938,9 @@ function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument
     for (const read of doc.reads) yield* (read.alignment?.mismatchPositions ?? []);
   })();
   const densityBins = buildMismatchDensityBins(mismatchPositions, templateLen, 240);
-  const mismatchLayer = overview.createEl("div", { cls: "molbio-smsa-template-overview-mismatch-layer" });
+  const mismatchLayer = overview.createDiv({ cls: "molbio-smsa-template-overview-mismatch-layer" });
   for (const bin of densityBins) {
-    const seg = mismatchLayer.createEl("div", {
+    const seg = mismatchLayer.createDiv({
       cls: `molbio-smsa-template-overview-mismatch is-${bin.level}`,
       attr: {
         "data-count": String(bin.count),
@@ -6917,7 +6957,7 @@ function renderRuler(
   cellPx = BASE_CELL_PX,
   state?: Pick<MSAViewState, "virtualReferenceLanes" | "bodyEl" | "cellPx">,
 ): void {
-  const ruler = parent.createEl("div", { cls: "molbio-smsa-ruler" });
+  const ruler = parent.createDiv({ cls: "molbio-smsa-ruler" });
   ruler.style.height = `${RULER_HEIGHT}px`;
   const laneWidth = templateLen * cellPx;
   ruler.style.width  = `${laneWidth}px`;
@@ -6997,7 +7037,7 @@ function buildTranslationLane(
   const frames: Array<Exclude<TranslationFrame, "all" | "off">> =
     frame === "all"
       ? [1, 2, 3, -1, -2, -3]
-      : [frame as Exclude<TranslationFrame, "all" | "off">];
+      : [frame];
 
   // For "all" mode, stack 6 strips (each 16px); otherwise single strip
   const ALL_STRIP_H = 16;
@@ -7193,9 +7233,9 @@ function buildCustomTranslationTrack(
     const idx = arr.findIndex(l => l.id === resolved.lane.id);
     if (idx < 0) return;
     arr.splice(idx, 1);
-    const rebuildFn = (body as any).__rebuildCustomTranslations as (() => void) | undefined;
+    const rebuildFn = (body as ViewerBody).__rebuildCustomTranslations;
     if (rebuildFn) rebuildFn();
-    const persistFn = (body as any).__persistCustomTranslations as (() => Promise<void>) | undefined;
+    const persistFn = (body as ViewerBody).__persistCustomTranslations;
     if (!persistFn) return;
     void persistFn().catch((err) => {
       notify.error(
@@ -7559,9 +7599,9 @@ function wireAddLaneDragSelection(
       endBp:   hi,
       onDismiss: () => exitAddLaneMode(body, state),
       onAdded: () => {
-        const rebuildFn = (body as any).__rebuildCustomTranslations as (() => void) | undefined;
+        const rebuildFn = (body as ViewerBody).__rebuildCustomTranslations;
         if (rebuildFn) rebuildFn();
-        const persistFn = (body as any).__persistCustomTranslations as (() => Promise<void>) | undefined;
+        const persistFn = (body as ViewerBody).__persistCustomTranslations;
         if (persistFn) {
           void persistFn().catch((err) => {
             notify.error(
@@ -7726,7 +7766,7 @@ function renderCdsTranslationLane(
   if (cds.length === 0 || templateLen === 0) return null;
   const { stripMap, stripCount, overflowFeatures } = assignFeatureStrips(cds);
   const rowHeight = CDS_INDEX_ROW_HEIGHT + CDS_CODON_ROW_HEIGHT;
-  const lane = parent.createEl("div", {
+  const lane = parent.createDiv({
     cls: "molbio-smsa-feature-lane molbio-smsa-cds-lane",
     attr: { "data-feature-layer": "translations", role: "group" },
   });
@@ -7751,13 +7791,13 @@ function renderCdsTranslationLane(
     const existing = rows.get(strip);
     if (existing) return existing;
     const top = strip * rowHeight;
-    const index = lane.createEl("div", {
+    const index = lane.createDiv({
       cls: "molbio-smsa-cds-index-row",
       attr: { "aria-hidden": "true" },
     });
     index.style.top = `${top}px`;
     index.style.width = laneWidth;
-    const codons = lane.createEl("div", {
+    const codons = lane.createDiv({
       cls: "molbio-smsa-translation-lane is-cds",
       attr: { role: "group" },
     });
@@ -7942,7 +7982,7 @@ function renderFeatureLane(
   const { stripMap, stripCount, overflowFeatures } = assignFeatureStrips(features);
   const laneH = featureLaneHeight(stripCount);
 
-  const lane = parent.createEl("div", {
+  const lane = parent.createDiv({
     cls: `molbio-smsa-feature-lane${layer === "primers" ? " is-primer-lane" : ""}`,
     attr: {
       "data-feature-layer": layer,
@@ -7971,7 +8011,7 @@ function renderFeatureLane(
     const isOverflow = overflowFeatures.includes(feat);
 
     for (const segment of buildTemplateFeatureSegments(feat, template.sequence.length, cellPx)) {
-      const bar = lane.createEl("div", { cls: "molbio-smsa-feature-bar" });
+      const bar = lane.createDiv({ cls: "molbio-smsa-feature-bar" });
       bar.style.left   = `${segment.leftPx}px`;
       bar.style.top    = `${y}px`;
       bar.style.width  = `${segment.widthPx}px`;
@@ -7984,10 +8024,10 @@ function renderFeatureLane(
       setPassiveSangerHint(bar, `${feat.name} (${feat.kind}) ${segment.start}-${segment.end} ${feat.strand === -1 ? "minus" : "plus"}`);
 
       const arrow = feat.strand === -1 ? "◀" : "▶";
-      bar.createEl("span", { cls: "molbio-smsa-feature-arrow", text: arrow });
+      bar.createSpan({ cls: "molbio-smsa-feature-arrow", text: arrow });
 
       // Inline label: always render, visibility controlled by width classes
-      const label = bar.createEl("span", { cls: "molbio-smsa-feature-label", text: feat.name });
+      const label = bar.createSpan({ cls: "molbio-smsa-feature-label", text: feat.name });
       if (segment.widthPx < 30) {
         label.classList.add("is-hidden");
       } else if (segment.widthPx < 80) {
@@ -8035,7 +8075,7 @@ function renderFeatureLane(
       disposeLanePopovers();
       if (togglingClosed) return;
 
-      const popover = host.createEl("div", {
+      const popover = host.createDiv({
         cls: "molbio-smsa-feature-popover",
         attr: {
           id: popoverId,
@@ -8046,17 +8086,17 @@ function renderFeatureLane(
       popover.style.top  = `${y + FEATURE_STRIP_HEIGHT + 4}px`;
       chip.setAttribute("aria-expanded", "true");
 
-      const title = popover.createEl("div", { cls: "molbio-smsa-feature-popover-title", text: "Hidden features" });
+      const title = popover.createDiv({ cls: "molbio-smsa-feature-popover-title", text: "Hidden features" });
       title.setAttribute("aria-hidden", "true");
 
       for (const f of feats) {
-        const row = popover.createEl("div", {
+        const row = popover.createDiv({
           cls: "molbio-smsa-feature-popover-row",
           attr: { role: "listitem" },
         });
-        const swatch = row.createEl("span", { cls: "molbio-smsa-feature-popover-swatch" });
+        const swatch = row.createSpan({ cls: "molbio-smsa-feature-popover-swatch" });
         swatch.dataset.kind = f.kind;
-        row.createEl("span", { text: `${f.name} (${f.start}–${f.end})` });
+        row.createSpan({ text: `${f.name} (${f.start}–${f.end})` });
       }
 
       // Dismiss on outside click
@@ -8099,7 +8139,7 @@ function renderTemplateBaseRow(
   sequence: string,
   state?: Pick<MSAViewState, "virtualReferenceLanes" | "bodyEl" | "cellPx" | "selectedTemplatePos" | "selectedSourceCodon">,
 ): void {
-  const row = parent.createEl("div", { cls: "molbio-smsa-base-row is-template" });
+  const row = parent.createDiv({ cls: "molbio-smsa-base-row is-template" });
   const templateLen = sequence.length;
 
   const renderBaseRange = (startCol0: number, endCol0: number): void => {
@@ -8176,7 +8216,7 @@ function renderConsensusRow(
   const disagreeSet = new Set(disagreements);
   const unresolvedIndelSet = new Set(unresolvedIndels);
 
-  const track = parent.createEl("div", {
+  const track = parent.createDiv({
     cls: "molbio-smsa-track molbio-smsa-consensus-track",
     attr: { role: "group" },
   });
@@ -8185,14 +8225,14 @@ function renderConsensusRow(
   if (!state.showConsensusRow) track.hide();
 
   // Non-interactive spacer: keeps row alignment without implying consensus can be dragged.
-  track.createEl("div", {
+  track.createDiv({
     cls:  "molbio-smsa-drag-handle is-template-spacer",
     attr: { "aria-hidden": "true" },
   });
 
   // Left label panel
-  const panel = track.createEl("div", { cls: "molbio-smsa-name-panel is-consensus" });
-  panel.createEl("span", { cls: "molbio-smsa-consensus-label", text: "Consensus" });
+  const panel = track.createDiv({ cls: "molbio-smsa-name-panel is-consensus" });
+  panel.createSpan({ cls: "molbio-smsa-consensus-label", text: "Consensus" });
   const subtitle = panel.createEl("small", {
     cls:  "molbio-smsa-consensus-subtitle",
     text: unresolvedIndels.length > 0 ? `${unresolvedIndels.length} unresolved indel${unresolvedIndels.length === 1 ? "" : "s"}` : isConsensusOnly ? "Alignment columns" : `vs ${doc.template.name}`,
@@ -8205,9 +8245,9 @@ function renderConsensusRow(
     : `${modeLabel}; disagreements highlighted vs ${doc.template.name}`;
 
   // Right sequence area
-  const seqWrap = track.createEl("div", { cls: "molbio-smsa-seq-wrap" });
+  const seqWrap = track.createDiv({ cls: "molbio-smsa-seq-wrap" });
   seqWrap.style.flex = `0 0 ${cw}px`;
-  const seqArea = seqWrap.createEl("div", { cls: "molbio-smsa-seq-area" });
+  const seqArea = seqWrap.createDiv({ cls: "molbio-smsa-seq-area" });
   seqArea.style.width = `${cw}px`;
 
   if (isConsensusOnly) {
@@ -8230,11 +8270,11 @@ function renderConsensusRow(
       }
       syncSangerSourceCodonSelection(parent, state);
     };
-    (parent as any).__rebuildTranslation = rebuildTranslation;
+    (parent as ViewerBody).__rebuildTranslation = rebuildTranslation;
     rebuildTranslation();
   }
 
-  const row = seqArea.createEl("div", { cls: "molbio-smsa-base-row is-consensus" });
+  const row = seqArea.createDiv({ cls: "molbio-smsa-base-row is-consensus" });
 
   const renderConsensusRange = (startCol0: number, endCol0: number): void => {
     const ownerDoc = row.ownerDocument;
@@ -8386,12 +8426,12 @@ function renderExportMenu(
     },
   });
   setPassiveSangerHint(btn, "Export (FASTA, PNG, SVG, report)");
-  const exportIcon = btn.createEl("span", {
+  const exportIcon = btn.createSpan({
     cls: "molbio-smsa-header-btn-icon",
     attr: { "aria-hidden": "true" },
   });
   setIcon(exportIcon, "download");
-  btn.createEl("span", { cls: "molbio-smsa-header-btn-label", text: "Export" });
+  btn.createSpan({ cls: "molbio-smsa-header-btn-label", text: "Export" });
 
   // ── Dropdown panel ─────────────────────────────────────────────────────────
   // Append to body so position:fixed escapes overflow:clip on .molbio-smsa-root
@@ -8591,7 +8631,7 @@ function renderExportMenu(
         const frames: Array<1 | 2 | 3 | -1 | -2 | -3> =
           state.translationFrame === "all"
             ? [1, 2, 3, -1, -2, -3]
-            : [state.translationFrame as 1 | 2 | 3 | -1 | -2 | -3];
+            : [state.translationFrame];
         const fasta = buildTranslationFasta(
           doc.options.consensusOnly ? "Consensus" : doc.template.name,
           doc.options.consensusOnly ? consensusTranslationBases(computeSangerDocumentConsensus(doc).bases).bases : doc.template.sequence,
@@ -8627,7 +8667,7 @@ function renderExportMenu(
       closeMenu();
     });
 
-    menu.createEl("div", { cls: "molbio-smsa-export-separator", attr: { role: "separator" } });
+    menu.createDiv({ cls: "molbio-smsa-export-separator", attr: { role: "separator" } });
 
     // ── 5. Download PNG snapshot ──────────────────────────────────────────────
     const pngItem = createMenuItem("Download PNG snapshot");
@@ -9247,7 +9287,7 @@ export async function downloadMsaPng(doc: SangerMSADocument, state: MSAViewState
   let privacyLine = 0;
   ctx.fillStyle = "#cccccc"; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
   for (const note of privacy.notices) ctx.fillText(note, 6, canvasH + 14 + privacyLine++ * 18, canvasW - 12);
-  canvas.toBlob(async blob => {
+  canvas.toBlob(viewAction("Export alignment", async blob => {
     if (!blob) return;
     try { await privacy.assertCurrent(); }
     catch (error) { notify.error("Export alignment", error); return; }
@@ -9259,7 +9299,7 @@ export async function downloadMsaPng(doc: SangerMSADocument, state: MSAViewState
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, "image/png");
+  }), "image/png");
 }
 
 /**
@@ -9531,7 +9571,7 @@ function appendReadDragHandle(
   state:    MSAViewState,
   rebuild:  () => void,
 ): void {
-  const handle = document.createElement("div");
+  const handle = track.ownerDocument.createElement("div");
   handle.className = "molbio-smsa-drag-handle";
   handle.setAttribute("aria-label", "Drag to reposition read");
   setPassiveSangerHint(handle, "Drag to reposition");
@@ -9544,21 +9584,16 @@ function appendReadDragHandle(
   track.appendChild(handle);
 
   // Drag affordance dots (subtle visual baseline)
-  const dots = document.createElement("span");
+  const dots = handle.ownerDocument.createElement("span");
   dots.className = "molbio-smsa-drag-dots";
   dots.setAttribute("aria-hidden", "true");
   dots.textContent = "↔";
   handle.appendChild(dots);
 
   // ── Ghost position indicator (appended to body for position:fixed support) ─
-  const ghost = document.createElement("div");
+  const ghost = handle.ownerDocument.createElement("div");
   ghost.className = "molbio-smsa-drag-ghost";
-  document.body.appendChild(ghost);
-  // Cleanup ghost on rebuild/destroy
-  cleanups.push(() => { if (ghost.parentNode) ghost.remove(); });
-
-  // ── Drag logic ────────────────────────────────────────────────────────────
-  wireDragHandle(handle, ghost, track, read, doc, state, rebuild);
+  cleanups.push(wireDragHandle(handle, ghost, track, read, doc, state, rebuild));
 }
 
 
@@ -9570,27 +9605,39 @@ function wireDragHandle(
   doc:     SangerMSADocument,
   state:   MSAViewState,
   rebuild: () => void,
-): void {
-  let isDragging    = false;
+): () => void {
+  let disposed = false;
+  let dragDocument: Document | null = null;
+  let stopMigration: (() => void) | undefined;
   let pointerId     = -1;
   let startClientX  = 0;
   let startOffset   = 0; // template position at drag start (1-based)
   let currentDxBp   = 0;
 
   function cancelDrag(): void {
-    if (!isDragging) return;
-    isDragging = false;
-    handle.releasePointerCapture(pointerId);
+    if (!dragDocument) return;
+    dragDocument.defaultView?.removeEventListener("blur", cancelDrag);
+    dragDocument.defaultView?.removeEventListener("pagehide", cancelDrag);
+    dragDocument = null;
+    stopMigration?.();
+    stopMigration = undefined;
+    try {
+      if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+    } catch {
+      // The browser can release capture as a track is removed.
+    }
     track.classList.remove("is-dragging");
     // Reset transform on seq-wrap
     const seqWrap = track.querySelector<HTMLElement>(".molbio-smsa-seq-wrap");
     if (seqWrap) seqWrap.style.removeProperty("transform");
-    ghost.classList.remove("is-visible");
-    document.removeEventListener("keydown", onKeyDown);
+    ghost.remove();
   }
 
   function commitDrag(dxBp: number): void {
-    commitStart(startOffset + dxBp);
+    const canCommit = handle.isConnected && dragDocument === handle.ownerDocument;
+    // Rebuilding removes this handle synchronously. End the gesture first.
+    cancelDrag();
+    if (canCommit && dxBp !== 0) commitStart(startOffset + dxBp);
   }
 
   function commitStart(nextStart: number): void {
@@ -9626,21 +9673,11 @@ function wireDragHandle(
     state.persistManualOffsets?.(false, undefined, true);
   }
 
-  function onKeyDown(e: KeyboardEvent): void {
-    if (e.key === "Escape") {
-      cancelDrag();
-    } else if (e.key === "Enter") {
-      commitDrag(currentDxBp);
-      isDragging = false;
-      document.removeEventListener("keydown", onKeyDown);
-    }
-  }
-
   handle.addEventListener("pointerdown", (e: PointerEvent) => {
-    if (e.button !== 0) return;
+    if (disposed || dragDocument || !handle.isConnected || e.button !== 0) return;
     e.preventDefault();
     handle.focus({ preventScroll: true });
-    isDragging   = true;
+    if (disposed || !handle.isConnected) return;
     pointerId    = e.pointerId;
     startClientX = e.clientX;
     startOffset  = read.alignment.templateStart > 0
@@ -9648,17 +9685,21 @@ function wireDragHandle(
       : 1;
     currentDxBp  = 0;
 
-    handle.setPointerCapture(pointerId);
+    try { handle.setPointerCapture(pointerId); } catch { return; }
+    dragDocument = handle.ownerDocument;
+    dragDocument.defaultView?.addEventListener("blur", cancelDrag);
+    dragDocument.defaultView?.addEventListener("pagehide", cancelDrag);
+    stopMigration = handle.onWindowMigrated?.(cancelDrag);
     track.classList.add("is-dragging");
+    dragDocument.body.appendChild(ghost);
     ghost.classList.add("is-visible");
     ghost.style.left = `${e.clientX + 12}px`;
     ghost.style.top  = `${e.clientY - 20}px`;
     ghost.textContent = `pos ${startOffset}`;
-    document.addEventListener("keydown", onKeyDown);
   });
 
   handle.addEventListener("pointermove", (e: PointerEvent) => {
-    if (!isDragging || e.pointerId !== pointerId) return;
+    if (!dragDocument || e.pointerId !== pointerId) return;
     const dx   = e.clientX - startClientX;
     currentDxBp = Math.round(dx / state.cellPx);
     const proposed = Math.max(1, startOffset + currentDxBp);
@@ -9675,27 +9716,27 @@ function wireDragHandle(
   });
 
   handle.addEventListener("pointerup", (e: PointerEvent) => {
-    if (!isDragging || e.pointerId !== pointerId) return;
+    if (!dragDocument || e.pointerId !== pointerId) return;
     const dx   = e.clientX - startClientX;
-    currentDxBp = Math.round(dx / state.cellPx);
-    isDragging = false;
-    handle.releasePointerCapture(pointerId);
-    track.classList.remove("is-dragging");
-    ghost.classList.remove("is-visible");
-    document.removeEventListener("keydown", onKeyDown);
-
-    if (currentDxBp !== 0) {
-      commitDrag(currentDxBp);
-    } else {
-      // No movement: restore transform
-      const seqWrap = track.querySelector<HTMLElement>(".molbio-smsa-seq-wrap");
-      if (seqWrap) seqWrap.style.removeProperty("transform");
-    }
+    commitDrag(Math.round(dx / state.cellPx));
   });
 
-  handle.addEventListener("pointercancel", () => cancelDrag());
+  const onCaptureEnd = (e: PointerEvent) => {
+    if (e.pointerId === pointerId) cancelDrag();
+  };
+  handle.addEventListener("pointercancel", onCaptureEnd);
+  handle.addEventListener("lostpointercapture", onCaptureEnd);
+  handle.addEventListener("blur", cancelDrag);
 
   handle.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (disposed || !handle.isConnected) return;
+    if (dragDocument && (e.key === "Escape" || e.key === "Enter")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") cancelDrag();
+      else commitDrag(currentDxBp);
+      return;
+    }
     const currentStart = read.alignment.templateStart > 0
       ? read.alignment.templateStart
       : 1;
@@ -9725,8 +9766,13 @@ function wireDragHandle(
     if (nextStart === null) return;
     e.preventDefault();
     e.stopPropagation();
+    cancelDrag();
     commitStart(nextStart);
   });
+  return () => {
+    disposed = true;
+    cancelDrag();
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -10210,7 +10256,7 @@ function renderReadContent(
 
   if (a.templateStart <= 0) {
     // Unaligned: show the raw sequence with no offset
-    const row = seqArea.createEl("div", { cls: "molbio-smsa-base-row is-read is-unaligned" });
+    const row = seqArea.createDiv({ cls: "molbio-smsa-base-row is-read is-unaligned" });
     const threshold = doc.options.qualityThreshold;
     for (let i = 0; i < read.sequence.length; i++) {
       const base = read.sequence[i].toUpperCase();
@@ -10219,14 +10265,14 @@ function renderReadContent(
       const cls: string[] = ["molbio-smsa-cell"];
       if (base === "N") cls.push("is-n-base");
       if (q >= 0 && q < threshold) cls.push("is-low-quality");
-      const span = row.createEl("span", { cls: cls.join(" "), text: displayBase });
+      const span = row.createSpan({ cls: cls.join(" "), text: displayBase });
       if (base === "N") {
         setPassiveSangerHint(span, `Position ${i + 1} · N base (ambiguous)`);
       } else if (q >= 0 && q < threshold) {
         setPassiveSangerHint(span, `Position ${i + 1} · ${base} · q=${q} (below threshold ${threshold})`);
       }
     }
-    seqArea.createEl("div", {
+    seqArea.createDiv({
       cls:  "molbio-smsa-unaligned-note",
       text: doc.options.consensusOnly ? "Could not align to consensus" : "Could not align to template",
     });
@@ -10236,7 +10282,7 @@ function renderReadContent(
   const offsetX = readOffsetPx(a, state.cellPx);
 
   // ── Base row ──────────────────────────────────────────────────────────────
-  const row = seqArea.createEl("div", { cls: "molbio-smsa-base-row is-read uses-template-coordinates" });
+  const row = seqArea.createDiv({ cls: "molbio-smsa-base-row is-read uses-template-coordinates" });
   row.style.marginLeft  = `${offsetX}px`;
   const rowWidthPx = Math.max(1, alignedDisplaySpanColumns(a)) * state.cellPx;
   row.style.width       = `${rowWidthPx}px`;
@@ -10281,7 +10327,7 @@ function renderReadContent(
       const qualitySuffix = qualities.length > 0
         ? ` · Q${Math.min(...qualities)}–${Math.max(...qualities)}`
         : "";
-      const span = row.createEl("span", {
+      const span = row.createSpan({
         cls: "molbio-smsa-cell is-insert is-insert-run molbio-smsa-canvas-mm",
         text: markerText,
         attr: {
@@ -10320,7 +10366,7 @@ function renderReadContent(
 
     if (cell.quality >= 0 && cell.quality < threshold) cls.push("is-low-quality");
 
-    const span = row.createEl("span", {
+    const span = row.createSpan({
       cls: cls.join(" "),
       text: displayBaseForQuality(base, cell.quality, threshold),
     });
@@ -10387,7 +10433,7 @@ function renderCanvasReadContent(
     (isUnaligned ? cells.length : alignedDisplaySpanColumns(a)) * state.cellPx,
   );
 
-  const row = seqArea.createEl("div", {
+  const row = seqArea.createDiv({
     cls: `molbio-smsa-base-row is-read is-canvas-lane${isUnaligned ? " is-unaligned" : ""}`,
     attr: { role: "group" },
   });
@@ -10411,7 +10457,7 @@ function renderCanvasReadContent(
   registerCanvasReadLane(row, canvas, cells, state, offsetX, laneWidth, threshold);
 
   if (isUnaligned) {
-    seqArea.createEl("div", {
+    seqArea.createDiv({
       cls:  "molbio-smsa-unaligned-note",
       text: doc.options.consensusOnly ? "Could not align to consensus" : "Could not align to template",
     });
@@ -10570,7 +10616,7 @@ function renderCanvasMismatchMarkers(
         : doc.template.sequence[Math.max(0, first.templatePos - 1)]?.toUpperCase() ?? "?";
       const readBase = first.isGap ? "-" : first.readBase;
       const typeClass = type === "insertion" ? "is-insert" : type === "deletion" ? "is-gap" : "is-mismatch";
-      const marker = row.createEl("span", {
+      const marker = row.createSpan({
         cls: `molbio-smsa-canvas-mm ${typeClass}`,
         attr: {
           ...(bin.exact ? { "data-alignment-col": String(first.alignmentCol) } : {}),
@@ -10934,12 +10980,12 @@ function renderTraceQualityBackdrop(
   }
   if (bands.length === 0) return;
 
-  const layer = area.createEl("div", { cls: "molbio-smsa-trace-q-backdrop" });
+  const layer = area.createDiv({ cls: "molbio-smsa-trace-q-backdrop" });
   layer.style.width = `${canvasWidth}px`;
   layer.style.height = `${TRACE_HEIGHT}px`;
 
   for (const band of bands) {
-    const el = layer.createEl("div", { cls: `molbio-smsa-trace-q-band is-q-${band.tier}` });
+    const el = layer.createDiv({ cls: `molbio-smsa-trace-q-band is-q-${band.tier}` });
     el.style.left = `${band.startCol * cellPx}px`;
     el.style.width = `${Math.max(cellPx, (band.endCol - band.startCol + 1) * cellPx)}px`;
   }
@@ -10968,7 +11014,7 @@ function renderTraceOverlay(
   // sits exactly under the base row (which is also alignedRead.length cells wide).
   const alignedColCount = alignedDisplaySpanColumns(a);
 
-  const area = seqArea.createEl("div", { cls: "molbio-smsa-trace-area" });
+  const area = seqArea.createDiv({ cls: "molbio-smsa-trace-area" });
   area.style.marginLeft = `${offsetX}px`;
   // A trace draws its own coordinate strip only when the view has no ruler
   // (traceDomBudgets gives it no labels otherwise).
@@ -10980,7 +11026,7 @@ function renderTraceOverlay(
     // Unclipped, so the note holds beside the name panel as the body scrolls.
     area.style.removeProperty("margin-left");
     area.classList.add("is-unaligned");
-    area.createEl("div", {
+    area.createDiv({
       cls:  "molbio-smsa-no-trace-indicator is-unplaced",
       text: "No trace to place: the read does not align to the reference.",
     });
@@ -10988,7 +11034,7 @@ function renderTraceOverlay(
   }
 
   if (!read.trace || !read.trace.ok || read.trace.traceLength === 0 || read.trace.channels.size === 0) {
-    area.createEl("div", {
+    area.createDiv({
       cls:  "molbio-smsa-no-trace-indicator",
       text: "No chromatogram data.",
     });
@@ -11064,7 +11110,7 @@ function renderTraceOverlay(
     ? computeAlignedChromatogramLayout(read.trace, anchors, canvasWidth, TRACE_HEIGHT, read.alignment.circularReferenceLength, yGain)
     : computeChromatogramLayout(read.trace, traceOptions);
 
-  const host = area.createEl("div", { cls: "molbio-smsa-chrom-host" });
+  const host = area.createDiv({ cls: "molbio-smsa-chrom-host" });
   host.style.width  = `${canvasWidth}px`;
   host.style.height = `${TRACE_HEIGHT}px`;
   // Honesty for synthesized traces is carried by the always-visible gutter
@@ -11090,7 +11136,7 @@ function renderTraceOverlay(
 
   // ── Low-quality crosshatch overlay ────────────────────────────────────────
   if (qualityThreshold > 0 && read.quality.some(q => q >= 0 && q < qualityThreshold)) {
-    const lqLayer = area.createEl("div", { cls: "molbio-smsa-lq-overlay" });
+    const lqLayer = area.createDiv({ cls: "molbio-smsa-lq-overlay" });
     lqLayer.style.width  = `${canvasWidth}px`;
     lqLayer.style.height = `${TRACE_HEIGHT}px`;
     const lowQualityBins = buildBoundedIndexedValueBins(
@@ -11106,7 +11152,7 @@ function renderTraceOverlay(
       markerBudget,
     );
     for (const bin of lowQualityBins) {
-      const stripe = lqLayer.createEl("div", { cls: "molbio-smsa-lq-stripe" });
+      const stripe = lqLayer.createDiv({ cls: "molbio-smsa-lq-stripe" });
       stripe.style.left  = `${bin.start * cellPx}px`;
       stripe.style.width = `${Math.max(cellPx, (bin.end - bin.start + 1) * cellPx)}px`;
       stripe.dataset.count = String(bin.count);
@@ -11120,7 +11166,7 @@ function renderTraceOverlay(
   }
 
   // ── Quality bar strip below the trace ─────────────────────────────────────
-  const qualBar = area.createEl("div", { cls: "molbio-smsa-qual-bar-row" });
+  const qualBar = area.createDiv({ cls: "molbio-smsa-qual-bar-row" });
   qualBar.style.width    = `${canvasWidth}px`;
   qualBar.style.height   = `${QUAL_BAR_HEIGHT}px`;
 
@@ -11141,7 +11187,7 @@ function renderTraceOverlay(
     const pct = Math.min(1, displayQ / 40);
     // Classification uses the minimum score in an aggregate so a narrow
     // low-quality pocket is never painted as trustworthy.
-    const bar = qualBar.createEl("div", {
+    const bar = qualBar.createDiv({
       cls: `molbio-smsa-qual-bar ${qualityBarClass(bin.minValue, qualityThreshold)}`,
       attr: {
         "data-count": String(bin.count),
@@ -11162,7 +11208,7 @@ function renderTraceOverlay(
 
   // ── Position label strip — template coordinates every 10 bp ───────────────
   if (!showPosStrip) return;
-  const posStrip = area.createEl("div", { cls: "molbio-smsa-trace-pos-strip" });
+  const posStrip = area.createDiv({ cls: "molbio-smsa-trace-pos-strip" });
   posStrip.style.width = `${canvasWidth}px`;
   const templateSpan = Math.max(1, displayEnd - displayStart + 1);
   const labelBudget = positionLabelBudget;
@@ -11174,7 +11220,7 @@ function renderTraceOverlay(
     const colIdx = pos - displayStart;
     const xPx = colIdx * cellPx;
     if (xPx < 0 || xPx > canvasWidth) continue;
-    const tick = posStrip.createEl("span", {
+    const tick = posStrip.createSpan({
       cls:  "molbio-smsa-trace-pos-label",
       text: String(pos),
     });
@@ -11194,7 +11240,7 @@ function renderCoverageMap(
   state:  MSAViewState,
   body:   HTMLElement,
 ): void {
-  const track = parent.createEl("div", {
+  const track = parent.createDiv({
     cls:  "molbio-smsa-track molbio-smsa-coverage-track",
     attr: { role: "region" },
   });
@@ -11207,22 +11253,22 @@ function renderCoverageMap(
   track.style.minWidth = trackMinWidth(cw);
 
   // Non-interactive spacer: keeps coverage aligned with draggable read rows.
-  track.createEl("div", {
+  track.createDiv({
     cls:  "molbio-smsa-drag-handle is-template-spacer",
     attr: { "aria-hidden": "true" },
   });
 
   // Left panel label
-  const panel = track.createEl("div", { cls: "molbio-smsa-name-panel is-coverage" });
-  panel.createEl("span", { cls: "molbio-smsa-coverage-label", text: "Coverage" });
+  const panel = track.createDiv({ cls: "molbio-smsa-name-panel is-coverage" });
+  panel.createSpan({ cls: "molbio-smsa-coverage-label", text: "Coverage" });
 
   // Right seq area — flex inline for containing-block width (same as read tracks)
-  const seqWrap = track.createEl("div", { cls: "molbio-smsa-seq-wrap" });
+  const seqWrap = track.createDiv({ cls: "molbio-smsa-seq-wrap" });
   seqWrap.style.flex = `0 0 ${cw}px`;
-  const seqArea = seqWrap.createEl("div", { cls: "molbio-smsa-seq-area" });
+  const seqArea = seqWrap.createDiv({ cls: "molbio-smsa-seq-area" });
   seqArea.style.width = `${cw}px`;
 
-  const covBody = seqArea.createEl("div", {
+  const covBody = seqArea.createDiv({
     cls: "molbio-smsa-coverage-body",
     attr: { role: "slider", tabindex: "0" },
   });
@@ -11287,7 +11333,7 @@ function renderCoverageMap(
   });
 
   // Full template bar (background)
-  covBody.createEl("div", { cls: "molbio-smsa-cov-template" });
+  covBody.createDiv({ cls: "molbio-smsa-cov-template" });
 
   // Per-read bars
   const acceptedReadCount = Math.max(1, doc.reads.filter(read => !read.viewState.hidden && isAcceptedAlignment(read.alignment)).length);
@@ -11311,7 +11357,7 @@ function renderCoverageMap(
     const spans = sangerReferenceSegments(a, doc.template);
     const coverageLabel = spans.map((span) => `${span.start}–${span.end}`).join(" and ");
     const bars = spans.map((span) => {
-      const bar = covBody.createEl("div", {
+      const bar = covBody.createDiv({
         cls: `molbio-smsa-cov-read${state.selectedReadId === read.id ? " is-selected-read" : ""}`,
         attr: {
           role: "button",
@@ -11334,7 +11380,7 @@ function renderCoverageMap(
           stackIndex < acceptedReadCount - 1 ? pitch : null,
         ));
       }
-      bar.createEl("span", { cls: "molbio-smsa-bar-hit", attr: { "aria-hidden": "true" } });
+      bar.createSpan({ cls: "molbio-smsa-bar-hit", attr: { "aria-hidden": "true" } });
       bar.style.opacity = read.viewState.hidden ? "0.3" : "1";
       setPassiveSangerHint(bar, `${read.name} · ${coverageLabel} · ${(a.pairwiseIdentity * 100).toFixed(1)}%`);
       bar.dataset.readId = read.id;
@@ -11357,7 +11403,7 @@ function renderCoverageMap(
       const isCurrent = activeMismatch?.readId === read.id
         && activeMismatch.pos >= bin.start
         && activeMismatch.pos <= bin.end;
-      const tick = covBody.createEl("div", {
+      const tick = covBody.createDiv({
         cls: `molbio-smsa-cov-mm-tick${isCurrent ? " is-current-mismatch" : ""}`,
         attr: {
           "data-read-id": read.id,

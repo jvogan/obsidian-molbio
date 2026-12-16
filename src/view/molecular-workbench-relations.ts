@@ -38,7 +38,6 @@ import { FASTA_IMPORT_EXTENSIONS, GENBANK_IMPORT_EXTENSIONS } from "./sequence-f
 import { isGeneratedFolderPath } from "../molbio-folders";
 import type {
   ConnectionsEdge,
-  ConnectionsLens,
   ConnectionsNode,
   NotebookConnectionsView,
 } from "../notebook-connections";
@@ -468,7 +467,7 @@ async function readRelationNoteFacts(app: App, file: TFile): Promise<RelationNot
   const cached = stamp ? cache.get(file.path) : undefined;
   if (cached && cached.stamp === stamp) return cached.facts;
 
-  const cachedFrontmatter = (app.metadataCache?.getFileCache?.(file)?.frontmatter ?? null) as Record<string, unknown> | null;
+  const cachedFrontmatter: Record<string, unknown> | null = app.metadataCache?.getFileCache?.(file)?.frontmatter ?? null;
   let facts: RelationNoteFacts;
   if (!/\.md$/i.test(file.path)) {
     facts = { kind: classifyNotebookKind({ frontmatter: null, path: file.path }), plasmidName: null };
@@ -933,7 +932,7 @@ function typeForRelation(
   return "note";
 }
 
-function sourceLabel(source: ConnectionsLens | string): string {
+function sourceLabel(source: string): string {
   if (source === "lineage") return "Parent links";
   if (source === "deps") return "Cloning history";
   if (source === "notebook") return "Notebook";

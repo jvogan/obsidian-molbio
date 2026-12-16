@@ -19,7 +19,7 @@
  */
 import { isVerifiedMsaReview, msaReviewState } from "./vault-metadata";
 import { loadSangerReviewEvidenceHashes, sangerReferenceFingerprints } from "./view/sanger-msa/sanger-msa-document";
-import type { App, TFile } from "obsidian";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import type { VaultFactsPerFileCache } from "./vault-facts-per-file-cache";
 import type { NotebookGraphLink, NotebookNoteFact } from "./notebook-graph";
 import { extractLineageParentsFromBody, extractLineageParentAssertions } from "./plasmid/lineage-canvas";
@@ -175,7 +175,7 @@ export function buildPathLookup(
     if (!pathsByIdentity) {
       pathsByIdentity = new Map();
       for (const [path, file] of filesByPath) {
-        const frontmatter = (app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null;
+        const frontmatter = (app.metadataCache.getFileCache(file)?.frontmatter ?? null);
         const isInventory = String(frontmatter?.["molbio-kind"] ?? "").trim().toLowerCase() === "inventory";
         const { molbio, inventory } = noteIdentityKeys(frontmatter, isInventory);
         for (const key of [...molbio, ...inventory]) pathsByIdentity.set(key, [...(pathsByIdentity.get(key) ?? []), path]);
@@ -322,7 +322,7 @@ export function collectNotebookFacts(app: App, input: CollectFactsInput, include
     const sourceFrontmatter = input.frontmatterByPath;
     const fm = sourceFrontmatter?.has(path)
       ? sourceFrontmatter.get(path) ?? null
-      : (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+      : (cache?.frontmatter ?? null);
     // Keep quarantine enforcement at the shared collector boundary. Some
     // callers intentionally pass every Markdown path (for example the
     // Visualize hub), while others pre-filter candidates; neither should be
@@ -861,18 +861,18 @@ function getFileByPath(app: App, rawPath: string): TFile | null {
   const trimmed = rawPath.trim();
   if (!trimmed) return null;
   const direct = app.vault.getAbstractFileByPath(trimmed);
-  if (direct && isFile(direct)) return direct as TFile;
+  if (direct && isFile(direct)) return direct;
   // Try with .md appended for bare names.
   if (!/\.[a-z0-9]+$/i.test(trimmed)) {
     const withMd = app.vault.getAbstractFileByPath(`${trimmed}.md`);
-    if (withMd && isFile(withMd)) return withMd as TFile;
+    if (withMd && isFile(withMd)) return withMd;
   }
   return null;
 }
 
-function isFile(value: unknown): boolean {
+function isFile(value: TAbstractFile | null): value is TFile {
   if (!value || typeof value !== "object") return false;
-  const obj = value as { extension?: unknown; basename?: unknown; path?: unknown };
+  const obj: { extension?: unknown; basename?: unknown; path?: unknown } = value;
   return typeof obj.path === "string" && typeof obj.basename === "string" && typeof obj.extension === "string";
 }
 

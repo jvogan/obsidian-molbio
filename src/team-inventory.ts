@@ -4,6 +4,7 @@ import { normalizeInventoryIdentity, parseInventoryItemMarkdown, type InventoryI
 import { teamInventoryCanonical, type TeamInventoryStore } from "./team-inventory-store";
 import { canonicalInventoryStockList } from "./notebook-inventory-import";
 import { inventoryReason } from "./inventory-reason";
+import { asError } from "./util/safe-error";
 
 export const INTERRUPTED_APPLY = "Applying this request was interrupted, so it was not recorded as applied. If the status box names its stock note, compare it on the Review tab.";
 export const TEAM_INVENTORY_OTHER_HUB = "This team hub's record is missing an answer it signed. Another computer may be running as the hub, or this record came from an older copy.";
@@ -569,7 +570,7 @@ export class TeamInventoryCoordinator {
     const { authority, principal } = await this.actor(context, "apply");
     return serialize(this.options.store.identity, async () => {
       const state = await this.state(), results: TeamInventoryRecord[] = [];
-      let failure: unknown;
+      let failure: Error | undefined;
       for (const record of state.records.values()) {
         if (!record.executing || !record.plan) continue;
         if (record.receipt) {
@@ -582,8 +583,8 @@ export class TeamInventoryCoordinator {
           await this.options.store.append({ type: "conflict", requestId: record.request.requestId, error } satisfies Event);
           results.push({ ...record, status: "conflict", executing: false, error }); continue;
         }
-        const observed = await this.options.executor.inspect(record.plan).catch(error => {
-          if (unreadableNow(error)) { failure ??= error; return null; }
+        const observed = await this.options.executor.inspect(record.plan).catch((error: unknown) => {
+          if (unreadableNow(error)) { failure ??= asError(error, "The file cannot be read right now."); return null; }
           return { state: "uncertain" as const, detail: INTERRUPTED_APPLY };
         });
         if (!observed) continue;

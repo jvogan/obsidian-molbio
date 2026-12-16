@@ -423,7 +423,7 @@ function validateCrossrefWork(
   expected: Extract<LocalModuleFixtureOutputExpectation, { kind: "crossref-work" }>,
 ): LocalModuleFixtureValidation {
   if (!raw || typeof raw !== "object") return fixtureValidation(false, `${fixture.label}: the reply was not a Crossref record.`);
-  const citation = crossrefWorkToCitation(raw as Parameters<typeof crossrefWorkToCitation>[0]);
+  const citation = crossrefWorkToCitation(raw);
   const doi = normalizeDoiInput(citation.doi);
   if (doi !== normalizeDoiInput(expected.doi)) {
     return fixtureValidation(false, `${fixture.label}: Crossref answered for ${citation.doi ?? "no DOI"}, not ${expected.doi}.`);

@@ -95,7 +95,7 @@ export function installLinearControlsStackBoundary(
   ResizeObserverImpl?: ResizeObserverConstructorLike,
 ): () => void {
   const Impl = ResizeObserverImpl
-    ?? (typeof ResizeObserver === "function" ? (ResizeObserver as ResizeObserverConstructorLike) : undefined);
+    ?? (typeof ResizeObserver === "function" ? ResizeObserver : undefined);
   if (!Impl) return () => {};
 
   let pinned: number | null = null;

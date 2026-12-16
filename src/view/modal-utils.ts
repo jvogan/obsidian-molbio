@@ -114,12 +114,12 @@ export function captureAndRestoreFocus(modal: Modal): void {
     const active = ownerDocument?.activeElement ?? null;
     const HTMLElementCtor = ownerDocument?.defaultView?.HTMLElement;
     opener = HTMLElementCtor && active instanceof HTMLElementCtor
-      ? active as HTMLElement
+      ? active
       : null;
     return originalOnOpen?.();
   };
 
-  modal.onClose = function patchedOnClose(): void | Promise<void> {
+  modal.onClose = function patchedOnClose(): void {
     const result = originalOnClose?.();
     // Restore only if the opener is still attached to the DOM and is
     // still focusable. Use the modal's owner document so a pop-out opener is

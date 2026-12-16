@@ -9,14 +9,58 @@ import { hasPublicFragmentEvidence } from "../addons/gbrain/src/fragment-evidenc
  * native operation witness in place.
  */
 
-import { createPublicSequenceIndex as createSharedPublicSequenceIndex, addPublicSequenceNote, finishPublicSequenceIndex, privateSequenceKmersOutsideWhitelist, publicSequenceSourcesByPath, privateSequenceMatches, publicReferenceProseSource, publicReferenceProseValue, sequenceMolecules, exactPublicDnaSpans } from "../addons/gbrain/src/public-sequence-policy.mjs";
+import {
+  createPublicSequenceIndex as createSharedPublicSequenceIndex,
+  addPublicSequenceNote,
+  finishPublicSequenceIndex,
+  privateSequenceKmersOutsideWhitelist,
+  publicSequenceSourcesByPath,
+  privateSequenceMatches,
+  publicReferenceProseSource,
+  publicReferenceProseValue as sharedPublicReferenceProseValue,
+  sequenceMolecules as sharedSequenceMolecules,
+  exactPublicDnaSpans,
+} from "../addons/gbrain/src/public-sequence-policy.mjs";
 import { classifyNotebookKind } from "./notebook-classify";
 import { SAMPLE_PLASMIDS } from "./sample-plasmids";
 import { CURATED_PUBLIC_SEQUENCES } from "../addons/gbrain/src/public-sequence-corpus.mjs";
 import { privateSourceBiologicalSequenceRuns as readPrivateBiologicalSequenceRuns } from "../addons/gbrain/src/private-sequence-evidence.mjs";
-import { PRIVATE_DNA_WIDTH, withholdGenBankArchives, projectGenBankArchives, maskFencedCode, indentedCodeRanges, readGenBankArchiveEvidence, privateGenBankArchiveReviewReason, biologicalSequenceKmers, privateBiologicalSequenceMatches, privateBiologicalSequenceMatchWitness } from "../addons/gbrain/src/genbank-archive-privacy.mjs";
-import { privateProseSpans, privateFrontmatterProseSpans, normalizePrivateProse, distinctivePrivateIdentifiers, PUBLIC_SOURCE_IDENTIFIER_LABELS, normalizePrivateProseWithOffsets, distinctivePrivateHeadings, isCommonShortPrivateIdentity, privateReferenceLinks, publicReferenceRanges, privateProseExactTerms, addPrivateRuns, privateRunRanges, privateRunTexts, privateFrontmatterRunTexts } from "../addons/gbrain/src/private-prose.mjs";
-import { decodedPrivacyText, markdownPlainText, publishedPrivacyText, isUrlOnlyProse, stripMarkdownComments, privacyYamlBodies } from "../addons/gbrain/src/markdown-plain-text.mjs";
+import {
+  PRIVATE_DNA_WIDTH,
+  withholdGenBankArchives as sharedWithholdGenBankArchives,
+  projectGenBankArchives as sharedProjectGenBankArchives,
+  maskFencedCode as sharedMaskFencedCode,
+  indentedCodeRanges,
+  readGenBankArchiveEvidence,
+  privateGenBankArchiveReviewReason,
+  biologicalSequenceKmers,
+  privateBiologicalSequenceMatches,
+  privateBiologicalSequenceMatchWitness,
+} from "../addons/gbrain/src/genbank-archive-privacy.mjs";
+import {
+  privateProseSpans as sharedPrivateProseSpans,
+  privateFrontmatterProseSpans as sharedPrivateFrontmatterProseSpans,
+  normalizePrivateProse,
+  distinctivePrivateIdentifiers as sharedDistinctivePrivateIdentifiers,
+  PUBLIC_SOURCE_IDENTIFIER_LABELS,
+  normalizePrivateProseWithOffsets,
+  distinctivePrivateHeadings as sharedDistinctivePrivateHeadings,
+  isCommonShortPrivateIdentity,
+  privateReferenceLinks,
+  publicReferenceRanges as sharedPublicReferenceRanges,
+  privateProseExactTerms as sharedPrivateProseExactTerms,
+  addPrivateRuns,
+  privateRunRanges as sharedPrivateRunRanges,
+  privateRunTexts as sharedPrivateRunTexts,
+  privateFrontmatterRunTexts as sharedPrivateFrontmatterRunTexts,
+} from "../addons/gbrain/src/private-prose.mjs";
+import {
+  decodedPrivacyText as sharedDecodedPrivacyText,
+  publishedPrivacyText,
+  isUrlOnlyProse,
+  stripMarkdownComments,
+  privacyYamlBodies as sharedPrivacyYamlBodies,
+} from "../addons/gbrain/src/markdown-plain-text.mjs";
 import { redactCredentialUrls } from "../addons/gbrain/src/artifact-url-privacy.mjs";
 import { isResearchArtifactPrivate, isResearchFrontmatterPrivate, isResearchObjectPrivate } from "./notebook-research";
 import { KEYS_BY_KIND, MSA_VERIFICATION_SNAPSHOT_KEYS } from "./molbio-relation-keys";
@@ -31,6 +75,39 @@ import { portableSourcePathReason } from "./portable-path";
 import { isAlias, isMap, isScalar, isSeq, parseDocument } from "./plasmid/yaml-browser";
 import { createNotebookExportLinkpathResolver } from "./notebook-export-link-resolution";
 import { isAgentLedgerPath } from "./agent-write-ledger";
+
+// The shared JavaScript text helpers return UTF-16 offsets into the source.
+// Keep those offsets distinct from the normalized text used during matching.
+interface MappedPrivacyText {
+  text: string;
+  originalOffset: (offset: number, end?: boolean) => number;
+}
+interface PrivacyTextRange {
+  start: number;
+  end: number;
+}
+interface PrivacyLinkRange extends PrivacyTextRange {
+  destination: string;
+  image?: boolean;
+}
+type PrivacyFrontmatter = Record<string, unknown> | null;
+type SourceMolecule = Parameters<typeof import("../addons/gbrain/src/public-sequence-policy.mjs").isVerifiedPublicMolecule>[0];
+const sequenceMolecules: (source: string) => Array<SourceMolecule & PrivacyTextRange> = sharedSequenceMolecules;
+const publicReferenceProseValue: (fields: PrivacyFrontmatter, policy: NotebookExportPublicSequenceWhitelist) => PrivacyFrontmatter = sharedPublicReferenceProseValue;
+const projectGenBankArchives: (source: string) => { text: string; needsReview: boolean } = sharedProjectGenBankArchives;
+const decodedPrivacyText: (source: string) => MappedPrivacyText = sharedDecodedPrivacyText;
+const maskFencedCode: (source: string) => string = sharedMaskFencedCode;
+const withholdGenBankArchives: (source: string) => string = sharedWithholdGenBankArchives;
+const privacyYamlBodies: (source: string) => Iterable<MappedPrivacyText & { kind: string }> = sharedPrivacyYamlBodies;
+const distinctivePrivateIdentifiers: (source: string, fields: Record<string, unknown>) => string[] = sharedDistinctivePrivateIdentifiers;
+const distinctivePrivateHeadings: (source: string) => string[] = sharedDistinctivePrivateHeadings;
+const privateRunRanges: (source: string, runs: Set<string>, skip?: (start: number, end: number) => boolean) => PrivacyTextRange[] = sharedPrivateRunRanges;
+const privateProseSpans: (source: string) => string[] = sharedPrivateProseSpans;
+const privateFrontmatterProseSpans: (fields: PrivacyFrontmatter) => string[] = sharedPrivateFrontmatterProseSpans;
+const privateRunTexts: (source: string) => string[] = sharedPrivateRunTexts;
+const privateFrontmatterRunTexts: (fields: PrivacyFrontmatter) => string[] = sharedPrivateFrontmatterRunTexts;
+const privateProseExactTerms: (span: string) => string[] = sharedPrivateProseExactTerms;
+const publicReferenceRanges: (text: MappedPrivacyText & { links: PrivacyLinkRange[] }, links: Set<string>) => PrivacyLinkRange[] = sharedPublicReferenceRanges;
 
 export const BUILT_IN_PUBLIC_SEQUENCE_CORPUS: readonly string[] = CURATED_PUBLIC_SEQUENCES;
 export const BUILT_IN_PUBLIC_REFERENCE_NAMES = new Set([
@@ -222,11 +299,11 @@ interface PrivateReferenceFileFact {
   artifact?: PrivateReferenceArtifactFact;
 }
 
-export function collectNotebookExportPrivateReferences(
-  notes: readonly PrivateReferenceNoteFact[],
+export function collectNotebookExportPrivateReferences<Note extends PrivateReferenceNoteFact>(
+  notes: readonly Note[],
   files: readonly PrivateReferenceFileFact[],
   known: readonly NotebookExportPrivateReference[] = [],
-  noteIsPrivate?: (note: any) => boolean,
+  noteIsPrivate?: (note: Note) => boolean,
   privateArtifacts: readonly PrivateReferenceArtifactFact[] = [],
 ): NotebookExportPrivateReference[] {
   const references = [...known, ...privateArtifacts.flatMap(artifact => {
@@ -639,7 +716,7 @@ export function assertPublicNotebookExportArtifact(
     source = raw == null
       ? input.content ?? ""
       : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
-  } catch (error) {
+  } catch {
     throw new NotebookExportPrivacyError(
       "unsafe-public-projection",
       path,
@@ -990,7 +1067,7 @@ function preservePublicPlasmidFlanks(original: string | undefined, content: stri
     if (!owned.length) return content;
     const publicSpans = [...exactPublicDnaSpans(molecule.sequence, publicDna)];
     const raw = original.slice(molecule.start, molecule.end).match(/[ACGTURYSWKMBDHVN]/gi) ?? [];
-    const offsets = [...content.slice(copy.start, copy.end).matchAll(/[ACGTURYSWKMBDHVN]/gi)].map(match => copy.start + match.index!);
+    const offsets = [...content.slice(copy.start, copy.end).matchAll(/[ACGTURYSWKMBDHVN]/gi)].map(match => copy.start + match.index);
     if (raw.length !== offsets.length) return content;
     const chars = content.split("");
     let changed = false;
@@ -1493,14 +1570,14 @@ export function projectNotebookExportPrivacyText(
     const bases = match.biologicalSequence && match.replacement === undefined && /^[ \t]*[A-Za-z]*$/.test(prefix)
       && /^[ACGTURYKMSWBDHVN\s]+$/i.test(source.slice(start, end))
       && (fields ??= [...source.matchAll(SEQUENCE_FIELDS)]
-        .map(field => [field.index! + field[0].length - field[2].length, field.index! + field[0].length])).some(([from, to]) => from <= start && end <= to);
+        .map(field => [field.index + field[0].length - field[2].length, field.index + field[0].length])).some(([from, to]) => from <= start && end <= to);
     if (bases) text = source.slice(start, end).replace(/\S/g, "N");
     // Wrapped pieces of one biological match keep the first piece's prose style.
     const continuedSequence = inlineSequence !== undefined && match.biologicalSequence
       && match.sequence === inlineSequence.sequence
       && /^[ \t\u200b\u00ad\u2010-\u2015-]*(?:\r\n?|\n)[ \t]*$/u.test(source.slice(inlineSequence.end, start));
     const inlineProse = !bases && match.replacement === undefined && readableWithholding && prose.slice(start, end).trim()
-      && (/\p{L}/u.test(prefix) || continuedSequence) && !/[`|<>\[\]{}]/u.test(prefix)
+      && (/\p{L}/u.test(prefix) || continuedSequence) && !/[`|<>[\]{}]/u.test(prefix)
       && !/["'(][ \t]*$/u.test(prefix)
       && !/(?:^|[^\\])(?:\\\\)*\\$/u.test(prefix)
       && !/[a-z][a-z\d+.-]*:\/\/\S*$/iu.test(prefix)
@@ -1530,7 +1607,7 @@ function maskLiteralText(source: string): string {
   const ranges = indentedCodeRanges(source).map(({ start, end }: { start: number; end: number }) => [start, end]);
   // Pandoc's dollar math: "$$...$$", or "$" before and after a non-space,
   // the closing one not before a digit.
-  for (const math of masked.matchAll(/(?<!\\)\$\$[\s\S]*?\$\$|(?<!\\)\$(?=[^\s$])[^$\r\n]*?[^\s$\\]\$(?!\d)/g)) ranges.push([math.index!, math.index! + math[0].length]);
+  for (const math of masked.matchAll(/(?<!\\)\$\$[\s\S]*?\$\$|(?<!\\)\$(?=[^\s$])[^$\r\n]*?[^\s$\\]\$(?!\d)/g)) ranges.push([math.index, math.index + math[0].length]);
   let output = "", at = 0;
   for (const [start, end] of ranges.sort((a, b) => a[0] - b[0])) {
     if (end <= at) continue;
@@ -1659,8 +1736,10 @@ function privateReferenceEvidence(reference: NotebookExportPrivateReference): Pr
     try {
       const doc = parseDocument(yamlParseSource(line));
       if (doc.errors.length || doc.warnings.length) return line;
-      const f = doc.toJS()?.[0];
-      return f && Object.keys(f).length === 6 && BUILT_IN_PUBLIC_REFERENCE_NAMES.has(JSON.stringify([f.id, f.name, f.start, f.end, f.strand, f.type])) ? "" : line;
+      const rows: unknown = doc.toJS();
+      const entries: Readonly<Record<number, unknown>> | undefined = Array.isArray(rows) || isRecord(rows) ? rows : undefined;
+      const f = entries?.[0];
+      return isRecord(f) && Object.keys(f).length === 6 && BUILT_IN_PUBLIC_REFERENCE_NAMES.has(JSON.stringify([f.id, f.name, f.start, f.end, f.strand, f.type])) ? "" : line;
     } catch { return line; }
   }) : source;
   const proseFrontmatter = reference.publicSequenceWhitelist ? publicReferenceProseValue(frontmatter, reference.publicSequenceWhitelist) : frontmatter;
@@ -1924,7 +2003,7 @@ export function notebookExportParentBases(
   let bases: number | undefined;
   for (const fragment of Array.isArray(fragments) ? fragments : []) {
     if (!isRecord(fragment) || !structuredEntryReferencesTarget(fragment, target, sourcePath, resolveLinkpath)) continue;
-    const saved = Array.isArray(revisions) ? revisions.find(record => isRecord(record)
+    const saved = Array.isArray(revisions) ? revisions.find((record: unknown): record is Record<string, unknown> => isRecord(record)
       && record.revision === fragment.revision && structuredEntryReferencesTarget(record, target, sourcePath, resolveLinkpath)) : undefined;
     let length = Number(fragment.sourceLength ?? saved?.sourceLength) || NaN;
     if (!Number.isSafeInteger(length) || length < 1) length = NaN;
@@ -2472,8 +2551,8 @@ function findPrivateTextMatches(
   decodeYaml = true,
 ): Array<{ start: number; end: number; text: string; privateProvenance: boolean; biologicalSequence?: true; sequence?: string; sequenceWitness?: string; reference?: NotebookExportPrivateReference; replacement?: string; withheld?: true; listed?: true }> {
   if (matcher.terms.length === 0 && matcher.runs.size === 0 && matcher.dnaKmers.size === 0 && matcher.proteinKmers.size === 0 && !hasPrivateSequenceEvidence(matcher)) return [];
-  const visible = normalizePrivateProseWithOffsets(value);
-  const literal = /[<\[`&%\\]/.test(value) ? publishedPrivacyText(value) : visible;
+  const visible: MappedPrivacyText & { links: PrivacyLinkRange[] } = normalizePrivateProseWithOffsets(value);
+  const literal: MappedPrivacyText = /[<[`&%\\]/.test(value) ? publishedPrivacyText(value) : visible;
   const candidates: Array<{ start: number; end: number; text: string; privateProvenance: boolean; biologicalSequence?: true; sequence?: string; sequenceWitness?: string; reference?: NotebookExportPrivateReference; replacement?: string; withheld?: true; listed?: true }> = [];
   // Only the raw note-path bytes belong to a published note. Subpaths and
   // labels remain ordinary text, including percent-encoded headings.
@@ -2485,7 +2564,7 @@ function findPrivateTextMatches(
     return Boolean(resolved && matcher.publishedNotes.paths.has(referenceKey(resolved))
       && ![path, basename(path), resolved, basename(resolved)].some(value => matcher.privateDestinations.has(referenceKey(value))));
   };
-  const referenceCandidates: Array<{ start: number; end: number; destination: string; image?: boolean }> = allowPublicReferences
+  const referenceCandidates: PrivacyLinkRange[] = allowPublicReferences
     ? publicReferenceRanges(visible, matcher.referenceLinks) : [];
   const destinationRanges: Array<{ start: number; end: number; reference: typeof referenceCandidates[number] }> = [];
   const vaultDestinations: Array<{ start: number; end: number }> = [];
@@ -2819,7 +2898,7 @@ export function stripCloningProvenanceBlocks(source: string): string {
   const markers = maskFencedCode(source);
   let output = source;
   for (const match of [...markers.matchAll(block)].reverse()) {
-    output = output.slice(0, match.index!) + match[1] + output.slice(match.index! + match[0].length);
+    output = output.slice(0, match.index) + match[1] + output.slice(match.index + match[0].length);
   }
   return output;
 }
@@ -3166,7 +3245,7 @@ function assertNativeHistoricalSourcesPublic(
     let record: unknown;
     try {
       record = JSON.parse(body);
-    } catch (error) {
+    } catch {
       if (!/"kind"\s*:\s*"native-cloning-operation"/.test(body)) continue;
       throw malformedNativeSourcesError(sourcePath);
     }
@@ -3469,7 +3548,7 @@ interface PrivateReferenceMatcher {
 const privateReferenceMatchers = new WeakMap<object, PrivateReferenceMatcher>();
 
 function privateReferenceMatcher(references: readonly NotebookExportPrivateReference[]): PrivateReferenceMatcher {
-  const cached = privateReferenceMatchers.get(references as object);
+  const cached = privateReferenceMatchers.get(references);
   if (cached) return cached;
   const paths = new Set<string>();
   const identities = new Set<string>();
@@ -3486,7 +3565,7 @@ function privateReferenceMatcher(references: readonly NotebookExportPrivateRefer
     }
   }
   const matcher = { paths, identities };
-  privateReferenceMatchers.set(references as object, matcher);
+  privateReferenceMatchers.set(references, matcher);
   return matcher;
 }
 

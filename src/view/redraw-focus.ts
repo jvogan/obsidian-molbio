@@ -9,6 +9,12 @@
 
 const CONTROLS = "button, a[href], input, select, textarea, summary, [tabindex]";
 
+/** A pane may contain controls constructed in a different window. */
+export function isSelectionControl(element: Element | null): element is HTMLInputElement | HTMLTextAreaElement {
+  return element?.namespaceURI === "http://www.w3.org/1999/xhtml"
+    && (element.localName === "input" || element.localName === "textarea");
+}
+
 export interface RedrawFocusOptions {
   /** With no twin, take the control now at the same place in the container (or the last one). */
   neighbour?: boolean;

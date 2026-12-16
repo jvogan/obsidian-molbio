@@ -121,7 +121,7 @@ export async function teamInventoryDeviceDirectory(stateRoot: string, realVaultD
   return resolve(stateRoot, createHash("sha256").update(realVaultDirectory).digest("hex"));
 }
 type TeamInventoryStartOptions = {
-  open: () => Promise<{ takeNotices?(): string[] } | unknown>;
+  open: () => Promise<unknown>;
   paused: (error: unknown) => void;
   notice: (message: string) => void;
   stateRoot?: string;
@@ -177,9 +177,26 @@ export async function startTeamInventory(
     return "paused";
   }
 }
+type InventoryTimer = number | ReturnType<typeof setTimeout>;
+interface TeamInventoryHost {
+  document?: Pick<Document, "createDocumentFragment">;
+  localStorage?: Storage;
+  molbioTeamInventoryClosing?: WeakMap<object, Promise<void>>;
+  setTimeout(callback: () => void, delay: number): InventoryTimer;
+  clearTimeout(timer: InventoryTimer | undefined): void;
+  setInterval(callback: () => void, delay: number): InventoryTimer;
+  clearInterval(timer: InventoryTimer): void;
+}
+
+/** Use the plugin window in Obsidian. A headless caller can expose a separate DOM
+ * document whose timers and storage are unrelated to the running inventory host. */
+export function teamInventoryHost(): TeamInventoryHost {
+  return typeof window !== "undefined" && typeof self !== "undefined" && window === self ? window : globalThis;
+}
+
 /** Shared by every plugin bundle loaded in this window, unlike module state, which a reload starts afresh. */
 function closingRegistry(): WeakMap<object, Promise<void>> {
-  const host = globalThis as typeof globalThis & { molbioTeamInventoryClosing?: WeakMap<object, Promise<void>> };
+  const host = teamInventoryHost();
   host.molbioTeamInventoryClosing ??= new WeakMap();
   return host.molbioTeamInventoryClosing;
 }
@@ -197,9 +214,10 @@ export function markTeamInventoryClosing(vault: object): () => void {
 export function teamInventoryClosed(vault: object, timeoutMs = 10_000): Promise<void> {
   const closing = closingRegistry().get(vault);
   if (!closing) return Promise.resolve();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); });
-  return Promise.race([closing, timeout]).finally(() => clearTimeout(timer));
+  const timers = teamInventoryHost();
+  let timer: InventoryTimer | undefined;
+  const timeout = new Promise<void>(resolve => { timer = timers.setTimeout(resolve, timeoutMs); });
+  return Promise.race([closing, timeout]).finally(() => timers.clearTimeout(timer));
 }
 export function assertTeamInventoryWriteAllowed(vault: object): void {
   const key = vaultPathLockIdentity(vault), policy = access.get(key);
@@ -245,11 +263,46 @@ export function isTeamInventoryProtectedWrite(vault: object, path: string, befor
   return stockSource(before) || stockSource(after) || stockLinks(before) !== stockLinks(after);
 }
 
+// Vault and adapter methods share part of their signature. Options and return
+// values are forwarded unchanged, even when a host adds optional arguments.
+type GuardFile = { path: string; children?: unknown };
+type GuardBytes = Parameters<TextDecoder["decode"]>[0];
+type GuardMethod<Args extends unknown[]> = (...args: Args) => unknown;
+type SharedWrites<Source> = {
+  process: [source: Source, transform: (before: string) => string, ...rest: unknown[]];
+  append: [source: Source, data: string | GuardBytes, ...rest: unknown[]];
+  appendBinary: [source: Source, data: string | GuardBytes, ...rest: unknown[]];
+  copy: [source: Source, nextPath: string, ...rest: unknown[]];
+  rename: [source: Source, nextPath: string, ...rest: unknown[]];
+};
+type VaultWrites = SharedWrites<GuardFile> & {
+  create: [path: string, source: string, ...rest: unknown[]];
+  createBinary: [path: string, data: GuardBytes, ...rest: unknown[]];
+  delete: [file: GuardFile, ...rest: unknown[]];
+  trash: [file: GuardFile, ...rest: unknown[]];
+} & Record<"modify" | "modifyBinary" | "modifyBinaryIfRevision", [file: GuardFile, source: string | GuardBytes, ...rest: unknown[]]>;
+type AdapterDeletes = Record<"remove" | "rmdir" | "trashLocal" | "trashSystem", [path: string, ...rest: unknown[]]>;
+type AdapterWrites = SharedWrites<string> & AdapterDeletes & {
+  write: [path: string, source: string, ...rest: unknown[]];
+  writeBinary: [path: string, data: GuardBytes, ...rest: unknown[]];
+};
+type GuardVault = Record<string, unknown> & {
+  getMarkdownFiles?(): GuardFile[];
+  read?: (file: GuardFile) => Promise<string>;
+  cachedRead?: (file: GuardFile) => Promise<string>;
+  adapter?: Record<string, unknown> & {
+    stat?(path: string): Promise<{type: string} | null>;
+    list(path: string): Promise<{files: string[]; folders: string[]}>;
+    read(path: string): Promise<string>;
+    getFullPath?(path: string): string;
+  };
+};
+
 /** Guard actual Vault entry points as well as dedicated inventory helpers.
  * Outside filesystem/sync writes are detected by the coordinator's accepted
  * heads. This does not claim to restrict an OS owner or arbitrary executable. */
 export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (message: string) => unknown, removeEmptyFolder?: (fullPath: string) => Promise<unknown>): () => void {
-  const target = vaultPathLockIdentity(vault) as Record<string, any>;
+  const target = vaultPathLockIdentity(vault) as GuardVault;
   const restores: Array<() => void> = [];
   const check = (path: string, before?: string, after?: string) => {
     if (isTeamInventoryProtectedWrite(target, path, before, after)) assertTeamInventoryWriteAllowed(target);
@@ -267,26 +320,25 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
       if (stockSource(source)) return source;
     }
   };
-  const read = async (file: any, reader = target.read ?? target.cachedRead): Promise<string | undefined> => {
+  const read = async (file: GuardFile, reader = target.read ?? target.cachedRead): Promise<string | undefined> => {
     if (!file || typeof file.path !== "string") return;
     if (Array.isArray(file.children)) return folderSource(file.path);
-    try { return await reader.call(target, file); }
+    try { return await reader!.call(target, file); }
     catch { check(file.path); }
   };
-  type Method = (...args: any[]) => any;
-  const dispatch = (owner: object, name: string, original: Method, guarded: Method): Method => {
+  const dispatch = <Args extends unknown[]>(owner: object, name: string, original: GuardMethod<Args>, guarded: GuardMethod<Args>): GuardMethod<Args> => {
     // Personal stock, journals and ownership scans do not imply team access.
     // Only live single mode rules out a pin, a current marker and a team policy.
     // A queued process can run its transform after activation, so keep that check at commit.
-    return function invoke(...args): unknown {
+    return function invoke(...args: Args): unknown {
       const checking = deviceChecks.get(target);
       if (checking) return checking.then(() => invoke(...args));
       if (name !== "process" && teamInventoryAccessMode(target) === "single") return original.apply(owner, args);
       return guarded(...args);
     };
   };
-  const wrap = (name: string, make: (original: Method) => Method) => {
-    const original = target[name];
+  const wrap = <Name extends keyof VaultWrites>(name: Name, make: (original: GuardMethod<VaultWrites[Name]>) => GuardMethod<VaultWrites[Name]>) => {
+    const original = target[name] as GuardMethod<VaultWrites[Name]> | undefined;
     if (typeof original !== "function") return;
     const replacement = dispatch(target, name, original, make(original));
     target[name] = replacement;
@@ -304,13 +356,13 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
     const source = /\.md$/i.test(path) ? new TextDecoder("utf-8", { fatal: true }).decode(data) : undefined;
     check(path, undefined, source); return original.call(target, path, data, ...rest);
   });
-  for (const name of ["modify", "modifyBinary", "modifyBinaryIfRevision"]) wrap(name, original => async function(file, source, ...rest) {
+  for (const name of ["modify", "modifyBinary", "modifyBinaryIfRevision"] as const) wrap(name, original => async function(file, source, ...rest) {
     const next=typeof source==="string"?source:/\.md$/i.test(file.path)?new TextDecoder("utf-8",{fatal:true}).decode(source):undefined;
     try { check(file.path, await read(file), next); }
     catch (error) { if (name === "modify" && error instanceof TeamInventoryAccessError) error.message = error.message.replace(/\.$/, ""); throw error; }
     return original.call(target, file, source, ...rest);
   });
-  for(const name of ["append","appendBinary"])wrap(name,original=>async function(file,data,...rest){
+  for(const name of ["append","appendBinary"] as const)wrap(name,original=>async function(file,data,...rest){
     const before=await read(file),text=typeof data==="string"?data:/\.md$/i.test(file.path)?new TextDecoder("utf-8",{fatal:true}).decode(data):"";
     check(file.path,before,(before??"")+text);return original.call(target,file,data,...rest);
   });
@@ -337,7 +389,7 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
     if (!portable(path)) throw teamInventoryWriteRefusal(access.get(target)?.problem?.());
     let folder = false;
     try {
-      if ((await target.adapter?.stat?.(path))?.type !== "folder") return false;
+      if (!target.adapter || (await target.adapter.stat?.(path))?.type !== "folder") return false;
       folder = true;
       if (/^(?:_molbio|inventory\/(?:transactions|operations|\.recovery))(?:\/|$)/.test(portable(path))) { assertTeamInventoryWriteAllowed(target); return false; }
       const { files, folders } = await target.adapter.list(path);
@@ -347,7 +399,7 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
       return junk;
     } catch (error) { if (error instanceof TeamInventoryAccessError) throw error; if (folder) check(path); return false; }
   };
-  for (const name of ["delete", "trash"]) wrap(name, original => async function(file, ...rest) {
+  for (const name of ["delete", "trash"] as const) wrap(name, original => async function(file, ...rest) {
     try { if (!await empty(file.path) && !copy(file.path)) check(file.path, await read(file)); }
     catch (error) { told(error); }
     return original.call(target, file, ...rest);
@@ -362,9 +414,10 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
   });
   const adapter = target.adapter;
   if (adapter && typeof adapter === "object") {
-    const wrapAdapter = (name: string, make: (original: Method) => Method) => {
-      const original = adapter[name]; if (typeof original !== "function") return;
-      const replacement = dispatch(adapter, name, original, make(original)); adapter[name] = replacement;
+    const wrapAdapter = <Name extends keyof AdapterWrites>(name: Name, make: (original: GuardMethod<AdapterWrites[Name]>) => GuardMethod<AdapterWrites[Name]>) => {
+      const original = adapter[name] as GuardMethod<AdapterWrites[Name]> | undefined; if (typeof original !== "function") return;
+      const replacement = dispatch(adapter, name, original, make(original));
+      adapter[name] = replacement;
       restores.push(() => { if (adapter[name] === replacement) adapter[name] = original; });
     };
     const previous = async (path: string) => { try { return await adapter.read(path); } catch { return folderSource(path); } };
@@ -381,10 +434,10 @@ export function installTeamInventoryVaultWriteGuard(vault: object, notice?: (mes
       const source = /\.md$/i.test(path) ? new TextDecoder("utf-8", { fatal: true }).decode(data) : undefined;
       check(path, await previous(path), source); return original.call(adapter, path, data, ...rest);
     });
-    for(const name of ["append","appendBinary"])wrapAdapter(name,original=>async function(path,data,...rest){const before=await previous(path),text=typeof data==="string"?data:/\.md$/i.test(path)?new TextDecoder("utf-8",{fatal:true}).decode(data):"";check(path,before,(before??"")+text);return original.call(adapter,path,data,...rest);});
+    for(const name of ["append","appendBinary"] as const)wrapAdapter(name,original=>async function(path,data,...rest){const before=await previous(path),text=typeof data==="string"?data:/\.md$/i.test(path)?new TextDecoder("utf-8",{fatal:true}).decode(data):"";check(path,before,(before??"")+text);return original.call(adapter,path,data,...rest);});
     wrapAdapter("copy",original=>async function(path,nextPath,...rest){const source=await previous(path);check(nextPath,undefined,source);return original.call(adapter,path,nextPath,...rest);});
-    const native: Record<string, (...args: any[]) => any> = {};
-    for (const name of ["remove", "rmdir", "trashLocal", "trashSystem"]) wrapAdapter(name, original => (native[name] = original, async function(path, ...rest) {
+    const native: Partial<Record<keyof AdapterDeletes, GuardMethod<[path: string, ...rest: unknown[]]>>> = {};
+    for (const name of ["remove", "rmdir", "trashLocal", "trashSystem"] as const) wrapAdapter(name, original => (native[name] = original, async function(path, ...rest) {
       let junk: string[] | false = false;
       try { junk = await empty(path); if (!junk && (name === "rmdir" || !copy(path))) check(path, await previous(path)); }
       catch (error) { told(error); }

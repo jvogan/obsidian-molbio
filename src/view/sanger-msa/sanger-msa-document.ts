@@ -1001,7 +1001,7 @@ export function translateTemplate(
     // Reverse strand: reverse complement, then translate
     const rc = reverseComplement(upper);
     // frame -1=offset 0, frame -2=offset 1, frame -3=offset 2
-    const offset = Math.abs(frame as number) - 1;
+    const offset = Math.abs(frame) - 1;
     for (let i = offset; i + 2 < rc.length; i += 3) {
       const codon = rc.slice(i, i + 3);
       const aa = translateCodon(codon);

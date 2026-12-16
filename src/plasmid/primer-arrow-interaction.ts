@@ -105,7 +105,7 @@ export function wirePrimerArrow(
     });
     el.addEventListener("pointerenter", show);
     el.addEventListener("pointerleave", (event) => {
-      if (!targets.has((event as PointerEvent).relatedTarget as EventTarget)) hide();
+      if (!targets.has((event).relatedTarget as EventTarget)) hide();
     });
   }
   focusTarget.addEventListener("focus", show);

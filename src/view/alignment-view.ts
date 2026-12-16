@@ -267,7 +267,7 @@ async function resolveSequence(
   }
 
   // Fall back: if it looks like a DNA sequence (only A/T/G/C/N/- chars), use as-is.
-  if (/^[ACGTNacgtn\-]+$/.test(cleanedInput)) {
+  if (/^[ACGTNacgtn-]+$/.test(cleanedInput)) {
     return { sequence: cleanedInput.toUpperCase() };
   }
 

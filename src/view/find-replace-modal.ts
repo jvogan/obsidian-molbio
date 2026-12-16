@@ -451,7 +451,7 @@ export class FindReplaceModal extends MolBioModal {
     findRow.addClass("molbio-find-replace-find-row");
     // aria-live so SR users hear "12 matches found" when Find executes; this
     // is the only visible count surface, so polite + atomic is sufficient.
-    this.matchCountEl = findRow.createEl("span", {
+    this.matchCountEl = findRow.createSpan({
       cls: "molbio-find-replace-match-count",
       text: "",
       attr: {
@@ -492,7 +492,7 @@ export class FindReplaceModal extends MolBioModal {
     });
 
     // ── Off-screen announcer for richer SR messages (replace summary, etc.) ─
-    this.srAnnounceEl = contentEl.createEl("div", {
+    this.srAnnounceEl = contentEl.createDiv({
       cls: "molbio-sr-only",
       attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" },
     });
@@ -592,8 +592,8 @@ export class FindReplaceModal extends MolBioModal {
 
     if (matches.length === 0) {
       const emptyDiv = this.matchListEl.createDiv({ cls: "molbio-modal-empty-state" });
-      emptyDiv.createEl("div", { cls: "molbio-modal-empty-state-title", text: "No matches found." });
-      emptyDiv.createEl("div", { cls: "molbio-modal-empty-state-desc", text: "Try modifying your search pattern." });
+      emptyDiv.createDiv({ cls: "molbio-modal-empty-state-title", text: "No matches found." });
+      emptyDiv.createDiv({ cls: "molbio-modal-empty-state-desc", text: "Try modifying your search pattern." });
       this.matchCountEl.setText("");
       // Echo to the sr-only region so SR users hear the result even if the
       // matchCount node is skipped over (live regions on inline spans are
@@ -627,11 +627,11 @@ export class FindReplaceModal extends MolBioModal {
         cls: "molbio-find-replace-hit-reveal",
         attr: { type: "button", "aria-label": `Reveal hit ${hit.start}..${hit.end}${featureNames.length ? ` in ${featureNames.join(", ")}` : ""}` },
       });
-      reveal.createEl("span", {
+      reveal.createSpan({
         cls: "molbio-find-replace-hit-coords",
         text: `${hit.start}..${hit.end}`,
       });
-      reveal.createEl("span", {
+      reveal.createSpan({
         cls: "molbio-find-replace-hit-strand",
         text: ` (${strandLabel})`,
       });
@@ -639,7 +639,7 @@ export class FindReplaceModal extends MolBioModal {
         cls: "molbio-find-replace-hit-seq",
         text: hit.matchText,
       });
-      if (featureNames.length) reveal.createEl("span", {
+      if (featureNames.length) reveal.createSpan({
         cls: "molbio-find-replace-hit-feature",
         text: featureNames.join(", "),
       });

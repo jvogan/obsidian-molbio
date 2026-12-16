@@ -92,8 +92,7 @@ export interface PersistedSankeyState {
   savedAt: number;
 }
 
-export interface SankeyModalPlugin
-  extends PersistedModalPlugin<"sankeyViewerState", PersistedSankeyState> {}
+export type SankeyModalPlugin = PersistedModalPlugin<"sankeyViewerState", PersistedSankeyState>;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -701,9 +700,7 @@ export class SankeyModal extends MolBioModal {
 
   private restoreFromSettings(): void {
     // `lastDatePreset` is optional; when absent, saved filters still restore with no preset chip armed.
-    const saved = this.plugin?.settings?.sankeyViewerState as
-      | (PersistedSankeyState & { lastDatePreset?: string | null })
-      | undefined;
+    const saved = this.plugin?.settings?.sankeyViewerState;
     if (!saved || saved.version !== 1) return;
     if (typeof saved.fromDate === "string") this.fromDate = saved.fromDate;
     if (typeof saved.toDate === "string") this.toDate = saved.toDate;
@@ -733,7 +730,7 @@ export class SankeyModal extends MolBioModal {
         lastDatePreset: this.activeDatePresetKey,
         version: 1,
         savedAt: Date.now(),
-      } as PersistedSankeyState;
+      };
       await plugin.saveSettings();
     } catch (err) {
       console.warn("[molbio] failed to persist sankey viewer state:", err);
@@ -2226,7 +2223,7 @@ export class SankeyModal extends MolBioModal {
   }
 
   private buildSvg(layout: SankeyLayout): SVGSVGElement {
-    const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
+    const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", "molbio-sankey-svg");
     svg.setAttribute("viewBox", `0 0 ${layout.width.toFixed(2)} ${layout.height.toFixed(2)}`);
     // `xMidYMid meet` centers the diagram in the available box and scales

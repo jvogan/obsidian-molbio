@@ -1,4 +1,4 @@
-import type { App } from "obsidian";
+import type { App, TAbstractFile } from "obsidian";
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
 import { isAgentLedgerPath } from "./agent-write-ledger.ts";
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
@@ -28,12 +28,24 @@ function configuredFolder(app: App, key: "defaultImportFolder" | "defaultReportF
   return typeof value === "string" && value.trim() ? sanitizeFolderPath(value) : fallback;
 }
 
+// Keep the identity returned by createFolder for the lifetime of each save.
+// A folder that reappears at the same path belongs to a different writer.
+const createdFolderOwners = new WeakMap<readonly string[], Map<string, TAbstractFile | null>>();
+
 export async function removeEmptyGeneratedOutputFolders(app: App, created: readonly string[]): Promise<void> {
+  const owners = createdFolderOwners.get(created);
+  if (!owners) return;
   for (const name of [...created].reverse()) {
     const entry = app.vault.getAbstractFileByPath(name);
-    if (entry && "children" in entry && Array.isArray(entry.children) && entry.children.length === 0) {
-      await app.vault.delete(entry);
+    if (!entry || entry.path !== name || owners.get(name) !== entry) continue;
+    if (!("children" in entry) || !Array.isArray(entry.children) || entry.children.length) continue;
+    // The index can lag filesystem changes, especially during sync.
+    if (app.vault.adapter?.list) {
+      const contents = await app.vault.adapter.list(name);
+      if (contents.files.length || contents.folders.length) continue;
     }
+    if (app.vault.getAbstractFileByPath(name) !== entry || entry.path !== name || entry.children.length) continue;
+    await app.vault.delete(entry, false);
   }
 }
 
@@ -48,7 +60,13 @@ export async function ensureGeneratedOutputFolder(app: App, folder: string, isCu
     }
     path = path ? `${path}/${segment}` : segment;
     if (app.vault.getAbstractFileByPath(path)) continue;
-    await app.vault.createFolder(path);
+    const folderEntry = await app.vault.createFolder(path);
+    let owners = createdFolderOwners.get(created);
+    if (!owners) {
+      owners = new Map<string, TAbstractFile | null>();
+      createdFolderOwners.set(created, owners);
+    }
+    owners.set(path, folderEntry ?? app.vault.getAbstractFileByPath(path));
     created.push(path);
     if (isCurrent && !isCurrent()) {
       await removeEmptyGeneratedOutputFolders(app, created);

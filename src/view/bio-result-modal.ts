@@ -82,7 +82,7 @@ export class BioResultModal extends MolBioModal {
     const subtitleId = `${bodyId}-subtitle`;
 
     if (this.subtitleText) {
-      const subtitle = contentEl.createEl("div", {
+      const subtitle = contentEl.createDiv({
         cls: "molbio-bio-result-subtitle",
         text: this.subtitleText,
         attr: { id: subtitleId },
@@ -122,7 +122,7 @@ export class BioResultModal extends MolBioModal {
 
     // Visible hint so sighted + SR users learn the Cmd/Ctrl+Enter shortcut
     // and have a sane manual-copy path when the clipboard API is blocked.
-    contentEl.createEl("div", {
+    contentEl.createDiv({
       cls: "molbio-bio-result-hint",
       text: truncated
         ? "Preview only. Cmd/Ctrl+Enter copies all and closes."

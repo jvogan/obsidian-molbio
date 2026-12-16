@@ -121,6 +121,38 @@ type DigestPluginLike = {
   saveSettings?: () => Promise<void>;
 };
 
+type DigestLibraryChanges = Pick<NonNullable<DigestPluginLike["settings"]>, "savedEnzymeSets" | "customRestrictionEnzymes">;
+
+async function saveDigestLibraryChanges(plugin: DigestPluginLike, changes: DigestLibraryChanges): Promise<void> {
+  const settings = plugin.settings;
+  if (!settings || !plugin.saveSettings) throw new Error("MolBio settings are unavailable.");
+  const previous = { customRestrictionEnzymes: settings.customRestrictionEnzymes, savedEnzymeSets: settings.savedEnzymeSets };
+  Object.assign(settings, changes);
+  try {
+    await plugin.saveSettings();
+  } catch (error) {
+    // Another editor may already have replaced either array while this save was in flight.
+    for (const key of ["customRestrictionEnzymes", "savedEnzymeSets"] as const) {
+      if (key in changes && settings[key] === changes[key]) {
+        if (previous[key] === undefined) delete settings[key];
+        else Object.assign(settings, { [key]: previous[key] });
+      }
+    }
+    throw error;
+  }
+}
+
+function bindLibraryAction(button: HTMLButtonElement, label: string, action: () => void | Promise<void>): void {
+  const run = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await action(); }
+    catch (error) { notify.error(label, error); }
+    finally { button.disabled = false; }
+  };
+  button.addEventListener("click", () => { void run(); });
+}
+
 const DIGEST_LIGATE_NEEDS_TWO = "Select a digest fragment to ligate.";
 /** The footer's reason while Ligate waits for roles: the roles are set in the Ligation review row above. */
 const DIGEST_LIGATE_NEEDS_ROLES = "Choose a backbone or insert in Ligation review.";
@@ -537,15 +569,8 @@ export class EnzymeLibraryModal extends MolBioModal {
     if (!settings || !this.plugin.saveSettings) { body.setText("Enzyme settings unavailable."); return; }
     const definitions = () => sanitizeCustomRestrictionEnzymes(settings.customRestrictionEnzymes);
     const sets = () => sanitizeSavedEnzymeSets(settings.savedEnzymeSets, restrictionEnzymeNameResolver(definitions()));
-    const commit = async (changes: Partial<typeof settings>) => {
-      const previous = { customRestrictionEnzymes: settings.customRestrictionEnzymes, savedEnzymeSets: settings.savedEnzymeSets };
-      Object.assign(settings, changes);
-      try { await this.plugin.saveSettings!(); }
-      catch (err) {
-        for (const key of ["customRestrictionEnzymes", "savedEnzymeSets"] as const)
-          if (key in changes && settings[key] === changes[key]) Object.assign(settings, { [key]: previous[key] });
-        throw err;
-      }
+    const commit = async (changes: DigestLibraryChanges) => {
+      await saveDigestLibraryChanges(this.plugin, changes);
       render();
       this.onChanged?.();
     };
@@ -561,10 +586,7 @@ export class EnzymeLibraryModal extends MolBioModal {
       const names = saved.createEl("input", { type: "text", placeholder: "Enzymes, separated by commas", attr: { "aria-label": "Enzyme names" } });
       const action = (parent: HTMLElement, label: string, fn: () => void | Promise<void>) => {
         const button = parent.createEl("button", { text: label, attr: { type: "button" } });
-        button.addEventListener("click", async () => {
-          button.disabled = true;
-          try { await fn(); } catch (err) { notify.error(label, err); } finally { button.disabled = false; }
-        });
+        bindLibraryAction(button, label, fn);
         return button;
       };
       let editing: SavedRestrictionEnzymeSet | undefined;
@@ -1256,7 +1278,8 @@ export class DigestModal extends MolBioModal {
   // ──────────────────────────────────────────────────────────────────────────
 
   private digestPlugin(): DigestPluginLike | undefined {
-    return getMolBioPlugin<DigestPluginLike>((this.app as any).plugins?.plugins);
+    const app: App & { plugins?: { plugins?: Record<string, DigestPluginLike> } } = this.app;
+    return getMolBioPlugin(app.plugins?.plugins);
   }
 
   private customRestrictionDefinitions(): CustomRestrictionEnzymeDefinition[] {
@@ -1361,8 +1384,8 @@ export class DigestModal extends MolBioModal {
   private commitSiteSnapshot(snapshot: DigestSiteSnapshot): void {
     this.ligationSourceSnapshot = snapshot.sourceSnapshot ?? this.ligationSourceSnapshot;
     this.siteCount = snapshot.siteCount;
-    this.uncertainCount = snapshot.uncertainCount ?? new Map();
-    this.blockedCount = snapshot.blockedCount ?? new Map();
+    this.uncertainCount = snapshot.uncertainCount ?? new Map<string, number>();
+    this.blockedCount = snapshot.blockedCount ?? new Map<string, number>();
     this.siteCache = snapshot.siteCache;
     this.digestResultCache?.clear();
     this.methylationContext = snapshot.methylationContext;
@@ -1395,8 +1418,8 @@ export class DigestModal extends MolBioModal {
     scanStateEl.setAttribute("role", "status");
     scanStateEl.setAttribute("aria-live", "polite");
     const skeletonEl = scanStateEl.createDiv({ cls: "molbio-digest-skeleton" });
-    skeletonEl.createEl("span", { cls: "molbio-digest-skeleton-spinner" });
-    skeletonEl.createEl("span", {
+    skeletonEl.createSpan({ cls: "molbio-digest-skeleton-spinner" });
+    skeletonEl.createSpan({
       text: "Scanning enzymes\u2026",
       cls: "molbio-digest-skeleton-text",
     });
@@ -1434,7 +1457,7 @@ export class DigestModal extends MolBioModal {
       text: "Restriction-site scan failed.",
       cls: "molbio-digest-skeleton-text",
     });
-    errorEl.createEl("span", {
+    errorEl.createSpan({
       text: error instanceof Error && error.message.trim()
         ? ` ${error.message}`
         : " The enzyme catalog could not be scanned.",
@@ -1734,12 +1757,12 @@ export class DigestModal extends MolBioModal {
     this.savedSetManagerEl = setsManager;
     const setsHeader = setsManager.createDiv({ cls: "molbio-digest-saved-set-header" });
     const setsTitle = setsHeader.createDiv({ cls: "molbio-digest-saved-set-title" });
-    setsTitle.createEl("span", { text: "Saved enzyme sets", cls: "molbio-digest-saved-set-heading" });
-    setsTitle.createEl("span", { text: "Search, preview, and reuse custom digest panels", cls: "molbio-digest-saved-set-subtitle" });
+    setsTitle.createSpan({ text: "Saved enzyme sets", cls: "molbio-digest-saved-set-heading" });
+    setsTitle.createSpan({ text: "Search, preview, and reuse custom digest panels", cls: "molbio-digest-saved-set-subtitle" });
     const setsActions = setsHeader.createDiv({ cls: "molbio-digest-saved-set-actions" });
 
     const btnSaveSet = createDigestToolbarButton(setsActions, "Save current", "save");
-    btnSaveSet.addEventListener("click", async () => {
+    bindLibraryAction(btnSaveSet, "Save enzyme set", async () => {
       if (this.selectedEnzymes.size === 0) {
         notify.warn("Select at least one enzyme first.");
         return;
@@ -1757,7 +1780,7 @@ export class DigestModal extends MolBioModal {
         return;
       }
       const plugin = this.digestPlugin();
-      if (!plugin?.settings || !plugin.saveSettings) return;
+      if (!plugin?.settings || !plugin.saveSettings) throw new Error("MolBio settings are unavailable.");
       const resolveEnzyme = this.digestEnzymeResolver();
       const sets = this.getSavedEnzymeSets();
       const entry: SavedRestrictionEnzymeSet = {
@@ -1767,8 +1790,7 @@ export class DigestModal extends MolBioModal {
       const nextSets = upsertSavedEnzymeSet(sets, entry, resolveEnzyme);
       const invalidSets = this.invalidSavedEnzymeSets(resolveEnzyme)
         .filter((set) => set.name.toLowerCase() !== entry.name.toLowerCase());
-      plugin.settings.savedEnzymeSets = [...nextSets, ...invalidSets];
-      await plugin.saveSettings();
+      await saveDigestLibraryChanges(plugin, { savedEnzymeSets: [...nextSets, ...invalidSets] });
       notify.ok(`Enzyme set "${entry.name}" saved (${entry.enzymes.length} ${plural(entry.enzymes.length, { one: "enzyme", other: "enzymes" })}).`);
       this.emitSavedEnzymeSetsChange("save-set", nextSets);
       this.pendingDeleteSavedSetName = null;
@@ -1816,12 +1838,12 @@ export class DigestModal extends MolBioModal {
     const customManager = setsManager.createDiv({ cls: "molbio-digest-custom-enzyme-manager" });
     const customHeader = customManager.createDiv({ cls: "molbio-digest-custom-enzyme-header" });
     const customTitle = customHeader.createDiv({ cls: "molbio-digest-custom-enzyme-title" });
-    customTitle.createEl("span", {
+    customTitle.createSpan({
       text: "Custom enzymes",
       cls: "molbio-digest-custom-enzyme-heading",
       attr: { id: customListHeadingId },
     });
-    customTitle.createEl("span", { text: "Definitions available to saved sets and maps", cls: "molbio-digest-custom-enzyme-subtitle" });
+    customTitle.createSpan({ text: "Definitions available to saved sets and maps", cls: "molbio-digest-custom-enzyme-subtitle" });
     const customActions = customHeader.createDiv({ cls: "molbio-digest-custom-enzyme-actions" });
     const btnDefineEnzyme = createDigestToolbarButton(customActions, "Define enzyme", "plus");
     btnDefineEnzyme.addEventListener("click", () => {
@@ -1876,7 +1898,7 @@ export class DigestModal extends MolBioModal {
     // disclosure.
     const toolsDetails = section.createEl("details", {
       cls: "molbio-digest-selection-tools",
-    }) as HTMLDetailsElement;
+    });
     const toolsSummary = toolsDetails.createEl("summary", {
       cls: "molbio-digest-selection-tools-summary",
     });
@@ -1915,7 +1937,7 @@ export class DigestModal extends MolBioModal {
     // count to the selection. Worded "Select by cut count" so it doesn't read
     // like the "Show:" view-filter row below (which only hides/shows chips).
     const cutCountRow = toolsPanel.createDiv({ cls: "molbio-digest-quick-buttons molbio-digest-control-row molbio-digest-control-row--cut-count" });
-    cutCountRow.createEl("span", { text: "Select:", cls: "molbio-digest-cutcount-label" });
+    cutCountRow.createSpan({ text: "Select:", cls: "molbio-digest-cutcount-label" });
     for (const n of [2, 3, 4]) {
       const btn = createDigestToolbarButton(cutCountRow, `${n}-cutters`);
       btn.addEventListener("click", () => {
@@ -1971,7 +1993,7 @@ export class DigestModal extends MolBioModal {
     filterRow.setAttribute("aria-label", "Show enzyme chips by cut count");
     const filterLabelId = nextDigestControlId("chip-filter-label");
     filterRow.setAttribute("aria-labelledby", filterLabelId);
-    const filterLabel = filterRow.createEl("span", {
+    filterRow.createSpan({
       text: "Show:",
       cls: "molbio-digest-cutcount-label",
       attr: { id: filterLabelId },
@@ -2036,10 +2058,10 @@ export class DigestModal extends MolBioModal {
     const allHeader = allSection.createEl("button", {
       cls: "molbio-digest-all-enzymes-header",
       attr: { type: "button", "aria-expanded": "false" },
-    }) as HTMLButtonElement;
+    });
     this.allEnzymesHeaderBtn = allHeader;
-    allHeader.createEl("span", { text: "All enzymes", cls: "molbio-digest-tier-label molbio-digest-tier-label--clickable" });
-    allHeader.createEl("span", { text: "\u203a", cls: "molbio-digest-toggle-indicator" });
+    allHeader.createSpan({ text: "All enzymes", cls: "molbio-digest-tier-label molbio-digest-tier-label--clickable" });
+    allHeader.createSpan({ text: "\u203a", cls: "molbio-digest-toggle-indicator" });
 
     this.allEnzymesBody = allSection.createDiv({ cls: "molbio-digest-all-enzymes-body is-collapsed" });
     this.allEnzymesBody.id = nextDigestControlId("all-enzymes");
@@ -2093,7 +2115,7 @@ export class DigestModal extends MolBioModal {
     // Substrate methylation remains visible because it changes the products.
     const advanced = section.createEl("details", {
       cls: "molbio-digest-advanced",
-    }) as HTMLDetailsElement;
+    });
     this.advancedPickerEl = advanced;
     const advancedSummary = advanced.createEl("summary", {
       cls: "molbio-digest-advanced-summary",
@@ -2402,12 +2424,12 @@ export class DigestModal extends MolBioModal {
         chip.setAttribute("tabindex", "0");
       }
 
-      chip.createEl("span", { cls: "molbio-digest-chip-name", text: enz.name });
-      chip.createEl("span", {
+      chip.createSpan({ cls: "molbio-digest-chip-name", text: enz.name });
+      chip.createSpan({
         cls: "molbio-digest-chip-reco",
         text: enz.recognition,
       });
-      chip.createEl("span", {
+      chip.createSpan({
         cls: "molbio-digest-chip-count",
         text: enz.digestUnavailableReason ? "Recognition only" : digestChipCountText(count, uncertain, blocked),
       });
@@ -2708,10 +2730,11 @@ export class DigestModal extends MolBioModal {
     }
     const existing = this.customRestrictionDefinitions();
     const nextDefinitions = updatedCustomDefinitions(existing, definition, original);
-    plugin.settings.customRestrictionEnzymes = nextDefinitions;
     const resolveEnzyme = restrictionEnzymeNameResolver(nextDefinitions);
-    plugin.settings.savedEnzymeSets = sanitizeSavedEnzymeSets(plugin.settings.savedEnzymeSets, resolveEnzyme);
-    await plugin.saveSettings();
+    await saveDigestLibraryChanges(plugin, {
+      customRestrictionEnzymes: nextDefinitions,
+      savedEnzymeSets: sanitizeSavedEnzymeSets(plugin.settings.savedEnzymeSets, resolveEnzyme),
+    });
     notify.ok(`Restriction enzyme "${definition.name}" saved.`);
     document.dispatchEvent(new CustomEvent(MOLBIO_DIGEST_CUSTOM_RESTRICTION_ENZYMES_EVENT, {
       detail: {
@@ -2826,7 +2849,7 @@ export class DigestModal extends MolBioModal {
         attr: { role: "alert" },
       });
       issueEl.createEl("strong", { text: `Saved set "${issue.name}" was not loaded.` });
-      issueEl.createEl("span", { text: ` Unknown enzyme${issue.unknownEnzymes.length === 1 ? "" : "s"}: ${issue.unknownEnzymes.join(", ")}.` });
+      issueEl.createSpan({ text: ` Unknown enzyme${issue.unknownEnzymes.length === 1 ? "" : "s"}: ${issue.unknownEnzymes.join(", ")}.` });
     }
     const visibleSets = query
       ? sets.filter((set) => `${set.name} ${set.enzymes.join(" ")}`.toLowerCase().includes(query))
@@ -2844,7 +2867,7 @@ export class DigestModal extends MolBioModal {
         cls: "molbio-digest-saved-set-empty",
         attr: { role: "status" },
       });
-      empty.createEl("span", { text: "No saved sets." });
+      empty.createSpan({ text: "No saved sets." });
       empty.createEl("small", { text: "Select enzymes, then save the current panel." });
       return;
     }
@@ -2854,7 +2877,7 @@ export class DigestModal extends MolBioModal {
         cls: "molbio-digest-saved-set-empty",
         attr: { role: "status" },
       });
-      empty.createEl("span", { text: "No matching saved sets." });
+      empty.createSpan({ text: "No matching saved sets." });
       empty.createEl("small", { text: "Search by set name or enzyme name." });
       return;
     }
@@ -2873,12 +2896,12 @@ export class DigestModal extends MolBioModal {
 
       const body = row.createDiv({ cls: "molbio-digest-saved-set-row-body" });
       const main = body.createDiv({ cls: "molbio-digest-saved-set-row-main" });
-      main.createEl("span", { text: set.name, cls: "molbio-digest-saved-set-row-name" });
-      main.createEl("span", {
+      main.createSpan({ text: set.name, cls: "molbio-digest-saved-set-row-name" });
+      main.createSpan({
         text: `${set.enzymes.length} ${set.enzymes.length === 1 ? "enzyme" : "enzymes"}`,
         cls: "molbio-digest-saved-set-row-count",
       });
-      body.createEl("span", {
+      body.createSpan({
         text: this.formatEnzymeNamePreview(set.enzymes),
         cls: "molbio-digest-saved-set-row-preview",
       });
@@ -2913,14 +2936,14 @@ export class DigestModal extends MolBioModal {
 
       if (this.pendingDeleteSavedSetName?.toLowerCase() === set.name.toLowerCase()) {
         const confirm = row.createDiv({ cls: "molbio-digest-saved-set-confirm" });
-        confirm.createEl("span", {
+        confirm.createSpan({
           text: `Delete "${set.name}"? ${this.formatEnzymeNamePreview(set.enzymes)}`,
           cls: "molbio-digest-saved-set-confirm-copy",
         });
         const confirmActions = confirm.createDiv({ cls: "molbio-digest-saved-set-confirm-actions" });
         const confirmBtn = createDigestToolbarButton(confirmActions, "Delete set", "trash-2", "molbio-digest-toolbar-btn--danger");
         setDigestButtonActionContext(confirmBtn, `Delete saved enzyme set ${set.name}`, `saved enzyme set ${set.name}`);
-        confirmBtn.addEventListener("click", () => { void this.deleteSavedEnzymeSetByName(set.name); });
+        bindLibraryAction(confirmBtn, "Delete saved set", () => this.deleteSavedEnzymeSetByName(set.name));
         const cancelBtn = createDigestToolbarButton(confirmActions, "Cancel", "x");
         setDigestButtonActionContext(cancelBtn, `Cancel deleting saved enzyme set ${set.name}`, `deleting saved enzyme set ${set.name}`);
         cancelBtn.addEventListener("click", () => {
@@ -2943,7 +2966,7 @@ export class DigestModal extends MolBioModal {
         cls: "molbio-digest-custom-enzyme-empty",
         attr: { role: "status" },
       });
-      empty.createEl("span", { text: "No custom enzymes" });
+      empty.createSpan({ text: "No custom enzymes" });
       empty.createEl("small", { text: "Define custom enzymes, then include them in saved digest sets." });
       return;
     }
@@ -2965,12 +2988,12 @@ export class DigestModal extends MolBioModal {
 
       const body = row.createDiv({ cls: "molbio-digest-custom-enzyme-row-body" });
       const main = body.createDiv({ cls: "molbio-digest-custom-enzyme-row-main" });
-      main.createEl("span", { text: definition.name, cls: "molbio-digest-custom-enzyme-row-name" });
-      main.createEl("span", {
+      main.createSpan({ text: definition.name, cls: "molbio-digest-custom-enzyme-row-name" });
+      main.createSpan({
         text: this.formatCustomEnzymeChemistry(definition),
         cls: "molbio-digest-custom-enzyme-row-chemistry",
       });
-      body.createEl("span", {
+      body.createSpan({
         text: isConfirmingDelete
           ? impactedSets.length > 0
             ? `Delete "${definition.name}"? Removed from ${impactedSets.length} saved set${impactedSets.length === 1 ? "" : "s"}.`
@@ -2991,14 +3014,7 @@ export class DigestModal extends MolBioModal {
       if (isConfirmingDelete) {
         const confirmBtn = createDigestToolbarButton(actions, "Delete enzyme", "trash-2", "molbio-digest-toolbar-btn--danger");
         setDigestButtonActionContext(confirmBtn, `Delete custom restriction enzyme ${definition.name}`, `custom restriction enzyme ${definition.name}`);
-        confirmBtn.addEventListener("click", () => {
-          void this.deleteCustomRestrictionEnzymeByName(definition.name).catch((error) => {
-            notify.warn(
-              `Restriction enzyme "${definition.name}" was saved as deleted, but the digest panel could not rescan: ` +
-                `${error instanceof Error ? error.message : String(error)}`,
-            );
-          });
-        });
+        bindLibraryAction(confirmBtn, "Delete custom enzyme", () => this.deleteCustomRestrictionEnzymeByName(definition.name));
         const cancelBtn = createDigestToolbarButton(actions, "Cancel", "x");
         setDigestButtonActionContext(cancelBtn, `Cancel deleting custom restriction enzyme ${definition.name}`, `deleting custom restriction enzyme ${definition.name}`);
         cancelBtn.addEventListener("click", () => {
@@ -3068,17 +3084,11 @@ export class DigestModal extends MolBioModal {
       .filter((set) => set.enzymes.length > 0);
     const nextSets = sanitizeSavedEnzymeSets(oldSetsWithoutDeletedEnzyme, nextResolver);
 
-    plugin.settings.customRestrictionEnzymes = nextDefinitions;
-    plugin.settings.savedEnzymeSets = [
-      ...nextSets,
-      // These sets were already invalid before the selected custom enzyme
-      // was removed, so none can contain that still-resolvable enzyme as the
-      // cause of its issue. Preserve them verbatim: comparing a set's name to
-      // the enzyme name would accidentally delete an unrelated broken set
-      // that merely happened to share the same label.
-      ...invalidSets,
-    ];
-    await plugin.saveSettings();
+    await saveDigestLibraryChanges(plugin, {
+      customRestrictionEnzymes: nextDefinitions,
+      // Preserve unrelated invalid sets, including one named like the removed item.
+      savedEnzymeSets: [...nextSets, ...invalidSets],
+    });
 
     const selectionChanged = this.selectedEnzymes.delete(target.name);
     if (selectionChanged || affectedSetCount > 0) this.activeSavedEnzymeSetName = null;
@@ -3098,7 +3108,13 @@ export class DigestModal extends MolBioModal {
       },
     }));
     this.emitSavedEnzymeSetsChange("delete-set", nextSets);
-    await this.refreshDigestEnzymeCatalog();
+    try {
+      await this.refreshDigestEnzymeCatalog();
+    } catch (error) {
+      notify.warn(`Restriction enzyme "${target.name}" was saved as deleted, but the digest panel could not rescan: ` +
+        `${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     if (selectionChanged) this.emitSelectedEnzymesChange("custom-enzyme");
   }
 
@@ -3116,8 +3132,7 @@ export class DigestModal extends MolBioModal {
       notify.warn(deleted.message);
       return;
     }
-    plugin.settings.savedEnzymeSets = deleted.sets;
-    await plugin.saveSettings();
+    await saveDigestLibraryChanges(plugin, { savedEnzymeSets: deleted.sets });
     notify.ok(`Enzyme set "${deleted.deleted.name}" deleted.`);
     this.pendingDeleteSavedSetName = null;
     this.emitSavedEnzymeSetsChange("delete-set", deleted.sets);
@@ -3784,7 +3799,7 @@ export class DigestModal extends MolBioModal {
   }): { panel: HTMLElement; hintEl: HTMLElement } {
     const details = parent.createEl("details", {
       cls: `molbio-digest-advanced molbio-digest-disclosure ${options.cls}`,
-    }) as HTMLDetailsElement;
+    });
     const summary = details.createEl("summary", { cls: "molbio-digest-advanced-summary" });
     summary.createSpan({ cls: "molbio-digest-disclosure-label", text: options.label });
     const hintEl = summary.createSpan({ cls: "molbio-digest-advanced-meta", text: options.hint });
@@ -4407,7 +4422,7 @@ export class DigestModal extends MolBioModal {
       const controls = section.createDiv({ cls: "molbio-digest-quick-buttons" });
       const select = controls.createEl("select", {
         attr: { "aria-label": "Physical release fragment to use in Golden Gate" },
-      }) as HTMLSelectElement;
+      });
       // This host is detached until publication. Defer single-select default
       // selection until all options exist, avoiding a growing scan per insert.
       select.multiple = true;

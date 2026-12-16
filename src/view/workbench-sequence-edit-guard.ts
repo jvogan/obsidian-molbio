@@ -1,4 +1,5 @@
 import type { App, MarkdownView, TFile } from "obsidian";
+import { asError } from "../util/safe-error";
 import { computeVaultRevision, type VaultRevision } from "../vault-revision";
 
 function visitMarkdownLeaves(app: App, visit: (leaf: import("obsidian").WorkspaceLeaf) => void): void {
@@ -74,7 +75,7 @@ export function saveInOpenMarkdownEditor(app: App, file: TFile, source: string, 
       const persisted = await readCommitted();
       if (persisted === next) return;
       reconcile(persisted);
-      throw failure ?? new Error("The editor did not save the change. Wait for the note to finish saving, then try again.");
+      throw asError(failure, "The editor did not save the change. Wait for the note to finish saving, then try again.");
     })();
   } catch (error) {
     reconcile(source);

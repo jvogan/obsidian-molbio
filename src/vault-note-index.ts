@@ -4,7 +4,7 @@
  * maps. Rich surface-specific rows may still cache their additional details.
  */
 
-import type { App, EventRef, TFile } from "obsidian";
+import type { App, EventRef, TAbstractFile, TFile } from "obsidian";
 import { noteReferencePath } from "./note-references";
 import { homeRecentKindForNote, type HomeEntityKind } from "./view/home-model";
 import { classifyNotebookKind, type ClassifiedKind } from "./notebook-classify";
@@ -114,35 +114,22 @@ export interface VaultNoteIndexMetrics {
   indexedNotes: number;
 }
 
-interface AppLike extends App {
-  vault: App["vault"] & {
-    getFiles(): VaultNoteFile[];
-    cachedRead(file: TFile): Promise<string>;
-    on(name: string, callback: (...args: any[]) => void): EventRef;
-  };
-  metadataCache: App["metadataCache"] & {
-    on(name: string, callback: (...args: any[]) => void): EventRef;
-    getFileCache(file: TFile): { frontmatter?: unknown } | null;
-  };
-}
-
 const NOTE_EXTENSIONS = new Set(["md", "canvas", "ab1", "abi", "scf"]);
-const noteIndexes = new WeakMap<object, { host: VaultNoteIndexHost; index: VaultNoteIndex }>();
+const noteIndexes = new WeakMap<App, { host: VaultNoteIndexHost; index: VaultNoteIndex }>();
 
 /** Construct or return the single note index owned by a plugin/App pair. */
 export function getOrCreateVaultNoteIndex(app: App, host: VaultNoteIndexHost): VaultNoteIndex {
-  const key = app as unknown as object;
-  const current = noteIndexes.get(key);
+  const current = noteIndexes.get(app);
   if (current?.host === host) return current.index;
   current?.index.dispose();
-  const index = new VaultNoteIndex(app as AppLike, host);
-  noteIndexes.set(key, { host, index });
+  const index = new VaultNoteIndex(app, host);
+  noteIndexes.set(app, { host, index });
   return index;
 }
 
 /** Return the already-registered note index, if the plugin has initialized it. */
 export function getVaultNoteIndex(app: App): VaultNoteIndex | null {
-  return noteIndexes.get(app as unknown as object)?.index ?? null;
+  return noteIndexes.get(app)?.index ?? null;
 }
 
 /** True for one of the note-like files the Home, Library, Notebook, or graph uses. */
@@ -155,18 +142,18 @@ export class VaultNoteIndex {
   private readonly molbioIdPaths = new Map<string, Set<string>>();
   private readonly inventoryIdPaths = new Map<string, Set<string>>();
   private readonly identityKeysByPath = new Map<string, { molbio: string[]; inventory: string[] }>();
-  private readonly knownFiles = new Map<string, VaultNoteFile>();
+  private readonly knownFiles = new Map<string, TFile>();
   private readonly listeners = new Set<() => void>();
   private readonly pathChangeListeners = new Set<(change: VaultNotePathChange) => void>();
   private readonly pendingPathChanges: VaultNotePathChangeItem[] = [];
   private readonly eventDisposers: Array<() => void> = [];
   private readonly pendingUpdates = new Set<Promise<void>>();
-  private readonly pendingByPath = new Map<string, { file: VaultNoteFile; next: UpsertRequest | null; promise: Promise<void> }>();
+  private readonly pendingByPath = new Map<string, { file: TFile; next: UpsertRequest | null; promise: Promise<void> }>();
   private readonly pathGenerations = new Map<string, number>();
-  private readonly dirtyFiles = new Map<string, VaultNoteFile>();
+  private readonly dirtyFiles = new Map<string, TFile>();
   private exportRoots = new Set<string>();
   private unresolved = new Set<string>();
-  private readonly resolutionRetries = new Map<string, { file: VaultNoteFile; mtime: number; size: number; metadata: boolean }>();
+  private readonly resolutionRetries = new Map<string, { file: TFile; mtime: number; size: number; metadata: boolean }>();
   private pendingEvents: PendingIndexEvent[] = [];
   private ready: Promise<void> | null = null;
   private isReady = false;
@@ -178,7 +165,7 @@ export class VaultNoteIndex {
   private listingCount = 0;
   private readCount = 0;
 
-  constructor(private readonly app: AppLike, private readonly host: VaultNoteIndexHost) {
+  constructor(private readonly app: App, private readonly host: VaultNoteIndexHost) {
     this.notifiedScopeKey = this.scopeKey;
     const register = (event: EventRef, owner: { offref?: (ref: EventRef) => void }) => {
       this.eventDisposers.push(() => {
@@ -216,8 +203,7 @@ export class VaultNoteIndex {
     this.resolutionRetries.clear();
     this.pendingByPath.clear();
     this.pathGenerations.clear();
-    const appKey = this.app as unknown as object;
-    if (noteIndexes.get(appKey)?.index === this) noteIndexes.delete(appKey);
+    if (noteIndexes.get(this.app)?.index === this) noteIndexes.delete(this.app);
   }
 
   get includeExports(): boolean {
@@ -442,9 +428,9 @@ export class VaultNoteIndex {
     this.refreshScope();
   }
 
-  private onUpsert(rawFile: unknown, force: boolean): void {
+  private onUpsert(rawFile: TAbstractFile, force: boolean): void {
     if (this.isDisposed) return;
-    const file = noteFile(rawFile);
+    const file = isNoteFile(rawFile) ? rawFile : null;
     const path = file?.path ?? pathOf(rawFile);
     if (!path) return;
     if (isExportManifestPath(path)) {
@@ -467,7 +453,7 @@ export class VaultNoteIndex {
     this.queueUpsert({ file, path, force, generation });
   }
 
-  private onDelete(rawFile: unknown): void {
+  private onDelete(rawFile: TAbstractFile): void {
     if (this.isDisposed) return;
     const path = pathOf(rawFile);
     if (!path) return;
@@ -475,7 +461,7 @@ export class VaultNoteIndex {
       if (this.isReady) this.updateExportRoot(path, false);
       else this.pendingEvents.push({ kind: "root", path, present: false });
     }
-    const descendants = !noteFile(rawFile);
+    const descendants = !isNoteFile(rawFile);
     this.notifyPathChange({ type: "delete", path, descendants });
     this.invalidatePathOrPrefix(path, descendants);
     if (!this.isReady) {
@@ -485,9 +471,9 @@ export class VaultNoteIndex {
     this.removePath(path, descendants);
   }
 
-  private onRename(rawFile: unknown, rawOldPath: unknown): void {
+  private onRename(rawFile: TAbstractFile, rawOldPath: unknown): void {
     if (this.isDisposed) return;
-    const file = noteFile(rawFile);
+    const file = isNoteFile(rawFile) ? rawFile : null;
     const oldPath = typeof rawOldPath === "string" ? rawOldPath : "";
     if (!oldPath) return;
     const path = file?.path ?? pathOf(rawFile);
@@ -542,7 +528,7 @@ export class VaultNoteIndex {
       if (this.isDisposed) return;
       if (batch.length > 0 && start + 4 < files.length) await yieldToEventLoop();
     }
-    const deferredFolderMoves = new Set<VaultNoteFile>();
+    const deferredFolderMoves = new Set<TFile>();
     while (this.pendingEvents.length > 0 || deferredFolderMoves.size > 0 || this.retryAfterBuild) {
       const pending = this.pendingEvents;
       this.pendingEvents = [];
@@ -598,16 +584,16 @@ export class VaultNoteIndex {
   }
 
   private async upsert(
-    file: VaultNoteFile,
+    file: TFile,
     force: boolean,
     path = file.path,
     generation = this.currentGeneration(path),
   ): Promise<void> {
     if (!isIndexedVaultNote(file) || file.path !== path) return;
     const old = this.entries.get(path);
-    let cache: ReturnType<AppLike["metadataCache"]["getFileCache"]>;
+    let cache: ReturnType<App["metadataCache"]["getFileCache"]>;
     try {
-      cache = this.app.metadataCache.getFileCache(file as TFile);
+      cache = this.app.metadataCache.getFileCache(file);
     } catch (error) {
       if (this.isCurrentRequest(file, path, generation)) this.markDirty(path, file);
       throw error;
@@ -627,7 +613,7 @@ export class VaultNoteIndex {
     if (textNote) {
       try {
         this.readCount++;
-        content = await this.app.vault.cachedRead(file as TFile);
+        content = await this.app.vault.cachedRead(file);
       } catch {
         if (this.isCurrentRequest(file, path, generation)) this.markDirty(path, file);
         return;
@@ -681,7 +667,7 @@ export class VaultNoteIndex {
     const map = plasmidBlock ? parseIndexedPlasmid(body) : null;
     this.setEntry({
       path,
-      file: file as TFile,
+      file,
       kind,
       notebookKind,
       isExport,
@@ -701,7 +687,7 @@ export class VaultNoteIndex {
     this.notifyIfReady();
   }
 
-  private forgetRenamedFile(path: string, file: VaultNoteFile): void {
+  private forgetRenamedFile(path: string, file: TFile): void {
     if (this.resolutionRetries.get(path)?.file === file) this.resolutionRetries.delete(path);
     if (this.knownFiles.get(path) === file) {
       this.knownFiles.delete(path);
@@ -711,7 +697,7 @@ export class VaultNoteIndex {
   }
 
   private renamePath(
-    file: VaultNoteFile,
+    file: TFile,
     oldPath: string,
     newPath = file.path,
     generation = this.currentGeneration(newPath),
@@ -723,7 +709,7 @@ export class VaultNoteIndex {
     this.deleteEntry(oldPath);
     this.forgetRenamedFile(oldPath, file);
     if (isIndexedVaultNote(file)) {
-      const cache = this.app.metadataCache.getFileCache(file as TFile);
+      const cache = this.app.metadataCache.getFileCache(file);
       const currentFrontmatter = asRecord(cache?.frontmatter);
       const extension = file.extension.toLowerCase();
       const sourceRequired = extension === "md" || extension === "canvas";
@@ -750,7 +736,7 @@ export class VaultNoteIndex {
         this.setEntry({
           ...prior,
           path: newPath,
-          file: file as TFile,
+          file,
           kind,
           notebookKind,
           isExport: isExportedPath(newPath, this.exportRoots),
@@ -773,7 +759,7 @@ export class VaultNoteIndex {
       running.next = request;
       return;
     }
-    const state: { file: VaultNoteFile; next: UpsertRequest | null; promise: Promise<void> } = {
+    const state: { file: TFile; next: UpsertRequest | null; promise: Promise<void> } = {
       file: request.file,
       next: request,
       promise: Promise.resolve(),
@@ -840,7 +826,7 @@ export class VaultNoteIndex {
     }
   }
 
-  private async renameFolder(oldPath: string, newPath: string, deferredFolderMoves?: Set<VaultNoteFile>): Promise<void> {
+  private async renameFolder(oldPath: string, newPath: string, deferredFolderMoves?: Set<TFile>): Promise<void> {
     for (const root of [...this.exportRoots]) {
       if (!pathMatches(root, oldPath, true)) continue;
       this.exportRoots.delete(root);
@@ -877,7 +863,7 @@ export class VaultNoteIndex {
         this.setEntry({
           ...prior,
           path: newFilePath,
-          file: file as TFile,
+          file,
           kind: file.extension.toLowerCase() === "md" ? homeRecentKindForNote(frontmatter, prior.sourceText ?? "") : null,
           notebookKind: notebookKind === "other" && isLegacyProvenanceSidecarPath(newFilePath) ? "provenance" : notebookKind,
           isExport: isExportedPath(newFilePath, this.exportRoots),
@@ -916,7 +902,7 @@ export class VaultNoteIndex {
         // resolution event needs another read only after metadata arrives.
         // Individual changed events still always reread their own source.
         let metadata = false;
-        try { metadata = Boolean(this.app.metadataCache.getFileCache(file as TFile)); } catch { /* Retry when metadata is readable. */ }
+        try { metadata = Boolean(this.app.metadataCache.getFileCache(file)); } catch { /* Retry when metadata is readable. */ }
         const mtime = file.stat?.mtime ?? 0, size = file.stat?.size ?? 0;
         const prior = this.resolutionRetries.get(path);
         const entry = this.entries.get(path);
@@ -953,21 +939,22 @@ export class VaultNoteIndex {
     }
   }
 
-  private markDirty(path: string, file: VaultNoteFile): void {
+  private markDirty(path: string, file: TFile): void {
     this.dirtyFiles.set(path, file);
   }
 
-  private currentFile(path: string): VaultNoteFile | null {
-    return noteFile((this.app.vault as any).getAbstractFileByPath?.(path));
+  private currentFile(path: string): TFile | null {
+    const file = this.app.vault.getAbstractFileByPath?.(path);
+    return isNoteFile(file) ? file : null;
   }
 
-  private isCurrentFile(file: VaultNoteFile, path: string): boolean {
+  private isCurrentFile(file: TFile, path: string): boolean {
     if (file.path !== path) return false;
-    const current = (this.app.vault as any).getAbstractFileByPath?.(path);
+    const current = this.app.vault.getAbstractFileByPath?.(path);
     return !current || current === file;
   }
 
-  private isCurrentRequest(file: VaultNoteFile, path: string, generation: number): boolean {
+  private isCurrentRequest(file: TFile, path: string, generation: number): boolean {
     return !this.isDisposed
       && file.path === path
       && this.currentGeneration(path) === generation
@@ -1010,7 +997,7 @@ export class VaultNoteIndex {
 }
 
 interface UpsertRequest {
-  file: VaultNoteFile;
+  file: TFile;
   path: string;
   force: boolean;
   generation: number;
@@ -1019,13 +1006,12 @@ interface UpsertRequest {
 type PendingIndexEvent =
   | { kind: "upsert"; request: UpsertRequest }
   | { kind: "remove"; path: string; descendants: boolean }
-  | { kind: "rename"; file: VaultNoteFile | null; oldPath: string; newPath: string; generation?: number }
+  | { kind: "rename"; file: TFile | null; oldPath: string; newPath: string; generation?: number }
   | { kind: "root"; path: string; present: boolean };
 
-function noteFile(value: unknown): VaultNoteFile | null {
-  if (!value || typeof value !== "object") return null;
-  const file = value as Partial<VaultNoteFile>;
-  return typeof file.path === "string" && typeof file.extension === "string" ? file as VaultNoteFile : null;
+function isNoteFile(file: TAbstractFile | null | undefined): file is TFile {
+  return !!file && typeof file === "object" && typeof file.path === "string"
+    && "extension" in file && typeof file.extension === "string";
 }
 
 function pathOf(value: unknown): string | null {
@@ -1169,8 +1155,8 @@ function sequencePresence(
 ): boolean | null {
   if (extension !== "md") return null;
   const metadata = readCloningNoteMetadata(content, frontmatter);
-  if (typeof metadata["molbio-has-sequence"] === "boolean") return metadata["molbio-has-sequence"] as boolean;
-  if (typeof metadata["has-sequence"] === "boolean") return metadata["has-sequence"] as boolean;
+  if (typeof metadata["molbio-has-sequence"] === "boolean") return metadata["molbio-has-sequence"];
+  if (typeof metadata["has-sequence"] === "boolean") return metadata["has-sequence"];
   if (typeof frontmatter?.sequence === "string") return frontmatter.sequence.trim().length > 0;
   return null;
 }

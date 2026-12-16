@@ -85,8 +85,7 @@ export interface PersistedOperonViewerState {
   savedAt: number;
 }
 
-export interface OperonModalPlugin
-  extends PersistedModalPlugin<"operonViewerState", PersistedOperonViewerState> {}
+export type OperonModalPlugin = PersistedModalPlugin<"operonViewerState", PersistedOperonViewerState>;
 
 export function openOperonModal(
   app: App,
@@ -217,7 +216,7 @@ function readFrontmatterSeed(app: App): AutoSeed | null {
   const file = app.workspace.getActiveFile();
   if (!file || !(file instanceof TFile)) return null;
   const cache = app.metadataCache.getFileCache(file);
-  const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+  const fm = cache?.frontmatter ?? null;
   if (!fm) return null;
 
   const seed: AutoSeed = {};
@@ -809,7 +808,7 @@ export class OperonModal extends MolBioModal {
         autocapitalize: "off",
         placeholder: "NC_000913.3",
       },
-    }) as HTMLInputElement;
+    });
 
     // Center position field
     const posField = form.createDiv({ cls: "molbio-operon-field" });
@@ -835,7 +834,7 @@ export class OperonModal extends MolBioModal {
         "aria-description": "Genomic coordinate. Accepts plain bp, k/kb, or M/Mb shorthand.",
         "data-full-text": "Genomic coordinate. Accepts plain bp, k/kb, or M/Mb shorthand.",
       },
-    }) as HTMLInputElement;
+    });
 
     // Window slider
     const winField = form.createDiv({ cls: "molbio-operon-field molbio-operon-field-wide" });
@@ -867,7 +866,7 @@ export class OperonModal extends MolBioModal {
         "data-full-text": "Operon window size — how many bp around the seed gene to fetch",
         "aria-valuetext": formatRulerLabel(this.seedWindow ?? DEFAULT_WINDOW),
       },
-    }) as HTMLInputElement;
+    });
     this.windowInputEl.addEventListener("input", () => this.refreshWindowReadout());
 
     // Fetch CTA
@@ -1679,7 +1678,7 @@ export class OperonModal extends MolBioModal {
 // ────────────────────────────────────────────────────────────────────────────
 
 function svgEl(tag: string, attrs: Record<string, string | number>): SVGElement {
-  const el = document.createElementNS(SVG_NS, tag) as SVGElement;
+  const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     el.setAttribute(k, String(v));
   }

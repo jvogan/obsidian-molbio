@@ -183,8 +183,8 @@ function yamlValuesEqual(a: unknown, b: unknown): boolean {
     return a.every((value, index) => yamlValuesEqual(value, b[index]));
   }
   if (a && b && typeof a === "object" && typeof b === "object") {
-    const aKeys = Object.keys(a as Record<string, unknown>);
-    const bKeys = Object.keys(b as Record<string, unknown>);
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
     if (aKeys.length !== bKeys.length) return false;
     return aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key)
       && yamlValuesEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
@@ -509,8 +509,8 @@ export function registerNotebookDuplicateIdRepair(
             return { file, source: null, version: null, id: null as string | null, blocker: undefined };
           }
           const version = sourceVersion(file);
-          const cachedVersion = canReuseSnapshot ? reuse!.versionsByFile.get(file) : undefined;
-          const cachedSource = canReuseSnapshot ? reuse!.sourcesByFile.get(file) : undefined;
+          const cachedVersion = canReuseSnapshot ? reuse.versionsByFile.get(file) : undefined;
+          const cachedSource = canReuseSnapshot ? reuse.sourcesByFile.get(file) : undefined;
           const needsSource = retainSourcesFor?.has(file) ?? false;
           if (
             cachedVersion !== undefined
@@ -641,7 +641,7 @@ export function registerNotebookDuplicateIdRepair(
     });
 
     const blockerFeedback = (snapshot: FreshIdentitySnapshot): string | undefined => {
-      const blocker = snapshot.blockersByFile.values().next().value as SnapshotBlocker | undefined;
+      const blocker = snapshot.blockersByFile.values().next().value;
       if (!blocker) return undefined;
       const name = blocker.file.name || blocker.file.path;
       if (blocker.kind === "malformed") return `Fix the frontmatter in ${name}, then try again`;

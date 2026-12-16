@@ -74,8 +74,7 @@ export interface PersistedCodonClusterViewerState {
   savedAt: number;
 }
 
-export interface CodonClusterModalPlugin
-  extends PersistedModalPlugin<"codonClusterViewerState", PersistedCodonClusterViewerState> {}
+export type CodonClusterModalPlugin = PersistedModalPlugin<"codonClusterViewerState", PersistedCodonClusterViewerState>;
 
 /** Cap on persisted FASTA size — see similarity-graph-modal for rationale. */
 const CODON_PASTED_FASTA_MAX_BYTES = 8 * 1024;
@@ -293,7 +292,7 @@ export function inferHostFromVector(vector: readonly number[]): {
     return { host: "ambiguous", similarity: 0 };
   }
   const scores = CANONICAL_HOST_PATTERNS.map((p) => ({
-    host: p.host as HostName,
+    host: p.host,
     sim: cosineSim(vector, p.vector),
   })).sort((a, b) => b.sim - a.sim);
   const top = scores[0];
@@ -576,7 +575,7 @@ export class CodonClusterModal extends MolBioModal {
     const sourceSelect = sourceRow.createEl("select", {
       cls: "molbio-codon-cluster-select",
       attr: { id: "molbio-codon-cluster-source", "aria-label": "Sequence source" },
-    }) as HTMLSelectElement;
+    });
     sourceSelect.createEl("option", {
       value: "fasta",
       text: "Paste FASTA — one or more CDS records",
@@ -635,7 +634,7 @@ export class CodonClusterModal extends MolBioModal {
         "data-full-text": "Smooths near-zero codons. Default 0.001.",
         "aria-valuetext": this.pseudocount.toFixed(3),
       },
-    }) as HTMLInputElement;
+    });
     const pseudoValue = pseudoRow.createSpan({
       cls: "molbio-codon-cluster-slider-value",
       text: this.pseudocount.toFixed(3),
@@ -694,7 +693,7 @@ export class CodonClusterModal extends MolBioModal {
           autocapitalize: "off",
           "aria-label": "FASTA input",
         },
-      }) as HTMLTextAreaElement;
+      });
       ta.value = this.fastaText;
       ta.addEventListener("input", () => { this.fastaText = ta.value; });
     } else if (this.sourceKind === "active-note") {
@@ -736,7 +735,7 @@ export class CodonClusterModal extends MolBioModal {
         const row = list.createEl("label", { cls: "molbio-codon-cluster-plasmid-row" });
         const cb = row.createEl("input", {
           attr: { type: "checkbox" },
-        }) as HTMLInputElement;
+        });
         cb.checked = this.selectedPlasmidPaths.has(p.path);
         cb.addEventListener("change", () => {
           if (cb.checked) this.selectedPlasmidPaths.add(p.path);

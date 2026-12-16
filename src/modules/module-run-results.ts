@@ -139,7 +139,7 @@ export function moduleResultMarkdown(result: ModuleTypedResult | null, fallback:
     const last = result.coordinates[result.coordinates.length - 1];
     return `Range: ${first}..${last} · MFE: ${result.mfe} kcal/mol\n\n\`\`\`text\n${result.sequence}\n${result.structure}\n\`\`\``;
   }
-  return `\`\`\`text\n${fallback.replace(/\`\`\`/g, "` ` `")}\n\`\`\``;
+  return `\`\`\`text\n${fallback.replace(/```/g, "` ` `")}\n\`\`\``;
 }
 
 export function selectedModuleSequence(plasmid: Plasmid, start: number, end: number): string {

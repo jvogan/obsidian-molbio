@@ -1081,7 +1081,7 @@ export function computeLinearLayout(
       translationRow = translationRows[0].row;
     } else {
       // translationAas is always non-null now (see computation above).
-      translationRow = buildRowTranslationString(translationAas!, rowStart, rowLen);
+      translationRow = buildRowTranslationString(translationAas, rowStart, rowLen);
       const label = options.translation != null
         ? ((options.translation as number) > 0
             ? `+${options.translation}`

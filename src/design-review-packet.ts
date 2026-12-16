@@ -357,7 +357,7 @@ function orderabilityWarnings(report: unknown): string[] {
 function cleanRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+  for (const key of Object.keys(value).sort()) {
     const v = (value as Record<string, unknown>)[key];
     if (v !== undefined && v !== "") Object.defineProperty(out, key, { value: sortJson(v), writable: true, enumerable: true, configurable: true });
   }
@@ -389,13 +389,13 @@ function kindToFilename(kind: DesignReviewArtifactKind): string {
 
 function sectionPresent(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
-  if (value && typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
   return value !== undefined && value !== null && value !== "";
 }
 
 function sectionItemCount(value: unknown): number {
   if (Array.isArray(value)) return value.length;
-  if (value && typeof value === "object") return Object.keys(value as Record<string, unknown>).length;
+  if (value && typeof value === "object") return Object.keys(value).length;
   return sectionPresent(value) ? 1 : 0;
 }
 
@@ -438,7 +438,7 @@ function sortJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJson);
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    for (const key of Object.keys(value).sort()) {
       const v = (value as Record<string, unknown>)[key];
       if (v !== undefined) Object.defineProperty(out, key, { value: sortJson(v), writable: true, enumerable: true, configurable: true });
     }

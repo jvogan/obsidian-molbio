@@ -357,7 +357,7 @@ export class OperationsListModal extends MolBioModal {
         autocomplete: "off",
         spellcheck: "false",
       },
-    }) as HTMLInputElement;
+    });
     search.addEventListener("input", () => {
       this.query = search.value;
       // Coalesce keystrokes via rafDebounce so rapid
@@ -509,7 +509,7 @@ export class OperationsListModal extends MolBioModal {
     if (typeof port === "number" && Number.isFinite(port) && port > 0) {
       const bridgeUrl = `http://127.0.0.1:${port}`;
       const row = section.createDiv({ cls: "molbio-operations-connection-row" });
-      row.createEl("div", {
+      row.createDiv({
         cls: "molbio-operations-connection-label",
         text: "HTTP bridge URL",
       });
@@ -550,7 +550,7 @@ export class OperationsListModal extends MolBioModal {
       const tokenFilePath = this.plugin?.httpBridge?.getAuthTokenFilePath?.() ?? null;
       if (tokenFilePath) {
         const authRow = section.createDiv({ cls: "molbio-operations-connection-row" });
-        authRow.createEl("div", {
+        authRow.createDiv({
           cls: "molbio-operations-connection-label",
           text: "Authentication file",
         });
@@ -577,7 +577,7 @@ export class OperationsListModal extends MolBioModal {
       cls: "molbio-operations-connection-row molbio-operations-connection-row--mcp",
     });
     const mcpHeader = mcpRow.createDiv({ cls: "molbio-operations-connection-header" });
-    mcpHeader.createEl("div", {
+    mcpHeader.createDiv({
       cls: "molbio-operations-connection-label",
       text: "MCP server config",
     });
@@ -1129,7 +1129,7 @@ export class OperationsListModal extends MolBioModal {
       cls: "molbio-operations-cell molbio-operations-cell--desc",
       attr: { role: "cell" },
     });
-    const descEl = descCell.createEl("div", {
+    const descEl = descCell.createDiv({
       cls: "molbio-operations-desc",
       text: op.description || "(no description)",
     });
@@ -1142,7 +1142,7 @@ export class OperationsListModal extends MolBioModal {
       attr: { role: "cell" },
     });
     const isWrite = op.requiresWrites;
-    const badge = kindCell.createEl("span", {
+    const badge = kindCell.createSpan({
       cls: `molbio-operations-badge${isWrite ? " is-write" : " is-read"}`,
       text: isWrite ? "write" : "read",
     });

@@ -29,6 +29,7 @@
  * INTERACTIVELY inside its own modal frame (no file I/O, view-only).
  */
 
+import { reportViewFailure } from "./view-action";
 import { App, FuzzySuggestModal, renderResults, type FuzzyMatch, TFile } from "obsidian";
 import { cloningGraphScreen } from "./cloning-graph-screen";
 import { captureAndRestoreFocus } from "./modal-utils";
@@ -425,7 +426,7 @@ function makeNode(id: string, role: CloningGraphRole, row: number, opts: NodeOpt
   };
 }
 
-function pickAssemblyMethod(raw: AssemblyMethod | string | undefined): AssemblyMethod {
+function pickAssemblyMethod(raw: string | undefined): AssemblyMethod {
   if (raw === "Gibson" || raw === "Ligation" || raw === "PCR" || raw === "Golden Gate") return raw;
   const lower = String(raw ?? "").trim().toLowerCase();
   if (lower === "gibson") return "Gibson";
@@ -581,8 +582,8 @@ export class CloningGraphPlasmidPickerModal extends FuzzySuggestModal<PlasmidPic
     ]);
   }
 
-  onOpen(): void {
-    super.onOpen();
+  onOpen(): void | Promise<void> {
+    const opening = super.onOpen();
     // Inline status band — mounted above the input so the warmup state
     // is visible without firing a transient toast on every ENTER hit.
     // Uses the existing `molbio-inline-status` convention.
@@ -595,7 +596,8 @@ export class CloningGraphPlasmidPickerModal extends FuzzySuggestModal<PlasmidPic
       this.inlineStatusEl.setText("Loading plasmid index…");
       inputEl.parentElement.insertBefore(this.inlineStatusEl, inputEl);
     }
-    void this.collectItems();
+    this.collectItems().catch(error => reportViewFailure("Load plasmid index", error));
+    return opening;
   }
 
   private async collectItems(): Promise<void> {
@@ -1010,7 +1012,7 @@ export class CloningGraphModal extends MolBioModal {
     this.methodSelectEl = methodWrap.createEl("select", {
       cls: "molbio-cloning-graph-method-select",
       attr: { id: methodId },
-    }) as HTMLSelectElement;
+    });
     for (const m of ["Gibson", "Ligation", "PCR", "Golden Gate"] as const) {
       this.methodSelectEl.createEl("option", { text: m, value: m });
     }
@@ -1275,7 +1277,7 @@ export class CloningGraphModal extends MolBioModal {
       }
       if (!this.provenanceHydrated) {
         this.provenanceHydrated = true;
-        const cachedFm = this.app.metadataCache?.getFileCache?.(file)?.frontmatter as Record<string, unknown> | undefined;
+        const cachedFm = this.app.metadataCache?.getFileCache?.(file)?.frontmatter;
         const meta = readCloningNoteMetadata(content, cachedFm ?? {});
         if (!this.cloneOpts.assemblyMethod && !this.userChangedMethod) {
           const inferred = methodFromText(

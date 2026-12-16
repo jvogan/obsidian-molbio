@@ -91,7 +91,7 @@ export function flattenCopyRows(rows: CopyRowDescriptor[]): string {
   for (const row of rows) {
     const cleaned: string[] = [];
     for (const cell of row.cells) {
-      const c = cell.replace(/[▶◀\s ]/g, "");
+      const c = cell.replace(/[▶◀\s\u00A0]/g, "");
       if (!c) continue;
       // Gap glyphs (ASCII hyphen-minus, Unicode minus sign U+2212) are
       // alignment artifact, not biology — drop them.

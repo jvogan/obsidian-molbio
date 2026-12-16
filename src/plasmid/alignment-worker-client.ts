@@ -9,6 +9,7 @@
  */
 
 import { smithWatermanYielding, type AlignmentOptions, type AlignmentResult } from "./align";
+import { asError } from "../util/safe-error";
 
 export interface SmithWatermanWorkerLike {
   sw(seqA: string, seqB: string, options?: AlignmentOptions, signal?: AbortSignal): Promise<AlignmentResult>;
@@ -58,9 +59,9 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
         signal.removeEventListener("abort", onAbort);
         resolve(value);
       },
-      (err) => {
+      (err: unknown) => {
         signal.removeEventListener("abort", onAbort);
-        reject(err);
+        reject(asError(err, "Worker request failed."));
       },
     );
   });

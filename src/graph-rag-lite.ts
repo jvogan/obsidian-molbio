@@ -323,8 +323,8 @@ async function buildGlobal(
   const countedPaths = new Set<string>();
   for (const note of facts.sourceNotes ?? facts.lineageNotes) {
     const fm = note.frontmatter;
-    const raw = fm && typeof (fm as Record<string, unknown>)["molbio-kind"] === "string"
-      ? ((fm as Record<string, unknown>)["molbio-kind"] as string)
+    const raw = fm && typeof (fm)["molbio-kind"] === "string"
+      ? ((fm)["molbio-kind"])
       : "";
     const kind = raw.trim().toLowerCase() || "(untagged)";
     kindCounts.set(kind, (kindCounts.get(kind) ?? 0) + 1);

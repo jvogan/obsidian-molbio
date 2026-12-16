@@ -1,6 +1,6 @@
 import esbuild from "esbuild";
 import process from "process";
-import builtins from "builtin-modules";
+import { builtinModules } from "node:module";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { resolve } from "node:path";
@@ -111,7 +111,7 @@ async function bundleWorkerSource(entryPoint) {
     entryPoints: [entryPoint],
     bundle: true,
     plugins: [sideEffectFreeYamlPlugin],
-    external: [...builtins],
+    external: [...builtinModules, "node:*"],
     format: "iife",
     // Obsidian 1.4 desktop ships on a Chromium/Electron generation with
     // ES2022 class fields and static blocks. Keeping those native avoids
@@ -220,7 +220,7 @@ const ctx = await esbuild.context({
     "@lezer/common",
     "@lezer/highlight",
     "@lezer/lr",
-    ...builtins,
+    ...builtinModules, "node:*",
   ],
   format: "cjs",
   target: "es2022",

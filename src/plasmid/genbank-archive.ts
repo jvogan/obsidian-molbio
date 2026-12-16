@@ -58,7 +58,7 @@ export function readGenBankArchive(note: string): GenBankArchive | undefined {
     if (!opening) continue;
     fence = { marker: opening[1][0], length: opening[1].length };
     if (opening[2].trim() !== GENBANK_ARCHIVE_INFO) continue;
-    const headerStart = match.index! + match[0].length;
+    const headerStart = match.index + match[0].length;
     const headerEnd = note.indexOf("\n", headerStart);
     if (headerEnd < 0) return undefined;
     try {

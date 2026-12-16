@@ -197,7 +197,7 @@ export function attestAbifArtifact(input: ArrayBuffer | Uint8Array): AbifArtifac
   // for the usual ArrayBuffer-backed full-file input.
   const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
     ? bytes.buffer as ArrayBuffer
-    : bytes.slice().buffer as ArrayBuffer;
+    : bytes.slice().buffer;
   const claims = inspectAb1AllocationClaims(buffer);
   const directoryOffset = dv.getInt32(26, false);
   if (!claims.directoryBoundsValid || directoryOffset < 128

@@ -28,7 +28,7 @@ export function isMsaFastaPath(path: string): boolean {
  * dialog strips them before aligning.
  */
 export function parseMsaFastaRows(text: string): MsaFastaRows | null {
-  const normalized = text.replace(/^﻿/, "").replace(/^[ \t]+/gm, "");
+  const normalized = text.replace(/^\uFEFF/, "").replace(/^[ \t]+/gm, "");
   if (!/^>/m.test(normalized)) return null;
   const parsed = parseFasta(normalized);
   return {

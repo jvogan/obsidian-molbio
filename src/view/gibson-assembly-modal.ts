@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { copyStandaloneExport, StandaloneExportCancelled } from "../standalone-export-privacy";
 import { assertOpenEditorsCurrent } from "./workbench-sequence-edit-guard";
 import { MULTIPART_TRANSFORM_REFUSAL } from "../plasmid/multipart-guard";
@@ -156,7 +157,7 @@ export async function captureGibsonPrimerDestination(app: App, sourcePath?: stri
   const target = app.vault.getAbstractFileByPath(path);
   if (target && !(target instanceof TFile)) throw new Error(`${path} is not a primer note. Refresh the preview.`);
   const plan: GibsonPrimerDestination = {
-    path, sourcePath, file: target as TFile | null, revision: null, libraryPaths: userPrimerLibraryPaths(app), primers: [],
+    path, sourcePath, file: target, revision: null, libraryPaths: userPrimerLibraryPaths(app), primers: [],
   };
   if (plan.file) {
     const { size, mtime } = plan.file.stat;
@@ -663,7 +664,7 @@ export function buildGibsonNativeCloningRun(
 
 /** Recover the immutable preview product for save attempts; never reassemble. */
 function capturedGibsonProduct(run: NativeCloningRun): Plasmid {
-  const rawResult = run.result as Record<string, unknown>;
+  const rawResult = run.result;
   const rawProduct = rawResult.product;
   if (!rawProduct || typeof rawProduct !== "object" || Array.isArray(rawProduct)) {
     throw new Error("The Gibson native run has no captured product evidence.");
@@ -1416,7 +1417,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         cls: "molbio-wizard-step",
         text: label,
         attr: { type: "button" },
-      }) as HTMLButtonElement,
+      }),
     );
 
     // ── TransientFormDraft: offer restore if a draft exists ───────────────
@@ -1706,7 +1707,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         autocomplete: "off",
         "aria-label": "Minimum Gibson overlap length",
       },
-    }) as HTMLInputElement;
+    });
     minOverlapInput.value = "15";
     minOverlapInput.min = "1";
     minOverlapInput.max = "200";
@@ -1727,7 +1728,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         autocomplete: "off",
         "aria-label": "Maximum Gibson overlap length",
       },
-    }) as HTMLInputElement;
+    });
     maxOverlapInput.value = "50";
     maxOverlapInput.min = "1";
     maxOverlapInput.max = "200";
@@ -2099,7 +2100,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           type: "button",
           "aria-label": `Move fragment ${idx + 1} up`,
         },
-      }) as HTMLButtonElement;
+      });
       setIcon(moveUpBtn.createSpan({
         cls: "molbio-gibson-move-icon",
         attr: { "aria-hidden": "true" },
@@ -2112,7 +2113,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           type: "button",
           "aria-label": `Move fragment ${idx + 1} down`,
         },
-      }) as HTMLButtonElement;
+      });
       setIcon(moveDownBtn.createSpan({
         cls: "molbio-gibson-move-icon",
         attr: { "aria-hidden": "true" },
@@ -2176,7 +2177,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           name: `gibson-fragment-${idx + 1}-source`,
           "aria-label": `Fragment ${idx + 1} source`,
         },
-      }) as HTMLSelectElement;
+      });
       srcSelect.dataset.molbioFragmentSource = "true";
       srcSelect.createEl("option", { value: "", text: "Choose source" });
       const customOption = srcSelect.createEl("option", { value: "custom", text: "Custom sequence" });
@@ -2240,7 +2241,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           autocomplete: "off",
           "aria-label": `Fragment ${idx + 1} Range start`,
         },
-      }) as HTMLInputElement;
+      });
       rangeStartInput.placeholder = "1";
       rangeStartInput.min = "1";
 
@@ -2270,7 +2271,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           autocomplete: "off",
           "aria-label": `Fragment ${idx + 1} Range end`,
         },
-      }) as HTMLInputElement;
+      });
       rangeEndInput.placeholder = "Full";
       rangeEndInput.min = "1";
 
@@ -2312,7 +2313,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           autocomplete: "off",
           "aria-label": `Fragment ${idx + 1} custom name`,
         },
-      }) as HTMLInputElement;
+      });
       customNameInput.placeholder = `Fragment ${idx + 1}`;
       customNameInput.value = entries[idx].customName;
 
@@ -2333,7 +2334,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           autocapitalize: "off",
           "aria-label": `Fragment ${idx + 1} custom sequence`,
         },
-      }) as HTMLTextAreaElement;
+      });
       customSeqInput.placeholder = "Paste DNA (ACGT)…";
       customSeqInput.value = entries[idx].customSeq;
       customSeqInput.rows = 3;
@@ -2365,7 +2366,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       const rangeSource = (): VaultPlasmid | undefined =>
         this.availablePlasmids.find((candidate) => `vault:${candidate.path}` === srcSelect.value);
       let featurePickerGeneration = 0;
-      featureButton.addEventListener("click", async () => {
+      featureButton.addEventListener("click", viewAction("Choose feature", async () => {
         const source = rangeSource();
         if (!source) return;
         const generation = ++featurePickerGeneration;
@@ -2411,7 +2412,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           refreshSourceReadiness();
           featureButton.focus({ preventScroll: true });
         }, "Search features…").open();
-      });
+      }));
 
       const opening = idx === 0 && !restored && !this.preloadedFragments ? this.openingSelection : null;
       const selectionRow = opening ? entryEl.createDiv({ cls: "molbio-modal-segmented molbio-golden-gate-choice molbio-gibson-selection-choice" }) : null;
@@ -2523,7 +2524,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       };
       sourceStateRefreshers.add(refreshSourceReadiness);
 
-      reloadSource.addEventListener("click", async () => {
+      reloadSource.addEventListener("click", viewAction("Reload source", async () => {
         const entry = entries[currentIdx()];
         const source = rangeSource();
         if (!entry || !source) return;
@@ -2544,7 +2545,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         } finally {
           if (generation === this.previewGeneration && entryEl.isConnected) this.refreshStep1Graphical?.();
         }
-      });
+      }));
 
       addSequenceBtn.addEventListener("click", () => {
         const path = addSequenceBtn.dataset.sourcePath;
@@ -2690,12 +2691,12 @@ export class GibsonAssemblyModal extends MolBioModal {
       const removeBtn = controls.createEl("button", {
         cls: "molbio-gibson-remove-btn",
         attr: { type: "button", "aria-label": `Remove fragment ${idx + 1}` },
-      }) as HTMLButtonElement;
+      });
       setIcon(removeBtn.createSpan({
         cls: "molbio-gibson-remove-icon",
         attr: { "aria-hidden": "true" },
       }), "trash-2");
-      removeBtn.addEventListener("click", async () => {
+      removeBtn.addEventListener("click", viewAction("Remove fragment", async () => {
         let i = entryEls.indexOf(entryEl);
         if (i === -1 || entries.length <= 2) return;
 
@@ -2712,6 +2713,7 @@ export class GibsonAssemblyModal extends MolBioModal {
             cancelText: "Keep fragment",
             destructive: true,
           });
+          if (!entryEl.isConnected) return;
           if (!accepted) {
             removeBtn.focus({ preventScroll: true });
             return;
@@ -2739,7 +2741,7 @@ export class GibsonAssemblyModal extends MolBioModal {
             ?.querySelector<HTMLElement>("button[data-molbio-fragment-source='picker']")
             ?.focus({ preventScroll: true });
         });
-      });
+      }));
 
       // Initial visibility.
       updateVisibility();
@@ -2927,7 +2929,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           const startInp = startRow.createEl("input", {
             cls: "molbio-scheme-num-input",
             attr: { id: startId, type: "number", min: "1", placeholder: "1", "data-focus": "gib-start" },
-          }) as HTMLInputElement;
+          });
           startInp.value = entry.rangeStart > 0 ? String(entry.rangeStart) : "";
           const endRow = host.createDiv({ cls: "molbio-scheme-editor-row" });
           const endId = `molbio-gib-scheme-end-${idx}`;
@@ -2935,7 +2937,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           const endInp = endRow.createEl("input", {
             cls: "molbio-scheme-num-input",
             attr: { id: endId, type: "number", min: "1", placeholder: "Full", "data-focus": "gib-end" },
-          }) as HTMLInputElement;
+          });
           endInp.value = entry.rangeEnd > 0 ? String(entry.rangeEnd) : "";
           startInp.addEventListener("change", () => {
             const rowStart = rowEl.querySelector<HTMLInputElement>(`input[name$="-range-start"]`);
@@ -2971,7 +2973,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         const ovInp = ovRow.createEl("input", {
           cls: "molbio-scheme-num-input",
           attr: { id: ovId, type: "number", min: "2", max: "200", "data-focus": "gib-overlap" },
-        }) as HTMLInputElement;
+        });
         ovInp.value = String(readLiveOverlap());
         ovInp.addEventListener("change", () => {
           if (targetOverlap.value === ovInp.value) return;
@@ -2985,7 +2987,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         const tmInp = tmRow.createEl("input", {
           cls: "molbio-scheme-num-input",
           attr: { id: tmId, type: "number", min: "1", max: "100", "data-focus": "gib-tm" },
-        }) as HTMLInputElement;
+        });
         tmInp.value = String(readLiveTm());
         tmInp.addEventListener("change", () => {
           if (targetTm.value === tmInp.value) return;
@@ -3312,7 +3314,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       text: "Preview assembly",
       cls: "molbio-batch-run-btn mod-cta",
       attr: { type: "button", "aria-label": "Preview assembly" },
-    }) as HTMLButtonElement;
+    });
     this.previewBtn = preview;
     refreshPreviewBtnState();
     const reportStaleSource = (entry: FragmentEntry, path: string) => {
@@ -3506,7 +3508,7 @@ export class GibsonAssemblyModal extends MolBioModal {
           let seq = plasmid.sequence;
           // Match the original annotations transferred by Digest, including
           // legacy notes whose feature IDs are generated only at capture.
-          const original = parsePlasmidBlock(extractFirstPlasmidBlock(sourceSnapshot!.source) ?? "");
+          const original = parsePlasmidBlock(extractFirstPlasmidBlock(sourceSnapshot.source) ?? "");
           if (!original.ok) { notify.warn(`Fragment ${num}: Could not read source annotations.`); return; }
           const sourceFeatures = original.plasmid.features;
           let features: Feature[] | undefined;
@@ -3539,7 +3541,7 @@ export class GibsonAssemblyModal extends MolBioModal {
                   endDetails: { fivePrime: null, threePrime: null },
                 },
                 plasmid.length,
-                `${sourceSnapshot!.path}:${sourceSnapshot!.revision}`,
+                `${sourceSnapshot.path}:${sourceSnapshot.revision}`,
               ).map((feature) => ({ ...feature }));
             }
           } else {
@@ -3562,7 +3564,7 @@ export class GibsonAssemblyModal extends MolBioModal {
             reverseComplement: entry.reverseComplement,
             isPcrProduct: entry.preloadedIsPcrProduct,
             isDigestFragment: entry.preloadedIsDigestFragment,
-            snapshot: sourceSnapshot!,
+            snapshot: sourceSnapshot,
             selectedRegion,
             orientation: entry.reverseComplement ? "reverse-complement" : "forward",
             ...(identityConflict ? { identityConflict } : {}),
@@ -3814,7 +3816,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       text: "Preview construct…",
       cls: "mod-cta molbio-gibson-pcr-construct-btn",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     const recoveryStatus = design.createDiv({
       cls: "molbio-gibson-pcr-recovery-status",
       attr: { role: "status", "aria-live": "polite" },
@@ -4075,7 +4077,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       guardedOptions = guarded.options;
     } catch (err) {
       const errEl = parent.createDiv({ cls: "molbio-ligation-error" });
-      errEl.createEl("span", { text: err instanceof Error ? err.message : String(err) });
+      errEl.createSpan({ text: err instanceof Error ? err.message : String(err) });
       const navRow = parent.createDiv({ cls: "molbio-ligation-nav-row" });
       const backBtn = navRow.createEl("button", { text: "Back", attr: { type: "button" } });
       backBtn.addEventListener("click", onBack);
@@ -4135,8 +4137,8 @@ export class GibsonAssemblyModal extends MolBioModal {
         );
       } catch (err) {
         const runError = parent.createDiv({ cls: "molbio-ligation-error" });
-        runError.createEl("span", { text: "✖ Could not persist preview evidence: " });
-        runError.createEl("span", { text: err instanceof Error ? err.message : String(err) });
+        runError.createSpan({ text: "✖ Could not persist preview evidence: " });
+        runError.createSpan({ text: err instanceof Error ? err.message : String(err) });
       }
     }
 
@@ -4307,14 +4309,14 @@ export class GibsonAssemblyModal extends MolBioModal {
 
       // Text badges convey the status without relying on color.
       if (awaitingPrimers) row.addClass("molbio-gibson-junction-row--pending");
-      row.createEl("span", { text: badgeText, cls: badgeCls });
+      row.createSpan({ text: badgeText, cls: badgeCls });
       const upName = guardedFragments[j.upstreamIdx]?.name ?? `Fragment ${j.upstreamIdx + 1}`;
       const downName = guardedFragments[j.downstreamIdx]?.name ?? `Fragment ${j.downstreamIdx + 1}`;
       const jLabel = isCircularization ? " (circularization)" : "";
       // Label and detail share one text column, so a long line wraps under
       // its own text instead of under the status icon and badge.
       const text = row.createDiv({ cls: "molbio-gibson-junction-text" });
-      text.createEl("span", {
+      text.createSpan({
         text: `Junction ${i + 1}${jLabel}: `,
         cls: "molbio-ligation-junction-label",
       });
@@ -4368,16 +4370,16 @@ export class GibsonAssemblyModal extends MolBioModal {
         this.renderOverlapPrimerRecovery(junctionWrap, guardedFragments, guardedOptions, parent, onBack, recoveryPlans);
       } else {
         const errEl = junctionWrap.createDiv({ cls: "molbio-ligation-error" });
-        errEl.createEl("span", { text: "Assembly failed.", cls: "molbio-ligation-icon--fail" });
+        errEl.createSpan({ text: "Assembly failed.", cls: "molbio-ligation-icon--fail" });
         // Junction-specific reasons are above. Keep a non-junction refusal
         // (for example an annotation that cannot be remapped) visible too.
         if (result.junctions.every((junction) => junction.overlapLength > 0)) {
-          errEl.createEl("span", { text: ` ${result.error ?? "Unknown error"}` });
+          errEl.createSpan({ text: ` ${result.error ?? "Unknown error"}` });
         }
         const hint = result.junctions.some((junction) => junction.detectedOverlapLength)
           ? "Raise Max overlap in Overlap settings."
           : "Check that adjacent fragments share overlapping ends within the Min/Max overlap range.";
-        errEl.createEl("div", { cls: "molbio-ligation-error-hint", text: hint });
+        errEl.createDiv({ cls: "molbio-ligation-error-hint", text: hint });
       }
       this.renderConstructPreview(parent, constructPreview);
     }
@@ -4440,7 +4442,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         autocomplete: "off",
         placeholder: defaultName,
       },
-    }) as HTMLInputElement;
+    });
     nameInput.value = this.typedConstructName ?? defaultName;
     nameInput.disabled = !result.ok;
     const primerSourcePath = previewSources.find((binding) => binding.snapshot)?.snapshot?.path;
@@ -4479,7 +4481,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         text: this.previewPcrProducts?.length && this.saveDesignedPrimers !== false ? "Create construct and save primers" : "Create construct",
         cls: "molbio-ligation-create-btn mod-cta",
         attr: { type: "button" },
-      }) as HTMLButtonElement;
+      });
       createBtn.addEventListener("click", () => {
         void withBusyButton(createBtn, "Creating construct…", () =>
           this.createConstruct(

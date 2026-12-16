@@ -12,6 +12,7 @@ import {
   writeAuthoritativeArtifactRecord,
   ArtifactScanError,
   artifactSourcePathReason,
+  isArtifactConfigPath,
   type ArtifactFileFact,
   type ArtifactInboxItem,
 } from "../notebook-artifact-inbox";
@@ -161,6 +162,7 @@ export class ArtifactInboxModal extends MolBioModal {
       .filter((file) => (
         file.extension.toLowerCase() !== "md"
         && file.extension.toLowerCase() !== "canvas"
+        && !isArtifactConfigPath(file.path, this.app.vault.configDir)
         && !isManagedExportPath(file.path)
       ));
     const textLikeExtensions = new Set(["", "env", "txt", "json", "yaml", "yml", "csv", "tsv", "xml", "ini", "cfg", "conf", "pem", "key", "toml", "properties", "sh", "bash", "zsh", "fish", "sql", "py", "js", "mjs", "cjs", "ts", "rb"]);
@@ -268,7 +270,7 @@ export class ArtifactInboxModal extends MolBioModal {
   private collectExistingArtifacts(): ResearchArtifact[] {
     const artifacts: ResearchArtifact[] = [];
     for (const file of this.app.vault.getMarkdownFiles()) {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
       artifacts.push(...registeredNotebookArtifacts(fm));
     }
     return artifacts;

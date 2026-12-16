@@ -79,7 +79,7 @@ export class InventoryConsumeModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder: `e.g. 10 ${stockUnit || "uL"}`, autocomplete: "off", required: "true" },
-    }) as HTMLInputElement;
+    });
     this.amountInput.addEventListener("input", () => this.clearError());
 
     const more = form.createEl("details", {
@@ -101,7 +101,7 @@ export class InventoryConsumeModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder: "e.g. TUBE-20260524-0007", autocomplete: "off" },
-    }) as HTMLInputElement;
+    });
 
     // Protocol run (optional).
     const protoField = this.field(optionalFields, "Protocol run", {
@@ -111,7 +111,7 @@ export class InventoryConsumeModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder: "e.g. Runs/2026-05-24-miniprep", autocomplete: "off" },
-    }) as HTMLInputElement;
+    });
 
     // Actor (optional).
     const actorField = this.field(optionalFields, "Actor", {
@@ -121,9 +121,9 @@ export class InventoryConsumeModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder: "e.g. initials / name", autocomplete: "off" },
-    }) as HTMLInputElement;
+    });
 
-    this.errorEl = form.createEl("span", {
+    this.errorEl = form.createSpan({
       cls: "molbio-inventory-form-error is-hidden",
       attr: { "aria-live": "assertive", role: "alert" },
     });
@@ -167,7 +167,7 @@ export class InventoryConsumeModal extends MolBioModal {
       labelEl.createSpan({ text: " *", cls: "molbio-inventory-form-required", attr: { "aria-hidden": "true" } });
     }
     if (opts.hint) {
-      wrap.createEl("span", { cls: "molbio-inventory-form-hint", text: opts.hint });
+      wrap.createSpan({ cls: "molbio-inventory-form-hint", text: opts.hint });
     }
     return wrap;
   }
@@ -237,14 +237,14 @@ export class InventoryDisposeModal extends MolBioModal {
     });
     const form = this.contentEl.createEl("form", { cls: "molbio-inventory-consume-form" });
     const reasonLabel = form.createEl("label", { text: "Reason" });
-    const reason = reasonLabel.createEl("input", { attr: { type: "text", required: "true" } }) as HTMLInputElement;
+    const reason = reasonLabel.createEl("input", { attr: { type: "text", required: "true" } });
     const actorLabel = form.createEl("label", { text: "Actor" });
-    const actor = actorLabel.createEl("input", { attr: { type: "text", placeholder: "Name or initials" } }) as HTMLInputElement;
+    const actor = actorLabel.createEl("input", { attr: { type: "text", placeholder: "Name or initials" } });
     const error = form.createEl("p", { cls: "molbio-inventory-form-error is-hidden", attr: { role: "alert" } });
     const actions = form.createDiv({ cls: "molbio-inventory-form-actions" });
     const cancel = actions.createEl("button", { text: "Cancel", attr: { type: "button" } });
     cancel.addEventListener("click", () => this.close());
-    const submit = actions.createEl("button", { text: "Dispose material", cls: "mod-cta", attr: { type: "submit" } }) as HTMLButtonElement;
+    const submit = actions.createEl("button", { text: "Dispose material", cls: "mod-cta", attr: { type: "submit" } });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (submit.disabled) return;

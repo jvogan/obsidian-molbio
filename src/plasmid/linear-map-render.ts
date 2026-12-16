@@ -1551,7 +1551,7 @@ function buildSvgElement(opts: LinearMapRenderOptions, portable = false): SVGSVG
   svgHeight += extraTickLabelHeight + (Math.max(hiddenNames.length, fanHiddenCount) > 0 ? hiddenNamesRowHeight : 0);
 
   // SVG root.
-  const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
+  const svg = document.createElementNS(SVG_NS, "svg");
   const precomputedNameBoxes: LinearNameBox[] = [];
   const recordNameBox = (
     x: number,
@@ -1633,7 +1633,7 @@ function buildSvgElement(opts: LinearMapRenderOptions, portable = false): SVGSVG
   let hiddenNamesDisclosure: SVGTextElement | null = null;
   let hiddenNamesHit: SVGRectElement | null = null;
   if (hiddenNames.length > 0) {
-    const disclosure = document.createElementNS(SVG_NS, "text") as SVGTextElement;
+    const disclosure = document.createElementNS(SVG_NS, "text");
     hiddenNamesDisclosure = disclosure;
     disclosure.setAttribute("x", String(width / 2));
     disclosure.setAttribute("y", String(svgHeight - (hiddenNamesButton ? 8 : 4)));
@@ -2075,7 +2075,7 @@ function buildSvgElement(opts: LinearMapRenderOptions, portable = false): SVGSVG
       if (onFeatureClick) {
         const capturedFeature = feature;
         const capturedFeatureId = featureId;
-        (glyph as SVGElement).classList.add("molbio-cursor-pointer");
+        glyph.classList.add("molbio-cursor-pointer");
         glyph.addEventListener("click", () => onFeatureClick(capturedFeature, capturedFeatureId));
         if (span.isLabelPart) {
           glyph.setAttribute("role", "button");

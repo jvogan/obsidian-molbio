@@ -101,7 +101,7 @@ export function makeSmartConnectionsBridge(
     const plugin = lookupPlugin();
     if (!plugin) return false;
     try {
-      const env = (plugin as UnknownRecord).env;
+      const env = plugin.env;
       if (!isUnknownRecord(env)) return false;
       const sources = env.smart_sources;
       // SmartCollection-shaped object exposes `.get(key)` once it's loaded.
@@ -123,7 +123,7 @@ export function makeSmartConnectionsBridge(
     const limit = clampLimit(callOptions?.limit ?? defaultLimit);
 
     try {
-      const env = (plugin as UnknownRecord).env;
+      const env = plugin.env;
       if (!isUnknownRecord(env)) return [];
       const sources = env.smart_sources as UnknownRecord | undefined;
       if (!sources || typeof sources.get !== "function") return [];

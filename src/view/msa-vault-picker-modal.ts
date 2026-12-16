@@ -302,7 +302,7 @@ export class MsaVaultPickerModal extends MolBioModal {
         "aria-autocomplete": "list",
         "aria-haspopup": "listbox",
       },
-    }) as HTMLInputElement;
+    });
     // Query state is retained when a controller is reopened; keep the visible
     // control in sync with the filter that renderResults will apply.
     input.value = this.query;
@@ -363,7 +363,7 @@ export class MsaVaultPickerModal extends MolBioModal {
     });
     this.progressWrapEl = wrap;
 
-    this.progressLabelEl = wrap.createEl("span", {
+    this.progressLabelEl = wrap.createSpan({
       cls: "molbio-vault-picker-progress-label",
       text: "Indexing vault…",
     });
@@ -628,14 +628,14 @@ export class MsaVaultPickerModal extends MolBioModal {
         "aria-label": `Select ${optionLabel}`,
       };
       if (isSelected) checkboxAttr["checked"] = "true";
-      const checkbox = checkboxWrap.createEl("input", { attr: checkboxAttr }) as HTMLInputElement;
+      const checkbox = checkboxWrap.createEl("input", { attr: checkboxAttr });
       checkbox.checked = isSelected;
 
       // Info
       const infoEl = rowEl.createDiv({ cls: "molbio-vault-picker-row-info" });
-      infoEl.createEl("span", { cls: "molbio-vault-picker-row-name", text: entry.name });
+      infoEl.createSpan({ cls: "molbio-vault-picker-row-name", text: entry.name });
 
-      const metaEl = infoEl.createEl("span", { cls: "molbio-vault-picker-row-meta" });
+      const metaEl = infoEl.createSpan({ cls: "molbio-vault-picker-row-meta" });
       metaEl.createSpan({
         cls: "molbio-vault-picker-row-length",
         text: `${entry.length.toLocaleString()} bp`,

@@ -643,7 +643,7 @@ export function mountWorkbenchLocusLens(
     const nextAngle = pointerAngle({
       clientX: active.latestClientX,
       clientY: active.latestClientY,
-    } as PointerEvent);
+    });
     if (nextAngle === null) return;
     if (active.mode === "center") {
       if (active.lastAngle === null) active.lastAngle = nextAngle;

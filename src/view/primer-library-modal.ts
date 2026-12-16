@@ -10,6 +10,7 @@
  *   - Bottom: "Add new primer..." form
  */
 
+import { viewAction } from "./view-action";
 import {
   activePrimerLibraryPath, addPrimerViewButton, appendDesignedPrimers, nextPrimerLibraryControlId,
   notifyPrimerLibraryView, parentFolder, primerNumber, PRIMER_VIEW_NOTICE, PURPOSE_OPTIONS, recordPrimerActivity,
@@ -500,7 +501,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const searchInput = topBar.createEl("input", {
       cls: "molbio-primer-library-search",
       attr: { type: "text", placeholder: "Search primers…", "aria-label": "Search primers" },
-    }) as HTMLInputElement;
+    });
     if (this.initialQuery) {
       searchInput.value = this.initialQuery;
     }
@@ -525,7 +526,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const purposeSel = topBar.createEl("select", {
       cls: "molbio-primer-library-purpose-filter",
       attr: { "aria-label": "Filter primers by purpose" },
-    }) as HTMLSelectElement;
+    });
     purposeSel.createEl("option", { value: "all", text: "All purposes" });
     for (const p of PURPOSE_OPTIONS) {
       purposeSel.createEl("option", { value: p, text: p });
@@ -541,7 +542,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const sortSel = topBar.createEl("select", {
       cls: "molbio-primer-library-sort",
       attr: { "aria-label": "Sort primers" },
-    }) as HTMLSelectElement;
+    });
     for (const [value, label] of [
       ["name", "Name"], ["tm", "Tm"], ["gc", "GC%"],
     ]) sortSel.createEl("option", { value, text: `Sort: ${label}` });
@@ -632,7 +633,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const addBtn = addSection.createEl("button", {
       text: "Add primer",
       cls: "molbio-primer-library-add-btn",
-    }) as HTMLButtonElement;
+    });
 
     this.addFormEl = addSection.createDiv({ cls: "molbio-primer-library-add-form" });
     this.addFormEl.id = nextPrimerLibraryControlId("add-form");
@@ -673,7 +674,7 @@ export class PrimerLibraryModal extends MolBioModal {
       status.setText("");
       syncImportButton();
     });
-    fileInput.addEventListener("change", async () => {
+    fileInput.addEventListener("change", viewAction("Read primer file", async () => {
       const file = fileInput.files?.[0];
       const generation = ++inputGeneration;
       const session = this.captureModalSession();
@@ -699,8 +700,8 @@ export class PrimerLibraryModal extends MolBioModal {
           syncImportButton();
         }
       }
-    });
-    importBtn.addEventListener("click", async () => {
+    }));
+    importBtn.addEventListener("click", viewAction("Import primers", async () => {
       if (importBtn.disabled || this.primerChangePending || this.primerRefreshRequired) return;
       const session = this.captureModalSession();
       let saved = false;
@@ -724,12 +725,12 @@ export class PrimerLibraryModal extends MolBioModal {
         importing = false;
         syncImportButton();
       }
-    });
+    }));
     const footer = parent.createDiv();
     const { closeBtn } = renderModalFooter(footer, this, {});
     const run = this.runPairBtn = closeBtn.parentElement!.createEl("button", { text: "Run PCR with selected pair", attr: { type: "button" } });
     run.hidden = this.selectedPrimers.size < 1 || this.selectedPrimers.size > 2;
-    run.addEventListener("click", async () => {
+    run.addEventListener("click", viewAction("Open PCR", async () => {
       const primers = [...this.selectedPrimers];
       if (!primers.length || primers.length > 2) return;
       const [first, second] = primers;
@@ -741,9 +742,10 @@ export class PrimerLibraryModal extends MolBioModal {
       const template = first.templatePath && primers.every(p => p.templatePath === first.templatePath)
         ? this.app.vault.getAbstractFileByPath(first.templatePath) : null;
       const { PcrModal } = await import("./pcr-modal");
+      if (!run.isConnected) return;
       this.closeNow();
       new PcrModal(this.app, { suggestedTemplate: template instanceof TFile ? template : undefined, preloadedPrimerPair: { fwd: forward?.sequence ?? "", rev: other?.sequence ?? "", name: primers.map(p => p.name).join(" / ") } }).open();
-    });
+    }));
 
     // Auto-focus the search input on open so typing
     // immediately searches the library instead of triggering Obsidian's
@@ -1084,7 +1086,7 @@ export class PrimerLibraryModal extends MolBioModal {
       else this.selectedPrimers.delete(primer);
       this.updatePrimerVisibility(false);
     });
-    const openBtn = nameRow.createEl("span", { cls: "molbio-primer-library-open" });
+    const openBtn = nameRow.createSpan({ cls: "molbio-primer-library-open" });
     // A name breaks at spaces and hyphens on its own; an underscore gets a
     // break point too, so M13_fwd splits before any letter does.
     primer.name.split("_").forEach((part, index) => {
@@ -1170,7 +1172,7 @@ export class PrimerLibraryModal extends MolBioModal {
       attr: { type: "button", "aria-label": sourceAction },
     });
     setIcon(sourceBtn, "file-text");
-    sourceBtn.addEventListener("click", async () => {
+    sourceBtn.addEventListener("click", viewAction("Open source note", async () => {
       const file = this.app.vault.getAbstractFileByPath(entry.sourcePath);
       if (!(file instanceof TFile)) {
         notify.warn("The source note moved or was deleted. Reopen the library.");
@@ -1179,7 +1181,7 @@ export class PrimerLibraryModal extends MolBioModal {
       if (file.basename === "Primers") rememberPrimerLibrary(this.app, file.path);
       try { await this.app.workspace.getLeaf(false).openFile(file); }
       catch (err) { notify.error("Open source note", err); }
-    });
+    }));
 
     // Copy sequence
     if (primer.sequence) {
@@ -1216,7 +1218,7 @@ export class PrimerLibraryModal extends MolBioModal {
       const delBtn = actionsRow.createEl("button", {
         cls: `molbio-primer-library-icon-btn molbio-primer-library-icon-btn-delete${deleteArmed ? " is-armed" : ""}`,
         attr: { type: "button" },
-      }) as HTMLButtonElement;
+      });
       const cancel = actionsRow.createEl("button", { text: "Cancel", attr: { type: "button" } });
       const show = (armed: boolean) => {
         cancel.hidden = !armed;
@@ -1451,7 +1453,7 @@ export class PrimerLibraryModal extends MolBioModal {
     undo.textContent = "Undo";
     fragment.append(undo);
     const notice = notify.actionable(fragment, 10000);
-    undo.addEventListener("click", async () => {
+    undo.addEventListener("click", viewAction("Undo delete", async () => {
       if (undo.disabled || this.primerChanges().pending) return;
       undo.disabled = true;
       const session = this.captureModalSession();
@@ -1473,7 +1475,7 @@ export class PrimerLibraryModal extends MolBioModal {
         notify.ok(`Restored "${name}".`);
       } catch (error) { notify.error("Undo delete", error); }
       finally { await this.finishPrimerChange(session, saved); }
-    });
+    }));
   }
 
   /**
@@ -1551,7 +1553,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const saveBtn = actions.createEl("button", {
       text: "Save primer",
       cls: "mod-cta molbio-primer-library-save-btn",
-    }) as HTMLButtonElement;
+    });
 
     // Clear aria-invalid the moment the user starts editing a
     // field — they're correcting it, so the stale invalid state would
@@ -1559,7 +1561,7 @@ export class PrimerLibraryModal extends MolBioModal {
     nameInput.addEventListener("input", () => nameInput.setAttribute("aria-invalid", "false"));
     seqInput.addEventListener("input", () => seqInput.setAttribute("aria-invalid", "false"));
 
-    saveBtn.addEventListener("click", async () => {
+    saveBtn.addEventListener("click", viewAction("Save primer", async () => {
       if (this.containerEl?.classList.contains("is-closing")) return;
       if (this.primerChangePending) {
         errorEl.setText("Wait for the current primer change to finish, then try again.");
@@ -1579,7 +1581,7 @@ export class PrimerLibraryModal extends MolBioModal {
       const normalized = seqInput.value.toUpperCase().replace(/\s/g, "");
       const sequenceChanged = !editing || (seqInput.value !== initialSequence
         && normalized !== editing.sequence.toUpperCase().replace(/\s/g, ""));
-      const rawSeq = sequenceChanged ? normalized : editing!.sequence;
+      const rawSeq = sequenceChanged ? normalized : editing.sequence;
       const name = editing && nameInput.value === initialName ? editing.name : nameInput.value.trim();
       const entry: LibraryPrimer = { ...editing, name, sequence: rawSeq };
       if (!editing || purposeSel.value !== initialPurpose) {
@@ -1647,7 +1649,7 @@ export class PrimerLibraryModal extends MolBioModal {
       let saved = false;
 
       let bindingNotice = "";
-      void (async () => {
+      await (async () => {
         if (editing && sequenceChanged && (editing.templatePath || editing.templateName
           || editing.bindingStart !== undefined || editing.bindingEnd !== undefined || editing.strand !== undefined)) {
           bindingNotice = await this.refreshEditedBinding(editing);
@@ -1710,7 +1712,7 @@ export class PrimerLibraryModal extends MolBioModal {
           if (this.onAdded) saveBtn.disabled = false;
           return this.finishPrimerChange(session, saved);
         });
-    });
+    }));
   }
 
   /** A changed sequence must earn its binding coordinates again from current DNA. */
@@ -1801,7 +1803,7 @@ export class PrimerLibraryModal extends MolBioModal {
     const sel = row.createEl("select", {
       cls: "molbio-primer-library-field-input",
       attr: { id },
-    }) as HTMLSelectElement;
+    });
     sel.createEl("option", { value: "", text: "Unspecified" });
     for (const p of PURPOSE_OPTIONS) {
       sel.createEl("option", { value: p, text: p });

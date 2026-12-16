@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { type App, type Notice, TFile } from "obsidian";
 import { assertPrimerLibraryOutsideExports, fallbackPrimerLibraryPath, findActivePrimerLibraryFile, findUserPrimerLibraryFile, isBundledSamplePrimerPath, rememberPrimerLibrary } from "../primer-library-file";
 import { addPrimerLibraryView, needsPrimerLibraryView, parsePrimerLibrary, primerNameComparisonKey, serializePrimerLibrary, validatePrimer, type LibraryPrimer } from "../plasmid/primer-library";
@@ -28,7 +29,7 @@ export const PRIMER_VIEW_NOTICE = "Older tables do not update when you save prim
 export function addPrimerViewButton(parent: HTMLElement, app: App, file: TFile, onAdded: () => void | Promise<void>): void {
   const originalPath = file.path;
   const button = parent.createEl("button", { text: "Add table view", attr: { type: "button" } });
-  button.addEventListener("click", async () => {
+  button.addEventListener("click", viewAction("Add table view", async () => {
     if (button.disabled) return;
     button.disabled = true;
     try {
@@ -45,7 +46,7 @@ export function addPrimerViewButton(parent: HTMLElement, app: App, file: TFile, 
       notify.error("Add table view", error);
       button.disabled = false;
     }
-  });
+  }));
 }
 
 /** Save confirmations offer the same opt-in view as the library modal. */
@@ -76,7 +77,7 @@ export function notifyPrimerSaved(app: App, file: TFile, message: string, doc: D
     const notice = notify.actionable(fragment);
     dismiss = () => notice.hide();
   }
-  open.addEventListener("click", async () => {
+  open.addEventListener("click", viewAction("Open library note", async () => {
     try {
       open.disabled = true;
       beforeOpen?.();
@@ -86,7 +87,7 @@ export function notifyPrimerSaved(app: App, file: TFile, message: string, doc: D
       open.disabled = false;
       notify.error("Open library note", err);
     }
-  });
+  }));
   return open;
 }
 
@@ -251,7 +252,7 @@ export class SaveToLibraryDialog extends MolBioModal {
       }
       const tmLabel = tail ? "Full Tm" : "Tm";
       const annealing = tail ? ` · Annealing Tm ${Number.isFinite(annealingTm) ? `${primerNumber(annealingTm)}\u00a0°C` : "unknown"}` : "";
-      summary.createEl("span", {
+      summary.createSpan({
         text: `${tmLabel} ${Number.isFinite(tm) ? `${primerNumber(tm)}\u00a0°C` : "unknown"}${annealing} · GC ${Number.isFinite(gc) ? `${primerNumber(gc)}%` : "unknown"}`,
         ...(Number.isFinite(tm) || Number.isFinite(annealingTm) ? { attr: { title: PRIMER_TM_METHOD } } : {}),
       });
@@ -283,7 +284,7 @@ export class SaveToLibraryDialog extends MolBioModal {
         "aria-describedby": errorElId,
         "aria-invalid": "false",
       },
-    }) as HTMLInputElement;
+    });
     nameInput.value = this.options.suggestedName?.trim()
       || `${this.options.source?.templateName ?? "Untitled"} ${this.suggestedPurpose} primer`;
     // Clear stale aria-invalid as soon as the user starts correcting.
@@ -305,7 +306,7 @@ export class SaveToLibraryDialog extends MolBioModal {
       companionNameInput = companionRow.createEl("input", {
         cls: "molbio-save-to-library-input",
         attr: { id: companionId, type: "text", "aria-describedby": errorElId },
-      }) as HTMLInputElement;
+      });
       companionNameInput.value = this.options.companion.suggestedName;
       let companionNameEdited = false;
       companionNameInput.addEventListener("input", () => {
@@ -334,7 +335,7 @@ export class SaveToLibraryDialog extends MolBioModal {
       purposeSel = purposeRow.createEl("select", {
         cls: "molbio-save-to-library-input",
         attr: { id: purposeId },
-      }) as HTMLSelectElement;
+      });
       for (const p of PURPOSE_OPTIONS) {
         purposeSel.createEl("option", { value: p, text: p });
       }
@@ -358,7 +359,7 @@ export class SaveToLibraryDialog extends MolBioModal {
       text: this.options.companion ? "Save pair" : "Save primer",
       cls: "mod-cta molbio-save-to-library-save-btn",
       attr: { type: "submit" },
-    }) as HTMLButtonElement;
+    });
     form.addEventListener("submit", (event) => {
         event.preventDefault();
         if (saveBtn.disabled) return;
@@ -481,7 +482,7 @@ export class SaveToLibraryDialog extends MolBioModal {
       if (nameInput.value === suggested) nameInput.value = unique(suggested);
       else names.add(primerNameComparisonKey(nameInput.value));
       if (companionNameInput && companionNameInput.value === companionSuggested) {
-        companionNameInput.value = unique(companionSuggested!);
+        companionNameInput.value = unique(companionSuggested);
       }
       saveBtn.disabled = false;
       // Assigning .value collapses the selection made at open; select the name now shown so typing replaces it.
@@ -506,7 +507,7 @@ export class SaveToLibraryDialog extends MolBioModal {
     if (!(file instanceof TFile)) return changed();
     const { mtime, size } = file.stat;
     const validate = (): void => {
-      if (file.path !== path || this.app.vault.getAbstractFileByPath(path!) !== file
+      if (file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file
         || file.stat.mtime !== mtime || file.stat.size !== size) changed();
     };
     const source = await this.app.vault.read(file);

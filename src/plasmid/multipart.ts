@@ -65,7 +65,7 @@ export function parseMultipart(raw: unknown, p: Plasmid): MultipartCollection {
   for (const f of m.features) {
     if (!mapping(f) || !keys(f, ["id", "name", "key", "strand", "parts", "partStrands", "qualifiers"])
       || typeof f.id !== "string" || !/^mbj_[A-Za-z0-9_-]{1,100}$/.test(f.id)
-      || typeof f.name !== "string" || !f.name || typeof f.key !== "string" || !/^[A-Za-z0-9_'\-]+$/.test(f.key)
+      || typeof f.name !== "string" || !f.name || typeof f.key !== "string" || !/^[A-Za-z0-9_'-]+$/.test(f.key)
       || ![1, -1].includes(f.strand) || !Array.isArray(f.parts) || f.parts.length < 2 || f.parts.length > 1000
       || !Array.isArray(f.qualifiers)) fail();
     if (ids.has(f.id)) throw new Error(`Feature id "${f.id}" is shared by ordinary or multipart annotations; give each annotation a unique id.`);

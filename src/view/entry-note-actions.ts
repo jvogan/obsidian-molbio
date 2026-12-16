@@ -5,7 +5,7 @@
  * construct, primer, stock, map or saved result can be linked without typing
  * a link by hand.
  */
-import { MarkdownView, TFile, type App, type Editor, type Menu, type TAbstractFile, type WorkspaceLeaf } from "obsidian";
+import { MarkdownView, TFile, type App, type Editor, type Menu, type TAbstractFile } from "obsidian";
 import { addToExistingEntry, entryScope, isLinkableProject, isProjectEntryFrontmatter, isProjectFrontmatter, type EntryLinkKind } from "./notebook-entry-links";
 import type { NotebookEntryModalOptions } from "./notebook-entry-modal";
 import { classifyNotebookKind } from "../notebook-classify";
@@ -336,7 +336,7 @@ export function registerEntryNoteActions(app: App, host: EntryNoteActionsHost = 
   const sync = (): void => {
     if (stopped) return;
     const views = new Set<ActionView>();
-    for (const leaf of app.workspace.getLeavesOfType("markdown") as WorkspaceLeaf[]) {
+    for (const leaf of app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view as unknown as ActionView;
       views.add(view);
       const file = view.file;

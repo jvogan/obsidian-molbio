@@ -102,7 +102,7 @@ export interface MsaInput {
 
 /** Inclusive source coordinates; a wrapped fragment is linear once extracted. */
 export function extractMsaRegion(sequence: string, region: { start: number; end: number }, circular = false): string {
-  const bases = sequence.replace(/[\s.\-]/g, "");
+  const bases = sequence.replace(/[\s.-]/g, "");
   const { start, end } = region;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
     || start < 1 || end < 1 || start > bases.length || end > bases.length) {
@@ -219,7 +219,7 @@ const DNA_IUPAC_BY_MASK: Readonly<Record<number, string>> = {
 };
 
 function normalizedAlphabetCharacters(sequence: string): string[] {
-  const residues = sequence.replace(/[\s.\-]/g, "");
+  const residues = sequence.replace(/[\s.-]/g, "");
   if (/[^\x00-\x7F]/.test(residues)) throw new Error("MSA input contains non-ASCII sequence characters.");
   return [...residues.toUpperCase()];
 }
@@ -333,7 +333,7 @@ export function assertMsaSequenceBudgets(
     if (!entry || typeof entry.sequence !== "string") {
       throw new Error(`MSA sequence ${idx + 1} must include a sequence string.`);
     }
-    if (entry.sequence.replace(/[\s.\-]/g, "").length === 0) {
+    if (entry.sequence.replace(/[\s.-]/g, "").length === 0) {
       throw new Error(
         `MSA sequence ${idx + 1} is blank. Remove it or provide sequence bases before alignment.`,
       );
@@ -1340,7 +1340,7 @@ async function refineCircularProfiles(
  * sparse substitutions. Return its cut in the parent's supplied frame. */
 function containedCircularTrio(rows: MsaSequenceInput[]): { parent: string; queries: { name: string; rotation: number }[] } | undefined {
   if (rows.length < 3 || rows.length > 4) return;
-  const clean = rows.map(row => ({ ...row, sequence: row.sequence.toUpperCase().replace(/[\s.\-]/g, "") }))
+  const clean = rows.map(row => ({ ...row, sequence: row.sequence.toUpperCase().replace(/[\s.-]/g, "") }))
     .sort((a, b) => b.sequence.length - a.sequence.length || a.sequence.localeCompare(b.sequence) || a.name.localeCompare(b.name));
   if (clean.some(row => !/^[ACGT]+$/.test(row.sequence))) return;
   for (const parent of clean) {
@@ -1460,7 +1460,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
     const normalized = containedCircularTrio(prepared.sequences);
     for (const query of normalized?.queries ?? []) {
       const i = prepared.sequences.findIndex(row => row.name === query.name), row = prepared.sequences[i];
-      const sequence = row.sequence.toUpperCase().replace(/[\s.\-]/g, "");
+      const sequence = row.sequence.toUpperCase().replace(/[\s.-]/g, "");
       prepared.sequences[i] = { ...row, sequence: sequence.slice(query.rotation) + sequence.slice(0, query.rotation) };
       prepared.adjustments[i].rotation = (prepared.adjustments[i].rotation + query.rotation) % sequence.length;
     }
@@ -1471,7 +1471,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
   // UPGMA still merges the closest pair first; the longest member's group is
   // the placement profile, so a read is placed on its plasmid. Strand and
   // origin were already anchored to the reference. Rows return in input order.
-  const canonical = prepared.sequences.map((s) => s.sequence.toUpperCase().replace(/[\s.\-]/g, ""));
+  const canonical = prepared.sequences.map((s) => s.sequence.toUpperCase().replace(/[\s.-]/g, ""));
   const order = canonical.map((_, i) => i).sort((a, b) => canonical[b].length - canonical[a].length
     || (canonical[a] < canonical[b] ? -1 : canonical[a] > canonical[b] ? 1 : 0)
     || (inputNames[a] < inputNames[b] ? -1 : 1));
@@ -1490,7 +1490,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
   // Canonicalize U to T internally so RNA/DNA equivalents align identically;
   // the original U/T symbols are restored on the returned rows below.
   const sourceSeqs = sequences.map((s) =>
-    s.sequence.toUpperCase().replace(/[\s.\-]/g, "")
+    s.sequence.toUpperCase().replace(/[\s.-]/g, "")
   );
   const seqs = alphabet === "dna"
     ? sourceSeqs.map((sequence) => sequence.replace(/U/g, "T"))
@@ -1565,7 +1565,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
       const indices = pairInputs.map(row => names.indexOf(row.name));
       const reusable = !(contained && indices.some(at => !sequences[at].circular))
         && pairPrepared.sequences.every((row, at) =>
-          row.sequence.toUpperCase().replace(/[\s.\-]/g, "") === sourceSeqs[indices[at]]);
+          row.sequence.toUpperCase().replace(/[\s.-]/g, "") === sourceSeqs[indices[at]]);
       let pairRows: MsaSequenceInput[];
       if (reusable) {
         const [a, b] = indices;
@@ -2297,7 +2297,7 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
     const tokens = line.trim().split(/\s+/);
     if (tokens.length < 2) return false;
     // Second token must be purely alignment characters
-    return /^[A-Za-z*\-\.]+$/.test(tokens[1]);
+    return /^[A-Za-z*\-.]+$/.test(tokens[1]);
   };
 
   // Conservation line detection: shorter content, only *, :, ., space
@@ -2314,7 +2314,7 @@ export function parseClustalAln(source: string): ClustalAlnParseResult {
     if (isConservationLine(line)) continue; // skip conservation lines
     // Kalign's Clustal output keeps the entire FASTA definition before the
     // aligned chunk. Match the final chunk and retain the FASTA identifier.
-    const kalignRow = isKalign ? trimmed.match(/^(\S.*?)\s{2,}([A-Za-z*.\-]+)(?:\s+\d+)?$/) : null;
+    const kalignRow = isKalign ? trimmed.match(/^(\S.*?)\s{2,}([A-Za-z*.-]+)(?:\s+\d+)?$/) : null;
     if (isKalign ? !!kalignRow : isSeqLine(line)) {
       const tokens = kalignRow ? [kalignRow[1].split(/\s+/, 1)[0], kalignRow[2]] : trimmed.split(/\s+/);
       if (tokens.length > 3 || (tokens.length === 3 && !/^\d+$/.test(tokens[2]))) {
@@ -2914,7 +2914,7 @@ export async function runExternalAligner(
   const outputPath = opts.type === "muscle" ? _nodeJoin(tmpDir, "alignment.fa") : undefined;
 
   try {
-    const exported = msaExportRows(sequences, true).map(row => ({ ...row, sequence: row.sequence.replace(/[\s.\-]/g, "") }));
+    const exported = msaExportRows(sequences, true).map(row => ({ ...row, sequence: row.sequence.replace(/[\s.-]/g, "") }));
     await _nodeWriteFile(inputPath, emitMultiFasta(exported), { encoding: "utf8", mode: 0o600 });
     const args = outputPath
       ? ["-align", inputPath, "-output", outputPath, alphabet === "protein" ? "-amino" : "-nt"]

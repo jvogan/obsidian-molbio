@@ -35,7 +35,7 @@ function scalarEdit(source: string, node: unknown, value: string, offset: (posit
   }
   let encoded = JSON.stringify(value);
   if (node.type === "QUOTE_SINGLE" && !/[\r\n]/.test(value)) encoded = `'${value.replace(/'/g, "''")}'`;
-  else if (node.type === "PLAIN" && !/[\r\n]/.test(value) && (!pathValue || !/[,:#\[\]{}'"]/.test(value))) {
+  else if (node.type === "PLAIN" && !/[\r\n]/.test(value) && (!pathValue || !/[,:#[\]{}'"]/.test(value))) {
     const plain = parseDocument(value);
     if (!plain.errors.length && isScalar(plain.contents) && plain.contents.value === value) encoded = value;
   }
@@ -198,7 +198,7 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
         const nextEntry = afterEntries[identity];
         if (bound && identity >= 0 && nextEntry && typeof nextEntry.blockId === "string" && nextEntry.source === beforeEntries[identity].source
           && nextEntry.sequence === beforeEntries[identity].sequence && nextEntry.topology === beforeEntries[identity].topology) {
-          scalarEdit(source, document.getIn(["templateReference", "blockId"], true), nextEntry.blockId!, position, edits);
+          scalarEdit(source, document.getIn(["templateReference", "blockId"], true), nextEntry.blockId, position, edits);
         }
         // Paths and display names participate in both saved fingerprints.
         // Carry them forward only after proving the OLD full evidence still

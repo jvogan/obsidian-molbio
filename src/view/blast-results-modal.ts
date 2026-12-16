@@ -71,11 +71,8 @@ export interface BlastResultsModalOptions {
   program?: BlastProgram;
   database?: string;
   /**
-   * When true and `sequence` is empty, the consent screen renders a textarea
-   * so the user can paste a sequence. We also try `navigator.clipboard.readText()`
-   * once and pre-fill the textarea if the clipboard looks like a nucleotide or
-   * protein sequence. Used by the "Analyze: BLAST (paste a sequence)" palette
-   * command.
+   * With an empty selection, show manual input and a Paste button.
+   * Read the clipboard only when the user presses that button.
    */
   seedFromClipboard?: boolean;
   /**
@@ -631,55 +628,10 @@ export class BlastResultsModal extends MolBioModal {
    * modal was opened with a real selection.
    */
   private pastedSequence = "";
-  /**
-   * Has the consent-phase textarea already attempted to read the clipboard?
-   * Stops us from re-probing on every re-render of the consent phase.
-   */
-  private clipboardProbeDone = false;
-  /**
-   * Text label rendered above the textarea — populated by the clipboard probe
-   * to give calm feedback ("Clipboard looks like a sequence — Paste?" vs.
-   * "The clipboard has no sequence."). null = no note yet.
-   */
-  private clipboardNote: string | null = null;
-  /**
-   * Privacy gate: when true, the clipboard probe found content that
-   * looks sequence-like and the "Paste from clipboard" button is visible
-   * until the user clicks it (or types something themselves).
-   */
-  private clipboardOfferAvailable = false;
-  /**
-   * Sanitized clipboard sample that the "Paste from clipboard" button would
-   * consume if the user clicks it. Set by `probeClipboard`, cleared once
-   * consumed or once the user starts typing.
-   */
-  private clipboardCandidate: string | null = null;
-  /**
-   * Privacy gate: true when the textarea content was filled via the
-   * "Paste from clipboard" button and the user has NOT yet typed, cleared,
-   * or confirmed via the "I've reviewed the input" checkbox. While true:
-   *   - the textarea wears the caution-amber quarantine treatment
-   *   - the Submit button stays disabled
-   * Cleared by: any `input` event, "Clear" button click, or the
-   * review-confirmed checkbox.
-   */
+  /** Button-pasted text needs review or a direct edit before submission. */
   private clipboardQuarantined = false;
-  /**
-   * Privacy gate: tracks the "I've reviewed the input" confirm checkbox.
-   * Submit only enables when (length > 0 AND quarantine cleared) OR
-   * (length > 0 AND this flag is true). Tracked per-modal-session.
-   */
   private reviewConfirmed = false;
-  /**
-   * the user's currently-selected BLAST program. Seeded
-   * from `opts.program` (caller override) or `blastn` (legacy default), then
-   * updated either by the clipboard probe (when it classifies pasted text as
-   * protein → bumps to `blastp`) or by the consent-screen Program <select>.
-   *
-   * Once the user manually changes the dropdown, the clipboard-probe-driven
-   * auto-route is suppressed for the rest of the modal session — see
-   * {@link programManuallyChanged}.
-   */
+  /** Manual choices override automatic defaults for the rest of this dialog. */
   private selectedProgram: BlastProgram;
   private unknownProgram = false;
   /**
@@ -782,7 +734,7 @@ export class BlastResultsModal extends MolBioModal {
     //   2. Selection-mode flow with a real sequence → classify it now and
     //      auto-pick (blastp, nr) for protein, (blastn, nt) for nucleotide.
     //   3. Paste flow with empty sequence → fall back to (blastn, nt). The
-    //      clipboard probe will revise this if it finds a protein candidate.
+    //      defaults can change when the user supplies text.
     if (opts.program) {
       this.selectedProgram = opts.program;
       this.selectedDatabase =
@@ -942,13 +894,7 @@ export class BlastResultsModal extends MolBioModal {
         await new Promise<void>(resolve => window.setTimeout(resolve, delay));
         if (signal.aborted || !this.isModalSessionCurrent(session)) return;
       }
-      // Pass the UI-selected program + database
-      // (or the heuristic-derived defaults), NOT the constructor-supplied
-      // values. Threading `this.blastOpts.program` /
-      // `this.blastOpts.database` straight through would discard both the
-      // clipboard probe's protein verdict and any user override from the
-      // consent-screen select: paste a protein, see "Clipboard looks like a
-      // protein sequence", then watch it submit as blastn against nt for 0 hits.
+      // Use the choices shown in the consent dialog, including any manual overrides.
       lastBlastRequest = Date.now();
       const result = await submitBlast({
         sequence,
@@ -1241,17 +1187,7 @@ export class BlastResultsModal extends MolBioModal {
 
   private renderConsent(): void {
     const { contentEl } = this;
-    // In the "paste a sequence" flow the modal opens
-    // with no pre-filled sequence — render a textarea on the consent screen so
-    // the user doesn't have to dismiss and re-trigger from a selection. We
-    // mirror its value into `pastedSequence` so re-renders preserve typing.
-    //
-    // Clipboard privacy gate: in the paste flow we NEVER auto-fill
-    // the textarea from clipboard on open. Instead we probe quietly and, when
-    // the clipboard looks sequence-like, surface a "Paste from clipboard"
-    // button the user must explicitly click. Consumed content is then visually
-    // quarantined (caution-amber border + banner) and Submit stays disabled
-    // until the user types, clears, or confirms via checkbox.
+    // The consent screen never reads the clipboard while opening or rendering.
     const isPasteFlow =
       this.blastOpts.seedFromClipboard === true && this.blastOpts.sequence.length === 0;
     const effectiveLen = this.effectiveSequence().length;
@@ -1270,9 +1206,6 @@ export class BlastResultsModal extends MolBioModal {
     let textarea: HTMLTextAreaElement | null = null;
     let submitBtnEl: HTMLButtonElement | null = null;
     let lengthHintEl: HTMLElement | null = null;
-    let clipboardNoteEl: HTMLElement | null = null;
-    let pasteFromClipboardBtnEl: HTMLButtonElement | null = null;
-    let clearBtnEl: HTMLButtonElement | null = null;
     let quarantineBannerEl: HTMLElement | null = null;
     let textareaWrapperEl: HTMLDivElement | null = null;
     let reviewConfirmRow: HTMLElement | null = null;
@@ -1355,9 +1288,14 @@ export class BlastResultsModal extends MolBioModal {
         },
       });
       textarea.value = this.pastedSequence;
-      textarea.addEventListener("input", () => {
+      let editVersion = 0;
+      const updateInput = (): void => {
         if (!textarea) return;
+        editVersion++;
         this.pastedSequence = textarea.value;
+        clipboardNoteEl.setText("");
+        pasteButton.toggle(!this.pastedSequence);
+        clearButton.toggle(!!this.pastedSequence);
         // Any direct user typing exits the quarantine state — they've now
         // touched the field and any consent we drew from the auto-paste
         // banner is moot, since the content is no longer purely clipboard.
@@ -1371,12 +1309,7 @@ export class BlastResultsModal extends MolBioModal {
         if (lengthHintEl) {
           lengthHintEl.setText(blastSendHint(len));
         }
-        // live-re-route as the user types. We only
-        // auto-bump program/DB when the user hasn't manually picked either
-        // dropdown yet — once they touch the select, their choice is sticky
-        // and we never silently flip it from under them. This handles the
-        // case where the user pastes/types a protein directly into the
-        // textarea (skipping the clipboard probe path entirely).
+        // Explicit dropdown choices always take precedence over defaults.
         if (
           !this.programManuallyChanged &&
           !this.databaseManuallyChanged &&
@@ -1412,69 +1345,67 @@ export class BlastResultsModal extends MolBioModal {
           }
         }
         updateSubmitEnabled();
-      });
+      };
+      textarea.addEventListener("input", updateInput);
 
-      // Paste-from-clipboard row — only visible after probe finds a
-      // sequence-like candidate. Sits between textarea and the calm
-      // feedback line so the action is visually grouped with the textarea.
       const pasteRow = wrapper.createDiv({ cls: "molbio-blast-paste-actions" });
-      pasteFromClipboardBtnEl = pasteRow.createEl("button", {
+      const pasteButton = pasteRow.createEl("button", {
         cls: "molbio-action-btn molbio-blast-paste-from-clipboard-btn",
         text: "Paste from clipboard",
         attr: { type: "button" },
       });
-      pasteFromClipboardBtnEl.style.display = this.clipboardOfferAvailable
-        ? ""
-        : "none";
-      pasteFromClipboardBtnEl.addEventListener("click", () => {
-        const candidate = this.clipboardCandidate;
-        if (!candidate || !textarea) return;
-        // Consume the candidate — fill the textarea, raise quarantine flag.
-        this.pastedSequence = candidate;
-        textarea.value = candidate;
+      pasteButton.toggle(!this.pastedSequence);
+      const paste = async (): Promise<void> => {
+        if (!textarea || textarea.value || pasteButton.disabled) return;
+        const session = this.captureModalSession();
+        const version = editVersion;
+        const current = () => this.isModalSessionCurrent(session) && this.contentEl.contains(pasteButton)
+          && version === editVersion && textarea?.value === "";
+        if (!current()) return;
+        pasteButton.disabled = true;
+        let raw: string;
+        try {
+          raw = await navigator.clipboard.readText();
+        } catch {
+          if (current()) {
+            clipboardNoteEl.setText("Clipboard unavailable. Paste directly into the text box.");
+            textarea.focus({ preventScroll: true });
+          }
+          return;
+        } finally {
+          pasteButton.disabled = false;
+        }
+        // A delayed permission response must never replace work entered in the meantime.
+        if (!current()) return;
+        const verdict = looksLikeSequence(sanitizeSequenceForBlast(raw));
+        if (!verdict || rawClipboardLooksProse(raw)) {
+          clipboardNoteEl.setText("No sequence detected. Paste directly into the text box.");
+          textarea.focus({ preventScroll: true });
+          return;
+        }
+        this.pastedSequence = raw.trim();
         this.clipboardQuarantined = true;
         this.reviewConfirmed = false;
-        this.clipboardOfferAvailable = false;
-        this.clipboardCandidate = null;
-        if (pasteFromClipboardBtnEl) pasteFromClipboardBtnEl.hide();
-        if (clearBtnEl) clearBtnEl.style.removeProperty("display");
-        const len = sanitizeSequenceForBlast(candidate).length;
-        if (lengthHintEl) {
-          lengthHintEl.setText(blastSendHint(len));
+        if (!this.programManuallyChanged && !this.databaseManuallyChanged) {
+          const derived = defaultBlastProgramForSequenceType(verdict);
+          this.selectedProgram = derived.program;
+          this.selectedDatabase = derived.database;
         }
-        updateQuarantineUI();
-        updateSubmitEnabled();
-        // Move focus into the textarea so review happens immediately, and
-        // typing there will clear quarantine.
-        if (textarea) textarea.focus({ preventScroll: true });
-      });
+        this.render();
+      };
+      pasteButton.addEventListener("click", () => { void paste(); });
 
-      clearBtnEl = pasteRow.createEl("button", {
+      const clearButton = pasteRow.createEl("button", {
         cls: "molbio-action-btn molbio-blast-paste-clear-btn",
         text: "Clear",
         attr: { type: "button", "aria-label": "Clear textarea contents" },
       });
-      // Visible whenever the textarea has content (so the user can wipe it
-      // whether they pasted, typed, or it survived a re-render).
-      clearBtnEl.style.display = this.pastedSequence.length > 0 ? "" : "none";
-      clearBtnEl.addEventListener("click", () => {
+      clearButton.toggle(!!this.pastedSequence);
+      clearButton.addEventListener("click", () => {
         if (!textarea) return;
-        this.pastedSequence = "";
         textarea.value = "";
-        this.clipboardQuarantined = false;
-        this.reviewConfirmed = false;
-        if (clearBtnEl) clearBtnEl.hide();
-        // If the clipboard candidate is still available, re-offer it.
-        if (this.clipboardCandidate && pasteFromClipboardBtnEl) {
-          this.clipboardOfferAvailable = true;
-          pasteFromClipboardBtnEl.style.removeProperty("display");
-        }
-        if (lengthHintEl) {
-          lengthHintEl.setText(blastSendHint(0));
-        }
-        updateQuarantineUI();
-        updateSubmitEnabled();
-        if (textarea) textarea.focus({ preventScroll: true });
+        updateInput();
+        textarea.focus({ preventScroll: true });
       });
 
       // Review-confirm row — only visible while textarea content came
@@ -1494,12 +1425,8 @@ export class BlastResultsModal extends MolBioModal {
       reviewConfirmRow.addClass("molbio-blast-clipboard-review-row");
       reviewConfirmRow.style.display = this.clipboardQuarantined ? "" : "none";
 
-      // Calm feedback line — reflects the most-recent clipboard probe result.
-      // We keep the element even when empty so the layout doesn't jump after
-      // the async probe resolves.
-      clipboardNoteEl = wrapper.createEl("p", {
+      const clipboardNoteEl = wrapper.createEl("p", {
         cls: "molbio-blast-hint molbio-blast-paste-note",
-        text: this.clipboardNote ?? "",
         attr: { id: "molbio-blast-paste-hint", "aria-live": "polite" },
       });
     }
@@ -1510,8 +1437,7 @@ export class BlastResultsModal extends MolBioModal {
     });
 
     // Program + Database select pair. Defaults
-    // are pre-bumped by the constructor (selection mode) or the clipboard
-    // probe (paste mode) based on the heuristic verdict on the sequence type,
+    // follow the initial selection or the text the user pastes,
     // but the user can override at any time. Once the user touches either
     // dropdown, the auto-route is disabled for the rest of the modal
     // session — see programManuallyChanged / databaseManuallyChanged.
@@ -1646,83 +1572,6 @@ export class BlastResultsModal extends MolBioModal {
     // In paste flow, focus the textarea first; otherwise focus Submit so the
     // user can press Enter to continue without mousing.
     this.pendingFocus = isPasteFlow && textarea ? textarea : submitBtnEl;
-
-    // Kick off the async clipboard probe exactly once per modal session.
-    if (isPasteFlow && !this.clipboardProbeDone) {
-      this.clipboardProbeDone = true;
-      void this.probeClipboard(
-        clipboardNoteEl,
-        pasteFromClipboardBtnEl,
-      );
-    }
-  }
-
-  /**
-   * Clipboard privacy gate: quietly probe the clipboard. If the
-   * content looks sequence-like, set up a "Paste from clipboard" offer (the
-   * user must click to consume). If it doesn't, show a one-line note saying
-   * so and leave the textarea empty. We DO NOT auto-fill the textarea at any
-   * point during this probe.
-   *
-   * Heuristic for "looks like a sequence": after stripping whitespace and any
-   * FASTA header lines (starting with `>`), the text is ≥16 chars and ≥85%
-   * IUPAC nucleotide/protein letters. Additionally the raw clipboard must
-   * not contain prose-style punctuation (sentence commas, double-quotes,
-   * apostrophes, periods sandwiched between letters, etc.) — see
-   * {@link looksLikeSequence} and {@link rawClipboardLooksProse}.
-   */
-  private async probeClipboard(
-    noteEl: HTMLElement | null,
-    pasteBtnEl: HTMLButtonElement | null,
-  ): Promise<void> {
-    let raw = "";
-    try {
-      if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
-        return;
-      }
-      raw = await navigator.clipboard.readText();
-    } catch {
-      // Permission denied, focus issue, or unsupported context — silent.
-      return;
-    }
-    if (this.cancelled) return;
-    if (!raw || raw.length === 0) return;
-
-    const sanitized = sanitizeSequenceForBlast(raw);
-    const verdict = looksLikeSequence(sanitized);
-    // Reject prose-like content even if the residue ratio passes — sentence
-    // punctuation (commas, periods between letters, quotes) is a strong
-    // signal we have human text, not a sequence.
-    const prose = rawClipboardLooksProse(raw);
-    if (verdict && !prose) {
-      this.clipboardCandidate = raw.trim();
-      this.clipboardOfferAvailable = true;
-      this.clipboardNote = `Clipboard looks like a ${verdict === "nucleotide" ? "nucleotide" : "protein"} sequence (${sanitized.length.toLocaleString()} ${verdict === "nucleotide" ? "bp" : "residues"}). Click "Paste from clipboard" if you'd like to use it.`;
-      if (noteEl) noteEl.setText(this.clipboardNote);
-      if (pasteBtnEl) pasteBtnEl.style.removeProperty("display");
-      // When the probe classifies the clipboard as protein, bump the consent
-      // screen's program/DB select to (blastp, nr) — unless the user has
-      // already touched the dropdown themselves. The clipboard
-      // candidate is consumed via the "Paste from clipboard" button, so
-      // even though we haven't filled the textarea yet, pre-staging the
-      // routing means the moment they click Paste they see the correct
-      // pair already chosen.
-      if (!this.programManuallyChanged && !this.databaseManuallyChanged) {
-        const derived = defaultBlastProgramForSequenceType(verdict);
-        this.selectedProgram = derived.program;
-        this.selectedDatabase = derived.database;
-        // Re-render to surface the bumped defaults in the visible select.
-        // This is cheap (consent phase is a static form) and the only
-        // way to keep the UI in sync with the auto-routed state.
-        if (this.phase === "consent") this.render();
-      }
-    } else {
-      this.clipboardCandidate = null;
-      this.clipboardOfferAvailable = false;
-      this.clipboardNote = "The clipboard has no sequence. Paste one in the box above.";
-      if (noteEl) noteEl.setText(this.clipboardNote);
-      if (pasteBtnEl) pasteBtnEl.hide();
-    }
   }
 
   /**
@@ -2371,8 +2220,8 @@ export class BlastResultsModal extends MolBioModal {
         renderAlignmentBlock(hit.alignment, alignContainer);
       } else {
         const emptyAlign = alignContainer.createDiv({ cls: "molbio-modal-empty-state" });
-        emptyAlign.createEl("div", { cls: "molbio-modal-empty-state-title", text: "No alignment data available." });
-        emptyAlign.createEl("div", { cls: "molbio-modal-empty-state-desc", text: "Check the BLAST parameters or try a different query." });
+        emptyAlign.createDiv({ cls: "molbio-modal-empty-state-title", text: "No alignment data available." });
+        emptyAlign.createDiv({ cls: "molbio-modal-empty-state-desc", text: "Check the BLAST parameters or try a different query." });
       }
 
       // Toggle handler — owned by the dedicated expand button.
@@ -2407,7 +2256,7 @@ export class BlastResultsModal extends MolBioModal {
     if (selectAllCheckbox) {
       this.syncSelectAllCheckbox(selectAllCheckbox, rowCheckboxes);
       selectAllCheckbox.addEventListener("change", () => {
-        const shouldSelect = (selectAllCheckbox as HTMLInputElement).checked;
+        const shouldSelect = (selectAllCheckbox).checked;
         for (let i = 0; i < rowCheckboxes.length; i++) {
           const cb = rowCheckboxes[i];
           if (cb.checked !== shouldSelect) {
@@ -2416,7 +2265,7 @@ export class BlastResultsModal extends MolBioModal {
           }
         }
         // After mass-toggle, indeterminate is impossible — either all or none.
-        (selectAllCheckbox as HTMLInputElement).indeterminate = false;
+        (selectAllCheckbox).indeterminate = false;
         this.updateAddToMsaButton();
       });
     }
@@ -3230,8 +3079,7 @@ function formatBlastError(err: unknown): string {
 export interface BlastResumeRidPromptOptions {
   app: App;
   /**
-   * Optional initial value (e.g. when the user copied an RID earlier in the
-   * session and the palette command pre-fills from clipboard).
+   * Optional initial value supplied by the caller.
    */
   initialRid?: string;
   /**
@@ -3291,7 +3139,7 @@ export class BlastResumeRidPrompt extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLInputElement;
+    });
     if (this.inputValue) {
       this.inputEl.value = this.inputValue;
     }

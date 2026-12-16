@@ -1,3 +1,4 @@
+import { rmdir, stat } from "fs/promises";
 import { importDroppedSequenceFiles, pickSequenceFiles, registerSequenceFileDrop } from "./src/view/sequence-file-drop";
 import { renameDirectReviewSource } from "./src/vault-metadata";
 import { recentHomePaths } from "./src/view/home-model";
@@ -197,7 +198,6 @@ import {
 import { setMsaAlignmentTabHost } from "./src/view/msa-result-overview";
 import { hasDirtyReferenceEditor, queueSangerReferenceRename } from "./src/view/sanger-msa/sanger-reference-rename";
 import { queueSangerTraceRename } from "./src/view/sanger-msa/sanger-trace-rename";
-import type { StartWithSequenceChoice } from "./src/view/new-plasmid-modal";
 import { startStartupWelcome } from "./src/view/startup-welcome-gate";
 import { reverseComplementPlasmid } from "./src/plasmid/rc-whole";
 import { pinStoreFor, TRANSLATION_PINS_KEY } from "./src/plasmid/translation-pins";
@@ -1137,7 +1137,7 @@ export default class MolBioPlugin extends Plugin {
     const removeBinaryCas = installDesktopVaultBinaryCas(this.app);
     const removeWriteGuard = installTeamInventoryVaultWriteGuard(this.app.vault, message => notify.warn(message),
       // The guard removes a folder it read as empty with the native, non-recursive call.
-      fullPath => (require("fs") as typeof import("fs")).promises.rmdir(fullPath));
+      fullPath => rmdir(fullPath));
     this.register(() => { removeWriteGuard(); removeBinaryCas(); });
     try { if (globalThis.localStorage?.getItem(teamInventoryDevicePinKey(this.app)) === "1") pinTeamInventoryVault(this.app.vault); } catch { /* The marker and private device policy are also checked. */ }
     // The private device policy remains authoritative after a shared marker or
@@ -2823,7 +2823,7 @@ export default class MolBioPlugin extends Plugin {
             const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as
               | Record<string, unknown>
               | undefined;
-            const kind = typeof fm?.["molbio-kind"] === "string" ? (fm["molbio-kind"] as string) : "";
+            const kind = typeof fm?.["molbio-kind"] === "string" ? (fm["molbio-kind"]) : "";
             const source = await this.app.vault.cachedRead(file);
             const blockMatch = tryExtractPlasmidBlockBody(source);
             let body: string;
@@ -3340,7 +3340,7 @@ export default class MolBioPlugin extends Plugin {
     this.addCommand({
       id: "show-shortcuts",
       // Keep the shortcut terms searchable in the command palette.
-      name: "Help: Keyboard shortcuts and commands",
+      name: "Help: Keyboard shortcuts",
       // Idempotent toggle. A second chord press while the
       // overlay is open closes it instead of stacking a duplicate
       // modal on top of the first (which would orphan the original
@@ -3565,7 +3565,7 @@ export default class MolBioPlugin extends Plugin {
       id: "msa-selection-mode-toggle",
       name: "Analyze: Toggle Sanger read tray",
       callback: () => {
-        msaSelectionMode.toggleMode();
+        void msaSelectionMode.toggleMode()?.catch((error) => notify.error("Toggle Sanger read tray", error));
       },
     });
 
@@ -3815,9 +3815,9 @@ export default class MolBioPlugin extends Plugin {
         }
         if (result.verifiedSidecars.length === 0) return;
         const moveSidecars = await confirmDialog(this.app, {
-          title: "Move copied sidecars to system trash?",
-          message: `Move ${result.verifiedSidecars.length} verified activity sidecar${result.verifiedSidecars.length === 1 ? "" : "s"} to the system trash? The owning notes now contain the verified events.`,
-          confirmText: "Move sidecars to system trash",
+          title: "Move copied sidecars to trash?",
+          message: `Move ${result.verifiedSidecars.length} verified activity sidecar${result.verifiedSidecars.length === 1 ? "" : "s"} to trash? Obsidian uses the vault trash if the system trash is unavailable.`,
+          confirmText: "Move sidecars to trash",
           destructive: true,
           content: (el) => {
             const ul = el.createEl("ul", { cls: "molbio-confirm-path-list" });
@@ -3833,7 +3833,12 @@ export default class MolBioPlugin extends Plugin {
         });
         if (!moveSidecars) return;
         const moved = await activity.trashLegacyActivitySidecars(this.app, result.verifiedSidecars);
-        notify.ok(`Moved ${moved} sidecar${moved === 1 ? "" : "s"} to system trash.`);
+        const skipped = result.verifiedSidecars.length - moved;
+        if (skipped) {
+          notify.warn(`Moved ${moved} to trash. Skipped ${skipped} because files changed or were unavailable.`);
+        } else {
+          notify.ok(`Moved ${moved} sidecar${moved === 1 ? "" : "s"} to trash.`);
+        }
       })();
     };
 
@@ -5061,16 +5066,7 @@ export default class MolBioPlugin extends Plugin {
       },
     });
 
-    // The editor-gated `blast-selection` command above is invisible
-    // to new users typing "blast" in the palette without a ≥16 nt selection
-    // active. Ship a discoverable no-selection variant that always shows up so
-    // users land on the consent screen and can paste a sequence afterwards.
-    //
-    // The consent screen renders a paste textarea
-    // and `seedFromClipboard: true` triggers a one-shot clipboard probe so the
-    // common case (copy from upstream tool → palette → Submit) lands with the
-    // sequence already populated. Heuristic guard prevents auto-filling random
-    // prose. Silent on clipboard failure — manual paste still works.
+    // This command also works without an editor selection. Only Paste reads the clipboard.
     this.addCommand({
       id: "blast-paste",
       name: "Analyze: BLAST pasted sequence…",
@@ -5298,7 +5294,7 @@ export default class MolBioPlugin extends Plugin {
   }
 
   /** Route a choice from the NewPlasmidModal hub to the appropriate modal. */
-  private openNewPlasmidChoice(choice: StartWithSequenceChoice | string, onCreated?: (file: TFile, kind?: "sequence" | "trace") => Promise<void>): void {
+  private openNewPlasmidChoice(choice: string, onCreated?: (file: TFile, kind?: "sequence" | "trace") => Promise<void>): void {
     const importOptions = ({ onImported }: { onImported: (file: TFile) => Promise<void> }) => ({
       app: this.app,
       fromEntry: !!onCreated,
@@ -8385,7 +8381,8 @@ class MolBioSettingTab extends PluginSettingTab {
         .setDesc("Absolute path, for example /usr/local/bin/clustalo.")
         .addText((text) => {
           // Warn if the path does not exist, but only after typing stops.
-          let validateTimer: ReturnType<typeof setTimeout> | null = null;
+          const owner = text.inputEl.ownerDocument.defaultView ?? window;
+          let validateTimer: number | null = null;
           text
             .setPlaceholder("/usr/local/bin/clustalo")
             .setValue(this.plugin.settings.externalAlignerBinary)
@@ -8396,20 +8393,13 @@ class MolBioSettingTab extends PluginSettingTab {
                 syncEnabled();
                 return;
               }
-              if (validateTimer !== null) clearTimeout(validateTimer);
+              if (validateTimer !== null) owner.clearTimeout(validateTimer);
               if (!value.trim()) return;
-              validateTimer = setTimeout(() => {
+              validateTimer = owner.setTimeout(() => {
                 validateTimer = null;
-                // Obsidian mobile has no Node loader; skip this desktop-only check there.
-                if (typeof require !== "function") return;
-                try {
-                  const fs = require("fs") as typeof import("fs");
-                  void fs.promises.stat(value).catch(() => {
-                    notify.warn(`Aligner binary not found: ${value}`);
-                  });
-                } catch {
-                  // The configured path remains saved; validation is optional.
-                }
+                void stat(value).catch(() => {
+                  if (this.plugin.settings.externalAlignerBinary === value) notify.warn(`Aligner binary not found: ${value}`);
+                });
               }, 800);
             });
         }));
@@ -8614,7 +8604,7 @@ class SettingsBundleImportModal extends Modal {
     const activeFile = this.plugin.app.workspace.getActiveFile();
     const loadRow = contentEl.createDiv({ cls: "modal-button-container" });
     const loadActiveBtn = loadRow.createEl("button", { text: "Load active file" });
-    loadActiveBtn.addEventListener("click", async () => {
+    const loadActiveFile = async () => {
       if (!activeFile) {
         notify.warn("No active file to load.");
         return;
@@ -8626,7 +8616,8 @@ class SettingsBundleImportModal extends Modal {
       } catch (err) {
         notify.error("Load active settings file", err);
       }
-    });
+    };
+    loadActiveBtn.addEventListener("click", () => { void loadActiveFile(); });
 
     this.textAreaEl = contentEl.createEl("textarea", {
       cls: "molbio-import-textarea",

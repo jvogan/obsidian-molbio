@@ -51,8 +51,8 @@ export class ProteinNoteOptionsModal extends MolBioModal {
     });
 
     const summary = contentEl.createDiv({ cls: "molbio-protein-note-summary" });
-    summary.createEl("div", { text: this.sourceSummary });
-    summary.createEl("div", { text: `${this.proteinLength} aa · ${this.stopSummary}` });
+    summary.createDiv({ text: this.sourceSummary });
+    summary.createDiv({ text: `${this.proteinLength} aa · ${this.stopSummary}` });
 
     const form = contentEl.createDiv({ cls: "molbio-protein-note-form" });
     const nameId = "molbio-protein-note-name-input";
@@ -68,7 +68,7 @@ export class ProteinNoteOptionsModal extends MolBioModal {
         autocomplete: "off",
         name: "molbio-protein-note-name",
       },
-    }) as HTMLInputElement;
+    });
     this.nameInput.value = this.defaultName;
     this.nameInput.addEventListener("input", () => this.validate());
 
@@ -85,7 +85,7 @@ export class ProteinNoteOptionsModal extends MolBioModal {
         rows: "4",
         placeholder: "Optional: construct purpose, frame concern, mutation note, assay plan…",
       },
-    }) as HTMLTextAreaElement;
+    });
 
     this.statusEl = contentEl.createDiv({ cls: "molbio-protein-note-status" });
     this.statusEl.id = "molbio-protein-note-status";

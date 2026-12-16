@@ -14,7 +14,7 @@ export type BuiltInCodonUsageTableId =
   | "drosophila";
 
 export interface CodonUsageTable {
-  id: BuiltInCodonUsageTableId | string;
+  id: string;
   label: string;
   taxId?: number;
   organismName: string;

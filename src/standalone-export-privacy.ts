@@ -128,7 +128,7 @@ export class StandaloneExportPrivacy {
       return lines.join("\n") + "\n";
     }
     const notes = [...this.notices].map(note => comment === "["
-      ? `[${note.replace(/[\[\]]/g, "")}]` : comment === "COMMENT"
+      ? `[${note.replace(/[[\]]/g, "")}]` : comment === "COMMENT"
         ? `COMMENT     ${note.match(/.{1,67}(?:\s|$)|.{1,67}/g)!.map(part => part.trim()).join("\n            ")}`
         : `${comment} ${note}`).join("\n");
     // GenBank headers precede FEATURES/ORIGIN; text in ORIGIN corrupts bases.
@@ -247,9 +247,9 @@ export async function captureStandaloneExportPrivacy(
   }
   // Existing path ownership already requires consent; compare unclassified inputs by bytes.
   if (!sourcePrivate && (outgoing.size || loadedSources.length)) {
-    const traces = await new PrivateTraceDigests([...refs, ...traceReferences], artifacts, traceFiles, resolve).build(file => app.vault.readBinary(file as TFile));
+    const traces = await new PrivateTraceDigests([...refs, ...traceReferences], artifacts, traceFiles, resolve).build(file => app.vault.readBinary(file));
     for (const source of loadedSources) if (source.kind === "binary" && await traces.matchesRevision(source.revision, source.size)) sourcePrivate = true;
-    for (const file of traceFiles) if (outgoing.has(file.path) && await traces.matchesFile(file, file => app.vault.readBinary(file as TFile))) sourcePrivate = true;
+    for (const file of traceFiles) if (outgoing.has(file.path) && await traces.matchesFile(file, file => app.vault.readBinary(file))) sourcePrivate = true;
   }
   const whitelist = await buildNotebookExportPublicSequenceWhitelistAsync(BUILT_IN_PUBLIC_SEQUENCE_CORPUS,
     publicNotes, refs.flatMap(ref => ref.privateText ? [ref.privateText] : []));

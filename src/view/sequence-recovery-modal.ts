@@ -173,7 +173,7 @@ export class SequenceRecoveryModal extends MolBioModal {
     this.currentFeatures = state.features;
     this.setupMode = "topology" in state;
     this.chosenTopology = undefined;
-    if ("topology" in state) this.noteTopology = state.topology as Topology;
+    if ("topology" in state) this.noteTopology = state.topology;
 
     contentEl.createEl("p", {
       cls: "molbio-modal-hint",
@@ -199,7 +199,7 @@ export class SequenceRecoveryModal extends MolBioModal {
         "aria-label": "Choose sequence source file",
         accept: this.acceptFor(this.sourceMode),
       },
-    }) as HTMLInputElement;
+    });
     this.chosenFilenameEl = renderFilePickerTrigger(fileRow, this.fileInput);
     this.vaultButton = fileRow.createEl("button", {
       cls: "molbio-file-picker-trigger",
@@ -225,7 +225,7 @@ export class SequenceRecoveryModal extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLTextAreaElement;
+    });
     this.textareaEl.addEventListener("input", () => {
       this.rawText = this.textareaEl?.value ?? "";
       this.rawBuffer = null;
@@ -632,13 +632,13 @@ export class SequenceRecoveryModal extends MolBioModal {
     }
 
     const summaryCard = this.summaryEl.createDiv({ cls: "molbio-import-card" });
-    summaryCard.createEl("div", {
+    summaryCard.createDiv({
       cls: "molbio-import-card-title",
       text: `${this.currentName || this.file.basename} · map is ${this.currentLength.toLocaleString()} bp`,
     });
 
     if (this.resolutionError) {
-      summaryCard.createEl("div", {
+      summaryCard.createDiv({
         cls: "molbio-import-error",
         text: this.resolutionError,
       });
@@ -647,7 +647,7 @@ export class SequenceRecoveryModal extends MolBioModal {
     }
 
     if (!this.resolved) {
-      summaryCard.createEl("div", {
+      summaryCard.createDiv({
         cls: "molbio-import-card-meta",
         text: "Choose a source to preview.",
       });
@@ -662,18 +662,18 @@ export class SequenceRecoveryModal extends MolBioModal {
 
     const length = this.resolved.sequence.length;
     const featureError = this.featureEndError(this.currentFeatures, length);
-    summaryCard.createEl("div", {
+    summaryCard.createDiv({
       cls: "molbio-import-card-meta",
       text: `${length.toLocaleString()} bp; map is ${this.currentLength.toLocaleString()} bp. Apply sets ${length.toLocaleString()} bp.`,
     });
     this.renderSourceFeatureSummary(summaryCard, this.resolved);
-    if (featureError) summaryCard.createEl("div", { cls: "molbio-import-error", text: featureError });
+    if (featureError) summaryCard.createDiv({ cls: "molbio-import-error", text: featureError });
     this.previewEl.createEl("pre", {
       cls: "molbio-export-preview",
       text: `${this.resolved.sequence.slice(0, 120)}${this.resolved.sequence.length > 120 ? "…" : ""}`,
     });
     if (this.resolved.warnings.length > 0) {
-      const warn = this.previewEl.createEl("div", { cls: "molbio-import-warnings" });
+      const warn = this.previewEl.createDiv({ cls: "molbio-import-warnings" });
       warn.setText(`${this.resolved.warnings.length} warning${this.resolved.warnings.length === 1 ? "" : "s"}:`);
       const list = warn.createEl("ul");
       for (const entry of this.resolved.warnings.slice(0, 5)) list.createEl("li", { text: entry });
@@ -699,7 +699,7 @@ export class SequenceRecoveryModal extends MolBioModal {
     const route = this.sourceMode === "snapgene"
       ? "To keep the features, open the .dna file from your vault and click Create plasmid note."
       : "To keep the record's features in a new note, choose Start with a sequence → GenBank from Home.";
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-import-card-meta",
       text: `${countSentence} ${route}`,
     });
@@ -943,7 +943,7 @@ export class SequenceRecoveryModal extends MolBioModal {
     this.lengthRow.hide();
     this.lengthInput = this.lengthRow.createEl("input", {
       attr: { type: "number", min: "1", step: "1", inputmode: "numeric", "aria-label": "Map length in base pairs", placeholder: "Length" },
-    }) as HTMLInputElement;
+    });
     this.lengthRow.createSpan({ text: "bp" });
     this.lengthInput.addEventListener("input", () => {
       if (this.sourceMode === "length") void this.reparse();
@@ -966,10 +966,10 @@ export class SequenceRecoveryModal extends MolBioModal {
       btn.setAttribute("aria-checked", on ? "true" : "false");
     }
     const card = this.summaryEl.createDiv({ cls: "molbio-import-card" });
-    card.createEl("div", { cls: "molbio-import-card-title", text: `${this.currentName} · no map yet` });
+    card.createDiv({ cls: "molbio-import-card-title", text: `${this.currentName} · no map yet` });
     const error = this.resolutionError;
     if (error || !this.resolved) {
-      card.createEl("div", {
+      card.createDiv({
         cls: error ? "molbio-import-error" : "molbio-import-card-meta",
         text: error || (this.sourceMode === "length" ? "Enter a length to preview." : "Choose a source to preview."),
       });
@@ -984,12 +984,12 @@ export class SequenceRecoveryModal extends MolBioModal {
     const resolved = this.resolved;
     const bp = (resolved.length ?? resolved.sequence.length).toLocaleString();
     if (!resolved.sequence && this.sourceMode !== "length") {
-      card.createEl("div", { cls: "molbio-import-error", text: "No DNA bases found in this source." });
+      card.createDiv({ cls: "molbio-import-error", text: "No DNA bases found in this source." });
       setButtonDisabledReason(this.applyBtn, true, "No DNA bases found in this source.", this.summaryEl);
       return;
     }
     const record = this.sourceMode === "genbank" || this.sourceMode === "snapgene";
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-import-card-meta",
       text: resolved.sequence
         ? `Adds a ${bp} bp ${this.setupTopology} map with its sequence.`
@@ -1004,7 +1004,7 @@ export class SequenceRecoveryModal extends MolBioModal {
     }
     const warnings = record ? resolved.baseWarnings ?? [] : resolved.warnings;
     if (warnings.length > 0) {
-      const warn = this.previewEl.createEl("div", { cls: "molbio-import-warnings" });
+      const warn = this.previewEl.createDiv({ cls: "molbio-import-warnings" });
       warn.setText(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}:`);
       const list = warn.createEl("ul");
       for (const entry of warnings.slice(0, 5)) list.createEl("li", { text: entry });
@@ -1088,8 +1088,8 @@ export class SequenceRecoveryModal extends MolBioModal {
       id: `molbio-seqrec-confirm-msg-${++sequenceRecoveryConfirmId}`, "aria-hidden": "true",
     } });
     footer.insertBefore(question, controls);
-    question.createEl("div", { text: `This note already has a ${existingBp.toLocaleString()} bp sequence. Replace it?` });
-    question.createEl("div", {
+    question.createDiv({ text: `This note already has a ${existingBp.toLocaleString()} bp sequence. Replace it?` });
+    question.createDiv({
       cls: "molbio-sequence-recovery-confirm-hint",
       text: "Replacement is not undoable. Cancel to keep the existing sequence.",
     });

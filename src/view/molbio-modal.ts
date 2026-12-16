@@ -17,6 +17,8 @@
  * intact. Most subclasses do this implicitly via the chained patches that
  * `captureAndRestoreFocus` installs in the base constructor.
  */
+import { reportViewFailure } from "./view-action";
+import { safeErrorMessage } from "../util/safe-error";
 import { App, Modal, type TFile } from "obsidian";
 import { captureAndRestoreFocus, setModalTitleHeading } from "./modal-utils";
 import { clearObsidianTooltips } from "./tooltip-utils";
@@ -30,7 +32,6 @@ import {
   disableEmbeddedModalFocusTrap,
   forwardCommandPaletteHotkeys,
   type PageHotkeyHostLike,
-  type PageScopeLike,
   type ModalTabFocusScopeLike,
 } from "./embedded-page-focus";
 
@@ -53,15 +54,67 @@ export interface MolBioModalOptions {
 }
 
 let nextId = 0;
-let workspaceInertDepth = 0;
 function makeId(prefix: string): string {
   nextId += 1;
   return `${prefix}-${nextId}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function liveModalCount(): number {
-  if (typeof document === "undefined") return 0;
-  return document.querySelectorAll(".modal-container .modal").length;
+// Obsidian accepts both synchronous and asynchronous opens. A subclass may
+// fail after acquiring the workspace, even after a later open has succeeded.
+function guardDialogOpen(modal: Modal, release: () => void, shouldReport: () => boolean): void {
+  const open = modal.onOpen.bind(modal);
+  let latestOpen = 0;
+  modal.onOpen = () => {
+    const attempt = ++latestOpen;
+    const failed = (error: unknown): never => {
+      if (attempt === latestOpen) release();
+      throw error;
+    };
+    try {
+      const pending = open();
+      // A dialog host can ignore the result. Observe failures here while
+      // preserving the original rejection for callers that await the open.
+      pending?.catch((error: unknown) => {
+        if (attempt !== latestOpen) return;
+        release();
+        // A mounted page handles its own failure inline. A closing dialog has been dismissed.
+        if (modal.modalEl?.isConnected && shouldReport()) reportViewFailure("Open dialog", error);
+      });
+      return pending;
+    } catch (error) {
+      return failed(error);
+    }
+  };
+}
+
+// Keep the hold on the workspace only while it has dialogs. A plugin reload
+// can open a replacement before the previous instance finishes closing.
+type DialogWorkspace = Element & {
+  __molbioDialogHold?: { count: number; inert: string | null; ariaHidden: string | null };
+};
+
+function holdWorkspace(workspace: DialogWorkspace): () => void {
+  let state = workspace.__molbioDialogHold;
+  if (!state) {
+    state = {
+      count: 0,
+      inert: workspace.getAttribute("inert"),
+      ariaHidden: workspace.getAttribute("aria-hidden"),
+    };
+    workspace.__molbioDialogHold = state;
+    if (state.inert === null) workspace.setAttribute("inert", "");
+    workspace.setAttribute("aria-hidden", "true");
+  }
+  state.count++;
+  return () => {
+    if (workspace.__molbioDialogHold !== state || --state.count > 0) return;
+    delete workspace.__molbioDialogHold;
+    if (state.inert === null && workspace.getAttribute("inert") === "") workspace.removeAttribute("inert");
+    if (workspace.getAttribute("aria-hidden") === "true") {
+      if (state.ariaHidden === null) workspace.removeAttribute("aria-hidden");
+      else workspace.setAttribute("aria-hidden", state.ariaHidden);
+    }
+  };
 }
 
 /**
@@ -95,7 +148,7 @@ export abstract class MolBioModal extends Modal {
   private descId: string | null = null;
   private descEl: HTMLElement | null = null;
   private liveRegion: HTMLElement | null = null;
-  private inertApplied = false;
+  private heldWorkspace: { element: Element; release?: () => void; observer?: MutationObserver } | null = null;
   private initialFocusApplied = false;
   private initialFocusTimer: number | null = null;
   private workflowFocusTimer: number | null = null;
@@ -141,6 +194,12 @@ export abstract class MolBioModal extends Modal {
     this.containerEl?.classList?.add("molbio-dialog-layer");
     this.opts = opts;
     captureAndRestoreFocus(this);
+    guardDialogOpen(this, () => {
+      if (!this.heldWorkspace) return;
+      this.releaseWorkspace();
+      this.invalidateModalSession();
+      this.releaseOpenArtifacts();
+    }, () => !this.embeddedPageMounted && !this.isClosing);
     this.titleId = makeId("molbio-modal-title");
     setModalTitleHeading(this.titleEl, opts.title);
     if (this.titleEl) {
@@ -231,14 +290,14 @@ export abstract class MolBioModal extends Modal {
     this.modalEl.setAttribute("role", "region");
     this.modalEl.removeAttribute("aria-modal");
     host.appendChild(this.modalEl);
-    await this.onOpen();
+    await Promise.resolve(this.onOpen());
     // The page keeps this scope pushed while it is active, and a Modal's scope
     // has no parent, so Mod+P never reached the app. Take the command palette's
     // own hotkey here (and only that one) once the page has installed its own
     // keys, so they keep precedence, and release it on unmount.
     if (this.embeddedPageMounted && this.forwardPagePaletteHotkeys) {
       const restorePaletteHotkeys = forwardCommandPaletteHotkeys(
-        this.scope as unknown as PageScopeLike,
+        this.scope,
         this.app as unknown as PageHotkeyHostLike,
       );
       this.restoreEmbeddedPageFocusTrap = () => {
@@ -255,7 +314,8 @@ export abstract class MolBioModal extends Modal {
   async unmountFromPage(): Promise<void> {
     if (!this.embeddedPageMounted) return;
     try {
-      await this.onClose();
+      // Obsidian declares a void hook, but a page controller can return asynchronous cleanup.
+      await Promise.resolve(this.onClose());
     } finally {
       this.restoreEmbeddedPageFocusTrap?.();
       this.restoreEmbeddedPageFocusTrap = null;
@@ -497,7 +557,9 @@ export abstract class MolBioModal extends Modal {
       this.frameResizePointerHandler = null;
     }
     if (host?.__molbioFrameRO) {
-      try { host.__molbioFrameRO.disconnect(); } catch {}
+      try { host.__molbioFrameRO.disconnect(); } catch (error) {
+        console.warn("[molbio] Could not disconnect the dialog resize observer", safeErrorMessage(error));
+      }
       host.__molbioFrameRO = undefined;
     }
     // Remove both nodes from modalEl so a reopen of the same instance never
@@ -507,6 +569,60 @@ export abstract class MolBioModal extends Modal {
     this.descEl = null;
     this.liveRegion?.remove?.();
     this.liveRegion = null;
+  }
+
+  private releaseWorkspace(): void {
+    this.heldWorkspace?.observer?.disconnect();
+    this.heldWorkspace?.release?.();
+    this.heldWorkspace = null;
+  }
+
+  private watchWorkspace(host: HTMLElement, workspace: Element): void {
+    const Observer = host.ownerDocument.defaultView?.MutationObserver;
+    if (!Observer) {
+      this.heldWorkspace = { element: workspace, release: holdWorkspace(workspace) };
+      return;
+    }
+    // Only observe direct child removals along the dialog's path to the body.
+    // Reordering a container in one turn and hiding it both keep the hold.
+    const path = new Set<Node>();
+    const observer = new Observer((changes) => {
+      if (!path.size && host.isConnected) watch();
+      else if (changes.some(change => Array.from(change.removedNodes).some(node => path.has(node) || node === this.containerEl))) watch();
+    });
+    this.heldWorkspace = { element: workspace, observer };
+    const watch = () => {
+      if (this.heldWorkspace?.observer !== observer) return;
+      if (!host.isConnected) {
+        this.releaseWorkspace();
+        this.invalidateModalSession();
+        this.releaseOpenArtifacts();
+        return;
+      }
+      if (host.ownerDocument !== workspace.ownerDocument) {
+        this.releaseWorkspace();
+        const next = host.ownerDocument.querySelector(".workspace");
+        if (next) this.watchWorkspace(host, next);
+        return;
+      }
+      this.heldWorkspace.release ??= holdWorkspace(workspace);
+      observer.disconnect();
+      path.clear();
+      let node: Node = host;
+      while (node.parentNode && node !== host.ownerDocument.body) {
+        path.add(node);
+        node = node.parentNode;
+        observer.observe(node, { childList: true });
+      }
+    };
+    // The host can await onOpen before appending its container. Do not
+    // block a workspace or invalidate the session before that insertion.
+    if (host.isConnected) watch();
+    else {
+      observer.observe(host.ownerDocument.body, { childList: true });
+      // A synchronous adoption into another window skips the old body's mutations.
+      queueMicrotask(() => { if (!path.size && host.isConnected) watch(); });
+    }
   }
 
   onOpen(): void {
@@ -533,26 +649,11 @@ export abstract class MolBioModal extends Modal {
     // stale instance at the transition; fresh tooltips inside the modal must
     // remain available for icon-only controls.
     clearObsidianTooltips();
-    // Make the workspace background un-tabbable + un-clickable per the
-    // inert spec. Browsers ≥ Safari 15.4 / Firefox 112 / Chromium 102.
-    // Guard `document` for non-DOM test harnesses.
-    if (!this.embeddedPageMounted && typeof document !== "undefined") {
-      const workspace = document.querySelector(".workspace");
-      // A repeated onOpen() must not count this dialog against the workspace twice.
-      if (workspace instanceof HTMLElement && !this.inertApplied) {
-        // If a prior modal was removed from the DOM without running onClose(),
-        // the depth counter can stay positive with no dialog open. Reconcile
-        // here so the workspace does not remain inert.
-        if (workspaceInertDepth > 0 && liveModalCount() <= 1) {
-          workspaceInertDepth = 0;
-        }
-        if (workspaceInertDepth === 0) {
-          workspace.setAttribute("inert", "");
-          workspace.setAttribute("aria-hidden", "true");
-        }
-        workspaceInertDepth += 1;
-        this.inertApplied = true;
-      }
+    const host = this.modalEl as HTMLElement | undefined;
+    const workspace = !this.embeddedPageMounted && host?.ownerDocument?.querySelector(".workspace");
+    if (workspace !== this.heldWorkspace?.element) {
+      this.releaseWorkspace();
+      if (host && workspace) this.watchWorkspace(host, workspace);
     }
     // Build a polite live region for announce() — attached to the dialog
     // host (`modalEl`) rather than `contentEl` so subclasses that call
@@ -560,7 +661,6 @@ export abstract class MolBioModal extends Modal {
     // This mirrors what conflict-dashboard already does well (re-attaches
     // its live region across renders), without forcing every subclass to
     // bookkeep that.
-    const host = this.modalEl as HTMLElement | undefined;
     if (host && typeof (host as { createDiv?: unknown }).createDiv === "function") {
       if (!host.hasAttribute("tabindex")) {
         host.setAttribute("tabindex", "-1");
@@ -580,16 +680,13 @@ export abstract class MolBioModal extends Modal {
     const focusDocument = host?.ownerDocument;
     const focusWindow = focusDocument?.defaultView;
     if (host && focusDocument && focusWindow) {
-      const workspace = focusDocument.querySelector(".workspace");
+      const background = focusDocument.querySelector(".workspace");
       const focusIsUnclaimed = (): boolean => {
         const active = focusDocument.activeElement;
         return active === null
           || active === focusDocument.body
           || active === focusDocument.documentElement
-          || (active instanceof focusWindow.HTMLElement
-            && workspace instanceof focusWindow.HTMLElement
-            && workspace.contains(active)
-            && !host.contains(active));
+          || (background?.contains(active) === true && !host.contains(active));
       };
       if (focusIsUnclaimed()) {
         const timer = focusWindow.setTimeout(() => {
@@ -690,7 +787,7 @@ export abstract class MolBioModal extends Modal {
       // Belt-and-braces: also schedule via microtask + setTimeout(0) so
       // hidden-window environments (screen-off, background windows, etc.) still
       // get a measurement pass even when Chromium throttles RAF.
-      Promise.resolve().then(syncFrameWidth);
+      queueMicrotask(syncFrameWidth);
       this.frameSyncTimer = window.setTimeout(() => {
         this.frameSyncTimer = null;
         syncFrameWidth();
@@ -764,6 +861,7 @@ export abstract class MolBioModal extends Modal {
     // Invalidate before tearing down focus/inert state. Subclass continuations
     // must stop touching UI as soon as the parent lifecycle ends.
     this.invalidateModalSession();
+    this.releaseWorkspace();
     if (this.closeTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(this.closeTimer);
       this.closeTimer = null;
@@ -792,21 +890,6 @@ export abstract class MolBioModal extends Modal {
     }
     this.dockedFooterResizeObserver?.disconnect();
     this.dockedFooterResizeObserver = null;
-    if (this.inertApplied && typeof document !== "undefined") {
-      const workspace = document.querySelector(".workspace");
-      if (workspace instanceof HTMLElement) {
-        workspaceInertDepth = Math.max(0, workspaceInertDepth - 1);
-        // onClose can run while the current modal is still in the DOM. Treat
-        // a single remaining modal as "this one" so the final close clears
-        // inert even when a prior force-cleanup left the counter stale.
-        if (workspaceInertDepth === 0 || liveModalCount() <= 1) {
-          workspaceInertDepth = 0;
-          workspace.removeAttribute("inert");
-          workspace.removeAttribute("aria-hidden");
-        }
-      }
-      this.inertApplied = false;
-    }
   }
 
   /**
@@ -871,14 +954,8 @@ export abstract class MolBioModal extends Modal {
     control: HTMLElement | null | undefined,
     options: { selectText?: boolean } = {},
   ): void {
-    if (
-      !control
-      || this.initialFocusApplied
-      || typeof document === "undefined"
-      || typeof window === "undefined"
-    ) {
-      return;
-    }
+    const document = control?.ownerDocument;
+    if (!control || this.initialFocusApplied || !document || typeof window === "undefined") return;
 
     this.initialFocusApplied = true;
     this.initialFocusTimer = window.setTimeout(() => {
@@ -903,9 +980,9 @@ export abstract class MolBioModal extends Modal {
         || active === document.body
         || active === document.documentElement
         || active === host
-        || (active instanceof HTMLElement && host.contains(active) && active.matches(".molbio-wizard-step"));
+        || (host.contains(active) && active.matches(".molbio-wizard-step"));
       const focusIsLoadingPlaceholder =
-        active instanceof HTMLElement
+        active !== null
         && host.contains(active)
         && (
           active.matches(":disabled")
@@ -953,11 +1030,8 @@ export abstract class MolBioModal extends Modal {
       "h2, h3, h4",
     ],
   ): void {
-    if (
-      !container
-      || typeof document === "undefined"
-      || typeof window === "undefined"
-    ) return;
+    const document = container?.ownerDocument;
+    if (!container || !document || typeof window === "undefined") return;
 
     // The previous step's hovered control may have moved or been removed.
     // Obsidian keeps its tooltip outside the modal, so clear it at the source.
@@ -983,7 +1057,7 @@ export abstract class MolBioModal extends Modal {
         || active === document.body
         || active === document.documentElement;
       const activeIsStale =
-        active instanceof HTMLElement
+        active !== null
         && (
           active === activeAtRequest
           || !active.isConnected

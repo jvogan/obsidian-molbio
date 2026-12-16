@@ -1000,7 +1000,7 @@ export function midpointRerootTree(tree: TreeNode): TreeNode {
     const id = addNode(node.name ?? "", isLeaf);
     if (parentId !== null) {
       const hasLen = typeof node.branchLength === "number" && Number.isFinite(node.branchLength) && node.branchLength >= 0;
-      const len = hasLen ? node.branchLength! : 1;
+      const len = hasLen ? node.branchLength : 1;
       nodes[id].edges.push({ to: parentId, len, hasLen });
       nodes[parentId].edges.push({ to: id, len, hasLen });
     }

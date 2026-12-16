@@ -1086,8 +1086,8 @@ export function layoutCutterColumns(items: readonly CutterColumnItem[], o: Cutte
           drawn.forEach((b, m) => {
             const p = extent[n], q = extent[m];
             if (m === n || p[0] > q[1] || q[0] > p[1] || p[2] > q[3] || q[2] > p[3]) return;
-            if (a.segments!.some(segment => segmentHitsBox(segment, b.run, 0))) move(b.spot, a.spot);
-            if (m > n && b.segments && a.segments!.some(segment => b.segments!.some(piece => segmentsCross(segment, piece, o.touch)))) {
+            if (a.segments.some(segment => segmentHitsBox(segment, b.run, 0))) move(b.spot, a.spot);
+            if (m > n && b.segments && a.segments.some(segment => b.segments.some(piece => segmentsCross(segment, piece, o.touch)))) {
               const [alo, ahi] = range(a), [blo, bhi] = range(b), ka = list[a.spot.index].k, kb = list[b.spot.index].k;
               if (kb > alo && kb < ahi) move(a.spot, b.spot);
               else if (ka > blo && ka < bhi) move(b.spot, a.spot);

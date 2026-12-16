@@ -11,11 +11,11 @@ Open the command palette with `Cmd/Ctrl+P` and search for the command name. If a
 | Create a plasmid note and link a stock | [Quick Start](quick-start.md) |
 | Install MolBio and use common workflows | [User guide](user-guide.md) |
 | Welcome screen and command palette | `Cmd/Ctrl+P` → **MolBio: Help: Welcome screen** |
-| Keyboard shortcuts overlay | `Cmd/Ctrl+P` → **MolBio: Help: Keyboard shortcuts and commands** |
+| Keyboard shortcuts overlay | `Cmd/Ctrl+P` → **MolBio: Help: Keyboard shortcuts** |
 
 ## Hotkeys
 
-Assign keys under **Settings → Hotkeys** and search for “MolBio”. You can also run **MolBio: Help: Keyboard shortcuts and commands** and choose **Set hotkeys**.
+Assign keys under **Settings → Hotkeys** and search for “MolBio”. You can also run **MolBio: Help: Keyboard shortcuts** and choose **Set hotkeys**.
 
 ## Sequence work
 

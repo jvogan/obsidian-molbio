@@ -24,6 +24,7 @@
  *   - Empty state: prompt to open a construct note first.
  */
 
+import { reportViewFailure } from "./view-action";
 import { App, setIcon, type EventRef } from "obsidian";
 import { notify } from "../util/notify";
 import {
@@ -806,7 +807,7 @@ export class ConstructDepsModal extends MolBioModal {
         return;
       }
     }
-    this.rebuild();
+    this.rebuild().catch(error => reportViewFailure("Refresh dependencies", error));
   }
 
   /**
@@ -962,7 +963,7 @@ export class ConstructDepsModal extends MolBioModal {
       slider.setAttribute("data-full-text", depthHelpText(clamped));
       // keep aria-valuetext in sync with the visible readout.
       slider.setAttribute("aria-valuetext", `depth ${clamped}`);
-      this.rebuild();
+      this.rebuild().catch(error => reportViewFailure("Refresh dependencies", error));
       // Persist on change so a crash/force-quit doesn't lose the last value.
       void this.persistToSettings();
     });
@@ -2407,7 +2408,7 @@ export class ConstructDepsModal extends MolBioModal {
     // rebuild() rebuilds the graph at the reset depth/showOps, runs warmup,
     // and refreshes stats/warnings. Calm-UI is preserved because we never
     // applied positions on the fresh layout.
-    this.rebuild();
+    this.rebuild().catch(error => reportViewFailure("Refresh dependencies", error));
     notify.ok("Construct dependency viewer reset.");
   }
 

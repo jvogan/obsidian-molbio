@@ -3,8 +3,6 @@
 // safe to leave in a temporary ESM test bundle.
 import type * as Yaml from "yaml";
 
-// @ts-expect-error yaml's browser entry does not ship a parallel declaration
-// file; the adapter exposes its runtime through the package's typed API.
 import * as BrowserYaml from "../../node_modules/yaml/browser/index.js";
 
 export const parseDocument: typeof Yaml.parseDocument = BrowserYaml.parseDocument;

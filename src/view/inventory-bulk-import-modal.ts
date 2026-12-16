@@ -31,6 +31,7 @@
  *   - The banner CTA "Map a name column" opens the mapping overlay with the
  *     name select focused (not kind).
  */
+import { viewAction } from "./view-action";
 import { App, TFile, setIcon } from "obsidian";
 import { notify } from "../util/notify";
 import { createFormDraft, type FormDraftStorage } from "../util/form-draft";
@@ -92,11 +93,10 @@ export interface PersistedInventoryBulkImportState {
   savedAt: number;
 }
 
-export interface InventoryBulkImportModalPlugin
-  extends PersistedModalPlugin<
-    "inventoryBulkImportState",
-    PersistedInventoryBulkImportState
-  > {}
+export type InventoryBulkImportModalPlugin = PersistedModalPlugin<
+  "inventoryBulkImportState",
+  PersistedInventoryBulkImportState
+>;
 
 interface WorkbookSource {
   fileName: string;
@@ -431,8 +431,8 @@ export class InventoryBulkImportModal extends MolBioModal {
       this.parsePasteText();
       this.csvLoadedAt = draft.csvLoadedAt ?? draftMeta?.savedAt ?? Date.now();
       const pasteGeneration = this.pasteGeneration;
-      void this.buildPreviewRows().then(() => {
-        if (generation === this.modalLifecycleGeneration && this.stage === 1
+      void this.buildPreviewRows().then((ready) => {
+        if (ready && generation === this.modalLifecycleGeneration && this.stage === 1
           && pasteGeneration === this.pasteGeneration && this.pasteText === draft.text) this.goToStage(2);
       }).catch((error) => notify.error("Restore import preview", error));
     }
@@ -489,6 +489,7 @@ export class InventoryBulkImportModal extends MolBioModal {
     if (this.stageEscapeHandler) window.removeEventListener("keydown", this.stageEscapeHandler, true);
     this.stageEscapeHandler = null;
     this.invalidateModalSession();
+    this.previewGeneration += 1;
     this.modalLifecycleGeneration += 1;
     void this.persistToSettings();
     // The mapping dialog installs document-level keydown/focusin listeners.
@@ -922,7 +923,7 @@ export class InventoryBulkImportModal extends MolBioModal {
       text: "Preview",
       cta: true,
       cls: "molbio-bulk-import-continue",
-      onClick: async () => {
+      onClick: viewAction("Preview inventory import", async () => {
         if (this.sourceLoading || this.source.problem) return;
         this.workbookSourceEl?.querySelector<HTMLInputElement>('input[name="header-row"]')?.blur();
         this.parsePasteText();
@@ -936,10 +937,10 @@ export class InventoryBulkImportModal extends MolBioModal {
         // past `csvLoadedAt` is considered "hand-edited since the user
         // loaded this CSV" and the writer refuses to clobber it.
         this.csvLoadedAt = Date.now();
-        await this.buildPreviewRows();
-        if (!this.isModalSessionCurrent(modalSession) || this.approvedInput !== approved) return;
+        const ready = await this.buildPreviewRows();
+        if (!ready || !this.isModalSessionCurrent(modalSession) || this.approvedInput !== approved) return;
         this.goToStage(2);
-      },
+      }),
     });
 
     // Initial refresh based on persisted/restored paste content (currently
@@ -1412,10 +1413,10 @@ export class InventoryBulkImportModal extends MolBioModal {
     return this.parsed?.rows.filter((row) => this.hasPendingImportBacklink(row)).length ?? 0;
   }
 
-  private async buildPreviewRows(): Promise<void> {
+  private async buildPreviewRows(): Promise<boolean> {
     const generation = ++this.previewGeneration;
     this.reviewedImport = null;
-    if (!this.parsed) return;
+    if (!this.parsed) return false;
     this.csvLoadedAt ??= Date.now();
     const review: InventoryImportReview = { rows: [], constructs: [] };
     const parsed = this.parsed;
@@ -1432,7 +1433,7 @@ export class InventoryBulkImportModal extends MolBioModal {
     // The same plasmid index the writer resolves references against.
     const plasmidReferences = this.mapping.plasmidPath ? await scanImportPlasmids(this.app) : [];
     const plasmidIndex = indexImportedPlasmidReferences(plasmidReferences);
-    if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return;
+    if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
     this.previewRows = [];
     const vault = (this.app as unknown as { vault?: { getAbstractFileByPath?: (p: string) => unknown } }).vault;
     const seenTargetPaths = new Set<string>();
@@ -1442,7 +1443,7 @@ export class InventoryBulkImportModal extends MolBioModal {
     for (const file of this.app.vault.getMarkdownFiles()) {
       if (!file.path.startsWith("Inventory/") || file.path.startsWith("Inventory/Operations/")) continue;
       const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-      if (typeof fm?.barcode !== "string" || !fm.barcode.trim() || !inventoryStockHoldsTube(fm as { status?: string })) continue;
+      if (typeof fm?.barcode !== "string" || !fm.barcode.trim() || !inventoryStockHoldsTube(fm)) continue;
       const owner = String(fm.id ?? file.basename);
       seenBarcodes.set(fm.barcode.trim().toLocaleLowerCase(), { id: owner, path: file.path });
       ownBarcodes.set(normalizeInventoryIdentity(owner), fm.barcode.trim().toLocaleLowerCase());
@@ -1472,7 +1473,7 @@ export class InventoryBulkImportModal extends MolBioModal {
           }
         }
       }
-      if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return;
+      if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
       const errors = validateRow(row, this.mapping, this.unknownKindsAsOther, existingItem);
       if (readError) errors.push({ rowNumber: row.rowNumber, field: "stock", message: readError });
       let status: PreviewRow["status"] = errors.length > 0 ? "error" : "ok";
@@ -1619,6 +1620,7 @@ export class InventoryBulkImportModal extends MolBioModal {
       });
     }
     this.reviewedImport = review;
+    return true;
   }
 
   private renderStage2(): void {
@@ -1704,17 +1706,16 @@ export class InventoryBulkImportModal extends MolBioModal {
     mappingLink.addEventListener("click", () => this.openMappingOverlay());
 
     const unknownKindLabel = mappingLinkRow.createEl("label", { cls: "molbio-bulk-import-unknown-kind" });
-    const unknownKindCheckbox = unknownKindLabel.createEl("input", { type: "checkbox" }) as HTMLInputElement;
+    const unknownKindCheckbox = unknownKindLabel.createEl("input", { type: "checkbox" });
     unknownKindCheckbox.checked = this.unknownKindsAsOther;
     unknownKindLabel.createSpan({ text: "Import unknown kinds as Other" });
-    unknownKindCheckbox.addEventListener("change", () => {
+    unknownKindCheckbox.addEventListener("change", viewAction("Update inventory preview", async () => {
       this.unknownKindsAsOther = unknownKindCheckbox.checked;
       this.saveImportDraft();
-      void this.buildPreviewRows().then(() => {
-        this.renderActiveStage();
-        this.focusStageHeading();
-      });
-    });
+      if (!await this.buildPreviewRows() || !unknownKindCheckbox.isConnected) return;
+      this.renderActiveStage();
+      this.focusStageHeading();
+    }));
 
     const dryRunBtn = mappingLinkRow.createEl("button", {
       cls: "molbio-bulk-import-mapping-link",
@@ -1724,12 +1725,12 @@ export class InventoryBulkImportModal extends MolBioModal {
         "aria-label": "Re-validate rows: Re-run validation against the current mapping",
       },
     });
-    dryRunBtn.addEventListener("click", async () => {
-      await this.buildPreviewRows();
+    dryRunBtn.addEventListener("click", viewAction("Revalidate inventory rows", async () => {
+      if (!await this.buildPreviewRows() || !dryRunBtn.isConnected) return;
       this.renderActiveStage();
       this.focusStageHeading();
       this.announce("Re-validated rows against the current mapping.");
-    });
+    }));
 
     // Header banner errors (e.g., no name column).
     if (!this.mapping.name) {
@@ -2242,28 +2243,29 @@ export class InventoryBulkImportModal extends MolBioModal {
       cls: "molbio-bulk-import-cancel",
       attr: { type: "button" },
     });
-    resetBtn.addEventListener("click", () => {
+    const session = this.captureModalSession();
+    resetBtn.addEventListener("click", viewAction("Reset column mapping", async () => {
       this.mappingOverride = {};
       this.closeMappingOverlay();
       // Re-validate using auto-detected only.
       this.parsePasteText();
-      void this.buildPreviewRows().then(() => this.renderActiveStage());
-    });
+      if (await this.buildPreviewRows() && this.isModalSessionCurrent(session) && this.stage === 2) this.renderActiveStage();
+    }));
 
     createActionButton(actions, {
       text: "Apply mapping",
       cta: true,
-      onClick: async () => {
+      onClick: viewAction("Apply column mapping", async () => {
         this.closeMappingOverlay();
         // Re-merge: detected ∪ override.
         if (this.parsed) {
           this.mapping = mergeImportColumnMapping(detectColumnMapping(this.parsed.headers), this.mappingOverride);
         }
-        await this.buildPreviewRows();
+        if (!await this.buildPreviewRows() || !this.isModalSessionCurrent(session) || this.stage !== 2) return;
         this.renderActiveStage();
         this.focusStageHeading();
         this.announce("Column mapping updated.");
-      },
+      }),
     });
 
     // Click outside the card closes the overlay.

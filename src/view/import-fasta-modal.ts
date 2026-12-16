@@ -167,7 +167,7 @@ export class ImportFastaModal extends MolBioModal {
     const fileRow = contentEl.createDiv({ cls: "molbio-import-file-row" });
     const fileInput = fileRow.createEl("input", {
       attr: { type: "file", name: "fasta-file", accept: FASTA_IMPORT_EXTENSIONS.map(ext => "." + ext).join(","), "aria-label": "Choose FASTA file" },
-    }) as HTMLInputElement;
+    });
     // Visually hide the native file input behind a plugin-family
     // trigger button + filename readout (shared with the GenBank/AB1
     // import modals — see ui-utils.ts renderFilePickerTrigger).
@@ -204,7 +204,7 @@ export class ImportFastaModal extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLTextAreaElement;
+    });
     textarea.addEventListener("input", () => {
       fileInput.value = "";
       filenameEl.setText("No file chosen");
@@ -510,7 +510,7 @@ export class ImportFastaModal extends MolBioModal {
       // alignment that makes the message actionable. We mirror the
       // GenBank importer's `\n\n` join + `pre-wrap` styling so
       // each error renders as its own readable block with its caret intact.
-      const errorEl = this.previewEl.createEl("div", {
+      const errorEl = this.previewEl.createDiv({
         cls: "molbio-import-error molbio-pre-wrap",
       });
       errorEl.setText(`Parse error: ${res.errors.join("\n\n")}`);
@@ -581,21 +581,21 @@ export class ImportFastaModal extends MolBioModal {
     if (!record) return;
 
     const card = this.previewEl.createDiv({ cls: "molbio-import-card" });
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-import-card-title",
       text: record.name,
     });
 
-    if (this.existingNote?.originChanged) card.createEl("div", { text: "This note’s current sequence differs from the imported FASTA record." });
+    if (this.existingNote?.originChanged) card.createDiv({ text: "This note’s current sequence differs from the imported FASTA record." });
 
     if (record.description) {
-      card.createEl("div", {
+      card.createDiv({
         cls: "molbio-import-card-desc",
         text: record.description,
       });
     }
 
-    const meta = card.createEl("div", { cls: "molbio-import-card-meta" });
+    const meta = card.createDiv({ cls: "molbio-import-card-meta" });
     meta.setText(
       `${record.sequence.length.toLocaleString()} bp · ${this.previewTopology} · no features`,
     );
@@ -605,13 +605,13 @@ export class ImportFastaModal extends MolBioModal {
     // First 50 bases preview.
     const preview50 = sequenceResult.sequence.slice(0, 50);
     const hasMore = sequenceResult.sequence.length > 50;
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-import-card-seq",
       text: `5' ${preview50}${hasMore ? "…" : ""} 3'`,
     });
 
     if (this.records.length > 1) {
-      card.createEl("div", {
+      card.createDiv({
         cls: "molbio-import-card-meta",
         text: `Record ${this.selectedRecordIndex + 1} of ${this.records.length}`,
       });
@@ -627,7 +627,7 @@ export class ImportFastaModal extends MolBioModal {
     const parserWarnings = this.parseWarnings.filter((w) => !w.includes("non-IUPAC"));
     const allWarnings = [...this.parseErrors, ...parserWarnings, ...sequenceMessages];
     if (allWarnings.length > 0) {
-      const warn = card.createEl("div", { cls: "molbio-import-warnings" });
+      const warn = card.createDiv({ cls: "molbio-import-warnings" });
       warn.setText(`⚠ ${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}:`);
       const ul = warn.createEl("ul");
       for (const w of allWarnings.slice(0, 5)) {
@@ -669,7 +669,7 @@ export class ImportFastaModal extends MolBioModal {
     // Hidden until a record parses: the line above the file picker already
     // says to paste FASTA or choose a file.
     if (!record) return;
-    this.summaryEl.createEl("div", { cls: "molbio-import-summary-title", text: summary.title });
+    this.summaryEl.createDiv({ cls: "molbio-import-summary-title", text: summary.title });
     const grid = this.summaryEl.createDiv({ cls: "molbio-import-summary-grid" });
     // Creates and Path already say what the import writes; Data shows only a problem.
     const items: Array<readonly [string, string]> = [
@@ -713,14 +713,14 @@ export class ImportFastaModal extends MolBioModal {
       if (i === this.selectedRecordIndex) opt.selected = true;
     });
 
-    const container = this.recordSelectSetting.settingEl.closest(".molbio-import-record-selector") as HTMLElement | null;
+    const container = this.recordSelectSetting.settingEl.closest<HTMLElement>(".molbio-import-record-selector");
     if (container) container.style.removeProperty("display");
   }
 
   /** Hide the record-selector dropdown. */
   private hideRecordSelector(): void {
     if (!this.recordSelectSetting?.settingEl) return;
-    const container = this.recordSelectSetting.settingEl.closest(".molbio-import-record-selector") as HTMLElement | null;
+    const container = this.recordSelectSetting.settingEl.closest<HTMLElement>(".molbio-import-record-selector");
     if (container) container.hide();
   }
 

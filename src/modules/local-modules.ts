@@ -2318,10 +2318,10 @@ export async function runLocalModuleCommand(
           if (options.readCurrentConfig) {
             const current = options.readCurrentConfig();
             if (!current?.enabled
-              || localModuleConfigSecurityDigest(current) !== runAttestation!.configSha256
+              || localModuleConfigSecurityDigest(current) !== runAttestation.configSha256
               || !current.approval?.localApprovedAt
               || !deviceApproved(current.approval)
-              || !localModuleAttestationsEqual(current.approval, runAttestation!)) {
+              || !localModuleAttestationsEqual(current.approval, runAttestation)) {
               throw moduleTrustError("MODULE_LOCAL_APPROVAL_REQUIRED", "Module is disabled.");
             }
           }
@@ -2752,8 +2752,8 @@ function normalizeLocalModuleExecutionManifest(value: unknown): LocalModuleExecu
     }
     const argumentIndex = record.argumentIndex === undefined
       ? undefined
-      : Number.isSafeInteger(record.argumentIndex) && (record.argumentIndex as number) >= 0
-        ? record.argumentIndex as number
+      : Number.isSafeInteger(record.argumentIndex) && (record.argumentIndex) >= 0
+        ? record.argumentIndex
         : null;
     if (argumentIndex === null) return undefined;
     closure.push({
@@ -3060,22 +3060,21 @@ function spawnBounded(
       // The child can exit before stdin is fully written; close/error handles the run result.
     });
     let completionStarted = false;
-    child.on("error", async (err) => {
+    const complete = async (outcome: { error: Error } | { code: number | null; exitSignal: NodeJS.Signals | null }) => {
       if (completionStarted) return;
       completionStarted = true;
+      if ("code" in outcome) {
+        clearTimeout(timer);
+        checkOutputFileLimit();
+      }
       terminateChild(child, "SIGTERM", true);
       cleanup();
       await Promise.allSettled(terminationTasks);
-      reject(Object.assign(err, { stdout, stderr }));
-    });
-    child.on("close", async (code, exitSignal) => {
-      if (completionStarted) return;
-      completionStarted = true;
-      clearTimeout(timer);
-      checkOutputFileLimit();
-      terminateChild(child, "SIGTERM", true);
-      cleanup();
-      await Promise.allSettled(terminationTasks);
+      if ("error" in outcome) {
+        reject(Object.assign(outcome.error, { stdout, stderr }));
+        return;
+      }
+      const { code, exitSignal } = outcome;
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
       if (terminationReason === "cancelled") {
@@ -3123,7 +3122,9 @@ function spawnBounded(
         return;
       }
       resolve({ stdout, stderr });
-    });
+    };
+    child.on("error", (error) => { void complete({ error }).catch(reject); });
+    child.on("close", (code, exitSignal) => { void complete({ code, exitSignal }).catch(reject); });
     if (stdinText == null) child.stdin.end();
     else child.stdin.end(stdinText, "utf8");
   });

@@ -1,3 +1,4 @@
+import { reportViewFailure } from "./view-action";
 import { plasmidNoteNeedsSequence } from "../plasmid-note-setup";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { localDate } from "../util/local-date.ts";
@@ -336,6 +337,7 @@ export class PlasmidView extends ItemView {
   private activityHeader!: HTMLElement;
   /** Container for the activity log rows. */
   private activityBody!: HTMLElement;
+  private activityRequest = 0;
   /**
    * Whether the activity log is expanded. Collapsed by default so it
    * doesn't dominate the panel; users click the header to toggle.
@@ -1137,7 +1139,7 @@ export class PlasmidView extends ItemView {
     {
       const plugin = this.molbioPlugin();
       if (plugin?.settings?.showFeatureHeatmap != null) {
-        this.showHeatmap = plugin.settings.showFeatureHeatmap as boolean;
+        this.showHeatmap = plugin.settings.showFeatureHeatmap;
       }
     }
     this.loadPanelSectionStates();
@@ -1472,7 +1474,7 @@ export class PlasmidView extends ItemView {
         this.updateRestrictClasses();
       }
     });
-    this.restrictBody = container.createEl("div", {
+    this.restrictBody = container.createDiv({
       cls: "molbio-view-restrict-body molbio-collapsible-body",
     });
     this.restrictBody.id = restrictBodyId;
@@ -1491,7 +1493,7 @@ export class PlasmidView extends ItemView {
       cls: "molbio-view-features-title",
       text: "Linked stocks",
     });
-    this.stocksBody = container.createEl("div", {
+    this.stocksBody = container.createDiv({
       cls: "molbio-view-stocks-body",
     });
     this.stocksHeader.hide();
@@ -1531,9 +1533,9 @@ export class PlasmidView extends ItemView {
         try {
           void loadSimilarityGraphWorkerSource();
           const { openConnectionsCenterModal } = await import("./connections-center-modal");
-          openConnectionsCenterModal(this.app);
+          if (connectionsOpenBtn.isConnected) await openConnectionsCenterModal(this.app);
         } catch (err) {
-          console.warn("MolBio: failed to open Connections Center", err);
+          reportViewFailure("Open Connections Center", err);
         }
       })();
     });
@@ -2468,10 +2470,7 @@ export class PlasmidView extends ItemView {
   }
 
   private hasPendingFeatureSelectionFor(file: TFile): boolean {
-    const pending = this.molbioPlugin()?.pendingFeatureSelection as
-      | { filePath: string; featureIndex: number }
-      | null
-      | undefined;
+    const pending = this.molbioPlugin()?.pendingFeatureSelection;
     return pending?.filePath === file.path;
   }
 
@@ -3683,7 +3682,7 @@ export class PlasmidView extends ItemView {
     // SVG entries (added by wireMapClickHandlers) stay intact — only
     // HTMLElement (li) entries are pruned.
     for (const [id, els] of this.selectableEls) {
-      const svgOnly = els.filter((el) => !(el instanceof HTMLElement));
+      const svgOnly = els.filter((el) => el.namespaceURI !== "http://www.w3.org/1999/xhtml");
       if (svgOnly.length === 0) {
         this.selectableEls.delete(id);
       } else {
@@ -3696,7 +3695,7 @@ export class PlasmidView extends ItemView {
     // caused by clearing and recreating it, and keeps the user's cursor/selection.
     let savedFeatureScrollTop = 0;
     if (this.featureListItems === null) {
-      const controlsRow = this.featureList.createEl("div", {
+      const controlsRow = this.featureList.createDiv({
         cls: "molbio-view-feature-controls",
       });
       const filterInput = controlsRow.createEl("input", {
@@ -3714,7 +3713,7 @@ export class PlasmidView extends ItemView {
         this.applyFeatureFilter();
       });
 
-      const sortRow = controlsRow.createEl("div", {
+      const sortRow = controlsRow.createDiv({
         cls: "molbio-view-feature-sort-row",
       });
       const sortSelect = sortRow.createEl("select", {
@@ -4072,7 +4071,7 @@ export class PlasmidView extends ItemView {
     empty.createEl("strong", {
       text: hasFeatures ? "No matching features" : "No annotations.",
     });
-    empty.createEl("span", {
+    empty.createSpan({
       text: hasFeatures
         ? "Adjust the filter to show annotated features."
         : "This sequence has a map. Auto-annotate it or add the first feature manually.",
@@ -4539,6 +4538,15 @@ export class PlasmidView extends ItemView {
     this.renderedRestrictGeneration = this.restrictGeneration;
   }
 
+  private openPanelLink(target: string, sourcePath: string): void {
+    const failed = (error: unknown) => notify.error(`Open ${target}`, error);
+    try {
+      this.app.workspace.openLinkText(target, sourcePath, false).catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
   /**
    * Render the `inventory-stocks` frontmatter array as a
    * compact, clickable list. Each id resolves to its underlying inventory
@@ -4551,7 +4559,7 @@ export class PlasmidView extends ItemView {
     this.stocksBody.empty();
 
     const cache = this.app.metadataCache.getFileCache(file);
-    const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+    const fm: Record<string, unknown> | null = cache?.frontmatter ?? null;
     const raw = fm?.["inventory-stocks"]
       ?? fm?.["inventoryStocks"]
       ?? fm?.["inventory_stocks"];
@@ -4619,7 +4627,7 @@ export class PlasmidView extends ItemView {
         // Use Obsidian's link router so the user lands on the inventory note
         // even if it lives somewhere besides the conventional folder (the
         // workspace.openLinkText resolver walks the metadata cache).
-        this.app.workspace.openLinkText(id, file.path, false);
+        this.openPanelLink(id, file.path);
       });
     }
   }
@@ -4640,7 +4648,7 @@ export class PlasmidView extends ItemView {
     const generation = this.connectionsEvidenceGeneration = (this.connectionsEvidenceGeneration ?? 0) + 1;
     const verifiedMsaPaths = readVerificationsList(this.app, file).msaPaths;
     const cache = this.app.metadataCache.getFileCache(file);
-    const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+    const fm: Record<string, unknown> | null = cache?.frontmatter ?? null;
 
     const stripWiki = (raw: string): string =>
       raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
@@ -4846,7 +4854,7 @@ export class PlasmidView extends ItemView {
         });
         link.addEventListener("click", (ev) => {
           ev.preventDefault();
-          this.app.workspace.openLinkText(id, file.path, false);
+          this.openPanelLink(id, file.path);
         });
         if (section.label === "Verified by") {
           const reviewFile = this.app.metadataCache.getFirstLinkpathDest(id, file.path);
@@ -4871,7 +4879,7 @@ export class PlasmidView extends ItemView {
             text: section.action,
             attr: { type: "button", "aria-label": `${section.action} for ${displayLabel}: open its review` },
           });
-          action.addEventListener("click", () => this.app.workspace.openLinkText(id, file.path, false));
+          action.addEventListener("click", () => this.openPanelLink(id, file.path));
         }
       }
       if (section.ids.length > 8) {
@@ -4953,7 +4961,7 @@ export class PlasmidView extends ItemView {
       });
       link.addEventListener("click", (ev) => {
         ev.preventDefault();
-        this.app.workspace.openLinkText(msaPath, file.path, false);
+        this.openPanelLink(msaPath, file.path);
       });
     }
     if (danglingMsaPaths.length > 5) {
@@ -5031,16 +5039,28 @@ export class PlasmidView extends ItemView {
   }
 
   /**
-   * Render the activity log for the currently-displayed file. Reads entries
-   * from the metadata cache (synchronous, fast) and renders the most recent
-   * 15 in newest-first order. Collapsed state is preserved across refreshes.
+   * Read the activity log for the displayed file. A refresh or retry can
+   * finish before a previous request for the same file.
+   */
+  private renderActivityList(file: TFile): void {
+    const request = ++this.activityRequest;
+    const current = () => request === this.activityRequest && this.currentFile?.path === file.path;
+    readActivityAsync(this.app, file).then((entries) => {
+      if (current()) this.renderActivityEntries(entries);
+    }).catch(() => {
+      if (!current()) return;
+      this.activityHeader.querySelector<HTMLElement>(".molbio-view-features-title")?.setText("Activity");
+      this.activityBody.setText("Activity unavailable.");
+    });
+  }
+
+  /**
+   * Render the most recent 15 entries in newest-first order.
    *
    * The header counter ("Activity (12)") reflects the total count, not the
    * displayed count, so the user knows if more entries exist under the fold.
    */
-  private async renderActivityList(file: TFile): Promise<void> {
-    const entries = await readActivityAsync(this.app, file);
-    if (this.currentFile?.path !== file.path) return;
+  private renderActivityEntries(entries: readonly ActivityEntry[]): void {
     this.activityBody.empty();
 
     // Update the header count next to the "Activity" label.
@@ -5187,13 +5207,13 @@ export class PlasmidView extends ItemView {
     if (this.prevHighlightedRestrictId && this.prevHighlightedRestrictId !== id) {
       for (const el of this.restrictEls.get(this.prevHighlightedRestrictId) ?? []) {
         el.classList.remove("is-highlighted");
-        if (el instanceof HTMLElement) el.setAttribute("aria-selected", "false");
+        if (el.namespaceURI === "http://www.w3.org/1999/xhtml") el.setAttribute("aria-selected", "false");
       }
     }
     if (id) {
       for (const el of this.restrictEls.get(id) ?? []) {
         el.classList.add("is-highlighted");
-        if (el instanceof HTMLElement) el.setAttribute("aria-selected", "true");
+        if (el.namespaceURI === "http://www.w3.org/1999/xhtml") el.setAttribute("aria-selected", "true");
       }
     }
     this.prevHighlightedRestrictId = id;
@@ -5397,7 +5417,7 @@ export class PlasmidView extends ItemView {
   }
 
   private positionFeatureHoverCard(card: HTMLElement, offsetX: number, offsetY: number): void {
-    const container = card.parentElement as HTMLElement | null;
+    const container = card.parentElement;
     const margin = 8;
     const gap = 14;
     const hostRect = this.mapContainerRect ?? container?.getBoundingClientRect();
@@ -5733,7 +5753,7 @@ export class PlasmidView extends ItemView {
   private applyPendingFeatureSelection(): void {
     const plugin = this.molbioPlugin();
     if (!plugin?.pendingFeatureSelection) return;
-    const pending = plugin.pendingFeatureSelection as { filePath: string; featureIndex: number };
+    const pending = plugin.pendingFeatureSelection;
     if (!this.currentFile || !this.currentLayout) return;
     if (pending.filePath !== this.currentFile.path) return;
 
@@ -6021,7 +6041,7 @@ export class PlasmidView extends ItemView {
       cls: "molbio-workflow-dock-title",
       text: "Molecular workbench",
     });
-    summary.createEl("span", {
+    summary.createSpan({
       cls: "molbio-workflow-dock-meta",
       text: `${plasmid.length.toLocaleString()} bp · ${plasmid.topology}`,
     });
@@ -6051,7 +6071,7 @@ export class PlasmidView extends ItemView {
     const dockExpanded = this.workflowDockExpanded !== false;
     const commandCenterId = `${this.viewDomId ?? "molbio-view"}-workflow-dock`;
     const dockHeader = this.workflowDock.createDiv({ cls: "molbio-workflow-dock-header" });
-    dockHeader.createEl("div", {
+    dockHeader.createDiv({
       cls: "molbio-workflow-stage-title",
       text: "Next",
     });
@@ -7991,7 +8011,7 @@ export class PlasmidView extends ItemView {
       // on role="option" and would confuse screen readers.
       el.setAttribute("aria-selected", String(selected));
     }
-    if (el instanceof SVGElement) {
+    if (el.namespaceURI === "http://www.w3.org/2000/svg") {
       el.setAttribute("aria-selected", String(selected));
     }
   }
@@ -8024,7 +8044,7 @@ export class PlasmidView extends ItemView {
     for (const link of [...(cache?.links ?? []), ...(cache?.frontmatterLinks ?? [])]) {
       targets.push(link.link);
     }
-    const frontmatter = cache?.frontmatter as Record<string, unknown> | undefined;
+    const frontmatter: Record<string, unknown> | undefined = cache?.frontmatter;
     for (const key of ["linked-plasmid", "molbio-source-plasmid", "source-plasmid", "plasmid", "target"]) {
       const value = frontmatter?.[key];
       if (typeof value === "string") targets.push(value.replace(/^\[\[|\]\]$/g, ""));
@@ -8386,7 +8406,7 @@ export class PlasmidView extends ItemView {
     // Only act for events that originated inside our panel.
     if (
       !(ev.target instanceof Node) ||
-      !this.contentEl.contains(ev.target as Node)
+      !this.contentEl.contains(ev.target)
     )
       return;
 
@@ -8441,9 +8461,9 @@ export class PlasmidView extends ItemView {
     if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
       ev.preventDefault();
       if (ev.shiftKey) {
-        this.handleRedo();
+        this.handleRedo().catch((error: unknown) => notify.error("Redo", error));
       } else {
-        this.handleUndo();
+        this.handleUndo().catch((error: unknown) => notify.error("Undo", error));
       }
       return;
     }
@@ -8459,7 +8479,7 @@ export class PlasmidView extends ItemView {
 
     // Navigate visible (sorted + filtered) feature rows, not the raw layout array.
     const visibleRows = Array.from(this.featureList.querySelectorAll(".molbio-feature-row")) as HTMLElement[];
-    const visibleIds = visibleRows.map((r) => (r as HTMLElement).dataset.featureId ?? "");
+    const visibleIds = visibleRows.map((r) => (r).dataset.featureId ?? "");
     if (visibleIds.length === 0) return;
 
     const features = this.currentLayout.features;
@@ -8655,7 +8675,7 @@ export class PlasmidView extends ItemView {
     // The eyebrow gets 4 px of bottom padding and a tighter letter-spacing
     // (0.06em instead of the inherited 0.08em) so it separates from the
     // title below it.
-    card.createEl("div", {
+    card.createDiv({
       cls: "molbio-panel-empty-eyebrow molbio-start-molbio-eyebrow",
       text: "Workbench",
     });

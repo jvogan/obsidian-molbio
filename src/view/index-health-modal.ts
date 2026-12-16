@@ -397,7 +397,7 @@ export class IndexHealthModal extends MolBioModal {
 
   private startVaultCounts(): void {
     const counts = new VaultHealthCounts<TFile>((file) =>
-      this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined,
+      this.app.metadataCache.getFileCache(file)?.frontmatter,
     );
     this.vaultCounts = counts;
     const reconcile = (): void => {

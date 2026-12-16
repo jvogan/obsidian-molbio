@@ -10,6 +10,7 @@
 
 import { computeSangerReferenceFingerprint, resolveCustomTranslationId, type SangerTemplate } from "../../plasmid/sanger-msa";
 import { parseYaml } from "obsidian";
+import type { CST, Node as YamlNode } from "yaml";
 import { isAlias, isMap, isScalar, isSeq, parseDocument } from "../../plasmid/yaml-browser";
 
 export interface SangerMsaSectionInfo {
@@ -64,7 +65,7 @@ export function locateSangerMsaFence(
 }
 
 /** Clone values independently so editing an alias never edits its scientist-owned source. */
-function copyValue(value: any, parents = new Set<object>()): any {
+function copyValue(value: unknown, parents = new Set<object>()): any {
   if (!value || typeof value !== "object") return value;
   if (parents.has(value)) throw new Error("The alignment contains a reference to itself. Replace it with the intended value and try again.");
   if (value instanceof Date) return new Date(value.getTime());
@@ -73,21 +74,21 @@ function copyValue(value: any, parents = new Set<object>()): any {
   }
   parents.add(value);
   const copy = Array.isArray(value)
-    ? value.map((item) => copyValue(item, parents))
+    ? value.map((item): unknown => copyValue(item, parents))
     : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copyValue(item, parents)]));
   parents.delete(value);
   return copy;
 }
 
-function sameValue(a: any, b: any): boolean {
+function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
   if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date && +a === +b;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a) && a.length !== b.length) return false;
+  if (Array.isArray(a) && a.length !== (b as unknown[]).length) return false;
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length
-    && keys.every((key) => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+    && keys.every((key) => Object.hasOwn(b, key) && sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
 }
 
 /**
@@ -135,6 +136,16 @@ export function assertSangerMsaReviewUnchanged(live: string, expected: string, f
   }
 }
 
+/** Only these root fields are edited. Their contents still require validation. */
+interface EditableBlock {
+  referenceFingerprint?: unknown;
+  reads?: unknown;
+  layout?: unknown;
+  options?: null | boolean | number | string | { customTranslations?: unknown };
+}
+
+type YamlComments = Pick<YamlNode, "comment" | "commentBefore">;
+
 /**
  * Edit parsed root values, then prove that serialization made exactly those
  * changes. Alias copies retain their previous values even if an anchor is
@@ -143,7 +154,7 @@ export function assertSangerMsaReviewUnchanged(live: string, expected: string, f
 export function rewriteSangerMsaYaml(
   source: string,
   sectionInfo: SangerMsaSectionInfo,
-  edit: (value: any) => void,
+  edit: (value: EditableBlock) => void,
 ): string {
   const lines = source.split("\n");
   const target = locateSangerMsaFence(lines, sectionInfo);
@@ -170,7 +181,7 @@ export function rewriteSangerMsaYaml(
   // Resolve against the untouched document before changing any anchors.
   // Cloning preserves comments and scalar styles on all ordinary nodes.
   const detached = yaml.clone();
-  function createReplacement(node: any, value: any): any {
+  function createReplacement(node: any, value: unknown): any {
     const created: any = detached.createNode(copyValue(value));
     if (node) for (const key of ["comment", "commentBefore", "spaceBefore"]) created[key] = node[key];
     return created;
@@ -187,7 +198,7 @@ export function rewriteSangerMsaYaml(
   }
   detached.contents = detach(yaml.contents, before);
 
-  function patch(node: any, old: any, next: any, path = ""): any {
+  function patch(node: unknown, old: any, next: any, path = ""): unknown {
     if (sameValue(old, next)) return node;
     if (isMap(node) && old && next && !Array.isArray(next) && typeof next === "object") {
       for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) node.delete(key);
@@ -204,7 +215,7 @@ export function rewriteSangerMsaYaml(
         // attach a later entry's leading comment to the preceding map's tail.
         // Use source indentation to put those comments on their own lanes.
         const indent = node.srcToken?.type === "block-seq" ? node.srcToken.indent : undefined;
-        const moveComments = (from: any, key: string, to: any, tokens: any[]) => {
+        const moveComments = (from: YamlComments, key: keyof YamlComments, to: any, tokens: readonly CST.SourceToken[]) => {
           const comment = tokens.filter((token) => token.type === "comment" && token.indent === indent
             && /^\s*$/.test(normalizedBody.slice(normalizedBody.lastIndexOf("\n", token.offset) + 1, token.offset)))
             .map((token) => token.source.slice(1)).join("\n");
@@ -217,7 +228,7 @@ export function rewriteSangerMsaYaml(
         moveComments(node, "commentBefore", node.items[0], pair?.srcToken?.sep ?? []);
         for (let i = 1; i < node.items.length; i++) {
           const previous: any = node.items[i - 1];
-          const tail = previous.srcToken?.items?.filter((pair: any) => !pair.key).flatMap((pair: any) => pair.start) ?? [];
+          const tail = previous.srcToken?.items?.filter((pair: CST.CollectionItem) => !pair.key).flatMap((pair: CST.CollectionItem) => pair.start) ?? [];
           moveComments(previous, "comment", node.items[i], tail);
         }
       }
@@ -231,7 +242,7 @@ export function rewriteSangerMsaYaml(
       return node;
     }
     const created = createReplacement(node, next);
-    function quote(node: any): void {
+    function quote(node: unknown): void {
       if (isScalar(node) && typeof node.value === "string") node.type = "QUOTE_DOUBLE";
       if (isMap(node)) for (const pair of node.items) quote(pair.value);
       if (isSeq(node)) node.items.forEach(quote);

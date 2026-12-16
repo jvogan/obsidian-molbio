@@ -23,7 +23,7 @@ import { prepareImportedPlasmidIdentity, withImportedPlasmidWrite } from "../vau
 import { assertNonInventoryOutputTarget } from "../inventory-stock-constraints";
 import { processEditorSafeText } from "../util/editor-safe-write";
 import { computeVaultRevision } from "../vault-revision";
-import { App, Setting, TFile, requestUrl } from "obsidian";
+import { App, type KeymapEventHandler, Setting, TFile, requestUrl } from "obsidian";
 import { configuredImportFolder, ensureGeneratedOutputFolder } from "../vault-names";
 import { notify } from "../util/notify";
 import { parseGenBank } from "../plasmid/genbank";
@@ -153,6 +153,7 @@ export class ImportAccessionModal extends MolBioModal {
   private source: SourceType = "ncbi";
   private inputValue = "";
   private fetching = false;
+  private submitShortcut?: KeymapEventHandler;
   private importComplete = false;
   private readonly initialAccession: string;
   private readonly sourceContext?: ImportAccessionSourceContext;
@@ -246,7 +247,7 @@ export class ImportAccessionModal extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLInputElement;
+    });
     const workflow = contentEl.createDiv({ cls: "molbio-import-accession-workflow" });
     for (const [label, value] of [
       ["Format", "GenBank"],
@@ -303,17 +304,16 @@ export class ImportAccessionModal extends MolBioModal {
     this.summaryEl.hide();
 
     // ── Buttons ───────────────────────────────────────────────────────────
+    const session = this.captureModalSession();
+    const startFetch = () => {
+      if (!this.isModalSessionCurrent(session)) return;
+      this.handleFetch().catch((error: unknown) => {
+        if (this.isModalSessionCurrent(session)) notify.error("Import record", error);
+      });
+    };
     new Setting(contentEl)
       .setClass("molbio-import-accession-actions")
-      .addButton((btn) =>
-        btn.setButtonText("Close").onClick(() => {
-          // Explicit abort makes intent clear even though onClose() also
-          // aborts — keeping both means an in-flight request never sneaks
-          // through if the close sequence runs synchronously.
-          this.cancelActiveFetch();
-          this.close();
-        }),
-      )
+      .addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()))
       .addButton((btn) => {
         this.cancelFetchBtn = btn
           .setButtonText("Cancel")
@@ -332,9 +332,7 @@ export class ImportAccessionModal extends MolBioModal {
         this.fetchBtn = btn
           .setButtonText("Import")
           .setCta()
-          .onClick(() => {
-            void this.handleFetch();
-          }).buttonEl;
+          .onClick(startFetch).buttonEl;
         // A prefilled accession is ready to fetch without an input event.
         const hasInitial = this.inputValue.trim().length > 0;
         setButtonDisabledReason(
@@ -346,8 +344,9 @@ export class ImportAccessionModal extends MolBioModal {
       });
 
     // Cmd/Ctrl+Enter shortcut.
-    this.scope.register(["Mod"], "Enter", () => {
-      void this.handleFetch();
+    if (this.submitShortcut) this.scope.unregister(this.submitShortcut);
+    this.submitShortcut = this.scope.register(["Mod"], "Enter", () => {
+      startFetch();
       return false;
     });
 
@@ -359,7 +358,15 @@ export class ImportAccessionModal extends MolBioModal {
     });
   }
 
+  close(): void {
+    // Escape and outside clicks also need to cancel before the exit animation.
+    if (this.fetching && !this.isEmbeddedPageSurface) this.cancelActiveFetch();
+    super.close();
+  }
+
   onClose(): void {
+    if (this.submitShortcut) this.scope.unregister(this.submitShortcut);
+    this.submitShortcut = undefined;
     // Abort any in-flight fetch so its eventual resolution can't update
     // the (now-empty) status/error fields or Notice onto a stale modal.
     this.cancelActiveFetch();
@@ -503,7 +510,7 @@ export class ImportAccessionModal extends MolBioModal {
     this.summaryEl.empty();
     this.summaryEl.style.removeProperty("display");
     this.summaryEl.toggleClass("is-ready", true);
-    this.summaryEl.createEl("div", {
+    this.summaryEl.createDiv({
       cls: "molbio-import-summary-title",
       text: `Imported ${plasmidName}`,
     });
@@ -544,7 +551,7 @@ export class ImportAccessionModal extends MolBioModal {
         },
       });
       btn.addEventListener("click", () => {
-        void this.handleDispatchOnLastImport(action);
+        this.handleDispatchOnLastImport(action).catch((error: unknown) => notify.error(action.label, error));
       });
     }
   }
@@ -564,10 +571,14 @@ export class ImportAccessionModal extends MolBioModal {
   private async handleDispatchOnLastImport(action: ImportAccessionNextAction): Promise<void> {
     const created = this.lastImportedFile;
     if (!created) return;
+    const session = this.captureModalSession();
+    const stillCurrent = () => this.isModalSessionCurrent(session) && this.lastImportedFile === created;
     if (!await this.navigateToImportedFile(created)) {
+      if (!stillCurrent()) return;
       notify.warn(`Imported ${created.basename}.md, but "${action.label}" was not started because Molecular Workbench did not open`);
       return;
     }
+    if (!stillCurrent()) return;
     this.closeNow();
     const commandsApi = (this.app as any).commands;
     const registered = commandsApi?.commands ?? {};
@@ -779,14 +790,14 @@ export class ImportAccessionModal extends MolBioModal {
         this.showError(msg);
       }
     } finally {
-      if (generation !== this.fetchGeneration) return;
-      this.fetching = false;
-      if (this.inputEl) this.inputEl.disabled = false;
-      this.setSourceToggleDisabled(false);
-      this.updateFetchBtn();
-      // A completed request can outlive the modal.
-      if (this.cancelFetchBtn && this.contentEl.isConnected) {
-        this.cancelFetchBtn.hide();
+      if (generation === this.fetchGeneration) {
+        this.fetching = false;
+        if (this.inputEl) this.inputEl.disabled = false;
+        this.setSourceToggleDisabled(false);
+        this.updateFetchBtn();
+        if (this.cancelFetchBtn && this.contentEl.isConnected) {
+          this.cancelFetchBtn.hide();
+        }
       }
     }
   }

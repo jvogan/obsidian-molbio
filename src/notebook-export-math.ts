@@ -1,7 +1,6 @@
 import { fencedCodeRanges, indentedCodeRanges } from "../addons/gbrain/src/genbank-archive-privacy.mjs";
 import type * as Yaml from "yaml";
-// @ts-expect-error yaml's browser entry ships no declaration file. Tests
-// import this module directly, so it names the file, as yaml-browser does.
+// Tests import this module directly, so it names the browser entry as yaml-browser does.
 import { isAlias as browserIsAlias, isMap as browserIsMap, isScalar as browserIsScalar, isSeq as browserIsSeq, parseDocument as browserParseDocument, visit as browserVisit } from "../node_modules/yaml/browser/index.js";
 
 // Keep named bindings so the bundle can omit YAML's unused namespace exports.
@@ -475,7 +474,7 @@ function pandocCodeFences(source: string): { start: number; end: number }[] {
     return false;
   };
   for (const line of source.matchAll(/[^\n]*(?:\n|$)/g)) {
-    const start = line.index!;
+    const start = line.index;
     if (start < skipUntil) continue;
     while (fenceIndex < fences.length && fences[fenceIndex].start < start) fenceIndex++;
     const fence = fences[fenceIndex];
@@ -554,14 +553,14 @@ function mathBlocks(source: string, fences: { start: number; end: number }[]): {
   const chunks: Line[][] = [];
   let chunk: Line[] = [];
   let fenceIndex = 0, divDepth = 0, headerEnd = 0, piped = false;
-  const lines = [...source.matchAll(/[^\n]*(?:\n|$)/g)].filter(line => line[0] || line.index! < source.length);
+  const lines = [...source.matchAll(/[^\n]*(?:\n|$)/g)].filter(line => line[0] || line.index < source.length);
   // A YAML header is body text to the reader; it prints as text.
   if (/^---[ \t]*$/.test(lines[0]?.[0].replace(/\n$/, "") ?? "")) {
     const close = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)[ \t]*\n?$/.test(line[0]));
-    if (close > 0) headerEnd = lines[close].index! + lines[close][0].length;
+    if (close > 0) headerEnd = lines[close].index + lines[close][0].length;
   }
   for (const [index, match] of lines.entries()) {
-    const start = match.index!, text = match[0].replace(/\n$/, "");
+    const start = match.index, text = match[0].replace(/\n$/, "");
     while (fenceIndex < fences.length && fences[fenceIndex].end <= start) fenceIndex++;
     if (start < headerEnd || fences[fenceIndex]?.start <= start || /^[ \t]*$/.test(text)) {
       if (chunk.length) chunks.push(chunk);
@@ -865,7 +864,7 @@ export function sanitizePandocMath(source: string, siunitxLoaded = false, textOn
         i++;
         continue;
       }
-      markdown += (/^[!-\/:-@[-`{-~ \n]$/.test(source[i + 1]) ? "" : "\\") + source.slice(i, i + 2);
+      markdown += (/^[!-/:-@[-`{-~ \n]$/.test(source[i + 1]) ? "" : "\\") + source.slice(i, i + 2);
       i += 2;
       // An escaped caret can be the first half of TeX's ^^ preprocessing.
       if (source[i - 1] === "^" && source[i] === "^") {
@@ -1144,7 +1143,7 @@ function dropProseAttributes(source: string): string {
       // command forms. Keys such as doi:10.1038/x stay for citeproc.
       const key = source.slice(i + 1, end).replace(/^\{([\s\S]*)\}$/, "$1");
       if (char === "@" && key && /[^\p{L}\p{N}_:./-]/u.test(key)) {
-        markdown += source.slice(i, end).replace(/\\[!-\/:-@[-`{-~]|[!-\/:-@[-`{-~]/g, text => text.length > 1 ? text : `\\${text}`);
+        markdown += source.slice(i, end).replace(/\\[!-/:-@[-`{-~]|[!-/:-@[-`{-~]/g, text => text.length > 1 ? text : `\\${text}`);
         i = end;
         continue;
       }
@@ -1832,7 +1831,7 @@ export function sanitizePandocNoteCopy(source: string, siunitxLoaded = false, al
   };
   const visit = (node: unknown, thanks = false): void => {
     // An anchored key can stand as a value elsewhere, through its alias.
-    if (isMap(node)) for (const pair of node.items) { visit(pair.key); visit(pair.value, thanks || (node === doc!.contents && isScalar(pair.key) && pair.key.value === "thanks")); }
+    if (isMap(node)) for (const pair of node.items) { visit(pair.key); visit(pair.value, thanks || (node === doc.contents && isScalar(pair.key) && pair.key.value === "thanks")); }
     else if (isSeq(node)) for (const item of node.items) visit(item, thanks);
     else if (isScalar(node) && node.range) {
       const value = typeof node.value === "string" ? node.value : node.source;

@@ -184,9 +184,9 @@ export class WelcomeModal extends MolBioModal {
     // with the 16px body padding (by default it sits about 12px from the corner).
     // Guarded for headless test harnesses where modalEl may not include the close
     // button.
-    const closeButtonEl = this.modalEl?.querySelector?.(
+    const closeButtonEl = this.modalEl?.querySelector?.<HTMLElement>(
       ".modal-close-button",
-    ) as HTMLElement | null;
+    );
     if (closeButtonEl) {
       closeButtonEl.classList.add("molbio-welcome-close-button");
     }

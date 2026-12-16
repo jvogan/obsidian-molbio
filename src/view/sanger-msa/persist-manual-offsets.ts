@@ -102,8 +102,9 @@ export function rewriteManualOffsetsInSource(
 ): string {
   findBodyRange(source.split("\n"), sectionInfo);
   const entries = normalizedEntries(rawEntries);
-  const desired = new Map(entries.map((entry) => [entry.id, entry]));
-  const legacy = new Map<string, ManualOffsetEntry>();
+  // Lookups use unvalidated YAML keys. Only a matching string ID selects an entry.
+  const desired: ReadonlyMap<unknown, ManualOffsetEntry> = new Map(entries.map((entry) => [entry.id, entry]));
+  const legacy = new Map<unknown, ManualOffsetEntry>();
   for (const entry of entries) {
     if (!entry.legacyId || entry.legacyId === entry.id) continue;
     if (desired.has(entry.legacyId) || legacy.has(entry.legacyId)) {
@@ -118,9 +119,9 @@ export function rewriteManualOffsetsInSource(
       value.layout = [];
     }
     if (!Array.isArray(value.layout)) throw new Error("Read placement needs a layout list; fix layout and retry.");
-    const layout: Array<Record<string, any>> = value.layout;
+    const layout: Array<Record<string, unknown>> = value.layout;
     const matched = new Set<string>();
-    const removed = new Set<Record<string, any>>();
+    const removed = new Set<Record<string, unknown>>();
     for (const item of layout) {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         throw new Error("Read placement needs mapping entries in layout; fix layout and retry.");
@@ -151,7 +152,7 @@ export function rewriteManualOffsetsInSource(
     value.layout = layout.filter((item) => !removed.has(item));
     for (const entry of entries) {
       if (matched.has(entry.id) || (entry.manualOffset === null && entry.strand == null && entry.trim == null)) continue;
-      value.layout.push({
+      (value.layout as unknown[]).push({
         id: entry.id,
         ...(entry.manualOffset !== null ? { manualOffset: entry.manualOffset } : {}),
         ...(entry.strand != null ? { strand: entry.strand } : {}),

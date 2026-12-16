@@ -69,6 +69,11 @@ function decodedScalar(raw) {
 // Match one complete qualifier, including wrapped values and GenBank’s doubled
 // quotes. A continuation cannot consume the next qualifier or feature/header.
 const QUALIFIER = /^ {21}\/([A-Za-z_][A-Za-z_0-9]*)(?:=("(?:""|[^"\r\n]|\r?\n {21}(?!\/))*"|[^\s"\r\n]+))?[ \t]*(?:\r?\n|$)/gm;
+/**
+ * @param {string} source
+ * @param {number} [depth]
+ * @returns {string}
+ */
 export function stripPublicFragmentEvidence(source, depth = 0) {
   let text = source.replace(QUALIFIER, (raw, key, value) => {
     if (key.toLowerCase() === "molbio_fragment_annotation") return value === undefined ? raw : "";

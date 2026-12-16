@@ -641,8 +641,8 @@ function remapFeatures(
     const sourceIdIsUnique = sourceId != null && context.sourceIdCounts.get(sourceId) === 1;
     for (let index = 0; index < joined.length; index++) {
       const piece = joined[index];
-      const freshId = !isUnchanged || !sourceIdIsUnique || context.usedIds.has(sourceId!);
-      const id = freshId ? createUniqueFeatureId(context.usedIds, context.reservedSourceIds) : sourceId!;
+      const freshId = !isUnchanged || !sourceIdIsUnique || context.usedIds.has(sourceId);
+      const id = freshId ? createUniqueFeatureId(context.usedIds, context.reservedSourceIds) : sourceId;
       if (!freshId) context.usedIds.add(id);
       const reasons: string[] = [];
       const label = sourceFeatureLabel(context.sourceName, feature);

@@ -1039,7 +1039,7 @@ const SNAPGENE_TYPE_MAP: Record<string, FeatureType> = {
   LTR:             "misc_feature",
 };
 
-function normalizeFeatureType(t: string): FeatureType | string {
+function normalizeFeatureType(t: string): string {
   return SNAPGENE_TYPE_MAP[t] ?? t;
 }
 
@@ -1130,7 +1130,7 @@ function buildPartial(
   return {
     name,
     length: sequence.length,
-    topology: (isCircular ? "circular" : "linear") as Topology,
+    topology: (isCircular ? "circular" : "linear"),
     features,
     sequence,
   };

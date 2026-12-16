@@ -524,9 +524,9 @@ export class AgentTerminalModal extends MolBioModal {
     const service = getAgentRunService(this.app, this.plugin);
     const describeHistory = () => {
       const history = service?.archive.settings.saveRunHistory === false
-        ? "New runs stay in memory. Note status and launch files are separate."
-        : "Saved commands and output may sync. Manage history in Agent runs.";
-      warning.textContent = `Run or Enter uses your shell. Commands continue after closing, with no default time limit. Stop or disabling MolBio ends them. ${history} Keep secrets out.`;
+        ? "New run history stays in memory. Launch files and note status still persist."
+        : "MolBio saves commands and output, which can sync. Manage history in Agent runs.";
+      warning.textContent = `Run or Enter starts your shell in the vault. Commands continue after closing, with no default time limit. Use Stop to end them. ${history} Keep secrets out.`;
     };
     describeHistory();
     if (service) void service.ready.then(describeHistory);

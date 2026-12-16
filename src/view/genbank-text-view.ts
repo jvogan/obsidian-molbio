@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { FASTA_FILE_EXTENSIONS, GENBANK_FILE_EXTENSIONS, MAX_MSA_IMPORT_FILE_BYTES, registerAvailableFileExtensions } from "./sequence-file-formats";
 import { prepareImportedPlasmidIdentity, withImportedPlasmidWrite } from "../vault-utils";
 import type { GenBankArchive } from "../plasmid/genbank-archive";
@@ -236,8 +237,8 @@ export class GenBankTextView extends FileView {
     let filenameValue: HTMLElement | undefined;
     for (const [label, value] of (this.format === "FASTA" ? rows.slice(0, 2) : rows)) {
       const row = meta.createDiv({ cls: "molbio-genbank-meta-row" });
-      row.createEl("span", { cls: "molbio-genbank-meta-label", text: label });
-      const cell = row.createEl("span", { cls: "molbio-genbank-meta-value", text: value });
+      row.createSpan({ cls: "molbio-genbank-meta-label", text: label });
+      const cell = row.createSpan({ cls: "molbio-genbank-meta-value", text: value });
       if (label === "Topology") topologyValue = cell;
       if (label === "Note filename") filenameValue = cell;
     }
@@ -267,7 +268,7 @@ export class GenBankTextView extends FileView {
     const matchingNote = findSequenceFileNote(this.app, record.origin, plasmid, record.archive, this.format === "GenBank", { several: false });
     let lookupEnded = false;
     let topology = plasmid.topology;
-    convertBtn.addEventListener("click", async () => {
+    convertBtn.addEventListener("click", viewAction("Open plasmid note", async () => {
       if (convertBtn.disabled) return;
       const early = !lookupEnded;
       convertBtn.disabled = true;
@@ -283,7 +284,7 @@ export class GenBankTextView extends FileView {
       } finally {
         convertBtn.disabled = false;
       }
-    });
+    }));
     if (this.format === "GenBank") renderReadOnlyPlasmidMap(map, { ...plasmid, name: constructName });
     const sourceNote = await matchingNote;
     lookupEnded = true;
@@ -330,7 +331,7 @@ export class GenBankTextView extends FileView {
     convertBtn.textContent = sourceNote ? "Open plasmid note" : "Create plasmid note";
     if (sourceNote) {
       const copyBtn = btnRow.createEl("button", { text: "New copy", attr: { type: "button" } });
-      copyBtn.addEventListener("click", async () => {
+      copyBtn.addEventListener("click", viewAction("Make a copy", async () => {
         if (copyBtn.disabled || convertBtn.disabled || !isSelected()) return;
         copyBtn.disabled = true;
         convertBtn.disabled = true;
@@ -340,7 +341,7 @@ export class GenBankTextView extends FileView {
           copyBtn.disabled = false;
           convertBtn.disabled = false;
         }
-      });
+      }));
     }
   }
 

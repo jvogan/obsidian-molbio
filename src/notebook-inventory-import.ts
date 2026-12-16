@@ -1,4 +1,5 @@
 import type { WorksheetCellError } from "./util/tabular-import";
+import { asError } from "./util/safe-error";
 import { parseDelimitedTable, type DelimitedFormat } from "./util/delimited-records";
 import { inventoryStockFileVersion, prepareInventoryStockOwnership, inventoryImportConflictMessage, inventoryNoteReadFailure, assertInventoryStockAvailable, assertInventoryStockClaimsAvailable, describeSkippedStockNotes, inventoryStockHoldsTube, rawFrontmatterDeclaresInventory, inventoryStockWriteKeys, InventoryStockConflictError, refreshInventoryStockIndex, inventoryStockIdentityPaths, invalidateInventoryStockIndex, InventoryStockIndex, type StockMetadataCache } from "./inventory-stock-constraints";
 import { assertVaultOutputPath } from "./operation-refusal";
@@ -1329,9 +1330,9 @@ export async function bulkImport(
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
   const stockIndex = batch?.stockIndex ?? new InventoryStockIndex((app as { metadataCache?: StockMetadataCache } | null)?.metadataCache);
-  let stockIndexError: unknown;
+  let stockIndexError: Error | undefined;
   try { if (!(dryRun && batch?.ownershipPlanning)) await refreshInventoryStockIndex((app as BulkImportVault)?.vault ?? {}, stockIndex, undefined, false); }
-  catch (error) { stockIndexError = error; }
+  catch (error) { stockIndexError = asError(error, "Could not read the stock index."); }
   const skippedStockNotes = describeSkippedStockNotes(stockIndex.unreadableNotes());
   if (skippedStockNotes) parsed.warnings.push(skippedStockNotes);
   const seenBarcodes = new Map<string, string>();
@@ -1609,7 +1610,7 @@ export async function bulkImport(
         }
         await prepareInventoryStockOwnership((app as BulkImportVault)?.vault ?? {}, planned, batchContext.ownershipPrepared);
         batchContext.ownershipPrepared = true;
-      } catch (error) { stockIndexError = error; }
+      } catch (error) { stockIndexError = asError(error, "Could not read the stock index."); }
     }
     const atomicSnapshots = atomicContext?.snapshots ?? [];
     const atomicCreatedFolders: string[] = [];
@@ -1887,7 +1888,7 @@ export async function bulkImport(
       if (relationChanged || (!atomicContext && overwrite && relationTarget && !relationConflict && options.historyActor)) {
         // Each best-effort row with history or a link move is its own atomic
         // operation: stock, lot history and backlinks share a rollback plan.
-        const quote = (value: string) => `"${value.replace(/"/g, '\"\"')}"`;
+        const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
         const headers = Object.keys(row.raw);
         const rowText = [headers.map(quote).join(","), headers.map(header => quote(row.raw[header])).join(",")].join("\n");
         const result = await bulkImport(rowText, app, {
@@ -2639,7 +2640,7 @@ async function prepareAtomicBulkImportContext(
   // short ordered lease at the exact creation window instead.
   const heldFolderPaths = new Set<string>();
   const operationLease = await acquireVaultPathLocks(
-    vault as object,
+    vault,
     [
       ...stockWriteKeys,
       vaultPathLockKey(journalPath),
@@ -3062,7 +3063,7 @@ async function restoreAtomicInventoryBatch(
         // A newly-created file is moved only through an adapter capability
         // whose comparison and rename share one atomic boundary. Vault.process
         // followed by Vault.rename is not sufficient against external editors.
-        const lease = await acquireVaultPathLocks(vault as object, [
+        const lease = await acquireVaultPathLocks(vault, [
           ...(heldTargetPaths.has(snapshot.path) ? [] : [vaultPathLockKey(snapshot.path)]),
           ...(heldFolderPaths.has(INVENTORY_RECOVERY_FOLDER) ? [] : [vaultPathLockKey(INVENTORY_RECOVERY_FOLDER)]),
         ]);
@@ -3132,7 +3133,7 @@ async function restoreAtomicInventoryBatch(
     const uniqueFolders = [...new Set(createdFolders)]
       .sort((a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a));
     for (const folderPath of uniqueFolders) {
-      const lease = await acquireVaultPathLocks(vault as object, [
+      const lease = await acquireVaultPathLocks(vault, [
         ...(heldFolderPaths.has(folderPath) ? [] : [vaultPathLockKey(folderPath)]),
       ]);
       try {
@@ -3452,7 +3453,7 @@ async function upsertInventoryNote(
   }
   if (conflictOpts.construct && !conflictOpts.heldTargetPath) lockKeys.push(vaultPathLockKey(conflictOpts.construct.path));
   const heldStockKeys = new Set(conflictOpts.heldStockWriteKeys ?? lockKeys);
-  const lease = await acquireVaultPathLocks(vault as object, lockKeys);
+  const lease = await acquireVaultPathLocks(vault, lockKeys);
   try {
     // The final shared stock check below verifies IDs, barcodes and wells in one
     // fresh scan after the intended mutation is known; do not scan twice per save.
@@ -3714,7 +3715,7 @@ function inventoryImportMutationPatch(
     const next = item.location?.[locationKey];
     // A path split out of the freezer cell also fills the shelf, box and well that have no cell of their own.
     if (!hasMappedCell(mappingKey) && next === undefined) continue;
-    const raw = hasMappedCell(mappingKey) ? readCell(row, mapping[mappingKey] as string) : "";
+    const raw = hasMappedCell(mappingKey) ? readCell(row, mapping[mappingKey]) : "";
     const clearKey = `location.${locationKey}`;
     if (!raw && next === undefined) {
       if (clearFields.has(clearKey) && current.location?.[locationKey] !== undefined) locationPatch[locationKey] = null;
@@ -3741,7 +3742,7 @@ function inventoryImportMutationPatch(
       patch.tags = nextTags.length > 0 ? nextTags : null;
     }
   }
-  return patch as InventoryItemMutationPatch;
+  return patch;
 }
 
 async function readInventoryVaultText(
@@ -3803,7 +3804,7 @@ async function ensureVaultFolderLocked(
     current = current ? `${current}/${part}` : part;
     paths.push(current);
   }
-  const lease = await acquireVaultPathLocks(vault as object, paths.map(vaultPathLockKey));
+  const lease = await acquireVaultPathLocks(vault, paths.map(vaultPathLockKey));
   try {
     return await ensureVaultFolder(vault, folder, onCreated);
   } finally {

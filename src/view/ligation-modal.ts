@@ -908,7 +908,7 @@ export class LigationModal extends MolBioModal {
         cls: "molbio-wizard-step",
         text: `${i + 1}. ${label}`,
         attr: { type: "button" },
-      }) as HTMLButtonElement,
+      }),
     );
 
     // ── TransientFormDraft: offer restore if a draft exists ───────────────
@@ -1455,7 +1455,7 @@ export class LigationModal extends MolBioModal {
         name: `ligation-${draftRole ?? "fragment"}-plasmid`,
         "aria-label": `${draftRole === "insert" ? "Insert" : "Backbone"} plasmid`,
       },
-    }) as HTMLSelectElement;
+    });
     plasmidSelect.createEl("option", {
       text: eligibleSourceCount === 0
         ? "— No plasmids with sequence —"
@@ -1575,11 +1575,11 @@ export class LigationModal extends MolBioModal {
       text: "Cutters",
       cls: "is-active",
       attr: { type: "button", "aria-pressed": "true" },
-    }) as HTMLButtonElement;
+    });
     const allEnzymesBtn = filterRow.createEl("button", {
       text: "All enzymes",
       attr: { type: "button", "aria-pressed": "false" },
-    }) as HTMLButtonElement;
+    });
     const filterStatus = filterRow.createSpan({
       cls: "molbio-ligation-enzyme-filter-status",
       attr: { role: "status", "aria-live": "polite" },
@@ -1961,7 +1961,7 @@ export class LigationModal extends MolBioModal {
       const seq = vp?.plasmid.sequence;
       const counts = new Map<string, number>();
       if (seq) {
-        for (const site of findRestrictionSites(seq, catalog, vp!.plasmid.topology, hostMethylationPreset(host.value))) {
+        for (const site of findRestrictionSites(seq, catalog, vp.plasmid.topology, hostMethylationPreset(host.value))) {
           if (site.methylationWarnings?.some(warning => warning.status === "blocked")) continue;
           counts.set(site.enzyme.name, (counts.get(site.enzyme.name) ?? 0) + 1);
         }
@@ -2185,12 +2185,12 @@ export class LigationModal extends MolBioModal {
       }
       if (!vp.plasmid.sequence) {
         const option = Array.from(plasmidSelect.options).find(
-          (candidate) => candidate.value === vp!.path,
+          (candidate) => candidate.value === vp.path,
         );
         if (option) {
           option.disabled = true;
           const duplicateName = this.availablePlasmids.filter(
-            (candidate) => candidate.name === vp!.name,
+            (candidate) => candidate.name === vp.name,
           ).length > 1;
           option.setText(ligationSourceOptionLabel(vp, duplicateName));
           option.setAttribute(
@@ -2397,7 +2397,7 @@ export class LigationModal extends MolBioModal {
     const junctionWrap = parent.createDiv({ cls: "molbio-ligation-junctions" });
     const orientationRow = junctionWrap.createDiv({ cls: "molbio-ligation-orientation-toggle" });
     const orientation = dryRun.insertOrientation ?? (this.insertOrientation === "reverse" ? "reverse" : "forward");
-    const applyInsertOrientation = (value: "forward" | "reverse", focusTarget?: "checkbox" | string) => {
+    const applyInsertOrientation = (value: "forward" | "reverse", focusTarget?: string) => {
       this.previewSelection = this.previewVisual?.currentSelection;
       this.inputGeneration++;
       this.insertOrientation = value;
@@ -2427,11 +2427,11 @@ export class LigationModal extends MolBioModal {
     if (!dryRun.ok) {
       const errEl = junctionWrap.createDiv({ cls: "molbio-ligation-error molbio-ligation-compatibility-panel" });
       const header = errEl.createDiv({ cls: "molbio-ligation-compatibility-header" });
-      header.createEl("span", {
+      header.createSpan({
         cls: "molbio-ligation-compatibility-kicker",
         text: "Compatibility check",
       });
-      header.createEl("span", {
+      header.createSpan({
         cls: "molbio-ligation-compatibility-state",
         text: "Not compatible",
       });
@@ -2445,11 +2445,11 @@ export class LigationModal extends MolBioModal {
       // Keep the junction explanations, with each suggested fix once.
       for (const p of problems.slice(0, 3)) {
         const item = list.createEl("li", { cls: `molbio-ligation-error-item molbio-ligation-error-item--${p.kind}` });
-        item.createEl("div", { cls: "molbio-ligation-error-message", text: p.message });
+        item.createDiv({ cls: "molbio-ligation-error-message", text: p.message });
         if (p.hint && !/blunt/i.test(p.hint)) hints.add(p.hint);
       }
       if (!hints.size) hints.add("Change a fragment or select a different restriction enzyme.");
-      errEl.createEl("div", { cls: "molbio-ligation-error-hint", text: `Suggested fix: ${[...hints].join(" ")}` });
+      errEl.createDiv({ cls: "molbio-ligation-error-hint", text: `Suggested fix: ${[...hints].join(" ")}` });
       // Match Golden Gate's "+N more" suffix — silent truncation hides problems
       // when both junctions plus self-ligation produce >3 entries.
       if (problems.length > 3) {
@@ -2461,8 +2461,8 @@ export class LigationModal extends MolBioModal {
       // Fall back to the engine's raw error string when the validator produced
       // no structured diagnostics.
       if (problems.length === 0) {
-        errEl.createEl("div", { text: dryRun.error ?? "Unknown ligation error" });
-        errEl.createEl("div", {
+        errEl.createDiv({ text: dryRun.error ?? "Unknown ligation error" });
+        errEl.createDiv({
           cls: "molbio-ligation-error-hint",
           text: "Suggested fix: digest both fragments with the same enzyme pair (matching sticky ends) or use blunt-end-compatible enzymes.",
         });
@@ -2484,12 +2484,12 @@ export class LigationModal extends MolBioModal {
             : j.type === "blunt"
             ? "molbio-ligation-icon--blunt"
             : "molbio-ligation-icon--fail";
-        head.createEl("span", { text: icon, cls });
-        head.createEl("span", {
+        head.createSpan({ text: icon, cls });
+        head.createSpan({
           text: `Junction ${i + 1}:`,
           cls: "molbio-ligation-junction-label",
         });
-        head.createEl("span", {
+        head.createSpan({
           text: `${i === 0 ? "backbone 3′" : "insert 3′"} (${j.enzyme3 ?? "blunt"}) + ${i === 0 ? "insert 5′" : "backbone 5′"} (${j.enzyme5 ?? "blunt"}) — ${j.type}`,
         });
         const seq = dryRun.plasmid?.sequence;
@@ -2561,8 +2561,8 @@ export class LigationModal extends MolBioModal {
       if (warnings.length > 0) {
         for (const w of warnings) {
           const hintEl = junctionWrap.createEl("p", { cls: "molbio-batch-hint" });
-          hintEl.createEl("span", { text: w.message });
-          if (w.hint) hintEl.createEl("span", { text: ` Try: ${w.hint}` });
+          hintEl.createSpan({ text: w.message });
+          if (w.hint) hintEl.createSpan({ text: ` Try: ${w.hint}` });
         }
       } else if (
         dryRun.junctions[0]?.type === "blunt" &&
@@ -2787,7 +2787,7 @@ export class LigationModal extends MolBioModal {
         autocomplete: "off",
         placeholder: defaultName,
       },
-    }) as HTMLInputElement;
+    });
     // Seed the input from the persisted draft if the user previously typed
     // something; otherwise fall back to the auto-generated default name.
     const persistedName = this.draftSnapshot.constructName.trim();
@@ -2954,7 +2954,7 @@ export class LigationModal extends MolBioModal {
               name: insertPlasmid.name || "Insert",
               role: "insert",
               length: insertLen,
-              strand: (usedOrientation === "reverse" ? -1 : 1) as 1 | -1,
+              strand: (usedOrientation === "reverse" ? -1 : 1),
               fivePrime: insertFive,
               threePrime: insertThree,
               ...(insertLen > 0 ? { productStart: backboneLen + 1, productEnd: productLen } : {}),

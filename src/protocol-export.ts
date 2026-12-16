@@ -63,7 +63,7 @@ export function buildLabopProtocolExport(input: LabopExportInput): ProtocolExpor
   const plate = requirePlate(input.plate, "LabOP");
   const namespace = normalizeNamespace(input.namespace);
   const displayId = safeDisplayId(plate.id);
-  const id = `${namespace}${/[\/#]$/.test(namespace) ? "" : "/"}${displayId}`;
+  const id = `${namespace}${/[/#]$/.test(namespace) ? "" : "/"}${displayId}`;
   const json = {
     "@context": {
       "labop": "http://bioprotocols.org/labop#",

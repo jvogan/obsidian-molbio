@@ -38,7 +38,7 @@ export interface ModelHubEntry extends ModelHubPolicy {
 }
 
 export interface ModelHubEntryOverride {
-  id: ModelHubId | string;
+  id: string;
   enabled?: boolean;
   agentEnabled?: boolean;
   version?: string;
@@ -47,7 +47,7 @@ export interface ModelHubEntryOverride {
 }
 
 export interface ProbeModelHubEntryInput {
-  id: ModelHubId | string;
+  id: string;
   enabled?: boolean;
   agentEnabled?: boolean;
   userConfirmed?: boolean;
@@ -61,8 +61,8 @@ export interface ProbeModelHubEntryResult {
 }
 
 export interface PlanModelRunInput {
-  modelId: ModelHubId | string;
-  task?: ModelHubTaskKind | string;
+  modelId: string;
+  task?: string;
   inputIds?: readonly string[];
   outputArtifacts?: readonly string[];
   parameters?: Record<string, unknown>;
@@ -306,7 +306,7 @@ export function listModelHubEntries(overrides?: readonly ModelHubEntryOverride[]
   return MODEL_HUB.map((entry) => applyOverride(entry, overrides));
 }
 
-export function probeModelHubEntry(input: ProbeModelHubEntryInput | ModelHubId | string): ProbeModelHubEntryResult {
+export function probeModelHubEntry(input: ProbeModelHubEntryInput | string): ProbeModelHubEntryResult {
   const id = typeof input === "string" ? input : input.id;
   const entry = getModelHubEntry(id, typeof input === "string" ? undefined : [input]);
   if (!entry) return { ok: false, status: "unknown", warnings: [`Unknown model hub entry: ${String(id)}`] };
@@ -392,7 +392,7 @@ export function planModelRun(input: PlanModelRunInput): ModelRunPlan {
   };
 }
 
-function getModelHubEntry(id: ModelHubId | string, overrides?: readonly ModelHubEntryOverride[]): ModelHubEntry | undefined {
+function getModelHubEntry(id: string, overrides?: readonly ModelHubEntryOverride[]): ModelHubEntry | undefined {
   const cleanId = clean(id).toLowerCase();
   const entry = MODEL_HUB.find((candidate) => candidate.id === cleanId);
   return entry ? applyOverride(entry, overrides) : undefined;

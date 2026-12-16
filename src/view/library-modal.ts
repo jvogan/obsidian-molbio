@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { savedReviewStandingLabel } from "./direct-review-standing";
 /**
  * library-modal.ts — Searchable, sortable plasmid library modal.
@@ -19,6 +20,7 @@ import { vaultPathLockKey, withVaultPathLocks } from "../vault-write-lock";
 import { vaultLocalStorageKey } from "../util/vault-namespace";
 import { annotateDuplicatePlasmidIds, loadFreshVaultPlasmidByPath, loadVaultPlasmidsFromCandidates, loadVaultPlasmids, type VaultPlasmid } from "../vault-utils";
 import { splitRowsByVaultScope, vaultExportRoots } from "../vault-scope";
+import type { VaultScopeHost } from "../vault-scope";
 import { classifyNotebookKind, noteDisplayName } from "../notebook-classify";
 import { isResearchFrontmatterPrivate } from "../notebook-research";
 import { getMolBioPlugin } from "../plugin-id";
@@ -144,7 +146,7 @@ function frontmatterForPath(app: App, path: string): Record<string, unknown> | u
     metadataCache?: { getFileCache?: (file: TFile) => { frontmatter?: unknown } | null };
   }).metadataCache;
   if (!(file instanceof TFile) || !metadataCache?.getFileCache) return undefined;
-  return metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+  return metadataCache.getFileCache(file)?.frontmatter;
 }
 
 export function libraryAddedAt(frontmatter?: Record<string, unknown> | null, ctime?: number): number | null {
@@ -664,7 +666,7 @@ export class PlasmidLibraryModal extends MolBioModal {
     this.indexedScopeKey = index.scopeKey;
     const entries = index.query({
       includeExports: true,
-      includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+      includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
     });
     this.indexedEntrySnapshots = new Map(entries.map((entry) => [entry.path, entry]));
     const candidates = entries.filter((entry) => entry.file.extension.toLowerCase() === "md" && entry.hasPlasmidBlock);
@@ -833,12 +835,12 @@ export class PlasmidLibraryModal extends MolBioModal {
       };
       const createRef = vault.on("create", collectPath);
       const modifyRef = vault.on("modify", collectPath);
-      this.visibilityDisposers.push(() => vault.offref!(createRef));
-      this.visibilityDisposers.push(() => vault.offref!(modifyRef));
+      this.visibilityDisposers.push(() => vault.offref(createRef));
+      this.visibilityDisposers.push(() => vault.offref(modifyRef));
       const renameRef = vault.on("rename", onRename);
       const deleteRef = vault.on("delete", onDelete);
-      this.visibilityDisposers.push(() => vault.offref!(renameRef));
-      this.visibilityDisposers.push(() => vault.offref!(deleteRef));
+      this.visibilityDisposers.push(() => vault.offref(renameRef));
+      this.visibilityDisposers.push(() => vault.offref(deleteRef));
     }
     const metadataCache = this.app.metadataCache as App["metadataCache"] & {
       offref?: (ref: EventRef) => void;
@@ -847,7 +849,7 @@ export class PlasmidLibraryModal extends MolBioModal {
       const ref = metadataCache.on("changed", (file) => {
         if (file?.path) this.pendingIndexPaths.add(file.path);
       });
-      this.visibilityDisposers.push(() => metadataCache.offref!(ref));
+      this.visibilityDisposers.push(() => metadataCache.offref(ref));
     }
   }
 
@@ -879,7 +881,7 @@ export class PlasmidLibraryModal extends MolBioModal {
     if (refreshAll) {
       const entries = index.query({
         includeExports: true,
-        includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+        includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
       });
       for (const entry of entries) currentByPath.set(entry.path, entry);
       for (const [path, previous] of this.indexedEntrySnapshots) {
@@ -893,7 +895,7 @@ export class PlasmidLibraryModal extends MolBioModal {
         const entry = index.get(path);
         if (entry && index.isInScope(path, {
           includeExports: true,
-          includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+          includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
         })) currentByPath.set(path, entry);
       }
     }
@@ -1464,10 +1466,10 @@ export class PlasmidLibraryModal extends MolBioModal {
     exportsLabel.hidden = this.exportRows.length === 0;
     const exportsToggle = exportsLabel.createEl("input", {
       attr: { type: "checkbox", name: "molbio-library-exports" },
-    }) as HTMLInputElement;
+    });
     exportsToggle.checked = this.includeExports;
     exportsLabel.createSpan({ text: `Include exports (${this.exportRows.length})` });
-    exportsToggle.addEventListener("change", async () => {
+    exportsToggle.addEventListener("change", viewAction("Update library scope", async () => {
       this.includeExports = exportsToggle.checked;
       if (this.noteIndex) {
         void this.noteIndex.setIncludeExports(this.includeExports).catch((error) => notify.error("Save export scope", error));
@@ -1481,7 +1483,7 @@ export class PlasmidLibraryModal extends MolBioModal {
       this.reconcileFacetsWithRows();
       this.contentEl.empty();
       this.buildUI();
-    });
+    }));
     // The primary creation CTA does not sit in the search row (stranded
     // mid-modal between the search box and the table); a modal's primary
     // action belongs with the title — it lives in the header row (see `buildUI`).
@@ -1534,7 +1536,7 @@ export class PlasmidLibraryModal extends MolBioModal {
             type: "checkbox",
             "aria-label": "Select all visible plasmids",
           },
-        }) as HTMLInputElement;
+        });
         selectAllLabel.addEventListener("click", (ev) => ev.stopPropagation());
         this.selectAllCheckbox.addEventListener("keydown", (ev) => ev.stopPropagation());
         this.selectAllCheckbox.addEventListener("change", () => this.toggleVisibleSelection());
@@ -2518,7 +2520,7 @@ export class PlasmidLibraryModal extends MolBioModal {
         "aria-label": `Select plasmid ${title}`,
         "data-path": path,
       },
-    }) as HTMLInputElement;
+    });
     // The focused row owns the keyboard (Space toggles this box), so the box
     // is not a second tab stop per row.
     selectInput.tabIndex = -1;

@@ -158,16 +158,16 @@ export class ReconcileFrontmatterModal extends MolBioModal {
     const row = parent.createEl("details", { cls: "molbio-reconcile-fm-row" });
 
     const summary = row.createEl("summary", { cls: "molbio-reconcile-fm-row-summary" });
-    summary.createEl("span", {
+    summary.createSpan({
       cls: "molbio-reconcile-fm-row-name",
       text: item.file.basename,
     });
     const count = item.drift.length;
-    summary.createEl("span", {
+    summary.createSpan({
       cls: "molbio-reconcile-fm-row-count",
       text: `${count} outdated propert${count === 1 ? "y" : "ies"}`,
     });
-    summary.createEl("span", {
+    summary.createSpan({
       cls: "molbio-reconcile-fm-row-toggle",
       text: "Show details",
     });
@@ -186,15 +186,15 @@ export class ReconcileFrontmatterModal extends MolBioModal {
       // If there are multiple legacy keys for the same kind we list each one.
       for (const entry of entries) {
         const li = detailList.createEl("li", { cls: "molbio-reconcile-fm-row-detail" });
-        li.createEl("span", {
+        li.createSpan({
           cls: "molbio-reconcile-fm-kind",
           text: `${kind}: `,
         });
-        li.createEl("span", {
+        li.createSpan({
           cls: "molbio-reconcile-fm-counts",
           text: `${entries.length} `,
         });
-        const arrow = li.createEl("span", { cls: "molbio-reconcile-fm-mapping" });
+        const arrow = li.createSpan({ cls: "molbio-reconcile-fm-mapping" });
         arrow.appendText("(older: ");
         arrow.createEl("code", { text: entry.legacyKey });
         arrow.appendText(" → canonical: ");
@@ -235,7 +235,7 @@ export class ReconcileFrontmatterModal extends MolBioModal {
             // Keep current values authoritative when updating legacy readers.
             const projected = reconcileFrontmatterDrift(fm);
             for (const key of Object.keys(projected)) {
-              (fm as Record<string, unknown>)[key] = projected[key];
+              (fm)[key] = projected[key];
             }
           },
           { expectedMtime: item.expectedMtime },

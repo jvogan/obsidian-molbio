@@ -55,14 +55,6 @@ function gitHead() {
   }
 }
 
-function gitHeadShort() {
-  try {
-    return run("git", ["rev-parse", "--short", "HEAD"]).trim();
-  } catch {
-    return null;
-  }
-}
-
 function cleanReleaseOutputs() {
   mkdirSync(releaseRoot, { recursive: true });
   for (const name of readdirSync(releaseRoot)) {
@@ -136,13 +128,15 @@ async function main() {
   }));
   const evidenceAssets = uploadAssets.filter((asset) => !releasePrimaryUploadAssetPaths(version).includes(asset));
 
+  const head = gitHead();
   const manifest = {
     schemaVersion: 1,
     packageName: releasePackageName,
     version,
-    generatedAt: new Date().toISOString(),
-    gitHead: gitHead(),
-    gitHeadShort: gitHeadShort(),
+    // Use the same timestamp as the archive so independent builds match.
+    generatedAt: new Date(timestamp * 1000).toISOString(),
+    gitHead: head,
+    gitHeadShort: head?.slice(0, 12) ?? null,
     releaseRoot: relative(repoRoot, releaseRoot),
     zipPath: relative(repoRoot, zipPath),
     expectedZipEntries: expectedZipEntries(),

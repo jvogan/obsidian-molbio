@@ -636,7 +636,7 @@ async function importDroppedGenBank(
       await openCreatedPlasmidNote(app, resultOfWrite.opened);
       return { kind: "opened", notice: `Opened "${resultOfWrite.opened.basename}".` };
     }
-    const target = resultOfWrite.target!;
+    const target = resultOfWrite.target;
     const created = app.vault.getAbstractFileByPath(target);
     if (!(created instanceof TFile)) throw new Error(`Imported note is not available at ${target}.`);
     if (target !== `${folder}${noteName}.md`) {

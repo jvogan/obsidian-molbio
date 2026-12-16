@@ -724,7 +724,7 @@ export class MsaModal extends MolBioModal {
         name: "molbio-msa-backend",
         "aria-label": "MSA alignment backend",
       },
-    }) as HTMLSelectElement;
+    });
     this.renderBackendOptions();
     this.backendSelectEl.addEventListener("change", () => {
       this.selectedBackendId = this.backendSelectEl?.value ?? "builtin";
@@ -973,7 +973,7 @@ export class MsaModal extends MolBioModal {
       attr: { role: "status", "aria-live": "polite" },
     });
     runProgress.hidden = true;
-    const runProgressBar = runProgress.createEl("progress", { cls: "molbio-msa-run-progress-bar" }) as HTMLProgressElement;
+    const runProgressBar = runProgress.createEl("progress", { cls: "molbio-msa-run-progress-bar" });
     runProgressBar.max = 1;
     runProgressBar.value = 0;
     const runProgressText = runProgress.createSpan({ cls: "molbio-msa-run-progress-text" });
@@ -1511,7 +1511,7 @@ export class MsaModal extends MolBioModal {
         const guide = this.pendingGuideImport;
         const loaded = await guide;
         if (!current()) return;
-        if (!loaded && !this.pendingGuideImport) return;
+        if (!loaded && this.pendingGuideImport === undefined) return;
       }
       captured?.assertCurrent();
       const consensusThreshold = this.consensusThreshold ?? "plurality";
@@ -2896,7 +2896,7 @@ export class MsaModal extends MolBioModal {
     try {
     // A useful summary is visible before overview/grid allocation begins.
     const statsEl = resultsEl.createDiv({ cls: "molbio-msa-stats" });
-    const summary = statsEl.createEl("span", {
+    const summary = statsEl.createSpan({
       text: `${nSeqs} ${formatMsaAlphabetLabel(aligned, alphabet)} sequences aligned across ${alignLen.toLocaleString()} columns.`,
       cls: "molbio-msa-stats-text",
     });
@@ -3006,7 +3006,7 @@ export class MsaModal extends MolBioModal {
       let chipStrip = translationStripEl.appendChild(chips());
       const rowLabel = translationStripEl.createEl("label", { cls: "molbio-msa-translation-source" });
       rowLabel.createSpan({ text: "Translate" });
-      const rowSelect = rowLabel.createEl("select") as HTMLSelectElement;
+      const rowSelect = rowLabel.createEl("select");
       rowSelect.createEl("option", { text: "Consensus", attr: { value: "" } });
       aligned.forEach((row, index) => rowSelect.createEl("option", { text: row.name, attr: { value: String(index) } }));
       // A reference CDS sets the frame in which the chosen row's codons start where the CDS does.
@@ -3014,7 +3014,7 @@ export class MsaModal extends MolBioModal {
         .filter((cds) => msaCdsFrame(aligned[0].sequence, aligned[0].sequence, referenceSource, rowStats[0].length, cds) !== null);
       const cdsSelect = cdsList.length ? translationStripEl.createEl("label", { cls: "molbio-msa-translation-source" }) : null;
       cdsSelect?.createSpan({ text: "Frame from CDS" });
-      const cdsPicker = cdsSelect?.createEl("select") as HTMLSelectElement | undefined;
+      const cdsPicker = cdsSelect?.createEl("select");
       cdsPicker?.createEl("option", { text: "None", attr: { value: "" } });
       cdsList.forEach((cds, index) => cdsPicker?.createEl("option", { text: `${cds.name} (${cds.start}..${cds.end})`, attr: { value: String(index) } }));
       frameNote = cdsSelect ? translationStripEl.createSpan({ cls: "molbio-msa-translation-source", attr: { "aria-live": "polite" } }) : null;
@@ -3294,7 +3294,7 @@ export class MsaModal extends MolBioModal {
           const isReference = rowIndex === 0 && comparisonConsensus === undefined;
           const rowEl = blockEl.createDiv({ cls: `molbio-msa-seq-row molbio-msa-data-row${isReference ? " is-reference" : ""}` });
           rowEl.dataset.msaFindRow = String(rowIndex);
-          const labelEl = rowEl.createEl("span", {
+          const labelEl = rowEl.createSpan({
             cls: "molbio-msa-seq-label molbio-msa-row-stats",
           });
           labelEl.dataset.fullText = seq.name;
@@ -3326,7 +3326,7 @@ export class MsaModal extends MolBioModal {
             labelEl.setAttribute("aria-description", direct.notice);
           }
 
-          const seqEl = rowEl.createEl("span", { cls: "molbio-msa-seq-chars" });
+          const seqEl = rowEl.createSpan({ cls: "molbio-msa-seq-chars" });
           await appendChars(seqEl, seq.sequence, chunk, chunkEnd, stats.lowIdentityRegions, isReference);
           if (performance.now() - sliceStarted >= 6) await yieldRender();
         }
@@ -3334,11 +3334,11 @@ export class MsaModal extends MolBioModal {
         if (isAborted() || generation !== gridRenderGeneration) return;
 
         const consensusRow = blockEl.createDiv({ cls: "molbio-msa-seq-row molbio-msa-consensus-row" });
-        consensusRow.createEl("span", {
+        consensusRow.createSpan({
           text: "Consensus",
           cls: "molbio-msa-seq-label molbio-msa-consensus-label",
         });
-        const consensusSeqEl = consensusRow.createEl("span", { cls: "molbio-msa-seq-chars" });
+        const consensusSeqEl = consensusRow.createSpan({ cls: "molbio-msa-seq-chars" });
         await appendChars(consensusSeqEl, consensus, chunk, chunkEnd, undefined, true);
         if (performance.now() - sliceStarted >= 6) await yieldRender();
 
@@ -3360,8 +3360,8 @@ export class MsaModal extends MolBioModal {
         }
 
         const barRow = blockEl.createDiv({ cls: "molbio-msa-seq-row molbio-msa-bar-row" });
-        barRow.createEl("span", { text: "Conservation", cls: "molbio-msa-seq-label" });
-        const barEl = barRow.createEl("span", { cls: "molbio-msa-seq-chars" });
+        barRow.createSpan({ text: "Conservation", cls: "molbio-msa-seq-label" });
+        const barEl = barRow.createSpan({ cls: "molbio-msa-seq-chars" });
         let barFrag = document.createDocumentFragment();
         for (let col = chunk; col < chunkEnd; col++) {
           const score = conservation[col] ?? 0;
@@ -3667,7 +3667,7 @@ export class MsaModal extends MolBioModal {
           type: "button",
           "aria-label": "Compare trees: Compare this tree against a saved MSA tree",
         },
-      }) as HTMLButtonElement;
+      });
       compareBtn.dataset.passiveHint = "Compare this tree against a saved MSA tree artifact";
       compareBtn.addEventListener("click", () => {
         const treeKind = result.treeMetadata?.source === "imported" ? "Imported tree" : "Guide tree";
@@ -4254,7 +4254,7 @@ export class MsaModal extends MolBioModal {
         try { sequence = extractMsaRegion(sequence, region, isCircular); }
         catch { sequence = ""; } // Invalid regions are explained on the row when aligning.
       }
-      return { sequence: sequence.replace(/[\s\-]/g, "").toUpperCase() };
+      return { sequence: sequence.replace(/[\s-]/g, "").toUpperCase() };
     });
     let effectiveAlphabet: "dna" | "protein" = this.forcedMode ?? "dna";
     if (this.forcedMode === null) {

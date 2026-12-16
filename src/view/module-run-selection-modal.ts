@@ -48,7 +48,7 @@ export class ModuleRunSelectionModal extends MolBioModal {
     super.onOpen();
     this.contentEl.empty();
     this.contentEl.createEl("p", { text: `${this.sourcePath} · ${this.start}..${this.end}` });
-    const select = this.contentEl.createEl("select", { attr: { "aria-label": "Module" } }) as HTMLSelectElement;
+    const select = this.contentEl.createEl("select", { attr: { "aria-label": "Module" } });
     // Live: an empty picker reads as broken, so it shows only once it has a module to pick.
     select.hidden = true;
     this.previewEl = this.contentEl.createDiv({ cls: "molbio-module-preview" });
@@ -186,7 +186,7 @@ export class ModuleRunSelectionModal extends MolBioModal {
         return;
       }
       const folder = file.path.split("/").slice(0, -1).join("/");
-      const lease = await acquireVaultPathLocks(this.app.vault as object, [vaultPathLockKey(file.path), vaultPathLockKey(folder)]);
+      const lease = await acquireVaultPathLocks(this.app.vault, [vaultPathLockKey(file.path), vaultPathLockKey(folder)]);
       try {
         if (computeVaultRevision(await this.app.vault.read(file)) !== this.sourceRevision) throw new Error("The note changed; read it again before saving.");
         const privacy = await prepareStandaloneExport(this.app, [file.path]);

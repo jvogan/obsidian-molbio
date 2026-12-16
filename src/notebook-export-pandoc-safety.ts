@@ -35,7 +35,7 @@ export function isSafePandocAttachmentPath(path: string): boolean {
 function safeMetadataText(value: unknown): value is string {
   // These fields are parsed as Markdown too. Exclude raw, math and template
   // delimiters as well as controls rather than relying on TeX escaping later.
-  return typeof value === "string" && /^[\p{L}\p{N}\p{M}\p{Zs}\r\n.,:;!?"'()/&+%=@#_\-]*$/u.test(value);
+  return typeof value === "string" && /^[\p{L}\p{N}\p{M}\p{Zs}\r\n.,:;!?"'()/&+%=@#_-]*$/u.test(value);
 }
 
 function safeAbstract(value: unknown): boolean {

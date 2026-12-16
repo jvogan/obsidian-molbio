@@ -70,7 +70,6 @@ import {
   buildNotebookExportPackagePlan,
   safePackageFolderName,
   type CslJsonEntry,
-  type PandocDefaults,
   type NotebookExportPackageEntry,
 } from "./notebook-export-package";
 import { MOLBIO_ID_FIELDS, molbioIdValue, readMolBioId } from "../addons/gbrain/src/molbio-identity.mjs";
@@ -100,7 +99,7 @@ import { parseSourceFrontmatter } from "./util/source-frontmatter";
 import { NOTE_SIZE_LIMIT } from "./plasmid/vault-sequence-index";
 import { buildNotebookExportProfilePlan, type BioComputeRunInput, type NotebookExportProfile } from "./notebook-export-profiles";
 import { buildNotebookEvidenceMatrix } from "./notebook-evidence-matrix";
-import { buildMolBioTypedNotebookCell, type MolBioNotebookCellKind } from "./notebook-schema";
+import { buildMolBioTypedNotebookCell, type MolBioFrontmatterInputValue, type MolBioNotebookCellKind } from "./notebook-schema";
 import { buildNotebookGraphCanvas, type NotebookNoteFact } from "./notebook-graph";
 import { buildNotebookGraphRepairPlan, type GraphRelationDrift, type MissingGraphLink } from "./notebook-graph-repair";
 import { buildStarterBaseFiles } from "./notebook-bases";
@@ -163,6 +162,7 @@ import {
 } from "./notebook-features";
 import {
   buildNotebookConnections,
+  type ConnectionsEdge,
   type NotebookConnectionsInput,
   type NotebookConnectionsView,
 } from "./notebook-connections";
@@ -173,10 +173,11 @@ import {
   type ConnectionsVaultFacts,
 } from "./connections-vault-facts";
 import { graphIndex } from "./molbio-graph-index";
+import type { FindConflictsResult } from "./conflicts-compute";
 import { conflictsIndex } from "./conflicts-index";
 import { similarityIndex } from "./similarity-index";
-import { buildGraphRagLite } from "./graph-rag-lite";
-import { TFile, type App } from "obsidian";
+import { buildGraphRagLite, type GraphRagLiteInput } from "./graph-rag-lite";
+import { TFile, type App, type TAbstractFile, type TFolder } from "obsidian";
 // Every excalidraw_emit_* op logs an Activity entry against the emitted
 // scene so it shows up in the per-note Activity panel + note appendix.
 import { logActivity, processNoteTextWithActivity } from "./view/activity-log";
@@ -482,16 +483,6 @@ const MAX_EXCALIDRAW_GRAPH_EDGES = 4_000;
 const MAX_EXCALIDRAW_PLASMID_FEATURES = 2_000;
 const MAX_EXCALIDRAW_INVENTORY_ITEMS = 2_000;
 const MAX_SANKEY_OPERATION_EVENTS = 10_000;
-
-/**
- * Registered write operations use collision-safe output semantics: an
- * omitted/false legacy `overwrite` flag creates an auto-suffixed sibling
- * rather than silently dropping the requested output. Keep this wording in
- * the live schemas so HTTP/MCP callers see the same contract as the writer.
- */
-function outputCollisionDescription(noun: string): string {
-  return `Overwrite an existing ${noun} in place. Defaults to false; when false or omitted, a collision writes to an auto-suffixed path and returns action=\"renamed\" with the requested path.`;
-}
 
 /**
  * Resolve the CAS token for a generated output.  Bridge/MCP callers receive
@@ -1067,7 +1058,7 @@ function optionalInventoryImportMapping(raw: unknown): Partial<ImportColumnMappi
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("mapping must be an object when provided.");
   }
-  return raw as Partial<ImportColumnMapping>;
+  return raw;
 }
 
 function optionalInventoryImportFolder(raw: unknown): string | undefined {
@@ -1241,12 +1232,21 @@ function assertGraphOperationBudget(input: unknown, label: string): void {
   }
 }
 
+function isOperationRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Array.isArray narrows a readonly collection to a mutable array and loses its element type.
+function isOperationArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
 function goIdArray(value: unknown, label: string): string[] {
   if (!Array.isArray(value)) throw new Error(`${label} must be an array of GO term IDs`);
   const out: string[] = [];
   const seen = new Set<string>();
   for (let index = 0; index < value.length; index++) {
-    const raw = value[index];
+    const raw: unknown = value[index];
     if (typeof raw !== "string") {
       throw new Error(`${label}[${index}] must be a GO term ID`);
     }
@@ -1268,7 +1268,7 @@ function numberArray(value: unknown, label: string): number[] {
   if (!Array.isArray(value)) throw new Error(`${label} must be an array of numbers`);
   const out: number[] = [];
   for (let index = 0; index < value.length; index++) {
-    const raw = value[index];
+    const raw: unknown = value[index];
     if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
       throw new Error(`${label}[${index}] must be a positive safe integer`);
     }
@@ -1929,8 +1929,8 @@ async function inventoryDraftStockWarnings(app: unknown, desired: InventoryItem,
     let livePrevious: InventoryItem | undefined;
     if (previous) {
       const file = vault.getAbstractFileByPath(previous.path);
-      if (!file || !("extension" in file)) throw new Error(`${previous.path} no longer exists; read the stock and draft again.`);
-      const source = await (vault.read ?? vault.cachedRead).call(vault, file as TFile);
+      if (!isOperationFile(file)) throw new Error(`${previous.path} no longer exists; read the stock and draft again.`);
+      const source = await (vault.read ?? vault.cachedRead).call(vault, file);
       if (expectedSource !== undefined && source !== expectedSource) {
         throw new OperationRevisionConflictError({ path: previous.path }, computeVaultRevision(expectedSource), computeVaultRevision(source));
       }
@@ -2298,14 +2298,14 @@ interface VaultWriteOptions {
     item: PlannedVaultWrite,
     result: VaultWriteResult,
     vault: NonNullable<VaultLike["vault"]>,
-    file?: unknown,
+    file: TFile,
     previousText?: string,
   ) => Promise<void>;
 }
 
 interface VaultLike {
   vault?: {
-    getAbstractFileByPath?: (path: string) => unknown;
+    getAbstractFileByPath?: (path: string) => TFile | TFolder | null;
     getMarkdownFiles?: () => Array<{ path: string }>;
     getFiles?: () => Array<{ path: string; name?: string; basename?: string }>;
     read?: (file: unknown) => Promise<string>;
@@ -2315,8 +2315,8 @@ interface VaultLike {
     ) => Promise<ArrayBuffer | Uint8Array>;
     cachedRead?: (file: unknown) => Promise<string>;
     process?: (file: unknown, processor: (source: string) => string | Promise<string>) => Promise<unknown>;
-    create?: (path: string, content: string) => Promise<unknown>;
-    createBinary?: (path: string, bytes: ArrayBuffer | Uint8Array) => Promise<unknown>;
+    create?: (path: string, content: string) => Promise<TFile>;
+    createBinary?: (path: string, bytes: ArrayBuffer | Uint8Array) => Promise<TFile>;
     modify?: (file: unknown, content: string) => Promise<unknown>;
     modifyBinary?: (file: unknown, bytes: ArrayBuffer | Uint8Array) => Promise<unknown>;
     /** Optional adapter extension providing an atomic binary CAS write. */
@@ -2428,13 +2428,14 @@ export async function readVaultBinaryWithTimeout(
   path: string,
   timeoutMs = AUTHORITATIVE_ARTIFACT_READ_TIMEOUT_MS,
 ): Promise<ArrayBuffer | Uint8Array> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timers = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout };
+  let timeoutId: number | ReturnType<typeof setTimeout> | undefined;
   const controller = new AbortController();
   try {
     return await Promise.race([
       readBinary(file, { signal: controller.signal }),
       new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
+        timeoutId = timers.setTimeout(() => {
           reject(new Error(`Cannot register artifact: authoritative read timed out for ${path}.`));
           // Settle the public timeout branch before notifying the adapter.
           // Some adapters reject synchronously from their abort listener; the
@@ -2445,7 +2446,7 @@ export async function readVaultBinaryWithTimeout(
       }),
     ]);
   } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    if (timeoutId !== undefined) timers.clearTimeout(timeoutId);
   }
 }
 
@@ -2775,7 +2776,7 @@ async function materializeNotebookExportPackage(
     packageFolder: resolvedPackageFolder,
     pandocFriendly: input.pandocFriendly,
     cslLibrary: input.cslLibrary as Record<string, CslJsonEntry> | undefined,
-    pandocDefaults: input.pandocDefaults as PandocDefaults | undefined,
+    pandocDefaults: input.pandocDefaults,
     noteContents: resolvedNoteContents,
     includePrivate: input.includePrivate === true,
     knownPrivateReferences: privacy.references,
@@ -2783,7 +2784,7 @@ async function materializeNotebookExportPackage(
   });
   addExportPackageCollisionWarnings(app, packagePlan, input.overwrite === true);
   const exportReceiptBinding = exportPackageReceiptBinding(
-    input as Record<string, unknown>,
+    input,
     materializationNotes,
     materializationFiles,
     plan,
@@ -2816,7 +2817,7 @@ async function materializeNotebookExportPackage(
     // reserves those paths and source paths together, then the callback below
     // refreshes the final payloads while every lease is held.
     const requests = packageWriteRequests(entriesToWrite, input.pandocFriendly === true);
-    const expectedRevisions = operationOutputRevisionMap(input as Record<string, unknown>);
+    const expectedRevisions = operationOutputRevisionMap(input);
     const sourceLockPaths = [...Object.keys(privacy.revisions), ...entriesToWrite
       .map((entry) => entry.sourcePath)
       .filter((path): path is string => typeof path === "string" && path.trim().length > 0)];
@@ -2867,7 +2868,7 @@ async function materializeNotebookExportPackage(
             packageFolder: resolvedPackageFolder,
             pandocFriendly: input.pandocFriendly,
             cslLibrary: input.cslLibrary as Record<string, CslJsonEntry> | undefined,
-            pandocDefaults: input.pandocDefaults as PandocDefaults | undefined,
+            pandocDefaults: input.pandocDefaults,
             noteContents: resolvedNoteContents,
             includePrivate: input.includePrivate === true,
             knownPrivateReferences: privacy.references,
@@ -2881,7 +2882,7 @@ async function materializeNotebookExportPackage(
               input.previewReceipt,
               "export-package-materialize",
               exportPackageReceiptBinding(
-                input as Record<string, unknown>,
+                input,
                 materializationNotes,
                 materializationFiles,
                 plan,
@@ -3437,7 +3438,7 @@ function refreshPlanArtifactMetadata(plan: NotebookExportPlan): void {
       if (!source) continue;
       for (const node of graph) {
         if (node["@type"] !== "File") continue;
-        const id = typeof node["@id"] === "string" ? normalizeVaultPath(node["@id"] as string) : "";
+        const id = typeof node["@id"] === "string" ? normalizeVaultPath(node["@id"]) : "";
         const name = typeof node.name === "string" ? node.name : "";
         if (id !== source && !id.endsWith(`/${source}`) && name !== artifact.name) continue;
         if (artifact.checksum) node.sha256 = artifact.checksum;
@@ -3565,7 +3566,7 @@ async function rollbackPackageWrites(
   if (!vault) return writes.map((write) => write.path);
   const failures: string[] = [];
   const rollbackLease = await acquireVaultPathLocks(
-    vault as object,
+    vault,
     writes.map((write) => fileLockKey(write.path)),
   );
   try {
@@ -3680,7 +3681,7 @@ async function restoreVaultWriteWithCas(
     return;
   }
   if (typeof vault.modifyBinaryIfRevision === "function") {
-    const expectedRevision = `sha256:${sha256HexFromBytes(expectedAfter)}` as VaultRevision;
+    const expectedRevision: VaultRevision = `sha256:${sha256HexFromBytes(expectedAfter)}`;
     const applied = await vault.modifyBinaryIfRevision(file, previous, expectedRevision);
     if (applied === false) {
       throw new Error(`rollback target changed during compensation: ${path}`);
@@ -3835,21 +3836,20 @@ async function goldenGateSourcesPrivate(
 }
 
 function goldenGateReviewWarnings(assembly: ReturnType<typeof assembleGoldenGate>): string[] {
-  const record = assembly as unknown as Record<string, any>;
-  const validation = record.validation && typeof record.validation === "object" ? record.validation : {};
+  const { validation } = assembly;
   const warnings = new Set<string>();
-  for (const list of [validation.warnings, record.warnings]) {
+  for (const list of [validation.warnings, "warnings" in assembly ? assembly.warnings : undefined]) {
     if (!Array.isArray(list)) continue;
     for (const warning of list) if (typeof warning === "string" && warning.trim()) warnings.add(warning.trim());
   }
-  if (Array.isArray(validation.issues)) {
+  if (isOperationArray(validation.issues)) {
     for (const issue of validation.issues) {
-      if (!issue || typeof issue !== "object") continue;
+      if (!isOperationRecord(issue)) continue;
       if (issue.kind !== "warning" && issue.kind !== "domestication") continue;
       if (typeof issue.message === "string" && issue.message.trim()) warnings.add(issue.message.trim());
     }
   }
-  if (record.domestication?.required === true && warnings.size === 0) {
+  if ("domestication" in assembly && assembly.domestication?.required === true && warnings.size === 0) {
     warnings.add("The assembled product requires domestication review before use.");
   }
   return [...warnings];
@@ -3886,7 +3886,7 @@ const goldenGateSourcePreviews = new WeakMap<object, Map<string, {
 
 async function restoreOverwrittenCloningOutput(
   rawVault: NonNullable<VaultLike["vault"]>,
-  file: unknown,
+  file: TFile,
   itemPath: string,
   writtenText: string,
   previousText: string | undefined,
@@ -3895,7 +3895,7 @@ async function restoreOverwrittenCloningOutput(
     throw new Error("The previous output could not be restored.");
   }
   await rawVault.process(file, (current) => {
-    if ((file as TFile).path !== itemPath || rawVault.getAbstractFileByPath?.(itemPath) !== file || current !== writtenText) {
+    if (file.path !== itemPath || rawVault.getAbstractFileByPath?.(itemPath) !== file || current !== writtenText) {
       throw new Error("The output changed before it could be restored.");
     }
     return previousText;
@@ -3946,10 +3946,10 @@ async function createGoldenGateConstruct(
   if (sourceBound) {
     // A disappeared/renamed reviewed parent is a stale preview, not a fresh lookup miss.
     const reviewed = (input.previewReceipt as { details?: { parentTargets?: unknown } } | undefined)?.details?.parentTargets;
-    if (!reviewedPreview && input.write !== false && Array.isArray(reviewed)) {
+    if (!reviewedPreview && input.write !== false && isOperationArray(reviewed)) {
       if (reviewed.length > MAX_GOLDEN_GATE_OPERATION_PARTS) throw new WritePreviewReceiptError("PREVIEW_RECEIPT_STALE", "Invalid Golden Gate source receipt. Preview again.");
       for (const parent of reviewed) {
-        if (!parent || typeof parent.path !== "string" || !normalizeVaultRevision(parent.revision)) continue;
+        if (!isOperationRecord(parent) || typeof parent.path !== "string" || !normalizeVaultRevision(parent.revision)) continue;
         let current: VaultPlasmidSourceSnapshot;
         try { current = await captureVaultPlasmidSource(app as App, parent.path); }
         catch { throw new OperationSourceError("OP_SOURCE_CHANGED", `Golden Gate source changed or was removed: ${parent.path}. Preview again.`, parent.path); }
@@ -4141,7 +4141,7 @@ async function createGoldenGateConstruct(
             if (err instanceof VaultPlasmidSourceChangedError) throw new OperationSourceError("OP_SOURCE_CHANGED", err.message, err.path);
             throw err;
           }
-          writtenText = await promoteCloningProductPrivacy(app as App, file as TFile, item.path, writtenText,
+          writtenText = await promoteCloningProductPrivacy(app as App, file, item.path, writtenText,
             snapshots.some((snapshot) => snapshot.isPrivate));
           await context?.afterCloningProductWrite?.({ file, product: plasmid, parentTargets,
             sourceRevisions: snapshots.map((snapshot) => captureResultSourceRevision(snapshot.path, snapshot.plasmid)),
@@ -4154,12 +4154,12 @@ async function createGoldenGateConstruct(
             try {
               await restoreOverwrittenCloningOutput(rawVault, file, item.path, writtenText, previousText);
             } catch {
-              throw new CreatedOutputPartialCommitError([(file as TFile).path || item.path]);
+              throw new CreatedOutputPartialCommitError([file.path || item.path]);
             }
             context?.confirmRollbackComplete?.();
           }
           if (result.action === "created" || result.action === "renamed") {
-            try { await flagStaleCloningProduct(app as App, file as TFile, item.path, item.content ?? "", error,
+            try { await flagStaleCloningProduct(app as App, file, item.path, item.content ?? "", error,
               await cloningPrivacyOnCancellation(app as App, snapshots)); }
             finally { context?.confirmRollbackComplete?.(); }
           }
@@ -4306,7 +4306,7 @@ export async function writeStrategyCanvas(
       await privacy.assertCurrent();
       for (const [sourcePath, source] of constructSources) {
         const file = app.vault.getAbstractFileByPath(sourcePath);
-        if (!file || !("extension" in file) || await app.vault.read(file as TFile) !== source) {
+        if (!isOperationFile(file) || await app.vault.read(file) !== source) {
           throw new Error("A construct changed while generating the canvas. Generate again.");
         }
       }
@@ -4343,7 +4343,7 @@ async function ensureVaultFoldersForWrites(
   });
   const missing = folders.filter((folder) => vaultFolderNeedsPreparation(vault, folder));
   if (missing.length === 0) return;
-  const lease = await acquireVaultPathLocks(vault as object, missing.map(folderLockKey));
+  const lease = await acquireVaultPathLocks(vault, missing.map(folderLockKey));
   try {
     for (const folder of missing) await ensureVaultFolder(vault, folder, createdFolders);
   } finally {
@@ -4459,7 +4459,7 @@ async function withVaultFileWritePlan<T>(
   await ensureVaultFoldersForWrites(vault, normalized.map((request) => request.path), options.createdFolders);
 
   const requestedLease = await acquireVaultPathLocks(
-    vault as object,
+    vault,
     [
       ...normalized.map((request) => fileLockKey(request.path)),
       ...additionalLockPaths.map(fileLockKey),
@@ -4537,7 +4537,7 @@ async function withVaultFileWritePlan<T>(
         const alreadyHeld = heldKeys.has(candidateKey);
         let candidateLease: VaultPathLockLease | undefined;
         if (!alreadyHeld) {
-          candidateLease = await acquireVaultPathLocks(vault as object, [candidateKey]);
+          candidateLease = await acquireVaultPathLocks(vault, [candidateKey]);
           leases.push(candidateLease);
           heldKeys.add(candidateKey);
         }
@@ -4702,7 +4702,7 @@ async function writeVaultBatch(
           await options.afterWrite?.(item, result, vault, latest, previousText);
           completed.push(result);
         } else {
-          let createdFile: unknown;
+          let createdFile: TFile;
           if (item.bytes != null) {
             if (typeof vault.createBinary !== "function") {
               throw new Error(`Vault binary create API is unavailable for ${item.path}`);
@@ -4805,8 +4805,12 @@ function findUnusedVaultPathExcluding(
   throw new Error(`Unable to find an unused vault path for ${desiredPath}`);
 }
 
-function isVaultFolderLike(value: unknown): boolean {
-  return !!value && typeof value === "object" && Array.isArray((value as { children?: unknown }).children);
+function isOperationFile(file: TAbstractFile | null): file is TFile {
+  return !!file && "extension" in file && typeof file.extension === "string";
+}
+
+function isVaultFolderLike(value: TFile | TFolder): value is TFolder {
+  return !!value && typeof value === "object" && "children" in value && Array.isArray(value.children);
 }
 
 async function ensureVaultFolder(
@@ -4829,13 +4833,21 @@ async function ensureVaultFolder(
   }
 }
 
+function hasAsciiControl(path: string): boolean {
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 function normalizeVaultPath(path: string): string {
   const raw = path.trim().replace(/\\/g, "/");
   if (!raw) return "";
   if (
     raw.startsWith("/")
     || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(raw)
-    || /[\u0000-\u001F\u007F]/u.test(raw)
+    || hasAsciiControl(raw)
   ) {
     throw new Error("path must be a safe vault-relative path");
   }
@@ -4855,6 +4867,11 @@ function parentFolder(path: string): string {
 function safeVaultFileName(value: string): string {
   return value.replace(/[\\/:*?"<>|#^[\]\t\r\n]+/g, "_").replace(/\s+/g, " ").trim() || "Operation report";
 }
+
+// Summaries can read optional fields across variants. Only the chosen variant can supply its fields.
+type ResultKeys<T> = T extends unknown ? keyof T : never;
+type ExclusiveResult<T, Keys extends PropertyKey = ResultKeys<T>> =
+  T extends unknown ? T & Partial<Record<Exclude<Keys, keyof T>, never>> : never;
 
 /** Construct a built-in implementation only when its descriptor is executed. */
 export function getBuiltInOperationImplementation(name: string): Pick<RegisterableOperation<any, any>, "execute" | "summarize"> {
@@ -4901,7 +4918,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       execute: (input) => {
     const sequence = cleanOperationDna(input.sequence, "sequence", { allowIupac: true });
     assertOperationRestrictionBudget(sequence.length);
-    const topology = (input.topology === "circular" ? "circular" : "linear") as "circular" | "linear";
+    const topology = input.topology === "circular" ? "circular" : "linear";
     const sites = findRestrictionSites(sequence, COMMON_ENZYMES, topology);
     if (sites.length > MAX_OPERATION_RESTRICTION_SITE_RESULTS) {
       throw new Error(
@@ -5141,7 +5158,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       packageFolder,
       pandocFriendly: input.pandocFriendly,
       cslLibrary: input.cslLibrary as Record<string, CslJsonEntry> | undefined,
-      pandocDefaults: input.pandocDefaults as PandocDefaults | undefined,
+      pandocDefaults: input.pandocDefaults,
       noteContents: input.noteContents,
       includePrivate: input.includePrivate === true,
       knownPrivateReferences: collectNotebookExportPrivateReferences(input.notes, input.files ?? []),
@@ -5178,8 +5195,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     });
   },
       summarize: ({ result }) => {
-    const nodes = (result as any)?.summary?.nodeCount ?? 0;
-    const edges = (result as any)?.summary?.edgeCount ?? 0;
+    const nodes = result?.summary?.nodeCount ?? 0;
+    const edges = result?.summary?.edgeCount ?? 0;
     return `Built notebook relationship Canvas (${nodes} nodes, ${edges} edges)`;
   }
       } satisfies Pick<RegisterableOperation<{ notes: NotebookNoteFact[]; selectedPath?: string; scope?: "all" | "connected-component"; includeGroupHeaders?: boolean }, ReturnType<typeof buildNotebookGraphCanvas>>, "execute" | "summarize">;
@@ -5197,8 +5214,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     });
   },
       summarize: ({ result }) => {
-    const nodes = (result as any)?.summary?.nodeCount ?? 0;
-    const edges = (result as any)?.summary?.edgeCount ?? 0;
+    const nodes = result?.summary?.nodeCount ?? 0;
+    const edges = result?.summary?.edgeCount ?? 0;
     return `Built lineage Canvas (${nodes} plasmids, ${edges} edges)`;
   }
       } satisfies Pick<RegisterableOperation<{ notes: LineageCanvasNote[]; includeOrphans?: boolean }, ReturnType<typeof buildLineageCanvas>>, "execute" | "summarize">;
@@ -5212,7 +5229,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // output. A caller that explicitly wants to refresh the canonical Base
     // path can still pass overwrite=true.
     const collision: VaultCollisionStrategy = input.overwrite === true ? "overwrite" : "auto-suffix";
-    const expectedRevisions = operationOutputRevisionMap(input as Record<string, unknown>);
+    const expectedRevisions = operationOutputRevisionMap(input);
     let written: VaultWriteResult[] = [];
     if (write) {
       const createdFolders: string[] = [];
@@ -5380,7 +5397,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // re-registering an artifact whose note already exists writes a
     // suffixed variant instead of silently no-op'ing.
     const collision: VaultCollisionStrategy = input.overwrite === true ? "overwrite" : "auto-suffix";
-    const expectedRevision = operationOutputRevision(context, input as Record<string, unknown>);
+    const expectedRevision = operationOutputRevision(context, input);
     // Agent registration has no private-export consent UI; use the scene refusal contract.
     const privacy = write ? await captureStandaloneExportPrivacy(app as App, [sourcePath]) : null;
     const assertPublicRecord = (path: string) => {
@@ -5500,7 +5517,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // Default to auto-suffix on collision so a re-run produces a new
     // report file (foo-2.md, foo-3.md, …) instead of silently skipping.
     const collision: VaultCollisionStrategy = input.overwrite === true ? "overwrite" : "auto-suffix";
-    const expectedRevision = operationOutputRevision(context, input as Record<string, unknown>);
+    const expectedRevision = operationOutputRevision(context, input);
     const written = write
       ? [await upsertVaultText(app, path, report.markdown, {
         collision,
@@ -5575,8 +5592,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return result;
   },
       summarize: ({ result }) => {
-    const entries = (result as any)?.packagePlan?.entries?.length ?? 0;
-    const written = (result as any)?.materialized?.length ?? 0;
+    const entries = result?.packagePlan?.entries?.length ?? 0;
+    const written = result?.materialized?.length ?? 0;
     return `Materialized notebook export package (${written}/${entries} entries written)`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -5595,7 +5612,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     cslLibrary?: Record<string, unknown>;
     pandocDefaults?: Record<string, unknown>;
     noteContents?: Record<string, string>;
-  }, ReturnType<typeof materializeNotebookExportPackage>>, "execute" | "summarize">;
+  }, Awaited<ReturnType<typeof materializeNotebookExportPackage>>>, "execute" | "summarize">;
     case "build-notebook-evidence-matrix":
       return {
       execute: (input) => {
@@ -5625,12 +5642,12 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
   },
       summarize: ({ input, result }) => {
     const id = input?.query?.identifier ?? "?";
-    if ((result as any)?.url) return `Built STRING-DB URL for ${id}`;
-    const nodes = (result as any)?.nodes?.length ?? 0;
-    const edges = (result as any)?.edges?.length ?? 0;
+    if (result?.url) return `Built STRING-DB URL for ${id}`;
+    const nodes = result?.nodes?.length ?? 0;
+    const edges = result?.edges?.length ?? 0;
     return `Parsed STRING-DB network for ${id} (${nodes} nodes, ${edges} edges)`;
   }
-      } satisfies Pick<RegisterableOperation<{ mode?: "url" | "parse"; query: PpiQueryInput; json?: unknown }, { url: string } | PpiNetwork>, "execute" | "summarize">;
+      } satisfies Pick<RegisterableOperation<{ mode?: "url" | "parse"; query: PpiQueryInput; json?: unknown }, ExclusiveResult<{ url: string } | PpiNetwork>>, "execute" | "summarize">;
     case OP_GO_DAG_SLICE:
       return {
       execute: (input) => {
@@ -5659,10 +5676,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
   },
       summarize: ({ input, result }) => {
     const idCount = Array.isArray(input?.ids) ? input.ids.length : 0;
-    if ((result as any)?.url) return `Built QuickGO URL for ${idCount} GO term${idCount === 1 ? "" : "s"} (${input?.mode})`;
-    if ((result as any)?.terms) return `Parsed ${(result as any).terms.length} GO terms`;
-    if ((result as any)?.ancestors) {
-      const count = Object.keys((result as any).ancestors).length;
+    if (result?.url) return `Built QuickGO URL for ${idCount} GO term${idCount === 1 ? "" : "s"} (${input?.mode})`;
+    if (result?.terms) return `Parsed ${result.terms.length} GO terms`;
+    if (result?.ancestors) {
+      const count = Object.keys(result.ancestors).length;
       return `Parsed ancestors for ${count} GO term${count === 1 ? "" : "s"}`;
     }
     return undefined;
@@ -5671,7 +5688,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     mode: "terms-url" | "ancestors-url" | "parse-terms" | "parse-ancestors";
     ids?: string[];
     json?: unknown;
-  }, { url: string } | { terms: GoTerm[] } | { ancestors: Record<string, string[]> }>, "execute" | "summarize">;
+  }, ExclusiveResult<{ url: string } | { terms: GoTerm[] } | { ancestors: Record<string, string[]> }>>, "execute" | "summarize">;
     case OP_TAXONOMY_TREE:
       return {
       execute: (input) => {
@@ -5707,10 +5724,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     throw new Error(`mode must be one of esearch-url|efetch-url|parse-esearch|parse-efetch|build-tree, got ${String(input.mode)}`);
   },
       summarize: ({ input, result }) => {
-    if ((result as any)?.url) return `Built NCBI taxonomy URL (${input?.mode})`;
-    if ((result as any)?.ids) return `Parsed ${(result as any).ids.length} NCBI tax IDs`;
-    if ((result as any)?.records) return `Parsed ${(result as any).records.length} NCBI taxon records`;
-    if ((result as any)?.tree) {
+    if (result?.url) return `Built NCBI taxonomy URL (${input?.mode})`;
+    if (result?.ids) return `Parsed ${result.ids.length} NCBI tax IDs`;
+    if (result?.records) return `Parsed ${result.records.length} NCBI taxon records`;
+    if (result?.tree) {
       const records = Array.isArray(input?.records) ? input.records.length : 0;
       return `Built NCBI taxonomy tree (${records} input records)`;
     }
@@ -5724,7 +5741,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     records?: TaxonRecord[];
     compact?: boolean;
     compactOptions?: CompactTaxonomyTreeOptions;
-  }, { url: string } | { ids: number[] } | { records: TaxonRecord[] } | { tree: TaxonomyTree }>, "execute" | "summarize">;
+  }, ExclusiveResult<{ url: string } | { ids: number[] } | { records: TaxonRecord[] } | { tree: TaxonomyTree }>>, "execute" | "summarize">;
     case OP_CONSTRUCT_DEPS_GRAPH:
       return {
       execute: (input) => {
@@ -5743,8 +5760,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     });
   },
       summarize: ({ input, result }) => {
-    const nodes = (result as any)?.nodes?.length ?? 0;
-    const edges = (result as any)?.edges?.length ?? 0;
+    const nodes = result?.nodes?.length ?? 0;
+    const edges = result?.edges?.length ?? 0;
     return `Built construct deps for ${input.targetPath} (${nodes} nodes, ${edges} edges)`;
   }
       } satisfies Pick<RegisterableOperation<{ targetPath: string; notes: ConstructDepNote[]; maxDepth?: number }, ConstructDepGraph>, "execute" | "summarize">;
@@ -5765,8 +5782,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildSimilarityGraph(input);
   },
       summarize: ({ input, result }) => {
-    const nodes = (result as any)?.nodes?.length ?? 0;
-    const edges = (result as any)?.edges?.length ?? 0;
+    const nodes = result?.nodes?.length ?? 0;
+    const edges = result?.edges?.length ?? 0;
     const threshold = typeof input?.threshold === "number" ? input.threshold.toFixed(2) : "?";
     return `Computed similarity graph (${nodes} ${input?.type ?? "?"} sequences, ${edges} edges ≥ ${threshold})`;
   }
@@ -5814,8 +5831,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildRestrictionHeatmap(input);
   },
       summarize: ({ input, result }) => {
-    const enzymes = (result as any)?.enzymes?.length ?? (Array.isArray(input?.enzymes) ? input.enzymes.length : 0);
-    const plasmids = (result as any)?.plasmids?.length ?? (Array.isArray(input?.plasmids) ? input.plasmids.length : 0);
+    const enzymes = result?.enzymes?.length ?? (Array.isArray(input?.enzymes) ? input.enzymes.length : 0);
+    const plasmids = result?.plasmids?.length ?? (Array.isArray(input?.plasmids) ? input.plasmids.length : 0);
     return `Built restriction heatmap (${plasmids} plasmids x ${enzymes} enzymes)`;
   }
       } satisfies Pick<RegisterableOperation<RestrictionHeatmapInput, RestrictionHeatmapResult>, "execute" | "summarize">;
@@ -5837,7 +5854,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
   },
       summarize: ({ input, result }) => {
     const events = Array.isArray(input?.events) ? input.events.length : 0;
-    const lanes = (result as any)?.laneCount ?? 0;
+    const lanes = result?.laneCount ?? 0;
     return `Built provenance timeline (${events} events, ${lanes} lanes)`;
   }
       } satisfies Pick<RegisterableOperation<BuildProvenanceTimelineInput, ProvenanceTimeline>, "execute" | "summarize">;
@@ -5855,7 +5872,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildFeatureInventory(input);
   },
       summarize: ({ input, result }) => {
-    const featureCount = (result as any)?.entries?.length ?? 0;
+    const featureCount = result?.entries?.length ?? 0;
     const plasmidCount = Array.isArray(input?.plasmids) ? input.plasmids.length : 0;
     return `Indexed ${featureCount} feature${featureCount === 1 ? "" : "s"} across ${plasmidCount} plasmid${plasmidCount === 1 ? "" : "s"}`;
   }
@@ -5879,8 +5896,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildNotebookConnections(input);
   },
       summarize: ({ input, result }) => {
-    const nodes = (result as any)?.summary?.nodeCount ?? 0;
-    const edges = (result as any)?.summary?.edgeCount ?? 0;
+    const nodes = result?.summary?.nodeCount ?? 0;
+    const edges = result?.summary?.edgeCount ?? 0;
     return `Built unified connections view for ${input.targetPath} (${nodes} nodes, ${edges} edges)`;
   }
       } satisfies Pick<RegisterableOperation<NotebookConnectionsInput, NotebookConnectionsView>, "execute" | "summarize">;
@@ -5905,9 +5922,9 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildConnectionsViewFromVaultFacts(facts, input.targetPath, input.maxDepth, similarity);
   },
       summarize: ({ input, result }) => {
-    const nodes = (result as any)?.summary?.nodeCount ?? 0;
-    const edges = (result as any)?.summary?.edgeCount ?? 0;
-    const lenses = (result as any)?.summary?.populatedLenses?.length ?? 0;
+    const nodes = result?.summary?.nodeCount ?? 0;
+    const edges = result?.summary?.edgeCount ?? 0;
+    const lenses = result?.summary?.populatedLenses?.length ?? 0;
     return `Built vault-backed connections view for ${input.targetPath} (${nodes} nodes, ${edges} edges, ${lenses} lenses populated)`;
   }
       } satisfies Pick<RegisterableOperation<{ targetPath: string; maxDepth?: number; includeSimilarity?: boolean }, NotebookConnectionsView>, "execute" | "summarize">;
@@ -5958,8 +5975,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     };
   },
       summarize: ({ input, result }) => {
-    const nc = (result as any)?.nodes?.length ?? 0;
-    const ec = (result as any)?.edges?.length ?? 0;
+    const nc = result?.nodes?.length ?? 0;
+    const ec = result?.edges?.length ?? 0;
     return `Neighbors of ${input.path}: ${nc} nodes, ${ec} edges`;
   }
       } satisfies Pick<RegisterableOperation<{ path: string; depth?: number; includeSimilarity?: boolean }, {
@@ -6004,7 +6021,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     }
     // Adjacency map (undirected) + edge lookup
     const adj = new Map<string, Set<string>>();
-    const edgeBetween = new Map<string, any>();
+    const edgeBetween = new Map<string, ConnectionsEdge>();
     for (const e of view.edges) {
       if (!adj.has(e.fromId)) adj.set(e.fromId, new Set());
       if (!adj.has(e.toId)) adj.set(e.toId, new Set());
@@ -6034,7 +6051,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const chainIds: string[] = [];
     for (let cur: string | undefined = toId; cur != null; cur = parent.get(cur)) chainIds.unshift(cur);
     const chainPaths = chainIds.map((id) => pathById.get(id) ?? id);
-    const chainEdges: any[] = [];
+    const chainEdges: ConnectionsEdge[] = [];
     for (let i = 0; i < chainIds.length - 1; i++) {
       const a = chainIds[i];
       const b = chainIds[i + 1];
@@ -6050,7 +6067,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     };
   },
       summarize: ({ input, result }) => {
-    const r = result as any;
+    const r = result;
     if (!r?.found) return `No path from ${input.from} to ${input.to}`;
     return `Path from ${input.from} to ${input.to}: ${r.path.length} nodes / ${r.edges.length} edges`;
   }
@@ -6058,7 +6075,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     from: string;
     to: string;
     path: string[];
-    edges: Array<{ fromId: string; toId: string; relation: string; source: string; evidence?: any }>;
+    edges: ConnectionsEdge[];
     found: boolean;
   }>, "execute" | "summarize">;
     case OP_CONTEXT_PACK:
@@ -6077,12 +6094,12 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // cache so a warm pack does not reread the entire vault.
     const nearby = new Set([input.path, ...view.nodes.filter(n => n.depth >= 0).map(n => n.path)]);
     const sources = new Map<string, string>();
-    const frontmatter = new Map<string, any>();
+    const frontmatter = new Map<string, Record<string, unknown> | undefined>();
     const file = a.vault.getAbstractFileByPath(input.path);
-    const focalSource = file && "extension" in file ? await a.vault.cachedRead(file as TFile) : "";
+    const focalSource = isOperationFile(file) ? await a.vault.cachedRead(file) : "";
     sources.set(input.path, focalSource);
-    const focalFm = parseSourceFrontmatter(focalSource).frontmatter
-      ?? (file && a.metadataCache.getFileCache(file as TFile)?.frontmatter);
+    const focalFm: Record<string, unknown> | undefined = parseSourceFrontmatter(focalSource).frontmatter
+      ?? (isOperationFile(file) ? a.metadataCache.getFileCache(file)?.frontmatter : undefined);
     const inventoryStocks = [focalFm?.["inventory-stocks"] ?? focalFm?.inventoryStocks ?? focalFm?.inventory_stocks ?? []]
       .flat().filter((value): value is string => typeof value === "string");
     for (const stock of inventoryStocks) {
@@ -6156,14 +6173,20 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       if (Array.isArray(value)) return value.some(containsPrivate);
       return !!value && typeof value === "object" && Object.entries(value).some(([key, child]) => containsPrivate(key) || containsPrivate(child));
     };
-    const cleanPrivate = (value: any): any => {
+    const cleanPrivate = (value: unknown): unknown => {
       const json = JSON.stringify(value);
       if (json === undefined) return undefined;
-      if (!privacy.cleaned.has(json)) privacy.cleaned.set(json, JSON.stringify(JSON.parse(json, (key, entry) =>
+      if (!privacy.cleaned.has(json)) privacy.cleaned.set(json, JSON.stringify(JSON.parse(json, (key, entry: unknown): unknown =>
         containsPrivate(key) || ((typeof entry === "string" || typeof entry === "number") && containsPrivate(entry))
           ? undefined : Array.isArray(entry) ? entry.filter(value => value !== undefined) : entry)));
       const clean = privacy.cleaned.get(json);
       return clean === undefined ? undefined : JSON.parse(clean);
+    };
+    // Redaction may remove any property. Only expose the container shapes the summary relies on.
+    const cleanList = (values: readonly unknown[]): unknown[] => {
+      const cleaned = cleanPrivate(values);
+      if (!Array.isArray(cleaned)) throw new Error("Invalid context pack list after privacy checks.");
+      return cleaned;
     };
     const omittedPaths = new Set(view.nodes.filter(n => privatePaths.has(n.path)).map(n => n.path));
     const privateIds = new Set(view.nodes.filter(n => privatePaths.has(n.path)).map(n => n.id));
@@ -6243,9 +6266,9 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       matches: Array<{ start: number; strand: "+" | "-" }>;
       targetPlasmidPath: string | null;
     }> = [];
-    if (fm && (fm as any)["molbio-kind"] === "plasmid" && file && "extension" in file) {
+    if (fm?.["molbio-kind"] === "plasmid" && isOperationFile(file)) {
       try {
-        const body = sources.get(input.path) ?? await a.vault.cachedRead(file as any);
+        const body = sources.get(input.path) ?? await a.vault.cachedRead(file);
         let block = "";
         try {
           block = extractPlasmidBlockBody(body);
@@ -6313,11 +6336,11 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const inventoryStatus: Array<{
       stockPath: string;
       resolved: boolean;
-      kind?: string;
-      status?: string;
-      location?: any;
-      amount?: string;
-      concentration?: string;
+      kind?: unknown;
+      status?: unknown;
+      location?: unknown;
+      amount?: unknown;
+      concentration?: unknown;
     }> = [];
     // Perf: the basename fallback below lists the whole vault. Hoisted and
     // lazy so the enumeration runs at most once (and only when a direct
@@ -6343,7 +6366,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       }
       const sfm = frontmatter.get(stockFile.path);
       inventoryStatus.push({
-        stockPath: (stockFile as any).path,
+        stockPath: stockFile.path,
         resolved: true,
         kind: sfm?.kind ?? sfm?.["molbio-kind"],
         status: sfm?.status,
@@ -6356,12 +6379,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // adjacentConflicts: slice find_conflicts to entries
     // touching the target path. Cheap: find_conflicts already runs
     // vault-wide; we just filter the result.
-    const adjacentConflicts: {
-      missingParents: any[];
-      brokenInventoryLinks: any[];
-      unbindingPrimers: any[];
-      featureOutOfBounds: any[];
-    } = {
+    const adjacentConflicts: Pick<FindConflictsResult,
+      "missingParents" | "brokenInventoryLinks" | "unbindingPrimers" | "featureOutOfBounds"> = {
       missingParents: [],
       brokenInventoryLinks: [],
       unbindingPrimers: [],
@@ -6381,29 +6400,32 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
         const touchesTarget = (s: string): boolean =>
           s === target || s === targetBasename || s === `${targetBasename}.md`;
         adjacentConflicts.missingParents = (c.missingParents ?? []).filter(
-          (e: any) => touchesTarget(e.note) || touchesTarget(e.missingParent),
+          (e) => touchesTarget(e.note) || touchesTarget(e.missingParent),
         );
         adjacentConflicts.brokenInventoryLinks = (c.brokenInventoryLinks ?? []).filter(
-          (e: any) => touchesTarget(e.plasmid),
+          (e) => touchesTarget(e.plasmid),
         );
         adjacentConflicts.unbindingPrimers = (c.unbindingPrimers ?? []).filter(
-          (e: any) => touchesTarget(e.primer) || touchesTarget(e.targetPlasmid),
+          (e) => touchesTarget(e.primer) || touchesTarget(e.targetPlasmid),
         );
         adjacentConflicts.featureOutOfBounds = (c.featureOutOfBounds ?? []).filter(
-          (e: any) => touchesTarget(e.plasmid),
+          (e) => touchesTarget(e.plasmid),
         );
       }
     } catch {
       // find_conflicts unavailable; leave the slices empty.
     }
 
+    const target = cleanPrivate(input.path);
+    const visibleFrontmatter = cleanPrivate([...privatePaths].reduce<unknown>((value, path) =>
+      omitNotebookExportPrivateReferenceFromValue(value, input.path, path, notebookExportLinkpathResolver(a.metadataCache)), fm));
+    const visibleConflicts = cleanPrivate(adjacentConflicts);
     return {
-      target: cleanPrivate(input.path) ?? "",
-      frontmatter: cleanPrivate([...privatePaths].reduce((value, path) =>
-        omitNotebookExportPrivateReferenceFromValue(value, input.path, path, notebookExportLinkpathResolver(a.metadataCache)), fm)) as Record<string, unknown> | null,
+      target: typeof target === "string" ? target : "",
+      frontmatter: isOperationRecord(visibleFrontmatter) ? visibleFrontmatter : null,
       privateNotesOmitted: omittedPaths.size,
       neighbors: {
-        nodes: cleanPrivate(view.nodes.map(n => ({ id: n.id, path: n.path, title: n.title, role: n.role, depth: n.depth }))),
+        nodes: cleanList(view.nodes.map(n => ({ id: n.id, path: n.path, title: n.title, role: n.role, depth: n.depth }))),
         edges: view.edges.map((e) => ({
           fromId: e.fromId,
           toId: e.toId,
@@ -6412,20 +6434,17 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
         })),
       },
       citations,
-      inventoryStocks: cleanPrivate(inventoryStocks),
-      graphPaths: cleanPrivate(graphPaths),
-      primerBindingPositions: cleanPrivate(primerBindingPositions),
-      inventoryStatus: cleanPrivate(inventoryStatus),
-      adjacentConflicts: cleanPrivate(adjacentConflicts),
+      inventoryStocks: cleanList(inventoryStocks),
+      graphPaths: cleanList(graphPaths),
+      primerBindingPositions: cleanList(primerBindingPositions),
+      inventoryStatus: cleanList(inventoryStatus),
+      adjacentConflicts: isOperationRecord(visibleConflicts) ? visibleConflicts : {},
     };
   },
       summarize: ({ input, result }) => {
-    const r = result as any;
-    const conflictTotal =
-      (r?.adjacentConflicts?.missingParents?.length ?? 0)
-      + (r?.adjacentConflicts?.brokenInventoryLinks?.length ?? 0)
-      + (r?.adjacentConflicts?.unbindingPrimers?.length ?? 0)
-      + (r?.adjacentConflicts?.featureOutOfBounds?.length ?? 0);
+    const r = result;
+    const conflictTotal = Object.values(r?.adjacentConflicts ?? {})
+      .reduce<number>((total, list) => total + (Array.isArray(list) ? list.length : 0), 0);
     return (
       `Context pack for ${input.path}: ${r?.neighbors?.nodes?.length ?? 0} neighbors, `
       + `${r?.graphPaths?.length ?? 0} paths, ${r?.citations?.length ?? 0} citations, `
@@ -6438,19 +6457,13 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     target: string;
     frontmatter: Record<string, unknown> | null;
     privateNotesOmitted: number;
-    neighbors: any;
-    citations: any[];
-    inventoryStocks: string[];
-    // Context Pack 2.0 additions:
-    graphPaths: Array<{ to: string; path: string[]; relations: string[] }>;
-    primerBindingPositions: Array<{ primer: string; sequence: string; matches: Array<{ start: number; strand: "+" | "-" }>; targetPlasmidPath: string | null }>;
-    inventoryStatus: Array<{ stockPath: string; resolved: boolean; kind?: string; status?: string; location?: any; amount?: string; concentration?: string }>;
-    adjacentConflicts: {
-      missingParents: any[];
-      brokenInventoryLinks: any[];
-      unbindingPrimers: any[];
-      featureOutOfBounds: any[];
-    };
+    neighbors: { nodes: unknown[]; edges: Array<Pick<ConnectionsEdge, "fromId" | "toId" | "relation" | "source">> };
+    citations: Array<{ fromPath: string; toPath: string; relation: string; sourceFile?: string; frontmatterKey?: string }>;
+    inventoryStocks: unknown[];
+    graphPaths: unknown[];
+    primerBindingPositions: unknown[];
+    inventoryStatus: unknown[];
+    adjacentConflicts: Record<string, unknown>;
   }>, "execute" | "summarize">;
     case OP_FIND_CONFLICTS:
       return {
@@ -6463,7 +6476,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return conflictsIndex.getOrInit(app as App);
   },
       summarize: ({ result }) => {
-    const r = result as any;
+    const r = result;
     return (
       `find_conflicts: ${r?.missingParents?.length ?? 0} missing parents, `
       + `${r?.brokenInventoryLinks?.length ?? 0} broken inventory, `
@@ -6471,46 +6484,28 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       + `${r?.featureOutOfBounds?.length ?? 0} out-of-bounds features`
     );
   }
-      } satisfies Pick<RegisterableOperation<Record<string, never>, {
-    missingParents: Array<{ note: string; missingParent: string }>;
-    brokenInventoryLinks: Array<{ plasmid: string; missingStockId: string }>;
-    unbindingPrimers: Array<{ primer: string; targetPlasmid: string; reason: string }>;
-    /** feature-coords sanity facet. Lightweight check that every
-     * feature in a plasmid's ```plasmid``` block has start/end inside
-     * `[1, length]`. Surfaces stale features after an edit truncated the
-     * sequence without removing the now-out-of-bounds feature. Full
-     * sequence-diff infrastructure remains deferred. */
-    featureOutOfBounds: Array<{
-      plasmid: string;
-      feature: string;
-      start: number;
-      end: number;
-      length: number;
-      reason: string;
-    }>;
-    summary: { total: number };
-  }>, "execute" | "summarize">;
+      } satisfies Pick<RegisterableOperation<Record<string, never>, FindConflictsResult>, "execute" | "summarize">;
     case OP_GRAPH_RAG_LITE:
       return {
       execute: async (input, app) => {
     if (!app) throw new Error("graph_rag_lite requires a vault-aware app context");
     return buildGraphRagLite(app as App, {
-      mode: input.mode as any,
+      mode: input.mode,
       path: input.path,
       depth: input.depth,
       limit: input.limit,
     });
   },
       summarize: ({ input, result }) => {
-    const r = result as any;
+    const r = result;
     return `graph_rag_lite[${input.mode}]${input.path ? ` ${input.path}` : ""}: ${r?.summary ?? "(no summary)"}`;
   }
-      } satisfies Pick<RegisterableOperation<{ mode: string; path?: string; depth?: number; limit?: number }, Awaited<ReturnType<typeof buildGraphRagLite>>>, "execute" | "summarize">;
+      } satisfies Pick<RegisterableOperation<GraphRagLiteInput, Awaited<ReturnType<typeof buildGraphRagLite>>>, "execute" | "summarize">;
     case OP_GOLDEN_GATE_CATALOG:
       return {
       execute: () => goldenGateCatalog(),
       summarize: ({ result }) => {
-    const r = result as GoldenGateCatalogResult;
+    const r = result;
     return `Golden Gate catalog: ${r.enzymes.length} Type IIS enzymes`;
   }
       } satisfies Pick<RegisterableOperation<Record<string, never>, GoldenGateCatalogResult>, "execute" | "summarize">;
@@ -6525,7 +6520,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     });
   },
       summarize: ({ result }) => {
-    const r = result as GoldenGateValidationResult;
+    const r = result;
     return `Golden Gate validate: ${r.ok ? "ok" : "failed"} (${r.partCount} parts, ${r.issues.length} issue${r.issues.length === 1 ? "" : "s"})`;
   }
       } satisfies Pick<RegisterableOperation<{ parts: GoldenGateAssemblyInput["parts"]; enzyme?: string; overhangLength?: number; circular?: boolean }, GoldenGateValidationResult>, "execute" | "summarize">;
@@ -6559,7 +6554,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       relationships: { ...overview.relationships, graphEdges: [] } };
   },
       summarize: ({ result }) => {
-    const r = result as GoldenGatePlanOverviewPreview;
+    const r = result;
     return "construct" in r
       ? `Golden Gate plan overview: ${r.partCount} parts -> ${r.construct.length} bp (ready)`
       : `Golden Gate plan overview: ${r.partCount} parts (${r.error})`;
@@ -6569,7 +6564,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
   execute: (input, app, context) => createGoldenGateConstruct(input, app, context),
       summarize: ({ result }) => {
-    const r = result as Awaited<ReturnType<typeof createGoldenGateConstruct>>;
+    const r = result;
     if ("previewOnly" in r && r.previewOnly) return `Golden Gate construct preview for ${r.targetPath}`;
     const written = r as { action: string; outputPath: string };
     return `Golden Gate construct ${written.action} at ${written.outputPath}`;
@@ -6582,7 +6577,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     parts: normalizeGoldenGateOperationParts(input.parts, "parts", { required: true }),
   }),
       summarize: ({ result }) => {
-    const r = result as ReturnType<typeof designGoldenGate>;
+    const r = result;
     return `Golden Gate design: ${r.parts.length} parts (${r.validation.ok ? "valid" : "needs review"})`;
   }
       } satisfies Pick<RegisterableOperation<GoldenGateDesignInput, ReturnType<typeof designGoldenGate>>, "execute" | "summarize">;
@@ -6597,7 +6592,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     );
   },
       summarize: ({ result }) => {
-    const r = result as ReturnType<typeof summarizeGoldenGateDomesticateResult>;
+    const r = result;
     const possible = r.totalIndeterminateSites > 0
       ? `; ${r.totalIndeterminateSites} possible site${r.totalIndeterminateSites === 1 ? "" : "s"} require resolved sequence`
       : "";
@@ -6608,7 +6603,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
       execute: (input) => buildGoldenGateSplitSet(normalizeGoldenGateSplitSetOperationInput(input)),
       summarize: ({ result }) => {
-    const r = result as ReturnType<typeof buildGoldenGateSplitSet>;
+    const r = result;
     return `Golden Gate splitset: ${r.parts.length} parts (${r.mode})`;
   }
       } satisfies Pick<RegisterableOperation<GoldenGateSplitSetInput, ReturnType<typeof buildGoldenGateSplitSet>>, "execute" | "summarize">;
@@ -6627,9 +6622,9 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
   },
       summarize: ({ input, result }) => {
     const candidates = Array.isArray(input?.candidates) ? input.candidates.length : 0;
-    const items = (result as any)?.items?.length ?? 0;
-    const restock = (result as any)?.needsRestock?.length ?? 0;
-    const expired = (result as any)?.expired?.length ?? 0;
+    const items = result?.items?.length ?? 0;
+    const restock = result?.needsRestock?.length ?? 0;
+    const expired = result?.expired?.length ?? 0;
     return `Indexed ${items} inventory item${items === 1 ? "" : "s"} from ${candidates} candidate${candidates === 1 ? "" : "s"} (${restock} need restock, ${expired} expired)`;
   }
       } satisfies Pick<RegisterableOperation<InventoryIndexInput, InventoryIndexResult>, "execute" | "summarize">;
@@ -6694,8 +6689,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return { item, markdown, suggestedPath, validation };
   },
       summarize: ({ input, result }) => {
-    const id = (result as any)?.item?.id ?? input?.id ?? "(unknown)";
-    const kind = (result as any)?.item?.kind ?? input?.kind ?? "other";
+    const id = result?.item?.id ?? input?.id ?? "(unknown)";
+    const kind = result?.item?.kind ?? input?.kind ?? "other";
     return `Drafted inventory item ${id} (${kind})`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -6737,7 +6732,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // authoritative for the merge base; this prevents a stale caller object
     // from dropping managed fields (especially nested location values).
     const current = parseInventoryItemMarkdown(input.source, input.existing.path, {
-      allowRepairStub: (input.patch as any).repairStub === null || (input.patch as any).repairStub === false,
+      allowRepairStub: input.patch.repairStub === null || input.patch.repairStub === false,
     });
     if (current.id !== input.existing.id) {
       throw new Error(
@@ -6747,7 +6742,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     if (input.patch.location !== null) assertOperationInventoryLocation(input.patch.location, true);
     let preserved: ReturnType<typeof mutateInventoryItemMarkdown>;
     try {
-      preserved = mutateInventoryItemMarkdown(input.source, current, input.patch as any, {
+      preserved = mutateInventoryItemMarkdown(input.source, current, input.patch, {
         expectedRevision: input.expectedRevision,
         now: optionalFiniteOperationNumber(input.now, "now"),
       });
@@ -6762,7 +6757,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return { ...preserved, validation };
   },
       summarize: ({ input, result }) => {
-    const id = (result as any)?.item?.id ?? input?.existing?.id ?? "(unknown)";
+    const id = result?.item?.id ?? input?.existing?.id ?? "(unknown)";
     const fields = input?.patch && typeof input.patch === "object" ? Object.keys(input.patch).length : 0;
     return `Updated inventory item ${id} (${fields} field${fields === 1 ? "" : "s"} patched)`;
   }
@@ -6790,7 +6785,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return { items: matched, matchCount: matched.length };
   },
       summarize: ({ result }) => {
-    const count = (result as any)?.matchCount ?? 0;
+    const count = result?.matchCount ?? 0;
     return `Found ${count} matching inventory item${count === 1 ? "" : "s"}`;
   }
       } satisfies Pick<RegisterableOperation<{ items: InventoryItem[]; query: InventoryLookupQuery }, { items: InventoryItem[]; matchCount: number }>, "execute" | "summarize">;
@@ -6811,8 +6806,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return { links, linkCount: links.length, stockCount };
   },
       summarize: ({ result }) => {
-    const linkCount = (result as any)?.linkCount ?? 0;
-    const stockCount = (result as any)?.stockCount ?? 0;
+    const linkCount = result?.linkCount ?? 0;
+    const stockCount = result?.stockCount ?? 0;
     return `Linked ${stockCount} stock${stockCount === 1 ? "" : "s"} across ${linkCount} plasmid${linkCount === 1 ? "" : "s"}`;
   }
       } satisfies Pick<RegisterableOperation<{ items: ReadonlyArray<InventoryItem> }, { links: PlasmidStockLink[]; linkCount: number; stockCount: number }>, "execute" | "summarize">;
@@ -6844,9 +6839,9 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     };
   },
       summarize: ({ result }) => {
-    const broken = (result as any)?.brokenCount ?? 0;
-    const orphan = (result as any)?.orphanCount ?? 0;
-    const unmatched = (result as any)?.unmatchedCount ?? 0;
+    const broken = result?.brokenCount ?? 0;
+    const orphan = result?.orphanCount ?? 0;
+    const unmatched = result?.unmatchedCount ?? 0;
     return `Drift: ${broken} broken link${broken === 1 ? "" : "s"}, ${orphan} orphan${orphan === 1 ? "" : "s"}, ${unmatched} unmatched frontmatter`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -6861,10 +6856,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
       execute: async (input, app, context) => {
         if (!input || typeof input !== "object") throw new Error("input must be an object");
-        return await executeInventoryBulkImportOperation(input as Record<string, unknown>, app, context);
+        return await executeInventoryBulkImportOperation(input, app, context);
       },
       summarize: ({ result }) => {
-    const r = result as BulkImportReport;
+    const r = result;
     const total = r?.total ?? 0;
     const created = r?.created?.length ?? 0;
     const errs = r?.errors?.length ?? 0;
@@ -6891,10 +6886,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
       execute: async (input, app, context) => {
     if (!input || typeof input !== "object") throw new Error("input must be an object");
-    return await executeInventoryBulkImportOperation(input as Record<string, unknown>, app, context, true);
+    return await executeInventoryBulkImportOperation(input, app, context, true);
   },
       summarize: ({ result }) => {
-    const r = result as BulkImportReport;
+    const r = result;
     const total = r?.total ?? 0;
     const created = r?.created?.length ?? 0;
     const errs = r?.errors?.length ?? 0;
@@ -6970,8 +6965,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const expected = normalizeVaultRevision(input.expectedRevision);
     if (!expected) throw new OperationRevisionRequiredError({ path: input.item.path });
     const file = vault.getAbstractFileByPath(input.item.path);
-    if (!file || !("extension" in file)) throw new Error(`${input.item.path} no longer exists; read the stock and draft again.`);
-    const source = await (vault.read ?? vault.cachedRead).call(vault, file as TFile);
+    if (!isOperationFile(file)) throw new Error(`${input.item.path} no longer exists; read the stock and draft again.`);
+    const source = await (vault.read ?? vault.cachedRead).call(vault, file);
     const sourceRevision = computeVaultRevision(source);
     if (sourceRevision !== expected) {
       throw new OperationRevisionConflictError({ path: input.item.path }, expected, sourceRevision);
@@ -7016,10 +7011,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     assertResearchOperationBudget(input, OP_NOTEBOOK_CELL_BUILD);
     return buildMolBioTypedNotebookCell(input.kind, input.title ?? "", input.payload, {
       language: input.language,
-      metadata: input.metadata as Record<string, any> | undefined,
+      metadata: input.metadata,
     });
   }
-      } satisfies Pick<RegisterableOperation<{ kind: MolBioNotebookCellKind; title?: string; payload: string | Record<string, unknown> | unknown[]; language?: string; metadata?: Record<string, unknown> }, ReturnType<typeof buildMolBioTypedNotebookCell>>, "execute" | "summarize">;
+      } satisfies Pick<RegisterableOperation<{ kind: MolBioNotebookCellKind; title?: string; payload: string | Record<string, unknown> | unknown[]; language?: string; metadata?: Record<string, MolBioFrontmatterInputValue> }, ReturnType<typeof buildMolBioTypedNotebookCell>>, "execute" | "summarize">;
     case OP_NOTEBOOK_EXPORT_PROFILE_PLAN:
       return {
       execute: (input) => {
@@ -7085,7 +7080,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const result = await writeExcalidrawScene(scene, path, output, app, {
       owner: OP_EXCALIDRAW_EMIT_PLASMID,
       overwrite: input.overwrite === true,
-      expectedRevision: operationOutputRevision(context, input as Record<string, unknown>),
+      expectedRevision: operationOutputRevision(context, input),
       requireRevision: operationRequiresOutputRevision(context),
       preview: !operationWriteRequested(input, context),
     });
@@ -7099,7 +7094,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return result;
   },
       summarize: ({ result }) => {
-    const r = result as ExcalidrawEmitResult;
+    const r = result;
     return `Excalidraw plasmid scene ${r.action} at ${r.written} (${r.sceneSize} element${r.sceneSize === 1 ? "" : "s"})`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -7120,11 +7115,11 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
       execute: async (input, app, context) => {
     if (!input || typeof input !== "object") throw new Error("input must be an object");
-    if (!Array.isArray(input.nodes)) throw new Error("nodes must be an array");
+    if (!isOperationArray(input.nodes)) throw new Error("nodes must be an array");
     if (input.nodes.length > MAX_EXCALIDRAW_GRAPH_NODES) {
       throw new Error(`nodes has too many entries (${input.nodes.length}; max ${MAX_EXCALIDRAW_GRAPH_NODES}).`);
     }
-    const edges = Array.isArray(input.edges) ? input.edges : [];
+    const edges = isOperationArray(input.edges) ? input.edges : [];
     if (edges.length > MAX_EXCALIDRAW_GRAPH_EDGES) {
       throw new Error(`edges has too many entries (${edges.length}; max ${MAX_EXCALIDRAW_GRAPH_EDGES}).`);
     }
@@ -7142,7 +7137,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const result = await writeExcalidrawScene(scene, path, output, app, {
       owner: OP_EXCALIDRAW_EMIT_GRAPH,
       overwrite: input.overwrite === true,
-      expectedRevision: operationOutputRevision(context, input as Record<string, unknown>),
+      expectedRevision: operationOutputRevision(context, input),
       requireRevision: operationRequiresOutputRevision(context),
       preview: !operationWriteRequested(input, context),
     });
@@ -7156,7 +7151,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return result;
   },
       summarize: ({ result }) => {
-    const r = result as ExcalidrawEmitResult;
+    const r = result;
     return `Excalidraw graph ${r.action} at ${r.written} (${r.sceneSize} element${r.sceneSize === 1 ? "" : "s"})`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -7177,15 +7172,15 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     if (typeof input.centerNoteName !== "string" || input.centerNoteName.trim().length === 0) {
       throw new Error("centerNoteName is required");
     }
-    if (!Array.isArray(input.nodes)) throw new Error("nodes must be an array");
+    if (!isOperationArray(input.nodes)) throw new Error("nodes must be an array");
     if (input.nodes.length > MAX_EXCALIDRAW_GRAPH_NODES) {
       throw new Error(`nodes has too many entries (${input.nodes.length}; max ${MAX_EXCALIDRAW_GRAPH_NODES}).`);
     }
-    const edges = Array.isArray(input.edges) ? input.edges : [];
+    const edges = isOperationArray(input.edges) ? input.edges : [];
     if (edges.length > MAX_EXCALIDRAW_GRAPH_EDGES) {
       throw new Error(`edges has too many entries (${edges.length}; max ${MAX_EXCALIDRAW_GRAPH_EDGES}).`);
     }
-    const lenses = Array.isArray(input.lenses) ? input.lenses : [];
+    const lenses = isOperationArray(input.lenses) ? input.lenses : [];
     const output = pickExcalidrawOutput(input.output, "obsidian");
     const path = (typeof input.outputPath === "string" && input.outputPath.trim().length > 0)
       ? assertVaultOutputPath(input.outputPath, "outputPath")
@@ -7199,7 +7194,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const result = await writeExcalidrawScene(scene, path, output, app, {
       owner: OP_EXCALIDRAW_EMIT_CONNECTIONS,
       overwrite: input.overwrite === true,
-      expectedRevision: operationOutputRevision(context, input as Record<string, unknown>),
+      expectedRevision: operationOutputRevision(context, input),
       requireRevision: operationRequiresOutputRevision(context),
       preview: !operationWriteRequested(input, context),
     });
@@ -7213,7 +7208,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return result;
   },
       summarize: ({ result }) => {
-    const r = result as ExcalidrawEmitResult;
+    const r = result;
     return `Excalidraw connections scene ${r.action} at ${r.written} (${r.sceneSize} element${r.sceneSize === 1 ? "" : "s"})`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -7232,11 +7227,11 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       return {
       execute: async (input, app, context) => {
     if (!input || typeof input !== "object") throw new Error("input must be an object");
-    if (!Array.isArray(input.items)) throw new Error("items must be an array");
+    if (!isOperationArray(input.items)) throw new Error("items must be an array");
     if (input.items.length > MAX_EXCALIDRAW_INVENTORY_ITEMS) {
       throw new Error(`items has too many entries (${input.items.length}; max ${MAX_EXCALIDRAW_INVENTORY_ITEMS}).`);
     }
-    if (!Array.isArray(input.plasmids)) throw new Error("plasmids must be an array");
+    if (!isOperationArray(input.plasmids)) throw new Error("plasmids must be an array");
     if (input.plasmids.length > MAX_EXCALIDRAW_INVENTORY_ITEMS) {
       throw new Error(`plasmids has too many entries (${input.plasmids.length}; max ${MAX_EXCALIDRAW_INVENTORY_ITEMS}).`);
     }
@@ -7252,14 +7247,14 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
         id: it.id,
         name: it.name ?? it.id,
         kind: it.kind ?? "inventory",
-        linkedPlasmids: Array.isArray(it.linkedPlasmids) ? it.linkedPlasmids : [],
+        linkedPlasmids: isOperationArray(it.linkedPlasmids) ? it.linkedPlasmids : [],
       })),
       plasmids: input.plasmids.map((p) => ({ id: p.id, name: p.name ?? p.id })),
     });
     const result = await writeExcalidrawScene(scene, path, output, app, {
       owner: OP_EXCALIDRAW_EMIT_INVENTORY,
       overwrite: input.overwrite === true,
-      expectedRevision: operationOutputRevision(context, input as Record<string, unknown>),
+      expectedRevision: operationOutputRevision(context, input),
       requireRevision: operationRequiresOutputRevision(context),
       preview: !operationWriteRequested(input, context),
     });
@@ -7273,7 +7268,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return result;
   },
       summarize: ({ result }) => {
-    const r = result as ExcalidrawEmitResult;
+    const r = result;
     return `Excalidraw inventory scene ${r.action} at ${r.written} (${r.sceneSize} element${r.sceneSize === 1 ? "" : "s"})`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -7320,7 +7315,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     return buildOperationSankey(input.events as readonly SankeyEvent[], options);
   },
       summarize: ({ result }) => {
-    const view = result as SankeyView;
+    const view = result;
     return `Built Sankey with ${view.nodes.length} node${view.nodes.length === 1 ? "" : "s"} / ${view.links.length} link${view.links.length === 1 ? "" : "s"}`;
   }
       } satisfies Pick<RegisterableOperation<{
@@ -7350,10 +7345,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
 
     // ── Resolve + parse the target plasmid ──────────────────────────────
     const plasmidFile = a.vault.getAbstractFileByPath(targetPath);
-    if (!plasmidFile || !("extension" in plasmidFile)) {
+    if (!isOperationFile(plasmidFile)) {
       throw new Error(`Target plasmid not found in vault: ${targetPath}`);
     }
-    const body = await a.vault.read(plasmidFile as TFile);
+    const body = await a.vault.read(plasmidFile);
     let blockBody: string;
     try {
       blockBody = extractPlasmidBlockBody(body);
@@ -7377,10 +7372,10 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // hard opt-out — return zero primers. Callers wanting "no primers"
     // must pass an explicit empty array; agents that omit the field get
     // the frontmatter defaults.
-    const plasmidFm = (plasmidFile && a.metadataCache?.getFileCache(plasmidFile as any)?.frontmatter) ?? null;
+    const plasmidFm = a.metadataCache?.getFileCache(plasmidFile)?.frontmatter ?? null;
     const primerRawList = resolvePrimerInputs(
       Array.isArray(input.primerPaths) ? input.primerPaths : undefined,
-      plasmidFm as Record<string, unknown> | null,
+      plasmidFm,
     );
     const primers: PrimerSpec[] = [];
     // Collect names of primer references that didn't
@@ -7400,12 +7395,12 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       if (!file) {
         const stem = cleaned.replace(/\.md$/i, "");
         const all = a.vault.getMarkdownFiles?.() ?? [];
-        const byName = all.find((f: any) => f.basename === stem);
+        const byName = all.find((f) => f.basename === stem);
         if (byName) file = byName;
       }
-      if (file && "extension" in file) {
-        const path = (file as any).path ?? cleaned;
-        const basename = (file as any).basename ?? path.split("/").pop()?.replace(/\.md$/i, "") ?? path;
+      if (isOperationFile(file)) {
+        const path = file.path ?? cleaned;
+        const basename = file.basename ?? path.split("/").pop()?.replace(/\.md$/i, "") ?? path;
         primers.push({ path, name: typeof basename === "string" ? basename : path });
       } else {
         primers.push({ name: cleaned });
@@ -7430,15 +7425,15 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     // canvas readable; the engine drops the overflow with a warning.
     const reports: ReportSpec[] = [];
     {
-      const targetBase = parsed.plasmid.name || (plasmidFile as any).basename || "";
+      const targetBase = parsed.plasmid.name || plasmidFile.basename || "";
       const targetBaseLower = targetBase.toLowerCase();
       const targetPathLower = targetPath.toLowerCase();
       const all = a.vault.getMarkdownFiles?.() ?? [];
       const candidates: { path: string; name: string }[] = [];
-      for (const f of all as any[]) {
+      for (const f of all) {
         if (!f || typeof f.path !== "string") continue;
         if (f.path === targetPath) continue; // skip the target itself
-        const fm = a.metadataCache?.getFileCache(f)?.frontmatter as any;
+        const fm: Record<string, unknown> | undefined = a.metadataCache?.getFileCache(f)?.frontmatter;
         if (!fm) continue;
         // Route the operation-report kind check through
         // the pure helper, so notes with the bare `kind:` field are not
@@ -7526,7 +7521,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       [targetPath, ...primers.flatMap(primer => primer.path ? [primer.path] : []), ...reports.map(report => report.path)], new Map([[targetPath, body]]), {
         collision,
         review,
-        expectedRevision: operationOutputRevision(context, input as Record<string, unknown>, true),
+        expectedRevision: operationOutputRevision(context, input, true),
         requireRevision: operationRequiresOutputRevision(context),
       });
 
@@ -7573,7 +7568,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     };
   },
       summarize: ({ result }) => {
-    const r = result as CanvasStrategyEmitResult;
+    const r = result;
     const renameTag = r.action === "renamed" && r.requestedPath
       ? ` (auto-suffixed; requested ${r.requestedPath})`
       : "";

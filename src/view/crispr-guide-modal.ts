@@ -370,7 +370,7 @@ export class CrisprGuideModal extends MolBioModal {
     const profileSelect = profileRow.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { "aria-label": "CRISPR nuclease profile" },
-    }) as HTMLSelectElement;
+    });
 
     for (const profile of DEFAULT_CRISPR_PROFILES) {
       profileSelect.createEl("option", { value: profile.id, text: profile.label });
@@ -388,7 +388,7 @@ export class CrisprGuideModal extends MolBioModal {
     this.scoringSelect = scoringRow.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { "aria-label": "CRISPR guide scoring method" },
-    }) as HTMLSelectElement;
+    });
     this.scoringSelect.createEl("option", { value: "local", text: "Local sequence quality" });
     this.scoringSelect.createEl("option", { value: "crisprater", text: "CRISPRater (crisprScore-compatible)" });
     this.scoringSelect.value = this.scoringMethod;
@@ -409,7 +409,7 @@ export class CrisprGuideModal extends MolBioModal {
         autocapitalize: "off",
         "aria-label": "Custom Cas9 PAM motif",
       },
-    }) as HTMLInputElement;
+    });
     pamInput.value = this.customPam;
     pamInput.addEventListener("change", () => {
       this.customPam = pamInput.value.trim().toUpperCase() || "NGG";
@@ -427,7 +427,7 @@ export class CrisprGuideModal extends MolBioModal {
         step: "1",
         "aria-label": "Custom Cas9 guide length",
       },
-    }) as HTMLInputElement;
+    });
     guideLenInput.value = String(this.customGuideLength);
     guideLenInput.addEventListener("change", () => {
       this.customGuideLength = parseInt(guideLenInput.value, 10) || 20;
@@ -442,14 +442,14 @@ export class CrisprGuideModal extends MolBioModal {
     const targetSelect = targetRow.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { id: "molbio-crispr-target", "aria-label": "Guide target region" },
-    }) as HTMLSelectElement;
+    });
     targetSelect.createEl("option", { value: "whole", text: "Whole sequence" });
     if (features.length > 0) targetSelect.createEl("option", { value: "feature", text: "Feature…" });
     targetSelect.createEl("option", { value: "range", text: "Start..End" });
     this.targetFeatureSelect = targetRow.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { "aria-label": "Target feature" },
-    }) as HTMLSelectElement;
+    });
     features.forEach((f, index) => {
       this.targetFeatureSelect.createEl("option", { value: String(index), text: `${f.name} (${f.start}..${f.end})` });
     });
@@ -465,7 +465,7 @@ export class CrisprGuideModal extends MolBioModal {
       const input = this.targetRangeEl.createEl("input", {
         cls: "molbio-primer-input-sm",
         attr: { type: "number", min: "1", step: "1", "aria-label": label },
-      }) as HTMLInputElement;
+      });
       input.value = String(value);
       input.addEventListener("change", () => {
         set(parseInt(input.value, 10));
@@ -496,7 +496,7 @@ export class CrisprGuideModal extends MolBioModal {
     const offTargetSelect = offTargetRow.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { "aria-label": "Bundled off-target reference genome" },
-    }) as HTMLSelectElement;
+    });
     offTargetSelect.createEl("option", {
       value: "none",
       text: "None (local seed-repeats only)",
@@ -524,7 +524,7 @@ export class CrisprGuideModal extends MolBioModal {
         step: "1",
         "aria-label": "Maximum mismatches for genome-wide off-target scan",
       },
-    }) as HTMLInputElement;
+    });
     mmInput.value = String(this.offTargetMaxMismatches);
     mmInput.addEventListener("change", () => {
       const parsed = parseInt(mmInput.value, 10);
@@ -552,7 +552,7 @@ export class CrisprGuideModal extends MolBioModal {
         step: "10",
         "aria-label": "Maximum guide results",
       },
-    }) as HTMLInputElement;
+    });
     maxInput.value = String(this.maxResults);
     maxInput.addEventListener("change", () => {
       const parsed = parseInt(maxInput.value, 10);
@@ -573,7 +573,7 @@ export class CrisprGuideModal extends MolBioModal {
       // aria-live so screen readers announce the "Scanning N / M…" progress
       // label as the scan proceeds, not just the initial "Scanning…" state.
       attr: { type: "button", "aria-live": "polite", "aria-atomic": "true" },
-    }) as HTMLButtonElement;
+    });
     this.scanBtn.addEventListener("click", () => { void this.runScan(); });
 
     // Cancel button is hidden by default. It becomes visible only while a
@@ -584,7 +584,7 @@ export class CrisprGuideModal extends MolBioModal {
       text: "Cancel",
       cls: "molbio-action-btn molbio-crispr-cancel-btn",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     this.cancelScanBtn.hide();
     this.cancelScanBtn.addEventListener("click", () => {
       this.activeScanController?.abort();
@@ -618,7 +618,7 @@ export class CrisprGuideModal extends MolBioModal {
     this.moduleSelect = moduleRow.createEl("select", {
       cls: "molbio-crispr-module-select",
       attr: { "aria-label": "CRISPR local module" },
-    }) as HTMLSelectElement;
+    });
     this.moduleRunBtn = moduleRow.createEl("button", {
       text: "Run",
       cls: "molbio-action-btn molbio-crispr-module-run-btn",
@@ -626,7 +626,7 @@ export class CrisprGuideModal extends MolBioModal {
         type: "button",
         "aria-label": "Run selected CRISPR local module",
       },
-    }) as HTMLButtonElement;
+    });
     this.moduleRunBtn.addEventListener("click", () => void this.runSelectedModule());
     moduleRow.createEl("button", {
       text: "Modules",
@@ -1023,7 +1023,7 @@ export class CrisprGuideModal extends MolBioModal {
       text: "Check off-targets",
       cls: "molbio-action-btn molbio-crispr-reference-check-btn",
       attr: { type: "button", "aria-label": `Check off-targets for guide ${info.rank}` },
-    }) as HTMLButtonElement;
+    });
     button.addEventListener("click", () => { void this.checkGuideReference(id, button); });
   }
 
@@ -1393,7 +1393,7 @@ export class CrisprGuideModal extends MolBioModal {
       text: this.addedGuides.has(guide.id) ? "Added" : "Feature",
       cls: "molbio-action-btn",
       attr: { "aria-label": `Add guide ${rank} as feature`, type: "button" },
-    }) as HTMLButtonElement;
+    });
     if (this.addedGuides.has(guide.id)) {
       addBtn.disabled = true;
       addBtn.addClass("molbio-action-btn--added");
@@ -1417,7 +1417,7 @@ export class CrisprGuideModal extends MolBioModal {
         "aria-label": `Save guide ${rank} as a primer`,
         type: "button",
       },
-    }) as HTMLButtonElement;
+    });
     saveBtn.addEventListener("click", () => {
       this.openSaveAsPrimer(guide, rank);
     });
@@ -1446,7 +1446,7 @@ export class CrisprGuideModal extends MolBioModal {
     const select = row.createEl("select", {
       cls: "molbio-crispr-profile-select",
       attr: { id: `${id}-vector` },
-    }) as HTMLSelectElement;
+    });
     for (const preset of SGRNA_VECTOR_PRESETS) select.createEl("option", { value: preset.id, text: preset.label });
     select.value = this.oligoVector;
     const custom = row.createSpan({ cls: "molbio-crispr-oligo-custom" });
@@ -1454,7 +1454,7 @@ export class CrisprGuideModal extends MolBioModal {
       const input = custom.createEl("input", {
         cls: "molbio-primer-input-sm",
         attr: { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": label },
-      }) as HTMLInputElement;
+      });
       input.value = this.oligoCustom[key];
       input.addEventListener("input", () => {
         this.oligoCustom[key] = input.value;
@@ -1464,7 +1464,7 @@ export class CrisprGuideModal extends MolBioModal {
     overhang("Top oligo 5′ overhang", "top");
     overhang("Bottom oligo 5′ overhang", "bottom");
     const alwaysRow = body.createDiv({ cls: "molbio-crispr-oligo-row" });
-    const alwaysInput = alwaysRow.createEl("input", { attr: { type: "checkbox", id: `${id}-always-g` } }) as HTMLInputElement;
+    const alwaysInput = alwaysRow.createEl("input", { attr: { type: "checkbox", id: `${id}-always-g` } });
     alwaysInput.checked = this.oligoAlwaysG;
     alwaysRow.createEl("label", { text: "Always prepend 5′-G", attr: { for: `${id}-always-g` } });
     alwaysInput.addEventListener("change", () => {
@@ -1474,8 +1474,8 @@ export class CrisprGuideModal extends MolBioModal {
     const out = body.createDiv({ cls: "molbio-crispr-oligo-out", attr: { "aria-live": "polite" } });
     const error = body.createDiv({ cls: "molbio-crispr-form-error", attr: { role: "alert" } });
     const actions = body.createDiv({ cls: "molbio-crispr-oligo-actions" });
-    const copyBtn = actions.createEl("button", { text: "Copy oligos", cls: "molbio-action-btn", attr: { type: "button" } }) as HTMLButtonElement;
-    const saveBtn = actions.createEl("button", { text: "Save pair to primer library", cls: "molbio-action-btn", attr: { type: "button" } }) as HTMLButtonElement;
+    const copyBtn = actions.createEl("button", { text: "Copy oligos", cls: "molbio-action-btn", attr: { type: "button" } });
+    const saveBtn = actions.createEl("button", { text: "Save pair to primer library", cls: "molbio-action-btn", attr: { type: "button" } });
     const base = `${this.plasmid.name}_${guide.nuclease}_guide${rank}`.replace(/[\s/\\:*?"<>|]+/g, "_");
     let pair: ReturnType<typeof designSgrnaOligos> | null = null;
 

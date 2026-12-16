@@ -202,7 +202,7 @@ export async function buildReviewNote(
   const lines = [
     "---", "type: molbio-operation-report", "molbio-kind: operation-report", "molbio-operation: notebook-review", "molbio-operation-status: warning",
     `molbio_id: mbr_review_${computeVaultRevision(`${selectedPath}\n${createdAt}`).slice(7, 27)}`,
-    `title: ${JSON.stringify(`Review - ${selected.title.replace(/[\[\]]/g, "")}`)}`,
+    `title: ${JSON.stringify(`Review - ${selected.title.replace(/[[\]]/g, "")}`)}`,
     `molbio-private: ${isPrivate}`, `molbio-parent-notes: ${JSON.stringify(records.map((item) => item.path))}`, "---", "",
     `# Review - ${plain(selected.title)}`, "", `Built: ${createdAt}`, "",
     `Construct: ${reviewRecordLink(selectedPath)}`, "",

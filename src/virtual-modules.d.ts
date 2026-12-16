@@ -1,5 +1,14 @@
+// YAML's browser entry exposes the same named functions as its typed package
+// entry. Some consumers import that file directly to keep test bundles ESM.
+declare module "*/node_modules/yaml/browser/index.js" {
+  export { isAlias, isMap, isScalar, isSeq, parseAllDocuments, parseDocument, stringify, visit } from "yaml";
+}
+
 declare module "molbio:asset/3dmol-runtime" {
-  const loadRuntime: () => unknown;
+  // The embedded factory checks for createViewer before returning the module.
+  export type ViewerRuntime = Pick<typeof import("3dmol"), "createViewer">;
+  export type EmbeddedRuntime = ViewerRuntime & Partial<Record<"default" | "$3Dmol" | "3Dmol", ViewerRuntime>>;
+  const loadRuntime: () => EmbeddedRuntime;
   export default loadRuntime;
 }
 

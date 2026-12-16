@@ -211,7 +211,7 @@ export function normalizeBridgeAssemblyInput(
           ? rec.name.trim().slice(0, 120)
           : `Fragment ${idx + 1}`,
       sequence,
-      ...(rec.reverseComplement !== undefined ? { reverseComplement: rec.reverseComplement as boolean } : {}),
+      ...(rec.reverseComplement !== undefined ? { reverseComplement: rec.reverseComplement } : {}),
       ...(features !== undefined ? { features: features as Feature[] } : {}),
     };
   });

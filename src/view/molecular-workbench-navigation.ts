@@ -41,7 +41,7 @@ export function workbenchLeafFilePath(leaf: WorkspaceLeaf): string | null {
   const view = leaf.view as { getCurrentFile?: () => TFile | null } | undefined;
   if (typeof view?.getCurrentFile === "function") return view.getCurrentFile()?.path ?? null;
   const state = leaf.getViewState?.().state;
-  const path = state && typeof state === "object" ? (state as Record<string, unknown>).file : null;
+  const path = state && typeof state === "object" ? state.file : null;
   return typeof path === "string" ? path : null;
 }
 
@@ -246,7 +246,7 @@ function leafFilePath(leaf: WorkspaceLeaf): string | null {
 
   const state = leaf.getViewState().state;
   const deferredPath = state && typeof state === "object"
-    ? (state as Record<string, unknown>).file
+    ? state.file
     : null;
   return typeof deferredPath === "string" ? deferredPath : null;
 }

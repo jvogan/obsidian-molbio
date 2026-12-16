@@ -395,7 +395,7 @@ export class NotebookEntryModal extends MolBioModal {
           "aria-required": "true",
           "aria-invalid": "false",
         },
-      }) as HTMLInputElement;
+      });
       this.titleErrorEl = titleField.createDiv({
         cls: "molbio-notebook-entry-title-error",
         attr: { id: titleErrorId, role: "alert" },
@@ -420,7 +420,7 @@ export class NotebookEntryModal extends MolBioModal {
           name: "molbio-notebook-template",
           "aria-describedby": templateSummaryId,
         },
-      }) as HTMLSelectElement;
+      });
       templateSelectEl = templateSelect;
       renderTemplateChoices(templateSelect, []);
       this.templateSummaryEl = templateField.createDiv({
@@ -1093,7 +1093,7 @@ export class NotebookEntryModal extends MolBioModal {
         spellcheck: "false",
         placeholder,
       },
-    }) as HTMLInputElement;
+    });
     const projectValidation = kind === "project";
     if (projectValidation) {
       this.projectInput = input;

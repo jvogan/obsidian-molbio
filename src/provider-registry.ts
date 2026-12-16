@@ -39,13 +39,14 @@ export interface ProviderRegistryEntry extends ProviderRegistryPolicy {
 }
 
 export interface ProviderFetchPlanInput {
-  provider: ProviderRegistryId | string;
+  provider: string;
   operation: string;
   query?: string;
-  method?: ProviderRegistryMethod | string;
+  method?: string;
   path?: string;
   params?: Record<string, string | number | boolean | undefined | null>;
-  bodyKind?: "none" | "json" | "form" | "sequence" | string;
+  /** Providers can name a custom format alongside none, json, form and sequence. */
+  bodyKind?: string;
   cacheKey?: string;
   includesSequenceData?: boolean;
   userConfirmed?: boolean;
@@ -189,7 +190,7 @@ export function listProviderRegistryEntries(): ProviderRegistryEntry[] {
   return PROVIDER_REGISTRY.map(cloneProviderEntry);
 }
 
-export function getProviderRegistryEntry(provider: ProviderRegistryId | string): ProviderRegistryEntry | undefined {
+export function getProviderRegistryEntry(provider: string): ProviderRegistryEntry | undefined {
   const id = clean(provider).toLowerCase();
   const entry = PROVIDER_REGISTRY.find((candidate) => candidate.id === id);
   return entry ? cloneProviderEntry(entry) : undefined;

@@ -230,12 +230,12 @@ export class ExportMapModal extends MolBioModal {
     this.warningsEl.setAttribute("aria-live", "polite");
 
     // ── SVG preview ────────────────────────────────────────────────────────
-    contentEl.createEl("div", {
+    contentEl.createDiv({
       cls: "molbio-export-map-preview-label",
       text: "Preview:",
     });
 
-    const previewHost = contentEl.createEl("div", {
+    const previewHost = contentEl.createDiv({
       cls: "molbio-export-map-preview",
     });
     this.previewHost = previewHost;

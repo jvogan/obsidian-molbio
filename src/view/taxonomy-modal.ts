@@ -82,8 +82,7 @@ export interface PersistedTaxonomyViewerState {
   savedAt: number;
 }
 
-export interface TaxonomyModalPlugin
-  extends PersistedModalPlugin<"taxonomyViewerState", PersistedTaxonomyViewerState> {}
+export type TaxonomyModalPlugin = PersistedModalPlugin<"taxonomyViewerState", PersistedTaxonomyViewerState>;
 
 export function openTaxonomyModal(
   app: App,
@@ -478,7 +477,7 @@ function readFrontmatterTaxa(app: App): string[] | null {
   const file = app.workspace.getActiveFile();
   if (!file || !(file instanceof TFile)) return null;
   const cache = app.metadataCache.getFileCache(file);
-  const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+  const fm = cache?.frontmatter ?? null;
   if (!fm) return null;
   const out: string[] = [];
   const seen = new Set<string>();
@@ -513,7 +512,7 @@ function readVaultTaxa(app: App): VaultTaxaScanResult {
   let fileCount = 0;
   for (const file of app.vault.getMarkdownFiles()) {
     const cache = app.metadataCache.getFileCache(file);
-    const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+    const fm = cache?.frontmatter ?? null;
     if (collectFrontmatterTaxa(fm, out, seen)) fileCount += 1;
   }
   out.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
@@ -1473,7 +1472,7 @@ export class TaxonomyModal extends MolBioModal {
 // ────────────────────────────────────────────────────────────────────────────
 
 function svgEl(tag: string, attrs: Record<string, string | number>): SVGElement {
-  const el = document.createElementNS(SVG_NS, tag) as SVGElement;
+  const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     el.setAttribute(k, String(v));
   }

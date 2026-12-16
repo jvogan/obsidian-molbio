@@ -1,6 +1,6 @@
 import { assertNonInventoryOutputTarget } from "../inventory-stock-constraints";
 import { atomicProcessVaultText } from "../util/source-frontmatter";
-import { App, Setting, TFile, normalizePath, requestUrl } from "obsidian";
+import { App, type KeymapEventHandler, Setting, TFile, normalizePath, requestUrl } from "obsidian";
 import { notify } from "../util/notify";
 import { MolBioModal } from "./molbio-modal";
 import { buildArticleNoteDraft, buildCrossrefWorkUrl, normalizeDoiInput, type CrossrefWorkResponse } from "../notebook-literature";
@@ -35,6 +35,7 @@ export class ArticleImportModal extends MolBioModal {
    */
   private importGeneration = 0;
   private importInFlight = false;
+  private submitShortcut?: KeymapEventHandler;
 
   constructor(app: App) {
     super(app, { title: "Import article by DOI", size: "sm" });
@@ -80,16 +81,15 @@ export class ArticleImportModal extends MolBioModal {
     // Reserve space for status updates so the button row stays in place.
     setInlineStatus(this.statusEl, "Enter a DOI to enable import.");
 
+    const session = this.captureModalSession();
+    const startImport = () => {
+      if (!this.isModalSessionCurrent(session)) return;
+      this.importArticle().catch((error: unknown) => {
+        if (this.isModalSessionCurrent(session)) notify.error("Import article", error);
+      });
+    };
     new Setting(this.contentEl)
-      .addButton((btn) =>
-        btn.setButtonText("Close").onClick(() => {
-          // Explicit abort makes intent clear even though onClose() also
-          // aborts — keeping both means an in-flight request never sneaks
-          // through if the close sequence runs synchronously.
-          this.cancelActiveImport();
-          this.close();
-        }),
-      )
+      .addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()))
       .addButton((btn) => {
         this.cancelFetchBtn = btn
           .setButtonText("Cancel")
@@ -108,19 +108,28 @@ export class ArticleImportModal extends MolBioModal {
         this.importButton = btn
           .setButtonText("Fetch and import")
           .setCta()
-          .onClick(() => void this.importArticle())
+          .onClick(startImport)
           .buttonEl;
       });
 
-    this.scope.register(["Mod"], "Enter", () => {
-      void this.importArticle();
+    if (this.submitShortcut) this.scope.unregister(this.submitShortcut);
+    this.submitShortcut = this.scope.register(["Mod"], "Enter", () => {
+      startImport();
       return false;
     });
     this.updateButton();
     this.focusInitialControl(this.doiInput);
   }
 
+  close(): void {
+    // Escape and outside clicks also need to cancel before the exit animation.
+    if (this.importInFlight && !this.isEmbeddedPageSurface) this.cancelActiveImport();
+    super.close();
+  }
+
   onClose(): void {
+    if (this.submitShortcut) this.scope.unregister(this.submitShortcut);
+    this.submitShortcut = undefined;
     // Abort any in-flight Crossref fetch so its eventual resolution can't
     // touch the (now-empty) status field or Notice onto a stale modal.
     this.cancelActiveImport();
@@ -274,14 +283,14 @@ export class ArticleImportModal extends MolBioModal {
         setInlineStatus(this.statusEl, `Import failed: ${message}`, { error: true });
       }
     } finally {
-      if (generation !== this.importGeneration) return;
-      this.importInFlight = false;
-      this.doiInput.disabled = false;
-      this.pdfInput.disabled = false;
-      this.updateButton();
-      // A completed request can outlive the modal.
-      if (this.cancelFetchBtn && this.contentEl.isConnected) {
-        this.cancelFetchBtn.hide();
+      if (generation === this.importGeneration) {
+        this.importInFlight = false;
+        this.doiInput.disabled = false;
+        this.pdfInput.disabled = false;
+        this.updateButton();
+        if (this.cancelFetchBtn && this.contentEl.isConnected) {
+          this.cancelFetchBtn.hide();
+        }
       }
     }
   }

@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { noteReferencePath } from "../note-references";
 /**
  * provenance-timeline-modal-bootstrap.ts — Wire-up helper that scans the vault
@@ -98,20 +99,24 @@ function runOpen(
     return;
   }
 
+  const isOpen = () => modal.contentEl?.isConnected !== false;
   const load = (): void => {
     // Defer to a microtask so the skeleton paint commits before the
     // (potentially expensive) vault read kicks off.
-    queueMicrotask(async () => {
+    queueMicrotask(viewAction("Load provenance timeline", async () => {
+      if (!isOpen()) return;
       try {
         const initial = await collectInput(app, { ...opts, targetPath: initialTargetPath });
+        if (!isOpen()) return;
         modal.setData(initial);
       } catch (err) {
+        if (!isOpen()) return;
         modal.setError(err, () => {
           modal.setSkeleton();
           load();
         });
       }
-    });
+    }));
   };
   load();
 }

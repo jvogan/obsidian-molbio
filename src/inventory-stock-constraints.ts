@@ -106,7 +106,7 @@ export function inventoryNoteReadFailure(file: StockFile, metadata: StockMetadat
   const fm = frontmatter && typeof frontmatter === "object" && !Array.isArray(frontmatter) ? frontmatter as Record<string, unknown> : undefined;
   const kinds = fm && (Array.isArray(fm["molbio-kind"]) ? fm["molbio-kind"] : [fm["molbio-kind"]]);
   const declaresInventory = kinds?.some(kind => typeof kind === "string" && kind.trim().toLowerCase() === "inventory");
-  const stockPath = /(?:^|[\/ _-])(?:inventory|stocks?|tubes?|strains?)(?:[\/ _.-]|$)/i.test(file.path);
+  const stockPath = /(?:^|[/ _-])(?:inventory|stocks?|tubes?|strains?)(?:[/ _.-]|$)/i.test(file.path);
   return { path: file.path, rawId: null, readFailure: true, ordinary: (knownAbsent || !!fm) && !declaresInventory && !stockPath,
     reason: error instanceof Error ? error.message : "the note could not be read" };
 }
@@ -144,7 +144,7 @@ export class InventoryStockIndex extends Map<string, StockEntry> {
 // Protection witnesses for every stock an index or write saw intact, keyed by stock identity. A witness
 // protects only bytes that still carry its identity; its path is a hint for notes the Markdown scan cannot see.
 const OWNERSHIP_PATH = "_molbio/inventory-ownership.json";
-const ownershipFailures = new WeakMap<object, unknown>();
+const ownershipFailures = new WeakMap<object, InventoryStockOwnershipError>();
 const ownershipUnverified = new WeakSet<object>();
 const verifiedStockOwners = new WeakMap<object, Map<string, StockClaims>>();
 const durableOwnershipVaults = new WeakSet<object>();
@@ -182,11 +182,15 @@ export function ensureDeferredInventoryOwnershipVerified(vaultObject: object): P
   deferredVerificationInFlight.set(identity, pending);
   return pending;
 }
+function isStockRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function parseStockOwnership(source: string) {
-  const stored = JSON.parse(source);
-  if (stored.version !== 1 || !Array.isArray(stored.owners)) throw new Error();
-  const validate = (owner: StockClaims, previous = false): void => {
-    if (!owner || typeof owner.path !== "string" || typeof owner.id !== "string" || typeof owner.status !== "string"
+  const stored: unknown = JSON.parse(source);
+  if (!isStockRecord(stored) || stored.version !== 1 || !Array.isArray(stored.owners)) throw new Error();
+  function validate(owner: unknown, previous = false): asserts owner is StockClaims {
+    if (!isStockRecord(owner) || typeof owner.path !== "string" || typeof owner.id !== "string" || typeof owner.status !== "string"
       || !owner.location || typeof owner.location !== "object" || Array.isArray(owner.location)
       || owner.barcode !== undefined && typeof owner.barcode !== "string"
       || owner.ctime !== undefined && !Number.isFinite(owner.ctime)
@@ -200,12 +204,13 @@ function parseStockOwnership(source: string) {
         if (normalizeInventoryIdentity(candidate.id) !== normalizeInventoryIdentity(owner.id)) throw new Error();
       }
     }
-  };
-  stored.owners = new Map(stored.owners.map((owner: StockClaims) => {
+  }
+  const owners = new Map<string, StockClaims>();
+  for (const owner of stored.owners) {
     validate(owner);
-    return [normalizeInventoryIdentity(owner.id), owner];
-  }));
-  return stored;
+    owners.set(normalizeInventoryIdentity(owner.id), owner);
+  }
+  return { owners, complete: stored.complete === true, stamp: stored.revision ?? stored.updatedAt ?? stored.time };
 }
 const listingOwners = new WeakMap<object, { joined: () => boolean; paths: Map<string, StockClaims> }>();
 export function isInventoryListingKnownPath(vault: object, path: string, id: string) {
@@ -227,12 +232,13 @@ export function watchInventoryOwners(vault: object, joined: () => boolean) {
       const file = live.getAbstractFileByPath?.(OWNERSHIP_PATH);
       if (file) {
         const stored = parseStockOwnership(await readStockBytes(live, file) ?? "");
-        const value = stored.revision ?? stored.updatedAt ?? stored.time;
-        stamp = value === undefined ? last : Number.isFinite(Number(value)) ? Number(value) : Date.parse(value);
-        if (!Number.isFinite(stamp) && value !== undefined || stamp < last) throw 0;
-        paths = stored.owners;
+        const value = stored.stamp;
+        stamp = value === undefined ? last : Number.isFinite(Number(value)) ? Number(value) : Date.parse(String(value));
+        if (value === undefined || (Number.isFinite(stamp) && stamp >= last)) paths = stored.owners;
       }
-    } catch { }
+    } catch {
+      // Leave the listing empty until a readable ownership record arrives.
+    }
     if (turn === version) { last = stamp > last ? stamp : last; state.paths = paths; if (state.joined()) live.trigger?.("molbio:inventory-changed"); }
   };
   const refs = ["create", "modify", "delete", "rename"].map(event => live.on?.(event, (file, oldPath) => {
@@ -369,7 +375,7 @@ async function holdsTeamOwner(vault: object, owner: StockClaims, path: string): 
     && isTeamInventoryKnownStockPath(vault, owner.path)) {
     const held = (vault as StockVault).getAbstractFileByPath?.(owner.path);
     if (held) try {
-      const text = await readStockBytes(vault as StockVault, held);
+      const text = await readStockBytes(vault, held);
       return normalizeInventoryIdentity(sourceClaims(text ?? "", owner.path)?.id) === normalizeInventoryIdentity(owner.id);
     } catch { return true; }
   }
@@ -496,7 +502,9 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
               if (text && normalizeInventoryIdentity(parseInventoryItemMarkdown(text, held.path).id) === normalizeInventoryIdentity(owner.id)) {
                 await acceptWitness(identity, owners, text, held.path, false, held); break;
               }
-            } catch {}
+            } catch {
+              // Another known path may still contain the matching stock.
+            }
         }, true).catch(() => {});
       }
       // A rename moves only the path hint; bytes decide which stock a witness protects.
@@ -543,10 +551,16 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
               }
             }
           }, true);
-        } catch {} finally { if (latest.get(path) === turn) latest.delete(path); }
+        } catch {
+          // Background indexing is best effort. Writes verify ownership again.
+        } finally { if (latest.get(path) === turn) latest.delete(path); }
       }
     };
-    nonstockListeners.set(identity, ["create", "modify", "delete", "rename"].map(event => (identity as StockVault).on?.(event, (file, oldPath) => changed(event, file, oldPath))).filter(ref => ref !== undefined));
+    nonstockListeners.set(identity, ["create", "modify", "delete", "rename"].map(event => live.on?.(event, (file, oldPath) => {
+      void changed(event, file, oldPath).catch(error => {
+        console.warn("[molbio] Could not refresh inventory ownership after a vault change.", error);
+      });
+    })).filter(ref => ref !== undefined));
   }
   return entries;
 }
@@ -839,7 +853,7 @@ export async function refreshInventoryStockIndex(vaultObject: object, index?: In
         // A stock moved out of Markdown keeps its witness: follow it to the new path.
         const claims = [...currentIndex.values()].find(entry => entry.file === file)?.claims;
         const owner = claims && owners.get(normalizeInventoryIdentity(claims.id));
-        const witness = owner && ([owner, ...owner.previous ?? []].find(candidate => claimSignature(candidate) === claimSignature(claims!)) ?? owner);
+        const witness = owner && ([owner, ...owner.previous ?? []].find(candidate => claimSignature(candidate) === claimSignature(claims)) ?? owner);
         if (witness && !file.path.endsWith(".md")) await moveWitness(identity, owners, witness, file.path);
       }
       // Adapters that build a new file object per lookup must not rescan forever.
@@ -1043,7 +1057,7 @@ function scanStockBlocks(source: string): string[] {
     if (closing && !signals.test(rest.slice(closing.index + closing[0].length))) return [rest.slice(0, closing.index)];
   }
   const identity = /(?:^[ \t]*|[,{][ \t]*)["']?(?:id|molbio_id|molbio-id|inventoryId|uid)["']?[ \t]*:/m;
-  const stockKind = /(?:^[ \t]*|[,{][ \t]*)["']?molbio-k(?:ind|nd)["']?[ \t]*:[ \t]*[\["' \t]*inventory\b/im;
+  const stockKind = /(?:^[ \t]*|[,{][ \t]*)["']?molbio-k(?:ind|nd)["']?[ \t]*:[ \t]*[["' \t]*inventory\b/im;
   const record = /(?:^[ \t]*|[,{][ \t]*)["']?(?:id|molbio_id|molbio-id|inventoryId|uid|barcode|qr|qrCode|qr_code|box|well|position|slot)["']?[ \t]*:/m;
   const blocks: string[] = [];
   let lines: string[] = [];
@@ -1107,7 +1121,7 @@ export function rawFrontmatterDeclaresInventory(source: string): boolean {
     }
     // Recover a clearly damaged inventory token, including an unmatched
     // quote/bracket or stray list punctuation, without matching inventory-guide.
-    return /^[\["'\s]*inventory[\]\s,"']*(?:#.*)?$/i.test(value);
+    return /^[["'\s]*inventory[\]\s,"']*(?:#.*)?$/i.test(value);
   });
 }
 
@@ -1116,7 +1130,7 @@ const ID_KEYS = ["id", "molbio_id", "molbio-id", "inventoryId", "uid"];
 const BARCODE_KEYS = ["barcode", "qr", "qrCode", "qr_code"];
 const ID_LINE = /^["']?(?:id|molbio_id|molbio-id|inventoryId|uid)["']?\s*:/m;
 /** Text files a stock can be moved to (Markdown, text, no extension, backups); never an attachment. */
-const STOCK_TEXT_FILE = /(?:^|\/)(?:[^\/.]+|[^\/]*\.(?:md|markdown|txt|text|bak|old|orig)|[^\/]*~)$/i;
+const STOCK_TEXT_FILE = /(?:^|\/)(?:[^/.]+|[^/]*\.(?:md|markdown|txt|text|bak|old|orig)|[^/]*~)$/i;
 
 /** The stock id and claims these bytes parse to, read as the inventory parser reads them (`id: 0042` is 42).
  * Front matter that does not parse is read leniently, then by its id lines in the parser's key order. */
@@ -1147,9 +1161,11 @@ function sourceClaimVariants(source: string, path: string, protectedUnit = false
   const block = blocks[0];
   if (block === undefined) return [];
   const document = stockDocument(block);
-  let fm: Record<string, unknown>;
-  try { fm = document.toJS({ maxAliasCount: 50 }); } catch { fm = {}; }
-  if (!fm || typeof fm !== "object" || Array.isArray(fm)) fm = {};
+  let fm: Record<string, unknown> = {};
+  try {
+    const initial: unknown = document.toJS({ maxAliasCount: 50 });
+    if (isStockRecord(initial)) fm = initial;
+  } catch { /* Recover readable fields individually below. */ }
   preserveInventoryBarcodeYamlText(fm, document);
   const claimsFor = (value: Record<string, unknown>): StockClaims => {
     const claim: StockClaims = readInventoryOwnershipClaims(value, path);
@@ -1204,8 +1220,8 @@ function sourceClaimVariants(source: string, path: string, protectedUnit = false
     const recovered = block.replace(/^(?:<{7}(?: .*)?|={7}|>{7}(?: .*)?)\r?$/gm, "");
     const parsed = stockDocument(recovered);
     try {
-      const base = parsed.toJS({ maxAliasCount: 50 });
-      if (base && typeof base === "object" && !Array.isArray(base)) {
+      const base: unknown = parsed.toJS({ maxAliasCount: 50 });
+      if (isStockRecord(base)) {
         fm = base;
         preserveInventoryBarcodeYamlText(fm, parsed);
       }
@@ -1216,11 +1232,11 @@ function sourceClaimVariants(source: string, path: string, protectedUnit = false
     // Inspect unevenly indented keys independently, preserving nested values and
     // scalar text. A damaged plain value must not consume the following claim.
     for (const field of recovered.matchAll(/(?=^([ \t]*)([^\s:#][^\r\n]*:.*(?:\r?\n\1[ \t]+[^\r\n]*)*))/gm)) {
-      if (field.index! < valueEnd) continue;
+      if (field.index < valueEnd) continue;
       // A pasted list marker does not release a claim. Parse the key/value line
       // independently of its damaged YAML container, but retain value boundaries.
       const line = field[2].replace(/^(?:[-*?][ \t]+)+/, "");
-      const offset = field.index! + field[1].length + field[2].length - line.length;
+      const offset = field.index + field[1].length + field[2].length - line.length;
       const head = parseDocument(line.split("\n")[0], { logLevel: "silent" });
       const first = isMap(head.contents) ? head.contents.items[0]?.value : null;
       // An empty mapping key owns its indented children, even if a pasted list

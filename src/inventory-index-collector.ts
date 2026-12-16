@@ -109,7 +109,7 @@ export function collectInventoryIndex(
     visited.add(file.path);
     const exactSource = exactSources.get(file.path);
     const fm = exactSource === undefined
-      ? (app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null
+      ? (app.metadataCache.getFileCache(file)?.frontmatter ?? null)
       : parseInventoryFrontmatterMarkdown(exactSource, file.path);
     if (!fm) continue;
     if (!hasInventoryKind(fm["molbio-kind"])) continue;
@@ -180,7 +180,7 @@ export async function collectInventoryIndexAsync(
       }
     }
 
-    const cached = (app.metadataCache.getFileCache(file)?.frontmatter ?? null) as Record<string, unknown> | null;
+    const cached = (app.metadataCache.getFileCache(file)?.frontmatter ?? null);
     if (typeof app.vault.read !== "function") {
       return cached && hasInventoryKind(cached["molbio-kind"])
         ? { path: file.path, frontmatter: cached }

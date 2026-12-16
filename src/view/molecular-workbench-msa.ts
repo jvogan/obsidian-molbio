@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { App, Menu, TFile, setIcon, type MarkdownPostProcessorContext } from "obsidian";
 import { countLabel } from "../util/i18n";
 import { findReverseVerificationLinks } from "../connections-vault-facts";
@@ -1647,7 +1648,7 @@ export function renderMsaCoordinateGrid(
         const remove = railRow.createEl("button", {
           cls: "molbio-msa-unpin", text: "×", attr: { type: "button", "aria-label": "Unpin " + description },
         });
-        remove.addEventListener("click", async () => {
+        remove.addEventListener("click", viewAction("Remove pin", async () => {
           remove.disabled = true;
           try {
             await pinned.remove();
@@ -1656,7 +1657,7 @@ export function renderMsaCoordinateGrid(
             remove.disabled = false;
             notify.error("Unpin translation", error);
           }
-        });
+        }));
       }
       previousRail[sourceGridRow].after(railRow);
       previousRail[sourceGridRow] = railRow;

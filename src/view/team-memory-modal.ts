@@ -176,7 +176,7 @@ function teamMemoryWriteParts(result: TeamMemoryWriteResult, at: string, profile
 }
 
 function isPublicationJournal(name: string): boolean {
-  return name.startsWith(GBRAIN_PROJECTION_JOURNAL) && isProjectionRecoveryArtifactName(name);
+  return name.startsWith(GBRAIN_PROJECTION_JOURNAL) && isProjectionRecoveryArtifactName(name) === true;
 }
 
 function reviewPublication(output: string) {
@@ -501,7 +501,7 @@ export class TeamMemoryModal extends MolBioModal {
         this.includeSequences = value;
         this.host.settings.gbrainIncludeSequences = value;
         this.scheduleSettingsSave(0);
-        this.reproject();
+        void this.reproject();
       }));
 
     new Setting(section)
@@ -515,7 +515,7 @@ export class TeamMemoryModal extends MolBioModal {
         this.includeExports = value;
         this.host.settings.gbrainIncludeExports = value;
         this.scheduleSettingsSave(0);
-        this.reproject();
+        void this.reproject();
       }));
 
     new Setting(section)
@@ -608,7 +608,7 @@ export class TeamMemoryModal extends MolBioModal {
     // on a profile change. Only a write that worked clears; a failed write's line stays.
     if (this.resultNote?.parts) this.resultNote = null;
     this.renderWriteReason(this.writeBlockedReason());
-    this.reproject();
+    void this.reproject();
   }
 
   private renderPrivacy(): void {
@@ -2164,11 +2164,13 @@ export class TeamMemoryModal extends MolBioModal {
     body.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach(el => { el.disabled = true; });
     this.updateWriteButton();
     try {
-      const recovery = action === "recover" ? await recoverProjection(output) : null;
+      const recovery: unknown = action === "recover" ? await recoverProjection(output) : null;
       if (action === "revoke") await revokeProjection(output, { expectedGeneration: generation });
-      const revoked = action === "revoke" || recovery?.manifest?.state === "revoked";
+      const result = recovery && typeof recovery === "object" ? recovery : null;
+      const manifest = result && "manifest" in result ? result.manifest : null;
+      const revoked = action === "revoke" || (manifest && typeof manifest === "object" && "state" in manifest && manifest.state === "revoked");
       let message = revoked ? "Removed the local pages. MolBio cannot confirm they are gone elsewhere."
-        : recovery?.recovered ? "Write recovered. Review the pages before sharing." : "No write needed recovery.";
+        : result && "recovered" in result && result.recovered === true ? "Write recovered. Review the pages before sharing." : "No write needed recovery.";
       let settingsFailed = false;
       if (revoked && readTeamMemoryLastProjection(this.host.settings.gbrainLastProjection)?.output === output) {
         delete this.host.settings.gbrainLastProjection;
@@ -2502,9 +2504,12 @@ export class TeamMemoryModal extends MolBioModal {
     this.setLoadStatus("Preparing preview…");
     this.updateWriteButton();
     try {
-      if (this.projectionScope === "share") this.collection = await collectTeamMemoryRecords(teamMemorySourceFromApp(this.app));
+      // A superseded read can finish after a newer preview or after the modal closes.
+      // Keep both projections and the ID plan tied to one collection until they are ready.
+      const collection = this.projectionScope === "share"
+        ? await collectTeamMemoryRecords(teamMemorySourceFromApp(this.app)) : this.collection;
       if (abort.signal.aborted || !this.isModalSessionCurrent(session)) return;
-      const all = await projectTeamMemoryAsync(this.collection,
+      const all = await projectTeamMemoryAsync(collection,
         { profile: this.profile, includeExports: this.includeExports, includeInventoryHistory: this.includeInventoryHistory, includeSequences: this.includeSequences }, {
           signal: abort.signal,
           onProgress: (completed, total) => {
@@ -2514,15 +2519,17 @@ export class TeamMemoryModal extends MolBioModal {
           },
         });
       if (abort.signal.aborted || !this.isModalSessionCurrent(session)) return;
-      this.allPreview = all;
       const comparison = this.projectionScope === "selected" && this.filter === "changed" ? this.compareWriteFolder() : undefined;
       const scopePaths = this.currentScopePaths(all, comparison);
-      const preview = scopePaths === undefined ? all : await projectTeamMemoryAsync(this.collection,
+      const preview = scopePaths === undefined ? all : await projectTeamMemoryAsync(collection,
         { profile: this.profile, includeExports: this.includeExports, includeInventoryHistory: this.includeInventoryHistory, includeSequences: this.includeSequences, scopePaths, shareScope: this.projectionScope === "share" ? this.shareScope : undefined }, { signal: abort.signal });
       if (abort.signal.aborted || !this.isModalSessionCurrent(session)) return;
+      const assignments = planTeamMemoryMissingIds(collection, preview);
+      this.collection = collection;
+      this.allPreview = all;
       this.preview = preview;
       this.previewDropped = false;
-      this.idAssignments = planTeamMemoryMissingIds(this.collection, preview);
+      this.idAssignments = assignments;
       if (this.selectedPath && !this.previewRow(this.selectedPath)) this.selectedPath = null;
       this.renderSummary(comparison);
       this.setLoadStatus("");
@@ -2548,7 +2555,7 @@ export class TeamMemoryModal extends MolBioModal {
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = null;
-      void this.host.saveSettings();
+      void this.host.saveSettings().catch((error) => notify.error("Save team memory preferences", error));
     }, delay);
   }
 
@@ -2556,6 +2563,6 @@ export class TeamMemoryModal extends MolBioModal {
     if (this.saveTimer === null) return;
     window.clearTimeout(this.saveTimer);
     this.saveTimer = null;
-    void this.host.saveSettings();
+    void this.host.saveSettings().catch((error) => notify.error("Save team memory preferences", error));
   }
 }

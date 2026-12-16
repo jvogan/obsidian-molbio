@@ -1022,7 +1022,7 @@ function memberOrDefault<T extends readonly string[]>(
   allowed: T,
   fallback: T[number],
 ): T[number] {
-  return typeof raw === "string" && (allowed as readonly string[]).includes(raw) ? raw as T[number] : fallback;
+  return typeof raw === "string" && (allowed as readonly string[]).includes(raw) ? raw : fallback;
 }
 
 function normalizeNullableString(raw: unknown): string | null {

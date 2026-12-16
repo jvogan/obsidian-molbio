@@ -194,10 +194,14 @@ export interface AssemblyViewOptions {
   differenceCount?: (read: SangerRead) => number;
 }
 
+export type AssemblyViewport = HTMLElement & {
+  __assemblyHighlightMismatch?: (pos: number) => void;
+};
+
 export function renderAssemblyView(
   parent:          HTMLElement,
   doc:             SangerMSADocument,
-  scrollEl:        HTMLElement,
+  scrollEl:        AssemblyViewport,
   cleanups:        (() => void)[],
   initialExpanded: boolean = true,
   onToggle:        (expanded: boolean) => void = () => {},
@@ -223,7 +227,7 @@ export function renderAssemblyView(
   const initialHeight = isExpanded ? expandedHeight : COMPACT_HEIGHT;
 
   // ── Container ────────────────────────────────────────────────────────────
-  const root = parent.createEl("div", {
+  const root = parent.createDiv({
     cls:  "molbio-smsa-assembly-view",
     attr: {
       role: "group",
@@ -238,25 +242,25 @@ export function renderAssemblyView(
   // metadata lives alongside the assembly identity — mirrors the per-read
   // pattern ("Length: N bp") and frees the ruler's right edge of the
   // overlap-prone "BASES N" annotation.
-  root.createEl("div", {
+  root.createDiv({
     cls:  "molbio-smsa-drag-handle is-template-spacer",
     attr: { "aria-hidden": "true" },
   });
-  const labelPanel  = root.createEl("div", { cls: "molbio-smsa-assembly-label-panel" });
-  const labelHeader = labelPanel.createEl("div", { cls: "molbio-smsa-assembly-label-header" });
-  labelHeader.createEl("span", { cls: "molbio-smsa-assembly-label", text: "Assembly" });
+  const labelPanel  = root.createDiv({ cls: "molbio-smsa-assembly-label-panel" });
+  const labelHeader = labelPanel.createDiv({ cls: "molbio-smsa-assembly-label-header" });
+  labelHeader.createSpan({ cls: "molbio-smsa-assembly-label", text: "Assembly" });
   const a11yId = ++assemblyA11yId;
-  const coverageLabel = labelPanel.createEl("span", {
+  const coverageLabel = labelPanel.createSpan({
     cls: "molbio-sr-only",
     text: "Assembly read coverage",
     attr: { id: `molbio-smsa-assembly-coverage-label-${a11yId}` },
   });
-  const viewportLabel = labelPanel.createEl("span", {
+  const viewportLabel = labelPanel.createSpan({
     cls: "molbio-sr-only",
     text: "Assembly viewport",
     attr: { id: `molbio-smsa-assembly-viewport-label-${a11yId}` },
   });
-  const viewportInstructions = labelPanel.createEl("span", {
+  const viewportInstructions = labelPanel.createSpan({
     cls: "molbio-sr-only",
     text: "Drag to scroll. Select the track to jump. Arrow keys move; Page Up and Page Down jump by viewport width.",
     attr: { id: `molbio-smsa-assembly-viewport-help-${a11yId}` },
@@ -275,7 +279,7 @@ export function renderAssemblyView(
     },
   });
   setPassiveAssemblyHint(toggleBtn, isExpanded ? "Compact - hide read tracks" : "Expand - show read tracks");
-  const toggleIcon = toggleBtn.createEl("span", {
+  const toggleIcon = toggleBtn.createSpan({
     cls:  "molbio-smsa-assembly-toggle-icon",
     text: isExpanded ? "▲" : "▼",
     attr: { "aria-hidden": "true" },
@@ -283,17 +287,17 @@ export function renderAssemblyView(
 
   // ── Length subtitle ─────────────────
   if (templateLen > 0) {
-    labelPanel.createEl("span", {
+    labelPanel.createSpan({
       cls:  "molbio-smsa-assembly-length",
       text: `${templateLen.toLocaleString()} bp`,
     });
   }
 
   // ── Right map area ────────────────────────────────────────────────────────
-  const mapArea = root.createEl("div", { cls: "molbio-smsa-assembly-map" });
+  const mapArea = root.createDiv({ cls: "molbio-smsa-assembly-map" });
 
   // Reads row
-  const readsRow = mapArea.createEl("div", {
+  const readsRow = mapArea.createDiv({
     cls: "molbio-smsa-assembly-reads-row",
     attr: {
       id: `molbio-smsa-assembly-coverage-${a11yId}`,
@@ -305,13 +309,13 @@ export function renderAssemblyView(
   readsRow.style.flexBasis = `${currentReadsH}px`;
 
   // Viewport indicator row
-  const vpRow = mapArea.createEl("div", {
+  const vpRow = mapArea.createDiv({
     cls: "molbio-smsa-assembly-viewport-row",
   });
   vpRow.style.height = `${VIEWPORT_ROW_HEIGHT}px`;
 
   // Viewport indicator div (draggable)
-  const vpIndicator = vpRow.createEl("div", {
+  const vpIndicator = vpRow.createDiv({
     cls:  "molbio-smsa-assembly-viewport",
     attr: {
       role:        "scrollbar",
@@ -324,7 +328,7 @@ export function renderAssemblyView(
   });
 
   // Ruler row
-  const rulerRow = mapArea.createEl("div", {
+  const rulerRow = mapArea.createDiv({
     cls: "molbio-smsa-assembly-ruler",
     attr: { "aria-hidden": "true" },
   });
@@ -388,7 +392,7 @@ export function renderAssemblyView(
     })();
     const densityBins = buildMismatchDensityBins(allMismatchPositions, templateLen);
     const rugHeight = Math.min(12, Math.max(7, Math.floor(currentReadsH * 0.16)));
-    const rug = readsRow.createEl("div", {
+    const rug = readsRow.createDiv({
       cls: "molbio-smsa-assembly-mismatch-rug",
       attr: { role: "group" },
     });
@@ -484,7 +488,7 @@ export function renderAssemblyView(
         ));
       }
       barEl.style.setProperty("--molbio-smsa-assembly-bar-h", `${visualBarHeight}px`);
-      barEl.createEl("span", { cls: "molbio-smsa-bar-hit", attr: { "aria-hidden": "true" } });
+      barEl.createSpan({ cls: "molbio-smsa-bar-hit", attr: { "aria-hidden": "true" } });
 
       // Mismatch ticks: preserve one exact mark per mismatch for ordinary
       // reads, then aggregate into a bounded density strip for dense inputs.
@@ -503,7 +507,7 @@ export function renderAssemblyView(
         const mmX = bin.start * assemblyWidth - x;
         const mmEndX = bin.end * assemblyWidth - x;
         if (mmEndX < 0 || mmX > w) continue;
-        const tick = barEl.createEl("span", {
+        const tick = barEl.createSpan({
           cls: "molbio-smsa-assembly-mm-tick",
           attr: {
             "data-count": String(bin.count),
@@ -584,11 +588,11 @@ export function renderAssemblyView(
     let bp = tickInterval;
     while (bp <= templateLen) {
       const x = (bp / templateLen) * assemblyWidth;
-      const tick = rulerRow.createEl("div", { cls: "molbio-smsa-assembly-ruler-tick" });
+      const tick = rulerRow.createDiv({ cls: "molbio-smsa-assembly-ruler-tick" });
       tick.style.left = `${x}px`;
       if (bp === templateLen) tick.classList.add("is-endpoint");
 
-      const label = tick.createEl("span", {
+      const label = tick.createSpan({
         cls:  "molbio-smsa-assembly-ruler-label",
         text: assemblyRulerLabel(bp),
       });
@@ -904,13 +908,13 @@ export function renderAssemblyView(
     const assemblyWidth = getAssemblyWidth();
     const x = ((pos - 1) / Math.max(1, templateLen)) * assemblyWidth;
     // Flash a temporary pulse marker on the viewport indicator track
-    const pulse = vpRow.createEl("div", { cls: "molbio-smsa-assembly-mm-pulse" });
+    const pulse = vpRow.createDiv({ cls: "molbio-smsa-assembly-mm-pulse" });
     pulse.style.left = `${x}px`;
     setTimeout(() => pulse.remove(), 600);
   }
   // Expose so header mismatch nav can call it
-  (scrollEl as any).__assemblyHighlightMismatch = highlightMismatch;
-  cleanups.push(() => { delete (scrollEl as any).__assemblyHighlightMismatch; });
+  scrollEl.__assemblyHighlightMismatch = highlightMismatch;
+  cleanups.push(() => { delete scrollEl.__assemblyHighlightMismatch; });
 
   return {
     destroy: () => {

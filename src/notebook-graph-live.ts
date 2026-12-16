@@ -839,7 +839,7 @@ function pickEndpoint(
   alt: string,
   alt2: string,
 ): string {
-  const value = (raw[primary] ?? raw[alt] ?? raw[alt2]) as unknown;
+  const value = raw[primary] ?? raw[alt] ?? raw[alt2];
   return typeof value === "string" ? value : "";
 }
 

@@ -140,8 +140,8 @@ export interface GoldenGatePartInput {
   fusionSiteRepair?: GoldenGateFusionSiteRepairProvenance;
   /** Required for a `role: backbone` core that already owns digest sticky ends. */
   preparedDigest?: GoldenGatePreparedDigestProvenance;
-  role?: GoldenGatePartRole | string;
-  level?: GoldenGatePartLevel | string;
+  role?: string;
+  level?: string;
   features?: Feature[];
   /** Full source coding context, before range clipping; used only for mutation review. */
   domesticationContext?: { plasmid: Plasmid; range?: { start?: number; end?: number; strand?: 1 | -1 } };
@@ -527,7 +527,7 @@ export interface DomesticationPlan {
 export interface GoldenGateAssemblyPlan {
   ok: boolean;
   enzyme: string;
-  level: GoldenGatePartLevel | string;
+  level: string;
   parts: GoldenGateDesignedFragment[];
   validation: GoldenGateOverhangValidation;
   domestication: DomesticationPlan;
@@ -540,7 +540,7 @@ export interface GoldenGateAssemblyPlan {
 
 export interface GoldenGateAssemblyOptions {
   enzyme?: TypeIIsInput;
-  level?: GoldenGatePartLevel | string;
+  level?: string;
   topology?: Topology;
   circular?: boolean;
   overhangLength?: number;
@@ -613,8 +613,8 @@ export interface GoldenGateOperationPart {
   fusionSiteOverlapLength?: number;
   fusionSiteRepair?: GoldenGateFusionSiteRepairProvenance;
   preparedDigest?: GoldenGatePreparedDigestProvenance;
-  role?: GoldenGatePartRole | string;
-  level?: GoldenGatePartLevel | string;
+  role?: string;
+  level?: string;
   features?: Feature[];
   /** Full source coding context, before range clipping; used only for mutation review. */
   domesticationContext?: { plasmid: Plasmid; range?: { start?: number; end?: number; strand?: 1 | -1 } };
@@ -630,7 +630,7 @@ export interface GoldenGateAssemblyInput {
   fragments?: GoldenGatePreviewFragment[];
   enzyme?: string;
   overhangLength?: number;
-  level?: GoldenGatePartLevel | string;
+  level?: string;
   circular?: boolean;
   constructName?: string;
   primerAnnealLength?: number;
@@ -643,7 +643,7 @@ export interface GoldenGateDesignInput {
   parts: GoldenGateOperationPart[];
   enzyme?: string;
   mode?: "default" | "golden-braid";
-  level?: GoldenGatePartLevel | string;
+  level?: string;
   circular?: boolean;
   preserveExisting?: boolean;
   includeAssemblyFragments?: boolean;
@@ -697,7 +697,7 @@ export interface SplitSetOptions {
   rightOverhang?: string;
   reservedOverhangs?: readonly string[];
   namePrefix?: string;
-  level?: GoldenGatePartLevel | string;
+  level?: string;
 }
 
 export interface SplitSetBreakpoint {
@@ -1864,9 +1864,9 @@ export function validateGoldenBraidBackboneRetention(
 }
 
 export function normalizeGoldenGateLevel(
-  value: GoldenGatePartLevel | string | undefined,
-  fallback: GoldenGatePartLevel | string = "custom",
-): GoldenGatePartLevel | string {
+  value: string | undefined,
+  fallback: string = "custom",
+): string {
   const raw = String(value ?? "").trim();
   if (!raw) return normalizeGoldenGateLevel(fallback, "custom");
   const key = raw
@@ -2110,7 +2110,7 @@ export function validateGoldenGateOverhangs(
 
 export function assignGoldenBraidOverhangs(
   parts: readonly Omit<GoldenGatePartInput, "fivePrimeOverhang" | "threePrimeOverhang">[],
-  options: { level?: GoldenGatePartLevel | string } = {},
+  options: { level?: string } = {},
 ): GoldenGatePartInput[] {
   return parts.map((part) => {
     const roleKey = String(part.role ?? "custom").toLowerCase();
@@ -3811,7 +3811,7 @@ function coerceOperationParts(
     mode?: "default" | "golden-braid";
     circular?: boolean;
     preserveExisting?: boolean;
-    level?: GoldenGatePartLevel | string;
+    level?: string;
   } = {},
 ): GoldenGatePartInput[] {
   const circular = options.circular ?? true;
@@ -3976,7 +3976,7 @@ function matchesGoldenBraidTemplate(part: GoldenGatePartInput): boolean {
 
 function inferPlannerMode(
   parts: readonly GoldenGatePartInput[],
-  level: GoldenGatePartLevel | string | undefined,
+  level: string | undefined,
   hint?: "default" | "golden-braid",
 ): GoldenGatePlannerMode {
   const hinted = plannerModeFromHint(hint);

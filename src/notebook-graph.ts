@@ -18,31 +18,9 @@ import type {
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
 import { isDefaultScopePath } from "./vault-scope.ts";
 
-export type NotebookGraphRole =
-  | "source"
-  | "experiment"
-  | "construct"
-  | "protein"
-  | "analysis"
-  | "report"
-  | "trace"
-  | "artifact"
-  | "material"
-  | "evidence"
-  | "stock"
-  | "primer"
-  | "note"
-  | string;
-
-export type NotebookGraphState =
-  | "planned"
-  | "active"
-  | "running"
-  | "complete"
-  | "review"
-  | "archived"
-  | "unknown"
-  | string;
+// Vault properties may use custom values beyond ROLE_ORDER and STATE_ORDER.
+export type NotebookGraphRole = string;
+export type NotebookGraphState = string;
 
 export type NotebookGraphRelationKind =
   | "source"
@@ -72,7 +50,7 @@ export interface NotebookGraphLink {
   /** Optional display title. Falls back to path basename without extension. */
   title?: string;
   /** Optional subtype used to refine labels for artifacts/evidence links. */
-  kind?: NotebookGraphRelationKind | string;
+  kind?: string;
   /** Optional explicit edge label. */
   label?: string;
   /** True when the reference matched multiple note identities and was withheld. */

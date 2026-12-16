@@ -295,7 +295,7 @@ export class SdmModal extends MolBioModal {
 
   /** The open point form. A chosen CDS with a typed change means the codon form where nothing says otherwise. */
   private pointModeNow(): PointMode {
-    return (this.pointMode as PointMode | undefined) ?? (this.cdsFeatureIndex >= 0 && this.codonChange ? "codon" : "base");
+    return (this.pointMode) ?? (this.cdsFeatureIndex >= 0 && this.codonChange ? "codon" : "base");
   }
 
   private initializeDefaultMutationTargets(selection?: { absStart: number; absEnd: number }): void {
@@ -584,7 +584,7 @@ export class SdmModal extends MolBioModal {
           tabindex: "-1",
           type: "button",
         },
-      }) as HTMLButtonElement;
+      });
       this.tabButtons.set(kind, btn);
 
       const panel = panelContainer.createDiv({ cls: "molbio-sdm-panel" });
@@ -706,7 +706,7 @@ export class SdmModal extends MolBioModal {
     const posInput = posRow.createEl("input", {
       cls: "molbio-sdm-input-sm",
       attr: { id: "molbio-sdm-point-position", type: "number", min: "1", max: String(seqLen), step: "1", "aria-label": "Point mutation position" },
-    }) as HTMLInputElement;
+    });
     posInput.value = String(this.pointPosition);
     // Say what is there now, so the new base is chosen knowingly.
     const currentBase = posRow.createSpan({ cls: "molbio-sdm-current-base" });
@@ -727,7 +727,7 @@ export class SdmModal extends MolBioModal {
     const baseSelect = baseRow.createEl("select", {
       cls: "molbio-sdm-select",
       attr: { id: "molbio-sdm-point-base", "aria-label": "New base" },
-    }) as HTMLSelectElement;
+    });
     baseSelect.createEl("option", { text: "Choose", value: "" });
     for (const b of ["A", "C", "G", "T"] as const) {
       baseSelect.createEl("option", { text: b, value: b });
@@ -744,7 +744,7 @@ export class SdmModal extends MolBioModal {
     if (codonForm) {
       const cdsRow = codonForm.createDiv({ cls: "molbio-sdm-row" });
       cdsRow.createEl("label", { cls: "molbio-sdm-label", text: "CDS feature", attr: { for: "molbio-sdm-cds" } });
-      const cdsSelect = cdsRow.createEl("select", { cls: "molbio-sdm-select", attr: { id: "molbio-sdm-cds" } }) as HTMLSelectElement;
+      const cdsSelect = cdsRow.createEl("select", { cls: "molbio-sdm-select", attr: { id: "molbio-sdm-cds" } });
       cdsSelect.createEl("option", { value: "-1", text: "Choose a CDS" });
       for (const { feature, index } of cdsFeatures) cdsSelect.createEl("option", { value: String(index), text: feature.name });
       cdsSelect.value = String(this.cdsFeatureIndex);
@@ -758,7 +758,7 @@ export class SdmModal extends MolBioModal {
       });
       const residueRow = codonForm.createDiv({ cls: "molbio-sdm-row" });
       residueRow.createEl("label", { cls: "molbio-sdm-label", text: "Residue", attr: { for: "molbio-sdm-residue" } });
-      const residueInput = residueRow.createEl("input", { cls: "molbio-sdm-input-sm", attr: { id: "molbio-sdm-residue", "aria-label": "Residue", type: "number", min: "1", step: "1" } }) as HTMLInputElement;
+      const residueInput = residueRow.createEl("input", { cls: "molbio-sdm-input-sm", attr: { id: "molbio-sdm-residue", "aria-label": "Residue", type: "number", min: "1", step: "1" } });
       residueInput.value = String(this.codonResidue);
       residueInput.addEventListener("input", () => {
         this.codonResidue = Number(residueInput.value);
@@ -802,7 +802,7 @@ export class SdmModal extends MolBioModal {
       };
       const changeRow = codonForm.createDiv({ cls: "molbio-sdm-row" });
       changeRow.createEl("label", { cls: "molbio-sdm-label", text: "Codon or amino acid change", attr: { for: "molbio-sdm-codon-change" } });
-      const changeInput = changeRow.createEl("input", { cls: "molbio-sdm-input-sm", attr: { id: "molbio-sdm-codon-change", type: "text", placeholder: "K12R or AGA" } }) as HTMLInputElement;
+      const changeInput = changeRow.createEl("input", { cls: "molbio-sdm-input-sm", attr: { id: "molbio-sdm-codon-change", type: "text", placeholder: "K12R or AGA" } });
       changeInput.value = this.codonChange;
       changeInput.addEventListener("input", () => {
         this.codonChange = changeInput.value.trim().toUpperCase();
@@ -853,7 +853,7 @@ export class SdmModal extends MolBioModal {
     };
     if (modeBar) {
       for (const [kind, label] of forms) {
-        const btn = modeBar.createEl("button", { cls: "molbio-modal-segmented-btn", text: label, attr: { type: "button", "aria-pressed": "false" } }) as HTMLButtonElement;
+        const btn = modeBar.createEl("button", { cls: "molbio-modal-segmented-btn", text: label, attr: { type: "button", "aria-pressed": "false" } });
         btn.addEventListener("click", () => showForm(kind, true));
         buttons.set(kind, btn);
       }
@@ -875,7 +875,7 @@ export class SdmModal extends MolBioModal {
     const posInput = posRow.createEl("input", {
       cls: "molbio-sdm-input-sm",
       attr: { id: "molbio-sdm-insert-position", type: "number", min: "1", max: String(seqLen), step: "1", "aria-label": "Insertion position" },
-    }) as HTMLInputElement;
+    });
     posInput.value = String(this.insertPosition);
 
     // Insertion sequence
@@ -891,7 +891,7 @@ export class SdmModal extends MolBioModal {
         autocorrect: "off",
         autocapitalize: "off",
       },
-    }) as HTMLTextAreaElement;
+    });
     seqInput.value = this.insertSequence;
 
     const windowEl = panel.createDiv({ cls: "molbio-sdm-window", attr: { role: "group", "aria-label": "Sequence around the insertion" } });
@@ -936,7 +936,7 @@ export class SdmModal extends MolBioModal {
       const input = row.createEl("input", {
         cls: "molbio-sdm-input-sm",
         attr: { id, type: "number", min: "1", max: String(seqLen), step: "1", "aria-label": aria },
-      }) as HTMLInputElement;
+      });
       input.value = String(value);
       return input;
     };
@@ -1231,7 +1231,7 @@ export class SdmModal extends MolBioModal {
     const nameInput = nameRow.createEl("input", {
       cls: "molbio-sdm-name-input",
       attr: { id: "molbio-sdm-mutant-name", type: "text", placeholder: `${this.plasmid?.name ?? ""} ${this.mutantLabel(result)}`.trim() },
-    }) as HTMLInputElement;
+    });
     nameInput.value = this.mutantName ?? "";
     nameInput.addEventListener("input", () => { this.mutantName = nameInput.value; });
 
@@ -1240,7 +1240,7 @@ export class SdmModal extends MolBioModal {
       cls: "mod-cta molbio-sdm-action-btn",
       text: "Create mutant plasmid",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     mutantBtn.addEventListener("click", () => void this.createMutantPlasmid(result, mutantBtn));
     // With results on screen the next step is the mutant, not another design.
     this.designBtn?.classList.remove("mod-cta");
@@ -1261,7 +1261,7 @@ export class SdmModal extends MolBioModal {
     ): string => {
       const strandStr = strand === 1 ? '"+"' : '"-"';
       const needsQuotes =
-        /[:{},\[\]#&*!|>'"%@`\n]/.test(name) ||
+        /[:{},[\]#&*!|>'"%@`\n]/.test(name) ||
         name !== name.trim() ||
         name.length === 0;
       const safeName = needsQuotes ? JSON.stringify(name) : name;

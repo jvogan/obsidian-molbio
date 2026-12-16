@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { prepareStandaloneExport, writeWithPrivateOwnership, StandaloneExportCancelled } from "../standalone-export-privacy";
 import { logEpisode } from "./activity-log";
 import {TEAM_INVENTORY_MARKER,teamInventoryAccessMode,teamInventoryForkResolutions} from "../team-inventory-access";
@@ -98,7 +99,6 @@ import {
 } from "./inventory-health-modal";
 import {
   InventoryBulkImportModal,
-  type InventoryBulkImportModalPlugin,
 } from "./inventory-bulk-import-modal";
 import type { PersistedModalPlugin } from "./persisted-modal-plugin";
 import { createActionButton, modKeyGlyph, prefersReducedMotion, rafDebounce } from "./ui-utils";
@@ -1849,7 +1849,7 @@ export class InventoryModal extends MolBioModal {
           ...(isChecked ? { checked: "" } : {}),
           ...(hasSeq ? {} : { disabled: "" }),
         },
-      }) as HTMLInputElement;
+      });
       checkbox.checked = isChecked;
       if (!hasSeq) checkbox.disabled = true;
       checkbox.addEventListener("change", (ev) => {
@@ -2290,7 +2290,7 @@ export class InventoryModal extends MolBioModal {
         attr: { type: "button" },
         text: "View sample inventory",
       });
-      sample.addEventListener("click", async () => {
+      sample.addEventListener("click", viewAction("Open sample inventory", async () => {
         if (sample.disabled) return;
         sample.disabled = true;
         try {
@@ -2301,7 +2301,7 @@ export class InventoryModal extends MolBioModal {
         } finally {
           sample.disabled = false;
         }
-      });
+      }));
       example.createSpan({ text: "This example adds no items to your inventory." });
     }
 
@@ -2398,9 +2398,7 @@ export class InventoryModal extends MolBioModal {
       text: "Have a list of items? Bulk import from CSV or TSV →",
     });
     bulkLink.addEventListener("click", () => {
-      const bulkPlugin = this.plugin as
-        | (InventoryModalPlugin & InventoryBulkImportModalPlugin)
-        | null;
+      const bulkPlugin = this.plugin;
       this.close();
       new InventoryBulkImportModal(this.app, bulkPlugin).open();
     });
@@ -2500,7 +2498,7 @@ export class InventoryModal extends MolBioModal {
       cls: "mod-cta molbio-inventory-picker-add-btn",
       text: "Add",
       attr: { type: "button", "aria-label": "Add selected items to the MSA builder read list" },
-    }) as HTMLButtonElement;
+    });
     addBtn.disabled = true;
     this.pickerAddBtnEl = addBtn;
     addBtn.addEventListener("click", () => this.commitPickerSelection());
@@ -2763,7 +2761,7 @@ export class InventoryModal extends MolBioModal {
     } else {
       health.createSpan({ text: "Health", cls: "molbio-inventory-stat-label" });
     }
-    health.addEventListener("click", () => this.openInventoryHealth());
+    health.addEventListener("click", viewAction("Open inventory health", () => this.openInventoryHealth()));
   }
 
   /** Open the inventory-specific health center from the deterministic stats row. */
@@ -2903,7 +2901,7 @@ export class InventoryModal extends MolBioModal {
       const file = this.app.vault.getAbstractFileByPath(item.path);
       if (!(file instanceof TFile)) continue;
       const cache = this.app.metadataCache.getFileCache(file);
-      const cachedFm = cache?.frontmatter as Record<string, unknown> | undefined;
+      const cachedFm: Record<string, unknown> | undefined = cache?.frontmatter;
       const mayHaveLegacyProperties = !cachedFm || isRecentlyModifiedVaultFile(file)
         || (cachedFm.location !== null && typeof cachedFm.location === "object")
         || typeof cachedFm.createdAt === "number" || typeof cachedFm.updatedAt === "number";
@@ -3159,7 +3157,7 @@ export class InventoryModal extends MolBioModal {
       ? file.basename
       : (path.split("/").pop() ?? path).replace(/\.md$/i, "");
     const frontmatter = file instanceof TFile
-      ? this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined
+      ? this.app.metadataCache.getFileCache(file)?.frontmatter
       : undefined;
     this.filterPlasmid = { path, label, stockIds: inventoryStockIdsFromFrontmatter(frontmatter) };
     this.search = "";
@@ -3467,7 +3465,7 @@ export class InventoryModal extends MolBioModal {
     const kindSelect = kindRow.createEl("select", {
       cls: "molbio-inventory-form-input",
       attr: { required: "true", ...(kindRowId ? { id: kindRowId } : {}) },
-    }) as HTMLSelectElement;
+    });
     // Use describeKind for the verbose parenthetical so a non-jargon user
     // understands what each kind means.
     for (const k of ALL_KINDS) appendOption(kindSelect, k, describeKind(k));
@@ -3496,8 +3494,8 @@ export class InventoryModal extends MolBioModal {
         autocomplete: "off",
         ...(nameRowId ? { id: nameRowId } : {}),
       },
-    }) as HTMLInputElement;
-    const nameErrorSpan = nameRow.createEl("span", {
+    });
+    const nameErrorSpan = nameRow.createSpan({
       cls: "molbio-inventory-form-error is-hidden",
       attr: { id: `${nameRowId ?? "inventory-name"}-error`, "aria-live": "assertive", role: "alert" },
     });
@@ -3536,7 +3534,7 @@ export class InventoryModal extends MolBioModal {
     const statusSelect = statusRow.createEl("select", {
       cls: "molbio-inventory-form-input",
       attr: statusRowId ? { id: statusRowId } : {},
-    }) as HTMLSelectElement;
+    });
     for (const s of ALL_STATUSES) appendOption(statusSelect, s, describeStatus(s));
     statusSelect.value = this.form.status;
 
@@ -3547,8 +3545,8 @@ export class InventoryModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { "data-inventory-form-field": "amount", placeholder: "e.g., 50 µL", ...(amountRowId ? { id: amountRowId } : {}) },
-    }) as HTMLInputElement;
-    const amountErrorSpan = amountRow.createEl("span", {
+    });
+    const amountErrorSpan = amountRow.createSpan({
       cls: "molbio-inventory-form-error is-hidden",
       attr: { id: `${amountInput.id}-error`, "aria-live": "assertive", role: "alert" },
     });
@@ -3578,7 +3576,7 @@ export class InventoryModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder: "e.g., 100 ng/µL, 10 mM", ...(concRowId ? { id: concRowId } : {}) },
-    }) as HTMLInputElement;
+    });
     concInput.value = this.form.concentration;
     concInput.addEventListener("input", () => {
       this.form.concentration = concInput.value;
@@ -3591,7 +3589,7 @@ export class InventoryModal extends MolBioModal {
       type: "date",
       cls: "molbio-inventory-form-input",
       attr: expiryRowId ? { id: expiryRowId } : {},
-    }) as HTMLInputElement;
+    });
     expiryInput.value = this.form.expiry;
     expiryInput.addEventListener("input", () => {
       this.form.expiry = expiryInput.value;
@@ -3632,7 +3630,7 @@ export class InventoryModal extends MolBioModal {
         autocomplete: "off",
         ...(derivRowId ? { id: derivRowId } : {}),
       },
-    }) as HTMLInputElement;
+    });
     derivInput.value = this.form.derivativeOf;
     derivInput.addEventListener("input", () => {
       this.form.derivativeOf = derivInput.value;
@@ -3660,7 +3658,7 @@ export class InventoryModal extends MolBioModal {
           autocomplete: "off",
           ...(plasRowId ? { id: plasRowId } : {}),
         },
-      }) as HTMLInputElement;
+      });
       plasInput.value = this.form.plasmidPath;
       plasInput.dataset.inventoryPlasmidInput = "";
       if (this.linkRepairHint) {
@@ -3741,7 +3739,7 @@ export class InventoryModal extends MolBioModal {
         placeholder: "Source / lot / supplier / observations",
         ...(notesRowId ? { id: notesRowId } : {}),
       },
-    }) as HTMLTextAreaElement;
+    });
     notesArea.value = this.form.notes;
     notesArea.addEventListener("input", () => {
       this.form.notes = notesArea.value;
@@ -3757,7 +3755,7 @@ export class InventoryModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { autocomplete: "off", ...(tagsRowId ? { id: tagsRowId } : {}) },
-    }) as HTMLInputElement;
+    });
     tagsInput.value = this.form.tags;
     tagsInput.addEventListener("input", () => {
       this.form.tags = tagsInput.value;
@@ -3769,7 +3767,7 @@ export class InventoryModal extends MolBioModal {
     // message is announced when populated; hidden when empty.
     // Use an `is-hidden` modifier class instead of inline
     // style so external snippets / theme overrides can target the visible state.
-    errorSpan = form.createEl("span", {
+    errorSpan = form.createSpan({
       cls: "molbio-inventory-form-error is-hidden",
       attr: { "aria-live": "assertive", role: "alert" },
     });
@@ -3944,7 +3942,7 @@ export class InventoryModal extends MolBioModal {
         ...(opts.step !== undefined ? { step: opts.step } : {}),
         ...(rowId ? { id: rowId } : {}),
       },
-    }) as HTMLInputElement;
+    });
     input.value = this.form[key] ?? "";
     input.addEventListener("input", () => {
       this.form[key] = input.value;
@@ -3997,8 +3995,8 @@ export class InventoryModal extends MolBioModal {
       type: "text",
       cls: "molbio-inventory-form-input",
       attr: { placeholder, "aria-label": `Location ${key}`, list: listId, autocomplete: "off", title: `Choose an existing ${key} or enter a new one`, ...(fieldId ? { id: fieldId } : {}) },
-    }) as HTMLInputElement;
-    input.value = (this.form.location[key] as string | undefined) ?? "";
+    });
+    input.value = (this.form.location[key]) ?? "";
     input.addEventListener("input", () => {
       this.form.location[key] = input.value;
     });
@@ -4094,7 +4092,7 @@ export class InventoryModal extends MolBioModal {
             buildInventoryItemMarkdown(item);
             command={kind:"register",item,reason:`New stock: ${item.name}`};
             built=true;
-          } finally {if(!built)inventoryIdAllocatorFor(this.app.vault as object).reservations.delete(normalizeInventoryIdentity(id));}
+          } finally {if(!built)inventoryIdAllocatorFor(this.app.vault).reservations.delete(normalizeInventoryIdentity(id));}
         } else {
           if (!target || !reviewedRevision || !patch) throw new Error("Reopen this stock before submitting a metadata edit; its reviewed revision is missing.");
           command={kind:"edit",path:target.path,patch,reviewedRevision,reason:`Update inventory metadata: ${fields.name}`};
@@ -4205,7 +4203,7 @@ export class InventoryModal extends MolBioModal {
     if (!this.isModalSessionCurrent(session)) return;
     const kind = this.form.kind;
     const id = await this.allocateUniqueId(kind);
-    const allocator = inventoryIdAllocatorFor(this.app.vault as object);
+    const allocator = inventoryIdAllocatorFor(this.app.vault);
     try {
       if (!this.isModalSessionCurrent(session)) return;
       await this.createNewItemWithId(id, kind, session);
@@ -4529,11 +4527,11 @@ export class InventoryModal extends MolBioModal {
   private collectPlasmidLinkCandidates(): Array<PlasmidLinkCandidate & { file: TFile }> {
     const files = this.app.vault.getMarkdownFiles().filter((file) => file.extension.toLowerCase() === "md");
     return files.map((file) => {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+      const fm: Record<string, unknown> | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
       const id = typeof fm?.["molbio_id"] === "string"
-        ? fm["molbio_id"] as string
+        ? fm["molbio_id"]
         : typeof fm?.["molbio-id"] === "string"
-          ? fm["molbio-id"] as string
+          ? fm["molbio-id"]
           : undefined;
       const rawKind = fm?.["molbio-kind"] ?? fm?.kind;
       const kind = typeof rawKind === "string" ? rawKind.trim().toLowerCase() : undefined;
@@ -4568,9 +4566,9 @@ export class InventoryModal extends MolBioModal {
     }
     const fm = source === undefined ? fallbackFrontmatter ?? null : extractFrontmatterRecord(source);
     const frontmatterId = typeof fm?.["molbio_id"] === "string"
-      ? (fm["molbio_id"] as string).trim()
+      ? (fm["molbio_id"]).trim()
       : typeof fm?.["molbio-id"] === "string"
-        ? (fm["molbio-id"] as string).trim()
+        ? (fm["molbio-id"]).trim()
         : "";
     const parsedId = parsedPlasmid && typeof parsedPlasmid === "object"
       && typeof (parsedPlasmid as Record<string, unknown>).id === "string"
@@ -4742,11 +4740,11 @@ export class InventoryModal extends MolBioModal {
         throw new Error(`Reverse link target ${target.path} is not a valid plasmid note.`);
       }
       const fm = extractFrontmatterRecord(source)
-        ?? this.app.metadataCache.getFileCache(target)?.frontmatter as Record<string, unknown> | undefined;
+        ?? this.app.metadataCache.getFileCache(target)?.frontmatter;
       const frontmatterId = typeof fm?.["molbio_id"] === "string"
-        ? (fm["molbio_id"] as string).trim()
+        ? (fm["molbio_id"]).trim()
         : typeof fm?.["molbio-id"] === "string"
-          ? (fm["molbio-id"] as string).trim()
+          ? (fm["molbio-id"]).trim()
           : "";
       const parsedId = typeof parsed.plasmid.id === "string" ? parsed.plasmid.id.trim() : "";
       if (frontmatterId && parsedId && frontmatterId !== parsedId) {
@@ -6085,7 +6083,7 @@ export class InventoryModal extends MolBioModal {
     const active = this.app.workspace.getActiveFile();
     if (!active || active.extension.toLowerCase() !== "md") return out;
     const cache = this.app.metadataCache.getFileCache(active);
-    return inventoryStockIdsFromFrontmatter(cache?.frontmatter as Record<string, unknown> | undefined);
+    return inventoryStockIdsFromFrontmatter(cache?.frontmatter);
   }
 
   // ──────────────────────────────────────────────────────────────────────
@@ -6096,10 +6094,10 @@ export class InventoryModal extends MolBioModal {
     const saved = this.plugin?.settings?.inventoryViewerState;
     if (!saved || saved.version !== 1) return;
     if (typeof saved.search === "string") this.search = saved.search;
-    if (saved.kind === "all" || ALL_KINDS.includes(saved.kind as InventoryItemKind)) {
+    if (saved.kind === "all" || ALL_KINDS.includes(saved.kind)) {
       this.filterKind = saved.kind;
     }
-    if (saved.status === "all" || ALL_STATUSES.includes(saved.status as InventoryStatus)) {
+    if (saved.status === "all" || ALL_STATUSES.includes(saved.status)) {
       this.filterStatus = saved.status;
     }
     if (typeof saved.location === "string") this.filterLocation = saved.location;
@@ -6173,8 +6171,8 @@ function createFormSection(
 ): HTMLDivElement {
   const section = parent.createDiv({ cls: "molbio-inventory-form-section" });
   const head = section.createDiv({ cls: "molbio-inventory-form-section-head" });
-  head.createEl("span", { text: label, cls: "molbio-inventory-form-section-title" });
-  if (description) head.createEl("span", {
+  head.createSpan({ text: label, cls: "molbio-inventory-form-section-title" });
+  if (description) head.createSpan({
     text: description,
     cls: "molbio-inventory-form-section-desc",
   });
@@ -6205,8 +6203,8 @@ function createCollapsibleFormSection(
     attr: { "aria-hidden": "true" },
   });
   setIcon(chevron, "chevron-right");
-  summary.createEl("span", { text: label, cls: "molbio-inventory-form-section-title" });
-  summary.createEl("span", {
+  summary.createSpan({ text: label, cls: "molbio-inventory-form-section-title" });
+  summary.createSpan({
     text: description,
     cls: "molbio-inventory-form-section-desc",
   });
@@ -6237,7 +6235,7 @@ function createField(
     labelEl.createSpan({ text: "*", cls: "molbio-inventory-form-required", attr: { "aria-hidden": "true" } });
   }
   if (opts.hint) {
-    wrap.createEl("span", { text: opts.hint, cls: "molbio-inventory-form-hint" });
+    wrap.createSpan({ text: opts.hint, cls: "molbio-inventory-form-hint" });
   }
   // Stash the id on the wrapper so the caller can pull it onto the input
   // it appends. We do this via a data-attr instead of returning a tuple so
@@ -6455,7 +6453,7 @@ export async function collectInventoryDriftPlasmidNotes(
     const file = files[index];
     if (!isCurrent()) return null;
     const fileCache = app.metadataCache?.getFileCache(file) ?? null;
-    const cachedFm = fileCache?.frontmatter as Record<string, unknown> | undefined;
+    const cachedFm: Record<string, unknown> | undefined = fileCache?.frontmatter;
     // A converged cache record with no frontmatter at all rules out stock
     // claims as firmly as frontmatter that lacks every stock key; only a
     // missing cache record (cold start) forces the read.
@@ -6536,7 +6534,7 @@ class InventoryCsvPreviewModal extends MolBioModal {
     const preview = this.contentEl.createEl("textarea", {
       cls: "molbio-inventory-csv-preview",
       attr: { readonly: "true", "aria-label": "Exported inventory CSV", rows: "18" },
-    }) as HTMLTextAreaElement;
+    });
     preview.value = this.csv;
   }
 }

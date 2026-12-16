@@ -11,8 +11,9 @@ export interface ModelRunRecordInput {
   provider: string;
   model: string;
   modelVersion?: string;
-  adapter?: "local" | "runpod" | "cloud" | "notion-worker" | string;
-  status?: ModelRunStatus | string;
+  /** Adapter name, such as local, runpod, cloud or notion-worker. */
+  adapter?: string;
+  status?: string;
   createdAt?: string;
   completedAt?: string;
   actor?: string;

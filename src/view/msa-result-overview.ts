@@ -449,7 +449,7 @@ export function msaAgreement(
     const [from, to] = msaComparedSpan(lone, comparator, alphabet);
     for (let col = from; col <= to && loneColumn < 0; col++) {
       const base = lone.sequence[col]?.toUpperCase(), ref = comparator.sequence[col]?.toUpperCase();
-      if (!isGap(base) && !isGap(ref) && msaCompareResidues(base!, ref!, alphabet) === false) loneColumn = col;
+      if (!isGap(base) && !isGap(ref) && msaCompareResidues(base, ref, alphabet) === false) loneColumn = col;
     }
   }
   const loneNumber = lone && loneColumn >= 0 ? msaRowNumberAt(lone, loneColumn) : null;

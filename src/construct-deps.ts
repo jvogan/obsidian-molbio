@@ -49,7 +49,7 @@ export interface ConstructDepNote {
   /** Display title; falls back to the path basename. */
   title?: string;
   /** Node kind. Strings like "construct"/"plasmid"/"primer" preferred; unknowns pass through. */
-  kind?: ConstructDepKind | string;
+  kind?: string;
   /** Plasmid parents from "Derived from [[…]]" or frontmatter molbio-parent-notes. */
   parents?: readonly string[];
   /** Primers referenced in operation reports tied to this construct. */
@@ -76,7 +76,7 @@ export interface ConstructDepNode {
   /** Display label. */
   title: string;
   /** Resolved kind. Known kinds use the union; unknown kinds pass through. */
-  kind: ConstructDepKind | string;
+  kind: string;
   /** True for an unresolved note reference retained for review. */
   missing?: boolean;
 }
@@ -85,7 +85,7 @@ export interface ConstructDepEdge {
   fromId: string;
   toId: string;
   /** "parent-of" | "primer-of" | "input-of" | "output-of" | "source-of" | "part-of" */
-  relation: ConstructDepRelation | string;
+  relation: string;
 }
 
 export interface ConstructDepGraph {
@@ -105,10 +105,10 @@ export interface ConstructDepGraph {
  * because linear DNA is not a plasmid. Every collector calls this.
  */
 export function sequenceNoteDepKind(
-  kind: ConstructDepKind | string | undefined,
+  kind: string | undefined,
   hasParents: boolean,
   topology: unknown,
-): ConstructDepKind | string | undefined {
+): string | undefined {
   if (kind !== "plasmid") return kind;
   if (hasParents) return "construct";
   return String(topology ?? "").trim().toLowerCase() === "linear" ? "part" : kind;
@@ -276,7 +276,7 @@ export function buildConstructDepGraph(
   const ensureNode = (
     note: ConstructDepNote | null,
     fallbackPath: string,
-    fallbackKind: ConstructDepKind | string,
+    fallbackKind: string,
     missing = false,
   ): ConstructDepNode => {
     const path = (note?.path ?? fallbackPath ?? "").trim();
@@ -661,7 +661,7 @@ function legacyIdForPath(rawPath: string): string {
   return `dep-${slug || "node"}`;
 }
 
-function defaultKindForNote(note: ConstructDepNote): ConstructDepKind | string {
+function defaultKindForNote(note: ConstructDepNote): string {
   if (note.kind) return note.kind;
   if (note.operationKind || note.operationOutput || (note.operationInputs?.length ?? 0) > 0) {
     return "operation";
@@ -670,7 +670,7 @@ function defaultKindForNote(note: ConstructDepNote): ConstructDepKind | string {
   return "plasmid";
 }
 
-function guessInputKind(note: ConstructDepNote | null): ConstructDepKind | string {
+function guessInputKind(note: ConstructDepNote | null): string {
   if (!note) return "part";
   return defaultKindForNote(note);
 }

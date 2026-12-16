@@ -138,7 +138,7 @@ function matchesPreviousVerificationStarter(existing: string, generated: string)
   const lines = existing.split("\n");
   const expected = generated.split("\n");
   return lines.length === expected.length && lines.every((line, i) => {
-    const key = /^  (effective_\w+): /.exec(expected[i])?.[1];
+    const key = /^ {2}(effective_\w+): /.exec(expected[i])?.[1];
     const digest = key && PREVIOUS_VERIFICATION_LINES.get(key);
     if (!digest) return line === expected[i];
     return line.startsWith(`  ${key}: `) && sha256HexFromBytes(new TextEncoder().encode(line)) === digest;

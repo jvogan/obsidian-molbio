@@ -1071,7 +1071,7 @@ export class MolBioGraphIndex extends IndexBase<ConnectionsVaultFacts> {
         // revision. Evict first, then resolve source_note from the new bytes.
         this.perFileCache.evict(path);
         try {
-          sidecarFm = (await this.perFileCache.getOrExtract(this.app, sidecar as TFile, {
+          sidecarFm = (await this.perFileCache.getOrExtract(this.app, sidecar, {
             includeContent: false,
           })).frontmatter;
         } catch {
@@ -1081,8 +1081,8 @@ export class MolBioGraphIndex extends IndexBase<ConnectionsVaultFacts> {
           return;
         }
       } else {
-        sidecarFm = (this.app.metadataCache.getFileCache(sidecar as TFile)
-          ?.frontmatter ?? null) as Record<string, unknown> | null;
+        sidecarFm = (this.app.metadataCache.getFileCache(sidecar)
+          ?.frontmatter ?? null);
       }
       const sourcePath = sourceNoteFromSidecarFm(sidecarFm, this.app, sidecar.path);
       if (!sourcePath) {

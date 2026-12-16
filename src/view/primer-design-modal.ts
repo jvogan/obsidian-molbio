@@ -587,14 +587,14 @@ export class PrimerDesignModal extends MolBioModal {
     const pairLabel = designModeRow.createEl("label", { cls: "molbio-primer-mode-label" });
     const pairRadio = pairLabel.createEl("input", {
       attr: { type: "radio", name: "design-mode", value: "pair" },
-    }) as HTMLInputElement;
+    });
     pairRadio.checked = this.designMode === "pair";
     pairLabel.appendText(" Primer pair (PCR)");
 
     const singleLabel = designModeRow.createEl("label", { cls: "molbio-primer-mode-label" });
     const singleRadio = singleLabel.createEl("input", {
       attr: { type: "radio", name: "design-mode", value: "single" },
-    }) as HTMLInputElement;
+    });
     singleRadio.checked = this.designMode === "single";
     singleLabel.appendText(" Single primer (sequencing)");
 
@@ -608,7 +608,7 @@ export class PrimerDesignModal extends MolBioModal {
 
     const featureRadio = modeLabel.createEl("input", {
       attr: { type: "radio", name: "primer-mode", value: "feature" },
-    }) as HTMLInputElement;
+    });
     featureRadio.checked = this.targetMode === "feature";
     modeLabel.appendText(" Feature");
 
@@ -617,7 +617,7 @@ export class PrimerDesignModal extends MolBioModal {
     });
     const rangeRadio = rangeLabel.createEl("input", {
       attr: { type: "radio", name: "primer-mode", value: "range" },
-    }) as HTMLInputElement;
+    });
     rangeRadio.checked = this.targetMode === "range";
     rangeLabel.appendText(" Custom range");
 
@@ -637,7 +637,7 @@ export class PrimerDesignModal extends MolBioModal {
         type: "checkbox",
         "aria-label": "Primers at the region ends",
       },
-    }) as HTMLInputElement;
+    });
     endpointToggle.checked = this.primersAtRegionEnds;
     endpointLabel.appendText(" Primers at the region ends");
     endpointToggle.addEventListener("change", () => {
@@ -686,7 +686,7 @@ export class PrimerDesignModal extends MolBioModal {
         "aria-valuetext": `${this.targetTm} °C`,
         "aria-description": "Target primer melting temperature in degrees Celsius",
       },
-    }) as HTMLInputElement;
+    });
     tmSlider.value = String(this.targetTm);
 
     const syncTmSliderProgress = (): void => {
@@ -737,7 +737,7 @@ export class PrimerDesignModal extends MolBioModal {
           "Allowed difference between each primer's Tm and the target Tm — " +
           "widen this if the design returns no candidates.",
       },
-    }) as HTMLInputElement;
+    });
     tmTolInput.value = String(this.tmTolerance);
     tmRow.createSpan({ text: "°C", cls: "molbio-primer-tm-tol-unit" });
     tmTolInput.addEventListener("change", () => {
@@ -788,7 +788,7 @@ export class PrimerDesignModal extends MolBioModal {
     const psMin = psRow.createEl("input", {
       cls: "molbio-primer-input-sm molbio-primer-num",
       attr: { type: "number", min: "50", max: "50000", step: "50", "aria-label": "Minimum PCR product size" },
-    }) as HTMLInputElement;
+    });
     psMin.value = String(this.minProduct);
     psMin.addEventListener("change", () => {
       this.minProduct = parseInt(psMin.value, 10) || 100;
@@ -801,7 +801,7 @@ export class PrimerDesignModal extends MolBioModal {
     const psMax = psRow.createEl("input", {
       cls: "molbio-primer-input-sm molbio-primer-num",
       attr: { type: "number", min: "50", max: "50000", step: "50", "aria-label": "Maximum PCR product size" },
-    }) as HTMLInputElement;
+    });
     psMax.value = String(this.maxProduct);
     psMax.addEventListener("change", () => {
       this.maxProduct = parseInt(psMax.value, 10) || 3000;
@@ -816,7 +816,7 @@ export class PrimerDesignModal extends MolBioModal {
     const plMin = plRow.createEl("input", {
       cls: "molbio-primer-input-xs molbio-primer-num",
       attr: { type: "number", min: "15", max: "35", step: "1", "aria-label": "Minimum primer length" },
-    }) as HTMLInputElement;
+    });
     plMin.value = String(this.minPrimerLen);
     plMin.addEventListener("change", () => {
       this.minPrimerLen = parseInt(plMin.value, 10) || 18;
@@ -829,7 +829,7 @@ export class PrimerDesignModal extends MolBioModal {
     const plMax = plRow.createEl("input", {
       cls: "molbio-primer-input-xs molbio-primer-num",
       attr: { type: "number", min: "15", max: "35", step: "1", "aria-label": "Maximum primer length" },
-    }) as HTMLInputElement;
+    });
     plMax.value = String(this.maxPrimerLen);
     plMax.addEventListener("change", () => {
       this.maxPrimerLen = parseInt(plMax.value, 10) || 25;
@@ -847,7 +847,7 @@ export class PrimerDesignModal extends MolBioModal {
     const limit = (label: string, key: keyof PrimerDesignConstraints, max: number, scale = 1) => {
       const row = advanced.createEl("label", { text: label + " " });
       const field = row.createEl("input", { type: "number", cls: "molbio-primer-input-sm", attr: { min: "0", max: String(max), step: key === "maxTmDifference" ? "0.1" : "1" } });
-      field.value = this.constraints[key] == null ? "" : String(this.constraints[key]! * scale);
+      field.value = this.constraints[key] == null ? "" : String(this.constraints[key] * scale);
       field.addEventListener("input", () => {
         if (field.value === "") delete this.constraints[key];
         else this.constraints[key] = field.valueAsNumber / scale;
@@ -1061,7 +1061,7 @@ export class PrimerDesignModal extends MolBioModal {
     const sel = parent.createEl("select", {
       cls: "molbio-primer-feature-select",
       attr: { "aria-labelledby": featureLabelId, "aria-label": "Feature" },
-    }) as HTMLSelectElement;
+    });
 
     if (!this.plasmid.features.some((_, index) => this.isTargetFeature(index))) {
       sel.createEl("option", { text: "(no features)", value: "-1" });
@@ -1095,7 +1095,7 @@ export class PrimerDesignModal extends MolBioModal {
     const startInput = parent.createEl("input", {
       cls: "molbio-primer-range-start",
       attr: { id: startId, type: "number", min: "1", step: "1" },
-    }) as HTMLInputElement;
+    });
     startInput.value = String(this.customStart);
     startInput.addEventListener("change", () => {
       this.customStart = parseInt(startInput.value, 10) || 0;
@@ -1109,7 +1109,7 @@ export class PrimerDesignModal extends MolBioModal {
     const endInput = parent.createEl("input", {
       cls: "molbio-primer-input-sm",
       attr: { id: endId, type: "number", min: "1", step: "1" },
-    }) as HTMLInputElement;
+    });
     endInput.value = String(this.customEnd);
     endInput.addEventListener("change", () => {
       this.customEnd = parseInt(endInput.value, 10) || 0;
@@ -1685,7 +1685,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Add to map",
       cls: "molbio-primer-copy-btn molbio-primer-save-btn",
       attr: { type: "button", "aria-label": `Add primer pair ${rank} to the plasmid map` },
-    }) as HTMLButtonElement;
+    });
     saveBtn.addEventListener("click", () => {
       void withBusyButton(saveBtn, "Saving…", async () => {
         if (await this.savePairToMap(pair)) this.commitCandidate(index);
@@ -1758,7 +1758,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Save forward only",
       cls: "molbio-primer-copy-btn molbio-primer-save-lib-btn",
       attr: { type: "button", "aria-label": `Save forward primer from pair ${rank} to library` },
-    }) as HTMLButtonElement;
+    });
     saveFwdLibBtn.addEventListener("click", () => {
       const forward = this.libraryPrimer(pair.forward, forwardTail);
       const session = this.captureModalSession();
@@ -1776,7 +1776,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Save reverse only",
       cls: "molbio-primer-copy-btn molbio-primer-save-lib-btn",
       attr: { type: "button", "aria-label": `Save reverse primer from pair ${rank} to library` },
-    }) as HTMLButtonElement;
+    });
     saveRevLibBtn.addEventListener("click", () => {
       const reverse = this.libraryPrimer(pair.reverse, reverseTail);
       const session = this.captureModalSession();
@@ -1795,7 +1795,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Copy FASTA",
       cls: "molbio-primer-copy-btn molbio-primer-copy-fasta-btn",
       attr: { type: "button", "aria-label": `Copy primer pair ${rank} as FASTA` },
-    }) as HTMLButtonElement;
+    });
     copyFastaBtn.addEventListener("click", () => {
       const fasta = [
         `>fwd_${pair.forward.start}_${pair.forward.end}`,
@@ -1819,7 +1819,7 @@ export class PrimerDesignModal extends MolBioModal {
         "aria-label": "Simulate PCR with this primer pair",
         "aria-description": "Open PCR with this primer pair",
       },
-    }) as HTMLButtonElement;
+    });
     actions.insertBefore(pcrBtn, libraryDetails);
     row.createDiv({ cls: "molbio-modal-hint", text: pcrCyclingEstimate(this.polymerase, pair.forward.quality.tm, pair.reverse.quality.tm,
       pair.forward.seq.length, pair.reverse.seq.length, pair.productSize + forwardTail.length + reverseTail.length) });
@@ -1910,7 +1910,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Save to library",
       cls: "molbio-primer-copy-btn molbio-primer-save-lib-btn",
       attr: { type: "button" },
-    }) as HTMLButtonElement;
+    });
     saveLibBtn.addEventListener("click", () => {
       const session = this.captureModalSession();
       // Single-primer save-to-library must clear the
@@ -2009,7 +2009,7 @@ export class PrimerDesignModal extends MolBioModal {
       text: "Copy",
       cls: "molbio-primer-copy-btn molbio-primer-copy-inline-btn",
       attr: { type: "button", "aria-label": `Copy ${label.toLowerCase()} primer` },
-    }) as HTMLButtonElement;
+    });
     copyBtn.addEventListener("click", () => {
       this.copyToClipboard(tail + p.seq, `${label} primer copied`);
     });
@@ -2069,7 +2069,7 @@ export class PrimerDesignModal extends MolBioModal {
     ): string => {
       const strandStr = strand === "+" ? '"+"' : '"-"';
       const needsQuotes =
-        /[:{},\[\]#&*!|>'"%@`\n]/.test(name) ||
+        /[:{},[\]#&*!|>'"%@`\n]/.test(name) ||
         name !== name.trim() ||
         name.length === 0;
       const safeName = needsQuotes ? JSON.stringify(name) : name;

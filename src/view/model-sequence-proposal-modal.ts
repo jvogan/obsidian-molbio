@@ -238,7 +238,7 @@ export class ModelSequenceProposalModal extends MolBioModal {
     this.advancedEl = this.contentEl.createEl("details", {
       cls: "molbio-model-proposal-advanced",
       attr: { open: "" },
-    }) as HTMLDetailsElement;
+    });
     const advancedSummary = this.advancedEl.createEl("summary", {
       cls: "molbio-model-proposal-advanced-summary",
     });
@@ -265,7 +265,7 @@ export class ModelSequenceProposalModal extends MolBioModal {
         autocapitalize: "off",
         placeholder: '{\n  "kind": "model-sequence-proposal",\n  "model": "evo2-sequence-model",\n  "proposals": []\n}',
       },
-    }) as HTMLTextAreaElement;
+    });
     this.textareaEl.value = this.proposalText;
     this.textareaEl.addEventListener("input", () => {
       this.proposalText = this.textareaEl?.value ?? "";
@@ -631,7 +631,7 @@ export class ModelSequenceProposalModal extends MolBioModal {
         "aria-label": "Motif pattern",
         placeholder: "N-{P}-[ST]-{P}",
       },
-    }) as HTMLInputElement;
+    });
     this.motifPatternEl.addEventListener("input", () => {
       this.motifPattern = this.motifPatternEl?.value ?? "";
       this.scheduleParseAndPreview();
@@ -688,7 +688,7 @@ export class ModelSequenceProposalModal extends MolBioModal {
     const select = parent.createEl("select", {
       cls: "molbio-model-proposal-motif-select",
       attr: { "aria-label": label },
-    }) as HTMLSelectElement;
+    });
     for (const [optionValue, optionLabel] of options) {
       const option = select.createEl("option", { text: optionLabel, attr: { value: optionValue } });
       option.selected = optionValue === value;

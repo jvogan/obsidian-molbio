@@ -51,7 +51,7 @@ async function inputBytes(app: App, body: Record<string, unknown>) {
     || !/^[A-Za-z0-9+/]*={0,2}$/.test(body.ab1Base64)) invalid("ab1Base64 must contain valid base64 bytes.");
   const buffer = Buffer.from(body.ab1Base64 as string, "base64");
   checkBinaryBudget(buffer.byteLength);
-  return { bytes: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer,
+  return { bytes: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength),
     fileName: body.fileName as string, sourcePath: undefined, sourceFile: undefined };
 }
 type Plan = Awaited<ReturnType<typeof makePlan>>;

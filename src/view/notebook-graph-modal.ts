@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { captureStandaloneExportPrivacy, prepareStandaloneExport, StandaloneExportPrivacy, StandaloneExportCancelled, writeWithPrivateOwnership } from "../standalone-export-privacy";
 import { mutateSourceFrontmatter } from "../util/source-frontmatter";
 /**
@@ -1324,7 +1325,7 @@ export class NotebookGraphModal extends MolBioModal {
     const exportIcon = exportChip.createSpan({ cls: "molbio-notebook-graph-action-icon molbio-notebook-graph-export-icon" });
     setIcon(exportIcon, "image-down");
     exportChip.createSpan({ text: "Export" });
-    exportChip.addEventListener("click", () => this.exportToExcalidraw(exportChip, exportIcon));
+    exportChip.addEventListener("click", viewAction("Export notebook graph", () => this.exportToExcalidraw(exportChip, exportIcon)));
 
     // Cross-modal jump to the Operation Sankey for the
     // same lineage data. Mirrors the provenance-timeline-modal pattern:
@@ -2246,7 +2247,7 @@ export class NotebookGraphModal extends MolBioModal {
     }
     if (this.interactionKernel.hasAnimationFrame) return;
     this.lastFrameTime = performance.now();
-    this.interactionKernel.requestAnimationFrame((ts) => this.frame(ts));
+    this.interactionKernel.requestAnimationFrame(viewAction("Draw notebook graph", (ts: number) => this.frame(ts)));
   }
 
   private layoutEdges(): readonly LiveEdge[] {
@@ -2359,7 +2360,7 @@ export class NotebookGraphModal extends MolBioModal {
       // The loop paints next frame, so a static paint queued by this frame's
       // focus fade would only draw the same frame twice.
       this.interactionKernel.cancelStaticFrame();
-      this.interactionKernel.requestAnimationFrame((ts) => this.frame(ts));
+      this.interactionKernel.requestAnimationFrame(viewAction("Draw notebook graph", (ts: number) => this.frame(ts)));
     } else {
       // Settled: the last frame already fitted the final layout.
       this.autoFitActive = false;
@@ -4306,8 +4307,8 @@ class EdgeSuggestModal extends FuzzySuggestModal<LiveEdge> {
     this.setPlaceholder("Filter edges…");
   }
 
-  onOpen(): void {
-    super.onOpen?.();
+  onOpen(): void | Promise<void> {
+    const opening = super.onOpen?.();
     // A suggester has no title or close control of its own; the Edges list
     // gets both in a header row. It follows the filter in the DOM, so the
     // filter keeps first focus, and CSS draws it above.
@@ -4320,6 +4321,7 @@ class EdgeSuggestModal extends FuzzySuggestModal<LiveEdge> {
     setIcon(close, "x");
     close.addEventListener("click", () => this.close());
     this.inputEl.parentElement?.after(header);
+    return opening;
   }
 
   onClose(): void {

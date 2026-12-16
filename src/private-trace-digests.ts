@@ -10,23 +10,23 @@ import type { NotebookExportPrivateArtifactReference } from "./notebook-export-p
 
 export const PRIVATE_TRACE_COPY_OMISSION = "a copy of a private trace file";
 type TraceFile = { path: string; name?: string; basename?: string; stat?: { mtime: number; size: number }; bytes?: ArrayBuffer | Uint8Array };
-type TraceReader = (file: TraceFile) => Promise<ArrayBuffer | Uint8Array>;
+type TraceReader<F extends TraceFile> = (file: F) => Promise<ArrayBuffer | Uint8Array>;
 
 export function isExportTrace(path: string, bytes?: ArrayBuffer | Uint8Array): boolean {
   const view = bytes instanceof Uint8Array ? bytes : bytes && new Uint8Array(bytes);
   return /\.(?:ab1|abi|abif)$/i.test(path) || !!view && view[0] === 65 && view[1] === 66 && view[2] === 73 && view[3] === 70;
 }
 
-export class PrivateTraceDigests {
+export class PrivateTraceDigests<F extends TraceFile = TraceFile> {
   readonly digests: Map<string, number>;
   revisions: Record<string, string> = {};
   private readonly paths = new Set<string>();
-  private read?: TraceReader;
+  private read?: TraceReader<F>;
   private readonly frozenSizes = new Set<number>();
   constructor(
     references: readonly NotebookExportPrivateReference[],
     privateArtifacts: readonly NotebookExportPrivateArtifactReference[],
-    private readonly files: readonly TraceFile[],
+    private readonly files: readonly F[],
     resolve?: (target: string, source: string) => string | undefined,
     known: ReadonlyMap<string, number> = new Map(),
   ) {
@@ -65,13 +65,13 @@ export class PrivateTraceDigests {
   private digest(path: string, bytes: ArrayBuffer | Uint8Array): string | undefined {
     return bytes.byteLength <= MAX_ABIF_ARTIFACT_BYTES && isExportTrace(path, bytes) ? sha256HexFromBytes(bytes) : undefined;
   }
-  private candidates(size: number): TraceFile[] {
+  private candidates(size: number): F[] {
     return size <= MAX_ABIF_ARTIFACT_BYTES ? this.files.filter(file => {
       const reportedSize = file.bytes?.byteLength ?? file.stat?.size;
       return this.paths.has(file.path) && (reportedSize === size || !reportedSize);
     }) : [];
   }
-  async build(read: TraceReader, previous: Record<string, string> = {}): Promise<this> {
+  async build(read: TraceReader<F>, previous: Record<string, string> = {}): Promise<this> {
     // Initial indexing reads no binaries; only previously compared sources need a CAS recheck.
     this.read = read;
     // An omitted candidate still participates in the non-bridge snapshot CAS.
@@ -115,7 +115,7 @@ export class PrivateTraceDigests {
     const digest = this.digest(path, bytes);
     return !!digest && this.matchesRevision(`sha256:${digest}`, bytes.byteLength);
   }
-  async matchesFile(file: TraceFile, read: TraceReader): Promise<boolean> {
+  async matchesFile(file: F, read: TraceReader<F>): Promise<boolean> {
     if (!this.paths.size && !this.digests.size) return false;
     return this.matchesCurrent(file.path, await read(file));
   }

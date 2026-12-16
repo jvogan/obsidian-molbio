@@ -661,14 +661,14 @@ function appWithWriteGuard(
   const rawApp = app as Record<string, unknown>;
   const rawVault = rawApp.vault;
   if (rawVault == null || typeof rawVault !== "object") return app;
-  readVault = rawVault as typeof readVault;
+  readVault = rawVault;
 
   const rawAdapter = (rawVault as Record<string, unknown>)["adapter"];
   const guardedAdapter = rawAdapter && typeof rawAdapter === "object"
-    ? guardedObject(rawAdapter as object, "vault adapter", GUARDED_ADAPTER_WRITE_METHODS, guard)
+    ? guardedObject(rawAdapter, "vault adapter", GUARDED_ADAPTER_WRITE_METHODS, guard)
     : rawAdapter;
   const guardedVault = guardedObject(
-    rawVault as object,
+    rawVault,
     "vault",
     GUARDED_VAULT_WRITE_METHODS,
     guard,
@@ -691,7 +691,7 @@ function appWithWriteGuard(
   );
   const rawFileManager = rawApp.fileManager;
   const guardedFileManager = rawFileManager && typeof rawFileManager === "object"
-    ? guardedObject(rawFileManager as object, "fileManager", GUARDED_FILE_MANAGER_WRITE_METHODS, guard)
+    ? guardedObject(rawFileManager, "fileManager", GUARDED_FILE_MANAGER_WRITE_METHODS, guard)
     : rawFileManager;
   return guardedObject(
     rawApp,

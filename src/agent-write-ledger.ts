@@ -160,13 +160,21 @@ async function appendEvent(app: App, kind: string, value: unknown): Promise<void
   try { await write; }
   finally { if (queues.get(app.vault) === write) queues.delete(app.vault); }
 }
+type LedgerFeatureFields = { start?: unknown; end?: unknown; id?: unknown };
+interface LedgerFeatureChange {
+  originalFeature?: LedgerFeatureFields | null;
+  nextFeature?: LedgerFeatureFields | null;
+  originalIndex?: unknown;
+  nextIndex?: unknown;
+}
+
 /** Store coordinate changes without repeating unchanged feature names and qualifiers. */
 export function compactAgentChanges(changes: unknown): unknown {
   if (!changes || typeof changes !== "object" || Array.isArray(changes)) return changes;
   const result = { ...changes } as Record<string, unknown>;
   // replacement is the same bases as insertedBases, already retained for recovery.
   if ("insertedBases" in result) delete result.replacement;
-  if (Array.isArray(result.featureChanges)) result.featureChanges = result.featureChanges.map((change) => {
+  if (Array.isArray(result.featureChanges)) result.featureChanges = result.featureChanges.map((change: LedgerFeatureChange | null | undefined) => {
     if (!change?.originalFeature || !change?.nextFeature) return change;
     const { start: a, end: b, ...before } = change.originalFeature;
     const { start: c, end: d, ...after } = change.nextFeature;
@@ -198,6 +206,7 @@ export async function settleAgentWrite(app: App, pending: AgentWriteRecord, inpu
   await appendEvent(app, "molbio-agent-write", { ...input, ...(input.changes ? { changes: compactAgentChanges(input.changes) } : {}), id: pending.id, time: pending.time });
 }
 export interface AgentLedgerParseResult { records: AgentWriteRecord[]; unreadableLines: number[]; }
+type LedgerPathFields = { path?: unknown; revision?: unknown } | null;
 export function parseAgentWriteLedger(source: string): AgentLedgerParseResult {
   const records = new Map<string, AgentWriteRecord>();
   const unreadableLines: number[] = [];
@@ -218,8 +227,8 @@ export function parseAgentWriteLedger(source: string): AgentLedgerParseResult {
       } else {
         if (typeof r.id !== "string" || typeof r.time !== "string" || typeof r.actor !== "string"
           || typeof r.operation !== "string" || typeof r.summary !== "string" || !Array.isArray(r.parents) || !Array.isArray(r.targets)
-          || !r.parents.every((p: any) => p && typeof p.path === "string" && typeof p.revision === "string")
-          || !r.targets.every((t: any) => t && typeof t.path === "string" && (t.revision === undefined || typeof t.revision === "string"))) throw new Error("Invalid record");
+          || !r.parents.every((p: LedgerPathFields) => p && typeof p.path === "string" && typeof p.revision === "string")
+          || !r.targets.every((t: LedgerPathFields) => t && typeof t.path === "string" && (t.revision === undefined || typeof t.revision === "string"))) throw new Error("Invalid record");
         const { status: _status, ...record } = r;
         records.set(r.id, { ...record, ...(fence[1].endsWith("-pending") && r.committed !== true ? { status: "pending" as const } : {}) });
       }

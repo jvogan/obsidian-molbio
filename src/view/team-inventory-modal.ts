@@ -23,6 +23,7 @@ import { normalizeInventoryIdentity } from "../notebook-inventory";
 import { teamInventoryFormStocks, teamInventoryRestorableArtifact, TEAM_INVENTORY_REBIND_CONFIRM } from "../team-inventory-access";
 import { isInventoryListingKnownPath } from "../inventory-stock-constraints";
 import { buildTeamInventoryConnectTask, buildTeamInventorySubmitTask, buildTeamInventoryIntakeTask, buildTeamInventoryAcknowledgeTask, type TeamInventoryAgentTaskContext } from "../team-inventory-agent-tasks";
+import { isSelectionControl } from "./redraw-focus";
 import { MolBioModal } from "./molbio-modal";
 import { setButtonDisabledReason, setInlineStatus, setupAccessibleTablist, type AccessibleTab } from "./ui-utils";
 import type {
@@ -514,7 +515,7 @@ const OUTBOX_PHASE: Record<string, { label: string; tone: Tone }> = {
   "needs-review": { label: "Needs your review", tone: "warn" },
   abandoned: { label: "Retired after review", tone: "muted" },
 };
-const outboxPhase = (phase: string) => OUTBOX_PHASE[phase] ?? { label: phase, tone: "muted" as Tone };
+const outboxPhase = (phase: string) => OUTBOX_PHASE[phase] ?? { label: phase, tone: "muted" };
 
 const REQUEST_STATUS: Record<string, { label: string; tone: Tone }> = {
   pending: { label: "Pending", tone: "info" },
@@ -523,7 +524,7 @@ const REQUEST_STATUS: Record<string, { label: string; tone: Tone }> = {
   failed: { label: "Failed", tone: "error" },
   declined: { label: "Declined", tone: "muted" },
 };
-const requestStatus = (status: string) => REQUEST_STATUS[status] ?? { label: "Unknown", tone: "muted" as Tone };
+const requestStatus = (status: string) => REQUEST_STATUS[status] ?? { label: "Unknown", tone: "muted" };
 /** The word that starts each status in Requests from this computer, in History's tones. */
 const VAULT_MARK: Record<string, [string, Tone]> = { sent: ["Sent", "muted"], waiting: ["Waiting", "info"], accepted: ["Accepted", "ok"],
   declined: ["Declined", "muted"], conflict: ["Not applied", "warn"], failed: ["Not applied", "warn"], refused: ["Refused", "error"], unreadable: ["Refused", "error"],
@@ -1269,10 +1270,10 @@ export class TeamInventoryModal extends MolBioModal {
   }
 
   private captureFocus(): { key: string; start: number | null; end: number | null } | null {
-    const active = document.activeElement as HTMLElement | null;
+    const active = this.contentEl.ownerDocument.activeElement;
     const key = active && this.contentEl.contains(active) ? active.getAttribute("data-ti-key") : null;
     if (!key) return this.pendingFocusKey ? { key: this.pendingFocusKey, start: null, end: null } : null;
-    const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
+    const text = isSelectionControl(active) ? active : null;
     let start: number | null = null, end: number | null = null;
     try { start = text?.selectionStart ?? null; end = text?.selectionEnd ?? null; } catch { /* Not a text control. */ }
     return { key, start, end };
@@ -1286,7 +1287,7 @@ export class TeamInventoryModal extends MolBioModal {
     if (!el) return;
     // Rebuilding the panel must not move the page: focus without scrolling the dialog.
     el.focus({ preventScroll: true });
-    if (el === target && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && saved.start !== null) {
+    if (el === target && isSelectionControl(el) && saved.start !== null) {
       try { el.setSelectionRange(saved.start, saved.end ?? saved.start); } catch { /* Not a text control. */ }
     }
     if (el === target && !this.busy()) this.pendingFocusKey = null;

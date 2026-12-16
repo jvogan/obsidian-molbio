@@ -34,7 +34,7 @@
  * the lineage walker memo. The cache is shared with
  * `MolBioGraphIndex.getPerFileCache()` — see `conflicts-index.ts` for wiring.
  */
-import type { App, TFile } from "obsidian";
+import type { App, TAbstractFile, TFile } from "obsidian";
 import type { VaultFactsPerFileCache } from "./vault-facts-per-file-cache";
 import { findPrimerLibraryFile } from "./primer-library-file";
 import { parsePrimerLibrary } from "./plasmid/primer-library";
@@ -112,16 +112,14 @@ function reverseComplementSimple(seq: string): string {
  */
 async function getFrontmatter(
   app: App,
-  file: { path: string },
+  file: TFile,
   cache: VaultFactsPerFileCache | undefined,
 ): Promise<Record<string, unknown> | null> {
   if (cache) {
-    const entry = await cache.getOrExtract(app, file as any, { includeContent: false });
+    const entry = await cache.getOrExtract(app, file, { includeContent: false });
     return entry.frontmatter;
   }
-  return (app.metadataCache.getFileCache(file as any)?.frontmatter ?? null) as
-    | Record<string, unknown>
-    | null;
+  return app.metadataCache.getFileCache(file)?.frontmatter ?? null;
 }
 
 /**
@@ -133,14 +131,18 @@ async function getFrontmatter(
  */
 async function getContent(
   app: App,
-  file: { path: string },
+  file: TFile,
   cache: VaultFactsPerFileCache | undefined,
 ): Promise<string> {
   if (cache) {
-    const entry = await cache.getOrExtract(app, file as any, { includeContent: true });
+    const entry = await cache.getOrExtract(app, file, { includeContent: true });
     return entry.content ?? "";
   }
-  return app.vault.cachedRead(file as any);
+  return app.vault.cachedRead(file);
+}
+
+function isConflictFile(file: TAbstractFile | null): file is TFile {
+  return !!file && "extension" in file && typeof file.extension === "string";
 }
 
 interface ConflictScope {
@@ -177,14 +179,14 @@ export async function computeConflicts(
     if (yieldEvery && ++scanned % yieldEvery === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const fm = await getFrontmatter(app, f, cache);
     if (!fm) continue;
-    const kind = (fm as any)["molbio-kind"];
+    const kind = fm["molbio-kind"];
     const isInventory = kind === "inventory"
       || kind === "plasmid-stock"
       || kind === "strain"
       || kind === "oligo"
-      || (fm as any).kind === "inventory";
+      || fm.kind === "inventory";
     if (!isInventory) continue;
-    const id = (fm as any).id ?? (fm as any)["molbio-id"];
+    const id = fm.id ?? fm["molbio-id"];
     if (typeof id === "string" && id.trim()) inventoryIds.add(id.trim());
     inventoryIds.add(f.basename);
   }
@@ -219,7 +221,7 @@ export async function computeConflicts(
     if (yieldEvery && ++scanned % yieldEvery === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const fm = await getFrontmatter(app, f, cache);
     if (!fm) continue;
-    const parents = (fm as any)["molbio-parent-notes"];
+    const parents = fm["molbio-parent-notes"];
     if (Array.isArray(parents)) {
       for (const p of parents) {
         if (typeof p !== "string") continue;
@@ -232,9 +234,9 @@ export async function computeConflicts(
         }
       }
     }
-    const stocks = (fm as any)["inventory-stocks"]
-      ?? (fm as any).inventoryStocks
-      ?? (fm as any).inventory_stocks;
+    const stocks = fm["inventory-stocks"]
+      ?? fm.inventoryStocks
+      ?? fm.inventory_stocks;
     if (Array.isArray(stocks)) {
       for (const s of stocks) {
         if (typeof s !== "string") continue;
@@ -254,10 +256,10 @@ export async function computeConflicts(
         }
       }
     }
-    const fmKind = (fm as any)["molbio-kind"];
+    const fmKind = fm["molbio-kind"];
     if (!scope && fmKind === "plasmid") {
-      const id = typeof (fm as any)["molbio-id"] === "string"
-        ? ((fm as any)["molbio-id"] as string).trim()
+      const id = typeof fm["molbio-id"] === "string"
+        ? fm["molbio-id"].trim()
         : null;
       const idx: PlasmidIdx = { path: f.path, sequence: null };
       plasmidByKey.set(f.basename.toLowerCase(), idx);
@@ -274,13 +276,13 @@ export async function computeConflicts(
       || fmKind === "plasmid-stock"
       || fmKind === "strain"
       || fmKind === "oligo"
-      || (fm as any).kind === "inventory";
+      || fm.kind === "inventory";
     if (isInventoryItem) {
       const barcodeRaw =
-        (fm as any).barcode
-        ?? (fm as any).qr
-        ?? (fm as any).qrCode
-        ?? (fm as any).qr_code;
+        fm.barcode
+        ?? fm.qr
+        ?? fm.qrCode
+        ?? fm.qr_code;
       if (typeof barcodeRaw === "string") {
         const barcode = barcodeRaw.trim();
         if (barcode) {
@@ -326,17 +328,17 @@ export async function computeConflicts(
     if (yieldEvery && ++scanned % yieldEvery === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const fm = await getFrontmatter(app, f, cache);
     if (!fm) continue;
-    if ((fm as any)["molbio-kind"] !== "primer") continue;
-    const seqRaw = (fm as any).sequence;
+    if (fm["molbio-kind"] !== "primer") continue;
+    const seqRaw = fm.sequence;
     if (typeof seqRaw !== "string") continue;
     const primerSeq = seqRaw.trim().toUpperCase().replace(/[^ACGTN]/g, "");
     if (primerSeq.length < 8) continue;
 
     const targetRaw =
-      (fm as any).target
-      ?? (fm as any)["linked-plasmid"]
-      ?? (fm as any)["plasmid-path"]
-      ?? (fm as any).plasmid;
+      fm.target
+      ?? fm["linked-plasmid"]
+      ?? fm["plasmid-path"]
+      ?? fm.plasmid;
     if (typeof targetRaw !== "string" || !targetRaw.trim()) continue;
     const targetClean = targetRaw.trim()
       .replace(/^\[\[/, "").replace(/\]\]$/, "")
@@ -354,10 +356,10 @@ export async function computeConflicts(
     if (idx.sequence === null) {
       try {
         const pFile = app.vault.getAbstractFileByPath(idx.path);
-        if (!(pFile && "extension" in pFile)) {
+        if (!isConflictFile(pFile)) {
           idx.sequence = "";
         } else {
-          const content = await getContent(app, pFile as any, cache);
+          const content = await getContent(app, pFile, cache);
           let block = "";
           try { block = extractPlasmidBlockBody(content); } catch { /* not a plasmid note */ }
           const seqMatch = block.match(/sequence:\s*\|\s*\n([\s\S]*?)(?:\n\w[\w-]*:|$)/);
@@ -397,7 +399,7 @@ export async function computeConflicts(
     if (yieldEvery && ++scanned % yieldEvery === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const fm = await getFrontmatter(app, f, cache);
     if (!fm) continue;
-    if ((fm as any)["molbio-kind"] !== "plasmid") continue;
+    if (fm["molbio-kind"] !== "plasmid") continue;
     try {
       const content = await getContent(app, f, cache);
       let block = "";
@@ -491,7 +493,7 @@ export async function computeConflicts(
   if (!scope || scope.primerLibrary) try {
     const primersFile = findPrimerLibraryFile(app);
     if (primersFile && "extension" in primersFile) {
-      const content = await getContent(app, primersFile as any, cache);
+      const content = await getContent(app, primersFile, cache);
       const doc = parsePrimerLibrary(content);
       const primerNameBucket = new Map<string, string[]>();
       doc.primers.forEach((primer, idx) => {
@@ -721,7 +723,8 @@ export class IncrementalConflicts {
   }
 
   private recordFor(file: TFile, frontmatter: Record<string, unknown> | null, order: number): ConflictFile {
-    const identity = { path: file.path, basename: file.basename, extension: file.extension } as TFile;
+    const { path, basename, extension, name, stat, parent, vault } = file;
+    const identity: TFile = { path, basename, extension, name, stat, parent, vault };
     return { file: identity, frontmatter, keys: this.keysFor(identity, frontmatter), order };
   }
 
@@ -737,7 +740,8 @@ export class IncrementalConflicts {
         cachedRead: (file: TFile) => {
           let content = contents.get(file.path);
           if (!content) {
-            const live = this.records.has(file.path) ? app.vault.getAbstractFileByPath(file.path) as TFile : file;
+            const live = this.records.has(file.path) ? app.vault.getAbstractFileByPath(file.path) : file;
+            if (!isConflictFile(live)) throw new Error(`Note no longer available: ${file.path}`);
             contents.set(file.path, content = getContent(app, live, cache));
           }
           return content;
@@ -859,9 +863,9 @@ export class IncrementalConflicts {
     }
     for (const path of changed) {
       const file = app.vault.getAbstractFileByPath(path);
-      if (!file || !("extension" in file) || String(file.extension).toLowerCase() !== "md") continue;
+      if (!isConflictFile(file) || file.extension.toLowerCase() !== "md") continue;
       const frontmatter = await getFrontmatter(app, file, cache);
-      const record = this.recordFor(file as TFile, frontmatter, previousOrders.get(file.path) ?? this.records.get(file.path)?.order ?? this.nextOrder++);
+      const record = this.recordFor(file, frontmatter, previousOrders.get(file.path) ?? this.records.get(file.path)?.order ?? this.nextOrder++);
       this.records.set(file.path, record);
       this.allPaths.add(file.path);
       this.updateKeys(record, false);
@@ -896,7 +900,8 @@ export class IncrementalConflicts {
     result.duplicateBarcodes = [...this.duplicateBarcodes.values()].sort((a, b) => a.barcode.localeCompare(b.barcode));
     result.duplicatePlasmidBasenames = [...this.duplicateBasenames.values()].sort((a, b) => a.basename.localeCompare(b.basename));
     result.duplicatePrimerNames = this.duplicatePrimerNames;
-    result.summary.total = Object.values(result).reduce((sum, value) => sum + (Array.isArray(value) ? value.length : 0), 0);
+    const facets: unknown[] = Object.values(result);
+    result.summary.total = facets.reduce<number>((sum, value) => sum + (Array.isArray(value) ? value.length : 0), 0);
     return result;
   }
 

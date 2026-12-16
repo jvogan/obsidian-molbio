@@ -293,7 +293,7 @@ export class ExportGenBankModal extends MolBioModal {
     this.warningsEl.setAttribute("aria-live", "polite");
 
     // ── Preview pane ──────────────────────────────────────────────────────
-    contentEl.createEl("div", {
+    contentEl.createDiv({
       cls: "molbio-export-preview-label",
       text: "Preview",
     });

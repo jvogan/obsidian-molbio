@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { prepareStandaloneExport, StandaloneExportCancelled } from "../standalone-export-privacy";
 /**
  * linear-restriction-map-modal.ts — Modal wrapper for the linear restriction map.
@@ -112,13 +113,15 @@ export class LinearRestrictionMapModal extends MolBioModal {
 
     if (this.sourcePath) {
       const path = this.sourcePath;
-      contentEl.createEl("button", { text: "Simulate digest…", attr: { type: "button" } }).addEventListener("click", async () => {
+      contentEl.createEl("button", { text: "Simulate digest…", attr: { type: "button" } }).addEventListener("click", viewAction("Open digest", async () => {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) { notify.warn("The source note is unavailable."); return; }
+        const session = this.captureModalSession();
         const { DigestModal } = await import("./digest-modal");
+        if (!this.isModalSessionCurrent(session)) return;
         new DigestModal({ app: this.app, file, plasmid: this.plasmid, preselectedEnzymes: [...this.selectedEnzymes] }).open();
         this.closeNow();
-      });
+      }));
     }
 
     // Map container.
@@ -270,9 +273,9 @@ export class LinearRestrictionMapModal extends MolBioModal {
     const extHeader = extSection.createEl("button", {
       cls: "molbio-linear-rmap-ext-header",
       attr: { type: "button", "aria-expanded": "false" },
-    }) as HTMLButtonElement;
-    extHeader.createEl("span", { text: "More enzymes", cls: "molbio-linear-rmap-tier-label" });
-    const indicator = extHeader.createEl("span", { text: " \u25b6" });
+    });
+    extHeader.createSpan({ text: "More enzymes", cls: "molbio-linear-rmap-tier-label" });
+    const indicator = extHeader.createSpan({ text: " \u25b6" });
 
     const extBody = extSection.createDiv({
       cls: "molbio-linear-rmap-ext-body molbio-linear-rmap-is-collapsed",
@@ -333,8 +336,8 @@ export class LinearRestrictionMapModal extends MolBioModal {
       }
       chip.setAttribute("aria-label", `${enz.name} (${count} site${count === 1 ? "" : "s"})${enz.digestUnavailableReason ? `; recognition only; ${enz.digestUnavailableReason}` : ""}`);
 
-      chip.createEl("span", { cls: "molbio-linear-rmap-chip-name", text: enz.name });
-      chip.createEl("span", {
+      chip.createSpan({ cls: "molbio-linear-rmap-chip-name", text: enz.name });
+      chip.createSpan({
         cls: "molbio-linear-rmap-chip-count",
         text: String(count),
       });

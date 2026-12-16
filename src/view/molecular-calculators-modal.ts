@@ -99,7 +99,7 @@ export class CalculatorsModal extends MolBioModal {
     const controls = input.parentElement!.createDiv({ cls: "molbio-calc-quantity" });
     controls.appendChild(input);
     const unit = this.select(controls, unitLabel, options, initial);
-    unit.labels![0].addClass("molbio-sr-only");
+    unit.labels[0].addClass("molbio-sr-only");
     return [input, unit];
   }
 

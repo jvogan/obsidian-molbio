@@ -473,7 +473,7 @@ function numericFormatSection(code: string, value: number): string | undefined {
   if (!code) return "";
   const sections: { format: string; matches?: boolean }[] = [{ format: "" }];
   let section = sections[0];
-  for (const [token] of code.matchAll(/"[^"]*"|[\\_*][\s\S]|\[[^\[\]]*\]|[^";\\_*\[\]]+|[\s\S]/g)) {
+  for (const [token] of code.matchAll(/"[^"]*"|[\\_*][\s\S]|\[[^[\]]*\]|[^";\\_*[\]]+|[\s\S]/g)) {
     if (token === ";") {
       if (sections.length === 4) return undefined;
       section = { format: "" };

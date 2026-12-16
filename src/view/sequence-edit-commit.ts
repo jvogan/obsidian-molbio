@@ -126,7 +126,7 @@ export async function commitSequenceEditWithRevision(
 
   if (!committed) return null;
   // Assigned inside the atomic write; the cast undoes TypeScript's narrowing.
-  const written = typing as TypingRecord | undefined;
+  const written = typing;
   const revisionAfter = computeVaultRevision(committed.source);
   if (written) typingRecords.set(file.path, { ...written, revision: revisionAfter });
   else typingRecords.delete(file.path);

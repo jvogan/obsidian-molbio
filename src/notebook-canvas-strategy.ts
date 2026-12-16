@@ -958,7 +958,7 @@ function buildQcText(method: AssemblyMethod): string {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-function pickAssemblyMethod(raw: AssemblyMethod | string | undefined): AssemblyMethod {
+function pickAssemblyMethod(raw: string | undefined): AssemblyMethod {
   if (raw === "Gibson" || raw === "Ligation" || raw === "PCR" || raw === "Golden Gate") return raw;
   // String fallback for HTTP/MCP callers that pass arbitrary casings.
   const lower = String(raw ?? "").trim().toLowerCase();
@@ -976,7 +976,7 @@ function pickAssemblyMethod(raw: AssemblyMethod | string | undefined): AssemblyM
 }
 
 export function normalizeStrategyCanvasWorkbenchWorkflow(
-  raw: AssemblyMethod | string | undefined,
+  raw: string | undefined,
 ): StrategyCanvasWorkbenchWorkflow {
   const lower = String(raw ?? "").trim().toLowerCase();
   if (!lower) return "strategy";
@@ -1087,7 +1087,7 @@ export function readPrimerListFromFrontmatter(
   fm: Record<string, unknown> | null | undefined,
 ): string[] {
   if (!fm || typeof fm !== "object") return [];
-  const raw = (fm as Record<string, unknown>).primers ?? (fm as Record<string, unknown>).oligos;
+  const raw = fm.primers ?? fm.oligos;
   const out: string[] = [];
   if (Array.isArray(raw)) {
     for (const entry of raw) if (typeof entry === "string") out.push(entry.trim());
@@ -1151,9 +1151,9 @@ export function isOperationReportFrontmatter(
   fm: Record<string, unknown> | null | undefined,
 ): boolean {
   if (!fm) return false;
-  const kindRaw = (fm as Record<string, unknown>)["molbio-kind"]
-    ?? (fm as Record<string, unknown>).kind
-    ?? (fm as Record<string, unknown>).type;
+  const kindRaw = (fm)["molbio-kind"]
+    ?? fm.kind
+    ?? fm.type;
   const kind = typeof kindRaw === "string" ? kindRaw.trim().toLowerCase() : "";
   return kind === "operation-report" || kind === "molbio-operation-report";
 }

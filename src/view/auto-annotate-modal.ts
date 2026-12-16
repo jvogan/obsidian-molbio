@@ -356,7 +356,7 @@ export class AutoAnnotateModal extends MolBioModal {
       tr.createEl("td", { text: f.strand === 1 ? "+" : "−", cls: "molbio-auto-annotate-col-strand" });
       tr.createEl("td", { text: formatAutoAnnotateHitLength(f, plasmid), cls: "molbio-auto-annotate-col-length" });
       const sourceTd = tr.createEl("td", { cls: "molbio-auto-annotate-col-source" });
-      sourceTd.createEl("span", {
+      sourceTd.createSpan({
         text: isCustom ? "Custom" : "Built-in",
         cls: isCustom
           ? "molbio-source-badge molbio-source-badge--custom"
@@ -514,114 +514,108 @@ export class AutoAnnotateModal extends MolBioModal {
     let skippedMessages: string[] = [];
     let missingBlock = false;
     let wrote = false;
-    let processError: Error | null = null;
-    let stalePlasmidError: Error | null = null;
+    const errors: { stalePlasmidError?: Error; processError?: Error } = {};
     const insertedHits: FoundFeature[] = [];
 
-    try {
-      // Insert into the plasmid block via the shared LENIENT helper.
-      // insertFeatureLine (locatePlasmidBlock — lenient `[^\n]*\n`, fence-preserving,
-      // THROWS on no block) appends each feature line. A strict fence write would
-      // silently return the source UNCHANGED on CRLF / trailing-space / fence-param
-      // notes while the modal still pushed an undo entry, logged activity, and showed
-      // "Added N features", so `wrote` gates the success path: a genuine no-op cannot
-      // fabricate success.
-      await this.app.vault.process(file, (src) => {
-        let liveBody: string;
-        try {
-          liveBody = extractPlasmidBlockBody(src);
-        } catch {
-          missingBlock = true;
-          return src;
-        }
+    // Insert into the plasmid block via the shared LENIENT helper.
+    // insertFeatureLine (locatePlasmidBlock — lenient `[^\n]*\n`, fence-preserving,
+    // THROWS on no block) appends each feature line. A strict fence write would
+    // silently return the source UNCHANGED on CRLF / trailing-space / fence-param
+    // notes while the modal still pushed an undo entry, logged activity, and showed
+    // "Added N features", so `wrote` gates the success path: a genuine no-op cannot
+    // fabricate success.
+    await this.app.vault.process(file, (src) => {
+      let liveBody: string;
+      try {
+        liveBody = extractPlasmidBlockBody(src);
+      } catch {
+        missingBlock = true;
+        return src;
+      }
 
-        const parsed = parsePlasmidBlock(liveBody);
-        if (!parsed.ok) {
-          stalePlasmidError = new Error("Plasmid changed since scan; run Auto-annotate again.");
-          return src;
-        }
-        const livePlasmid = parsed.plasmid;
-        if (autoAnnotatePlasmidChangedSinceScan(plasmid, livePlasmid)) {
-          stalePlasmidError = new Error("Plasmid changed since scan; run Auto-annotate again.");
-          return src;
-        }
+      const parsed = parsePlasmidBlock(liveBody);
+      if (!parsed.ok) {
+        errors.stalePlasmidError = new Error("Plasmid changed since scan; run Auto-annotate again.");
+        return src;
+      }
+      const livePlasmid = parsed.plasmid;
+      if (autoAnnotatePlasmidChangedSinceScan(plasmid, livePlasmid)) {
+        errors.stalePlasmidError = new Error("Plasmid changed since scan; run Auto-annotate again.");
+        return src;
+      }
 
-        preApplySnapshot = liveBody;
-        let next = src;
-        const filterResult = filterAutoAnnotateHitsAgainstLiveFeatures(checkedHits, livePlasmid.features, {
-          topology: livePlasmid.topology,
-          length: livePlasmid.length,
-        });
-
-        try {
-          for (const hit of filterResult.toAdd) {
-            const source = customKeys.has(libraryFeatureKey(hit.library)) ? "custom" : "built-in";
-            const line = serializeFeatureLine({
-              ...autoAnnotateFeatureFromHit(hit, livePlasmid, source),
-              id: createMolBioId("mbf"),
-              source,
-            });
-            next = insertFeatureLine(next, line);
-          }
-        } catch (error) {
-          processError = error instanceof Error ? error : new Error(String(error));
-          return src;
-        }
-
-        skippedOverlap = filterResult.skippedOverlap;
-        skippedMessages = filterResult.skippedMessages;
-        insertedHits.splice(0, insertedHits.length, ...filterResult.toAdd);
-        wrote = next !== src;
-        if (wrote) postApplySnapshot = extractPlasmidBlockBody(next);
-        return refreshGeneratedFeatureCount(next);
+      preApplySnapshot = liveBody;
+      let next = src;
+      const filterResult = filterAutoAnnotateHitsAgainstLiveFeatures(checkedHits, livePlasmid.features, {
+        topology: livePlasmid.topology,
+        length: livePlasmid.length,
       });
 
-      if (stalePlasmidError) throw stalePlasmidError;
-      if (processError) throw processError;
-      if (!wrote) {
-        if (skippedOverlap > 0) {
-          notify.warn(skippedMessages.join(" "));
-          return;
+      try {
+        for (const hit of filterResult.toAdd) {
+          const source = customKeys.has(libraryFeatureKey(hit.library)) ? "custom" : "built-in";
+          const line = serializeFeatureLine({
+            ...autoAnnotateFeatureFromHit(hit, livePlasmid, source),
+            id: createMolBioId("mbf"),
+            source,
+          });
+          next = insertFeatureLine(next, line);
         }
-        if (missingBlock) {
-          notify.warn(`Couldn't add features to ${plasmid.name} — no plasmid block found in this note.`);
-          return;
-        }
+      } catch (error) {
+        errors.processError = error instanceof Error ? error : new Error(String(error));
+        return src;
+      }
+
+      skippedOverlap = filterResult.skippedOverlap;
+      skippedMessages = filterResult.skippedMessages;
+      insertedHits.splice(0, insertedHits.length, ...filterResult.toAdd);
+      wrote = next !== src;
+      if (wrote) postApplySnapshot = extractPlasmidBlockBody(next);
+      return refreshGeneratedFeatureCount(next);
+    });
+
+    const { stalePlasmidError, processError } = errors;
+    if (stalePlasmidError) throw stalePlasmidError;
+    if (processError) throw processError;
+    if (!wrote) {
+      if (skippedOverlap > 0) {
+        notify.warn(skippedMessages.join(" "));
+        return;
+      }
+      if (missingBlock) {
         notify.warn(`Couldn't add features to ${plasmid.name} — no plasmid block found in this note.`);
         return;
       }
-
-      // Apply succeeded — record the snapshot so Cmd-Z restores the
-      // pre-apply state in one shot. We push AFTER vault.process so a
-      // failed write doesn't leave a misleading undo entry.
-      if (undoStack && preApplySnapshot !== null && postApplySnapshot !== null) {
-        undoStack.push(file.path, {
-          description: `Auto-annotate (${insertedHits.length} feature${insertedHits.length === 1 ? "" : "s"})`,
-          snapshot: preApplySnapshot,
-          expectedSnapshot: postApplySnapshot,
-          timestamp: new Date().toISOString(),
-        });
-      }
-
-      logActivity(this.app, file, "auto-annotate",
-        `Added ${insertedHits.length} ${insertedHits.length === 1 ? "feature" : "features"}: ${insertedHits.map((f) => f.library.name).join(", ")}`,
-      );
-
-      // Surface the IoU-skipped count alongside the added count
-      // so the user understands why their checkbox total may not match the
-      // applied total. We only mention skipped when it's non-zero to avoid
-      // cluttering the common case.
-      const addedMsg = `Added ${insertedHits.length} feature${insertedHits.length === 1 ? "" : "s"} to ${plasmid.name}.`;
-      const skippedMsg = skippedOverlap > 0
-        ? ` ${skippedMessages.join(" ")}`
-        : "";
-      notify.ok(addedMsg + skippedMsg);
-    } catch (err) {
-      // Re-throw so the caller (tryApply wrapper) can show inline error +
-      // Retry. We skip the toast here to avoid a redundant signal — the
-      // inline error region carries the message and the retry CTA.
-      throw err;
+      notify.warn(`Couldn't add features to ${plasmid.name} — no plasmid block found in this note.`);
+      return;
     }
+
+    // Apply succeeded — record the snapshot so Cmd-Z restores the
+    // pre-apply state in one shot. We push AFTER vault.process so a
+    // failed write doesn't leave a misleading undo entry.
+    if (undoStack && preApplySnapshot !== null && postApplySnapshot !== null) {
+      undoStack.push(file.path, {
+        description: `Auto-annotate (${insertedHits.length} feature${insertedHits.length === 1 ? "" : "s"})`,
+        snapshot: preApplySnapshot,
+        expectedSnapshot: postApplySnapshot,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    const logFailed = () => { notify.warn("Features added, but their activity entry could not be recorded."); };
+    Promise.resolve(logActivity(this.app, file, "auto-annotate",
+      `Added ${insertedHits.length} ${insertedHits.length === 1 ? "feature" : "features"}: ${insertedHits.map((f) => f.library.name).join(", ")}`,
+    )).then(saved => { if (saved === false) logFailed(); }, logFailed);
+
+    // Surface the IoU-skipped count alongside the added count
+    // so the user understands why their checkbox total may not match the
+    // applied total. We only mention skipped when it's non-zero to avoid
+    // cluttering the common case.
+    const addedMsg = `Added ${insertedHits.length} feature${insertedHits.length === 1 ? "" : "s"} to ${plasmid.name}.`;
+    const skippedMsg = skippedOverlap > 0
+      ? ` ${skippedMessages.join(" ")}`
+      : "";
+    notify.ok(addedMsg + skippedMsg);
   }
 
   private cancelPendingRowMount(): void {

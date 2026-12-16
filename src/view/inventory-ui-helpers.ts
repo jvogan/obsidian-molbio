@@ -477,7 +477,7 @@ export function parseInventoryTransactionMarkdown(
   path?: string,
 ): ParsedInventoryTransaction | null {
   if (typeof markdown !== "string" || !markdown.trim()) return null;
-  const fmMatch = markdown.match(/^﻿?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  const fmMatch = markdown.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!fmMatch) return null;
   const fmBlock = fmMatch[1];
   const body = fmMatch[2] ?? "";

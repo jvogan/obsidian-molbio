@@ -39,6 +39,8 @@
  *     materialized regardless of intersection state.
  */
 
+import { observeAction } from "../view/observe-action";
+import { safeErrorMessage } from "../util/safe-error";
 import { featureDisplayKey, resolveDisplayedFeatureIndex } from "./feature-display-identity";
 import type { LinearLayout, LinearRow, FeatureSegment, LinearRestrictionSite, OrfSegment, RowPrimerBindingSite, RowBookmark } from "./linear-layout";
 import { layoutFeatureSegments } from "./linear-layout";
@@ -1360,7 +1362,7 @@ interface VirtualizationHooks {
 }
 
 interface ClickScrollSnapshotItem {
-  el: HTMLElement;
+  el: Element;
   top: number;
   left: number;
 }
@@ -1424,10 +1426,11 @@ function createClickScrollRestoreController(ownerDocument: Document | null): Cli
         });
       }
     }
-    if (ownerDocument) {
-      ownerDocument.addEventListener("pointerdown", onUserScrollIntent, { once: true, passive: true, capture: true });
+    const gestureDocument = snapshot[0]?.el.ownerDocument ?? ownerDocument;
+    if (gestureDocument) {
+      gestureDocument.addEventListener("pointerdown", onUserScrollIntent, { once: true, passive: true, capture: true });
       cancelDisposers.add(() => {
-        ownerDocument.removeEventListener("pointerdown", onUserScrollIntent, { capture: true });
+        gestureDocument.removeEventListener("pointerdown", onUserScrollIntent, { capture: true });
       });
     }
     const maybeCleanupCancelListeners = (): void => {
@@ -2002,7 +2005,7 @@ interface RowDragMetric {
 /**
  * Options for `renderLinearSequence` that extend rendering behaviour beyond the layout.
  */
-export interface RenderLinearOptions {
+export interface RenderLinearOptions<EditResult extends void | Promise<void> = void | Promise<void>> {
   /**
    * Obsidian `App` reference. Right-click
    * delete needs a themed confirm dialog (replacing the native browser
@@ -2068,7 +2071,7 @@ export interface RenderLinearOptions {
    * Called when the user chooses to create a durable reverse-complement note
    * from the selected range.
    */
-  onCreateReverseComplementSelection?: (sequence: string, absStart: number, absEnd: number) => void;
+  onCreateReverseComplementSelection?: (sequence: string, absStart: number, absEnd: number) => EditResult;
   /**
    * Show a forward (+1 from the selected 5'→3' sequence) translation for the current selection.
    */
@@ -2083,15 +2086,15 @@ export interface RenderLinearOptions {
   /** Open an edit-feature modal for the right-clicked feature. */
   onEditFeature?: (feature: import("./types").Feature, yamlIndex: number) => void;
   /** Delete the right-clicked feature (after two-click confirmation). */
-  onDeleteFeature?: (feature: import("./types").Feature, yamlIndex: number) => void;
+  onDeleteFeature?: (feature: import("./types").Feature, yamlIndex: number) => EditResult;
   /** Duplicate the right-clicked feature (append _copy). */
-  onDuplicateFeature?: (feature: import("./types").Feature, yamlIndex: number) => void;
+  onDuplicateFeature?: (feature: import("./types").Feature, yamlIndex: number) => EditResult;
   /** Change the color of the right-clicked feature to `newColor`. */
-  onChangeFeatureColor?: (feature: import("./types").Feature, yamlIndex: number, newColor: string) => void;
+  onChangeFeatureColor?: (feature: import("./types").Feature, yamlIndex: number, newColor: string) => EditResult;
   /** Nudge the start or end of the right-clicked feature by `delta` bases. */
-  onNudgeFeatureLinear?: (feature: import("./types").Feature, yamlIndex: number, which: "start" | "end", delta: number) => void;
+  onNudgeFeatureLinear?: (feature: import("./types").Feature, yamlIndex: number, which: "start" | "end", delta: number) => EditResult;
   /** Reverse the strand of the right-clicked feature (1→−1, −1→1, 0→0). */
-  onReverseFeatureStrand?: (feature: import("./types").Feature, yamlIndex: number) => void;
+  onReverseFeatureStrand?: (feature: import("./types").Feature, yamlIndex: number) => EditResult;
   /** Translate a feature and show the caller-owned result UI. */
   onTranslateFeature?: (feature: import("./types").Feature, yamlIndex: number) => void;
   /** Create a primer from a feature's sequence when supported by the caller. */
@@ -2102,7 +2105,7 @@ export interface RenderLinearOptions {
    * new proposed 1-based absolute plasmid position. The caller is responsible
    * for clamping/wrapping and persisting the change.
    */
-  onResizeFeature?: (feature: import("./types").Feature, yamlIndex: number, which: "start" | "end", newAbsPos: number) => void;
+  onResizeFeature?: (feature: import("./types").Feature, yamlIndex: number, which: "start" | "end", newAbsPos: number) => EditResult;
   /**
    * Show a transient toast message to the user.
    * Caller provides the implementation (e.g. `new Notice(msg)`).
@@ -2315,9 +2318,33 @@ const linearRenderDisposers = new WeakMap<HTMLElement, () => void>();
 export function renderLinearSequence(
   container: HTMLElement,
   layout: LinearLayout,
-  renderOpts: RenderLinearOptions = {},
+  options: RenderLinearOptions = {},
 ): (() => void) {
   linearRenderDisposers.get(container)?.();
+
+  function sequenceAction<Args extends unknown[]>(
+    label: string,
+    action: (...args: Args) => void | Promise<unknown>,
+  ): (...args: Args) => void {
+    return observeAction(action, error => {
+      const message = `${label} failed: ${safeErrorMessage(error)}`;
+      if (!renderDisposed && options.onNotice) options.onNotice(message);
+      else console.warn("[molbio]", message);
+    });
+  }
+
+  // Menus, keyboard shortcuts and drag handles share these callbacks. Observe
+  // their promises once here without changing options reused by another mount.
+  const renderOpts: RenderLinearOptions<void> = {
+    ...options,
+    onCreateReverseComplementSelection: options.onCreateReverseComplementSelection && sequenceAction("Create reverse-complement note", options.onCreateReverseComplementSelection),
+    onNudgeFeatureLinear: options.onNudgeFeatureLinear && sequenceAction("Nudge feature", options.onNudgeFeatureLinear),
+    onReverseFeatureStrand: options.onReverseFeatureStrand && sequenceAction("Reverse feature strand", options.onReverseFeatureStrand),
+    onDuplicateFeature: options.onDuplicateFeature && sequenceAction("Duplicate feature", options.onDuplicateFeature),
+    onChangeFeatureColor: options.onChangeFeatureColor && sequenceAction("Change feature color", options.onChangeFeatureColor),
+    onDeleteFeature: options.onDeleteFeature && sequenceAction("Delete feature", options.onDeleteFeature),
+    onResizeFeature: options.onResizeFeature && sequenceAction("Resize feature", options.onResizeFeature),
+  };
 
   // Clear previous content.
   while (container.firstChild) {
@@ -4098,7 +4125,7 @@ export function renderLinearSequence(
     if (!selection || !renderOpts.onCreateReverseComplementSelection) return;
     renderOpts.onCreateReverseComplementSelection(selection.subseq, selection.absStart, selection.absEnd);
   });
-  actionBarNodes.reverseComplementBtn.addEventListener("click", async () => {
+  actionBarNodes.reverseComplementBtn.addEventListener("click", sequenceAction("Reverse-complement selection", async () => {
     const selection = getSelectionSnapshot();
     if (!selection || !renderOpts.app || !renderOpts.onApplySequenceEdit) return;
     const accepted = await confirmDialog(renderOpts.app, {
@@ -4107,12 +4134,12 @@ export function renderLinearSequence(
       confirmText: "Reverse-complement",
       cancelText: "Cancel",
     });
-    if (accepted) await renderOpts.onApplySequenceEdit({
+    if (accepted && !renderDisposed && root.isConnected) await renderOpts.onApplySequenceEdit({
       intent: "reverse-complement-range",
       absStart: selection.absStart,
       absEnd: selection.absEnd,
     });
-  });
+  }));
   actionBarNodes.translateBtn.addEventListener("click", () => {
     if (activeTranslationIntent) {
       activeTranslationIntent = null;
@@ -4247,7 +4274,7 @@ export function renderLinearSequence(
     const isWrappingRange = layout.plasmid.topology === "circular" && layout.rangeStart > layout.rangeEnd;
     const add = (section: string, label: string, enabled: boolean, action: () => void | Promise<void>): void => {
       menu.addItem((item) => item.setSection(section).setTitle(label).setDisabled(!enabled).onClick(() => {
-        if (!renderDisposed && root.isConnected) void action();
+        if (!renderDisposed && root.isConnected) sequenceAction(label, action)();
       }));
     };
     for (const section of ["Edit", "Copy", "Create"] as const) {
@@ -4273,7 +4300,7 @@ export function renderLinearSequence(
             confirmText: "Reverse-complement",
             cancelText: "Cancel",
           });
-          if (accepted) await renderOpts.onApplySequenceEdit({
+          if (accepted && !renderDisposed && root.isConnected) await renderOpts.onApplySequenceEdit({
             intent: "reverse-complement-range",
             absStart: selected.absStart,
             absEnd: selected.absEnd,
@@ -4372,6 +4399,7 @@ export function renderLinearSequence(
           title: "Delete feature?", message: featureDeleteMessage(feature),
           confirmText: "Delete", cancelText: "Cancel", destructive: true,
         });
+        if (renderDisposed || !root.isConnected) return;
         root.focus({ preventScroll: true });
         if (accepted) renderOpts.onDeleteFeature(feature, yamlIndex);
       });
@@ -4489,7 +4517,7 @@ export function renderLinearSequence(
     e.preventDefault();
     actionBarNodes.editApplyBtn.click();
   });
-  actionBarNodes.editApplyBtn.addEventListener("click", async () => {
+  actionBarNodes.editApplyBtn.addEventListener("click", sequenceAction("Apply sequence edit", async () => {
     if (actionBarUpdateRaf !== 0) {
       // A keystroke may still be waiting on its frame: flush it so the commit
       // never uses a stale preview/intent.
@@ -4522,7 +4550,7 @@ export function renderLinearSequence(
       applyEditBusy = false;
       if (!renderDisposed) updateActionBar();
     }
-  });
+  }));
 
   if (renderOpts.initialSelection && sharedActionPanelState?.selectedFeatureKey) {
     const restoredSnap = getSelectionSnapshot(false);
@@ -4813,7 +4841,7 @@ export function renderLinearSequence(
           if (idx === undefined) continue;
           if (renderDisposed) continue;
           if (targetEl.isConnected === false) continue;
-          const rowContainer = rowContainers[idx] ?? (targetEl.classList?.contains("molbio-seq-row") ? (targetEl.parentElement as HTMLElement | null) : targetEl);
+          const rowContainer = rowContainers[idx] ?? (targetEl.classList?.contains("molbio-seq-row") ? (targetEl.parentElement) : targetEl);
           if (rowContainer && rowContainer.isConnected === false) continue;
 
           const rowEl = rowInteractionCache[idx]?.rowEl
@@ -6587,9 +6615,9 @@ export function renderLinearSequence(
   // inherits the mono-safe .molbio-seq-selected styling. (ORF boxes and other
   // translation chrome remain passive: only .molbio-seq-aa-char is actionable.)
   root.addEventListener("click", (e) => {
-    const aaEl = (e.target as HTMLElement).closest?.(
+    const aaEl = (e.target as HTMLElement).closest?.<HTMLElement>(
       ".molbio-seq-aa-char",
-    ) as HTMLElement | null;
+    );
     if (!aaEl) return;
     selectAminoAcidCodon(aaEl);
   });
@@ -6598,9 +6626,9 @@ export function renderLinearSequence(
   // Tab enters once, Arrow keys move residue-by-residue, and Enter/Space selects
   // the same codon range as a pointer click.
   root.addEventListener("keydown", (e: KeyboardEvent) => {
-    const aaEl = (e.target as HTMLElement).closest?.(
+    const aaEl = (e.target as HTMLElement).closest?.<HTMLElement>(
       ".molbio-seq-aa-char",
-    ) as HTMLElement | null;
+    );
     if (!aaEl) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -6687,7 +6715,7 @@ export function renderLinearSequence(
     e.preventDefault();
 
     let clickedOffset: number | null = null;
-    const baseChar = target.closest(".molbio-seq-base-char") as HTMLElement | null;
+    const baseChar = target.closest<HTMLElement>(".molbio-seq-base-char");
     if (baseChar?.dataset.rangeOffset) {
       const parsed = Number(baseChar.dataset.rangeOffset);
       if (!isNaN(parsed)) clickedOffset = parsed;
@@ -6706,7 +6734,7 @@ export function renderLinearSequence(
       return estimateOffsetFromClientX(e.clientX, left, width, row.rangeOffset, row.bases.length);
     };
     if (clickedOffset == null) {
-      const laneStrip = target.closest(".molbio-seq-bases, .molbio-seq-complement-bases") as HTMLElement | null;
+      const laneStrip = target.closest<HTMLElement>(".molbio-seq-bases, .molbio-seq-complement-bases");
       const stripEl = laneStrip ?? (Number.isFinite(rowIdx) ? rowInteractionCache[rowIdx]?.baseStripEl ?? null : null);
       if (stripEl && row) {
         const rect = stripEl.getBoundingClientRect();
@@ -7200,7 +7228,7 @@ export function renderLinearSequence(
       const hi = Math.max(shiftAnchorBoundary!, shiftHeadBoundary) - 1;
       const options = { keyboardExtension: true };
       if (shiftHeadBoundary === shiftAnchorBoundary) {
-        const caret = clampOrWrap(shiftAnchorBoundary!);
+        const caret = clampOrWrap(shiftAnchorBoundary);
         applySelection(caret, caret, { ...options, kind: "cursor" });
       } else if (hi >= total) {
         applySelection(lo, total - 1, { ...options, wrapTail: { lo: 0, hi: hi % total } });
@@ -8257,7 +8285,7 @@ function renderRow(
   clearSelectionFromUserGesture: () => void,
   isFeatureDrivenSelectionActive: () => boolean,
   isFirstRow = false,
-  renderOpts: RenderLinearOptions = {},
+  renderOpts: RenderLinearOptions<void> = {},
   vHooks?: VirtualizationHooks,
   /** off-DOM canvas pool for recycling canvas elements across virtualize/materialize cycles. */
   canvasPool?: HTMLCanvasElement[],
@@ -10420,7 +10448,7 @@ function buildFeatureTrack(
   row: LinearRow,
   layout: LinearLayout,
   applySelection: (start: number, end: number, opts?: { kind?: "cursor" | "range" }) => void,
-  renderOpts: RenderLinearOptions = {},
+  renderOpts: RenderLinearOptions<void> = {},
   metrics: LinearRenderMetrics = resolveLinearRenderMetrics(renderOpts),
   canvasEl?: HTMLCanvasElement,
   featureDisposers?: Set<() => void>,
@@ -11418,7 +11446,7 @@ function wireResizeHandle(
   yamlIndex: number,
   which: "start" | "end",
   layout: LinearLayout,
-  opts: RenderLinearOptions,
+  opts: RenderLinearOptions<void>,
 ): () => void {
   const isCircular = layout.plasmid.topology === "circular";
   const resizeContext = { length: layout.plasmid.length, topology: layout.plasmid.topology };
@@ -11433,13 +11461,13 @@ function wireResizeHandle(
     e.stopPropagation(); // Don't trigger feature box click
     e.preventDefault();
 
-    const featureBox = handle.closest(".molbio-seq-feature-box") as HTMLElement | null;
+    const featureBox = handle.closest<HTMLElement>(".molbio-seq-feature-box");
     if (!featureBox) return;
 
     const startX = e.clientX;
 
     // Measure char width — canvas rows first, then DOM span, then 8px fallback.
-    const rowContainer = handle.closest(".molbio-seq-row-container") as HTMLElement | null;
+    const rowContainer = handle.closest<HTMLElement>(".molbio-seq-row-container");
     let charWidth = rowContainer ? getCanvasCharWidth(rowContainer) : NaN;
     if (isNaN(charWidth)) {
       const baseSpan = rowContainer?.querySelector(".molbio-seq-base-char") as HTMLElement | null;
@@ -11466,7 +11494,7 @@ function wireResizeHandle(
 
     const doc = handle.ownerDocument;
     const startPosition = keyboardPosition;
-    const root = featureBox.closest(".molbio-seq-root") as HTMLElement | null;
+    const root = featureBox.closest<HTMLElement>(".molbio-seq-root");
     const isInlineLayout = featureBox.classList.contains("molbio-seq-feature-box--inline");
     const dragRowIdx = Number.parseInt(rowContainer?.dataset.rowIdx ?? "", 10);
     const sourceSegments = layoutFeatureSegments(layout, feature, yamlIndex);
@@ -11526,7 +11554,7 @@ function wireResizeHandle(
     const addGhost = (seg: FeatureSegment, container: HTMLElement | null): void => {
       const rowEl = container?.querySelector(".molbio-seq-row") as HTMLElement | null;
       if (!rowEl) return;
-      const track = rowEl.querySelector(".molbio-seq-feature-track") as HTMLElement | null;
+      const track = rowEl.querySelector<HTMLElement>(".molbio-seq-feature-track");
       // A row with no features has no track. Inline layout has no free strip
       // to borrow there, so that row shows no copy.
       if (!track && isInlineLayout) return;
@@ -11545,7 +11573,7 @@ function wireResizeHandle(
         if (!track) {
           // No track to borrow: sit on the row's ruler strip, which is empty
           // of bases, so the copy never covers a base letter.
-          const ruler = rowEl.querySelector(".molbio-seq-ruler") as HTMLElement | null;
+          const ruler = rowEl.querySelector<HTMLElement>(".molbio-seq-ruler");
           const strip = ruler && ruler.offsetHeight > 0 ? ruler.offsetHeight : 0;
           const barHeight = Math.round(featureBox.getBoundingClientRect().height) || FEATURE_TRACK_MIN_TARGET_PX;
           ghost.style.top = `${ruler?.offsetTop ?? 2}px`;
@@ -11886,7 +11914,7 @@ function resolveRowSelectionTarget(
   clientY: number,
 ): ResolvedRowSelectionTarget | null {
   const strips = selectionStrips(lane);
-  const baseChar = target.closest(".molbio-seq-base-char") as HTMLElement | null;
+  const baseChar = target.closest<HTMLElement>(".molbio-seq-base-char");
   if (baseChar?.dataset.rangeOffset) {
     const parsed = Number(baseChar.dataset.rangeOffset);
     const strip = strips.find((candidate) => candidate.stripEl.contains(baseChar));
@@ -12024,7 +12052,8 @@ function attachRowSelection(
   // (NaN when the press is outside the base-selection band).
   let pendingBandPress: { select: () => void; rangeOffset: number; void: boolean } | null = null;
   let activePointerId: number | null = null;
-  let documentDragListenersAttached = false;
+  let dragDocument: Document | null = null;
+  let stopDragMigration: (() => void) | undefined;
   let selectionDisposed = false;
   let dragEdgeScrollReady = false;
   let clickScrollSnapshot: ClickScrollSnapshotItem[] | null = null;
@@ -12036,9 +12065,10 @@ function attachRowSelection(
   };
 
   function captureClickScrollSnapshot(target: HTMLElement): ClickScrollSnapshotItem[] {
+    const document = target.ownerDocument;
     const snapshot: ClickScrollSnapshotItem[] = [];
-    const seen = new Set<HTMLElement>();
-    const push = (el: HTMLElement): void => {
+    const seen = new Set<Element>();
+    const push = (el: Element): void => {
       if (seen.has(el)) return;
       seen.add(el);
       snapshot.push({ el, top: el.scrollTop, left: el.scrollLeft });
@@ -12057,13 +12087,11 @@ function attachRowSelection(
     const sourceView = target.closest(".markdown-source-view");
     const previewView = target.closest(".markdown-preview-view");
     const viewContent = target.closest(".view-content");
-    if (sourceView instanceof HTMLElement) push(sourceView);
-    if (previewView instanceof HTMLElement) push(previewView);
-    if (viewContent instanceof HTMLElement) push(viewContent);
+    if (sourceView) push(sourceView);
+    if (previewView) push(previewView);
+    if (viewContent) push(viewContent);
     const docScroller = document.scrollingElement;
-    if (docScroller instanceof HTMLElement) {
-      push(docScroller);
-    }
+    if (docScroller) push(docScroller);
     return snapshot;
   }
 
@@ -12128,9 +12156,8 @@ function attachRowSelection(
     const cachedMetric = findDragMetricByClientY(clientY);
     if (cachedMetric) return cachedMetric;
     if (!vHooks || !dragScrollEl || !dragMetrics) return null;
-    const hit = document.elementFromPoint(clientX, clientY);
-    if (!(hit instanceof HTMLElement)) return null;
-    const rowContainer = hit.closest(".molbio-seq-row-container") as HTMLElement | null;
+    const hit = rowEl.ownerDocument.elementFromPoint(clientX, clientY);
+    const rowContainer = hit?.closest<HTMLElement>(".molbio-seq-row-container");
     if (!rowContainer || !vHooks.root.contains(rowContainer)) return null;
     const idx = Number(rowContainer.dataset.rowIdx);
     if (!Number.isFinite(idx) || idx < 0 || idx >= vHooks.layout.rows.length) return null;
@@ -12207,13 +12234,9 @@ function attachRowSelection(
       );
       if (movedPx >= 6) dragEdgeScrollReady = true;
     }
-    if (!dragScrollEl) {
-      const scrollCandidate =
-        activeSelectionLane.stripEl.closest(".molbio-seq-container")
-        ?? activeSelectionLane.stripEl.closest(".cm-scroller")
-        ?? activeSelectionLane.stripEl.parentElement;
-      dragScrollEl = scrollCandidate instanceof HTMLElement ? scrollCandidate : null;
-    }
+    dragScrollEl ??= activeSelectionLane.stripEl.closest<HTMLElement>(".molbio-seq-container")
+      ?? activeSelectionLane.stripEl.closest<HTMLElement>(".cm-scroller")
+      ?? activeSelectionLane.stripEl.parentElement;
     const scrollEl = dragScrollEl;
     // Lazily collect row drag metrics only once the pointer actually crosses the drag threshold.
     if (!dragMetrics && scrollEl) {
@@ -12282,7 +12305,10 @@ function attachRowSelection(
   const scheduleDragMove = (moveEvt: { clientX: number; clientY: number }): void => {
     pendingMovePoint = { clientX: moveEvt.clientX, clientY: moveEvt.clientY };
     if (dragMoveRaf !== 0) return;
-    dragMoveRaf = requestAnimationFrame(flushPendingDragMove);
+    const view = dragDocument?.defaultView;
+    dragMoveRaf = view && view !== window && typeof view.requestAnimationFrame === "function"
+      ? view.requestAnimationFrame(flushPendingDragMove)
+      : requestAnimationFrame(flushPendingDragMove);
   };
 
   const voidBandPressPastThreshold = (moveEvt: { clientX: number; clientY: number }): void => {
@@ -12307,8 +12333,20 @@ function attachRowSelection(
   };
 
   const cleanupDocumentDragListeners = (): void => {
-    if (!documentDragListenersAttached) return;
-    documentDragListenersAttached = false;
+    const document = dragDocument;
+    if (!document) return;
+    dragDocument = null;
+    const view = document.defaultView;
+    if (dragMoveRaf !== 0) {
+      if (view && view !== window && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(dragMoveRaf);
+      else cancelAnimationFrame(dragMoveRaf);
+      dragMoveRaf = 0;
+    }
+    stopDragMigration?.();
+    stopDragMigration = undefined;
+    view?.removeEventListener("blur", onDocCancel);
+    view?.removeEventListener("pagehide", onDocCancel);
+    rowEl.removeEventListener("lostpointercapture", onCaptureLost);
     document.removeEventListener("pointermove", onDocMove);
     document.removeEventListener("pointerup", onDocUp);
     document.removeEventListener("pointercancel", onDocCancel);
@@ -12334,13 +12372,11 @@ function attachRowSelection(
   };
 
   const onDocUp = (upEvt?: PointerEvent | MouseEvent): void => {
+    if (!dragDocument) return;
+    if (upEvt && "pointerId" in upEvt && activePointerId !== null && upEvt.pointerId !== activePointerId) return;
     const wasDragActivated = dragActivated;
     if (upEvt) voidBandPressPastThreshold(upEvt);
     cleanupDocumentDragListeners();
-    if (dragMoveRaf !== 0) {
-      cancelAnimationFrame(dragMoveRaf);
-      dragMoveRaf = 0;
-    }
     releasePointerCapture();
     if (pendingMovePoint) {
       // May still turn a band press into a drag, which anchors it.
@@ -12384,8 +12420,16 @@ function attachRowSelection(
   };
 
   const onDocCancel = (): void => {
+    if (!dragDocument) return;
     if (pendingBandPress) pendingBandPress.void = true;
+    cancelClickScrollRestores(true);
+    clickScrollSnapshot = null;
+    pendingMovePoint = null;
     onDocUp();
+  };
+
+  const onCaptureLost = (evt: PointerEvent): void => {
+    if (activePointerId === evt.pointerId) onDocCancel();
   };
 
   const onDocKeyDown = (keyEvt: KeyboardEvent): void => {
@@ -12399,13 +12443,9 @@ function attachRowSelection(
     dragEdgeScrollReady = false;
     const hadActiveGesture = dragStartPoint !== null
       || dragActivated
-      || documentDragListenersAttached
+      || dragDocument !== null
       || activePointerId !== null;
     cleanupDocumentDragListeners();
-    if (dragMoveRaf !== 0) {
-      cancelAnimationFrame(dragMoveRaf);
-      dragMoveRaf = 0;
-    }
     pendingMovePoint = null;
     pendingBandPress = null;
     dragStartPoint = null;
@@ -12430,7 +12470,7 @@ function attachRowSelection(
     evt: PointerEvent | MouseEvent,
     mode: "pointer" | "mouse",
   ): void => {
-    if (selectionDisposed) return;
+    if (selectionDisposed || dragDocument) return;
     if (evt.button !== 0) return;
     const target = evt.target as HTMLElement;
     const selectedBar = target.closest<HTMLElement>(".molbio-seq-feature-box--track.is-selected");
@@ -12447,7 +12487,7 @@ function attachRowSelection(
     const selectionTarget = Number.isFinite(directOffset) && directLine && directStrip
       ? {
         rangeOffset: directOffset,
-        laneKind: directBase!.classList.contains("molbio-seq-complement-char") ? "bottom" as const : "top" as const,
+        laneKind: directBase.classList.contains("molbio-seq-complement-char") ? "bottom" as const : "top" as const,
         lineEl: directLine,
         stripEl: directStrip,
       }
@@ -12515,27 +12555,35 @@ function attachRowSelection(
     dragActivated = false;
     dragEdgeScrollReady = false;
     dragMetrics = null;
-    const scrollCandidate =
-      activeSelectionLane.stripEl.closest(".molbio-seq-container")
-      ?? activeSelectionLane.stripEl.closest(".cm-scroller")
-      ?? activeSelectionLane.stripEl.parentElement;
-    dragScrollEl = scrollCandidate instanceof HTMLElement ? scrollCandidate : null;
     if (mode === "pointer") {
       const pointerId = Number((evt as PointerEvent).pointerId);
       activePointerId = Number.isFinite(pointerId) ? pointerId : null;
       if (activePointerId !== null) {
         try { rowEl.setPointerCapture(activePointerId); } catch { /* synthetic events may not register pointer ids */ }
       }
-      document.addEventListener("pointermove", onDocMove);
+    }
+    attachDocumentDragListeners(mode, false);
+  };
+
+  function attachDocumentDragListeners(mode: "pointer" | "mouse", bandOnly: boolean): void {
+    // A row may move to a different document between gestures. Keep the
+    // original owner for cleanup even after the host has adopted the row.
+    const document = rowEl.ownerDocument;
+    dragDocument = document;
+    stopDragMigration = rowEl.onWindowMigrated?.(onDocCancel);
+    document.defaultView?.addEventListener("blur", onDocCancel);
+    document.defaultView?.addEventListener("pagehide", onDocCancel);
+    if (mode === "pointer") {
+      rowEl.addEventListener("lostpointercapture", onCaptureLost);
+      document.addEventListener("pointermove", bandOnly ? onBandPressMove : onDocMove);
       document.addEventListener("pointerup", onDocUp);
       document.addEventListener("pointercancel", onDocCancel);
     } else {
-      document.addEventListener("mousemove", onDocMoveMouse);
+      document.addEventListener("mousemove", bandOnly ? onBandPressMove : onDocMoveMouse);
       document.addEventListener("mouseup", onDocUp);
     }
     if (pendingBandPress) document.addEventListener("keydown", onDocKeyDown, true);
-    documentDragListenersAttached = true;
-  };
+  }
 
   function anchorSelectionAt(rangeOffset: number): void {
     selState.anchorOffset = rangeOffset;
@@ -12556,21 +12604,11 @@ function attachRowSelection(
     mode: "pointer" | "mouse",
     select: () => void,
   ): void {
-    cleanupDocumentDragListeners();
     pendingBandPress = { select, rangeOffset: Number.NaN, void: false };
     dragStartPoint = { clientX: evt.clientX, clientY: evt.clientY };
     dragActivated = false;
     armPassiveClearClickSuppression(selState);
-    if (mode === "pointer") {
-      document.addEventListener("pointermove", onBandPressMove);
-      document.addEventListener("pointerup", onDocUp);
-      document.addEventListener("pointercancel", onDocCancel);
-    } else {
-      document.addEventListener("mousemove", onBandPressMove);
-      document.addEventListener("mouseup", onDocUp);
-    }
-    document.addEventListener("keydown", onDocKeyDown, true);
-    documentDragListenersAttached = true;
+    attachDocumentDragListeners(mode, true);
   }
 
   const onRowPointerDown = (e: PointerEvent): void => {
@@ -14042,6 +14080,8 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
     if (overflowPopoverClosed) return;
     overflowPopoverClosed = true;
     overflowGeometryOpen = false;
+    overflowObserver?.disconnect();
+    overflowObserver = null;
     removeOverflowGeometryListeners();
     overflowPopover.hidden = true;
     enabledOverflowItems().forEach((item) => { item.tabIndex = -1; });
@@ -14055,12 +14095,9 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
   };
   const openOverflowPopover = (focusFirst: boolean): void => {
     if (overflowDisposed || moreBtn.disabled || enabledOverflowItems().length === 0) return;
-    if (overflowDocument !== bar.ownerDocument) {
-      overflowObserver?.disconnect();
-      overflowDocument = bar.ownerDocument;
-      overflowWindow = overflowDocument.defaultView ?? window;
-      overflowObserver?.observe(overflowDocument.body, { childList: true, subtree: true });
-    }
+    const document = bar.ownerDocument;
+    overflowDocument = document;
+    overflowWindow = document.defaultView ?? window;
     overflowGeometryOpen = true;
     overflowPopoverClosed = false;
     overflowPopover.hidden = false;
@@ -14070,6 +14107,17 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
     removeOverflowListeners();
     updateOverflowGeometry();
     if (overflowPopover.hidden || !overflowGeometryOpen) return;
+    // Only an open menu has outside listeners to release if the bar vanishes.
+    const Observer = overflowWindow !== window ? overflowWindow.MutationObserver : MutationObserver;
+    const observer = new Observer((records) => {
+      if (overflowObserver !== observer) return;
+      const ownerRemoved = records.some((record) => Array.from(record.removedNodes ?? []).some((node) =>
+        node === bar || node.contains(bar)
+      ));
+      if (ownerRemoved || !bar.isConnected) closeOverflowPopover();
+    });
+    overflowObserver = observer;
+    overflowObserver.observe(document.body, { childList: true, subtree: true });
     const isOverflowTarget = (target: EventTarget | null): boolean => isOverflowClusterTarget(target);
     outsideOverflowPointerDown = (ev: Event) => {
       if (!isOverflowTarget(ev.target)) closeOverflowPopover();
@@ -14145,19 +14193,6 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
       closeOverflowPopover(isOverflowClusterTarget(overflowDocument.activeElement));
     });
   }, true);
-
-  overflowObserver = new MutationObserver((records) => {
-    const ownerRemoved = records.some((record) => Array.from(record.removedNodes ?? []).some((node) =>
-      node === bar || node.contains(bar)
-    ));
-    if (ownerRemoved || !bar.isConnected) {
-      closeOverflowPopover();
-      overflowObserver?.disconnect();
-    }
-  });
-  if (document.body) {
-    overflowObserver.observe(document.body, { childList: true, subtree: true });
-  }
 
   const editSheet = document.createElement("div");
   editSheet.className = "molbio-seq-edit-sheet";
@@ -14457,8 +14492,6 @@ function buildSequenceActionBar(): SequenceActionBarNodes {
     rowFitObserver = null;
     closeOverflowPopover(false);
     bar.removeEventListener("focusout", onBarFocusOut);
-    overflowObserver?.disconnect();
-    overflowObserver = null;
   };
 
   return {

@@ -1,6 +1,7 @@
 /** Resolve note references against an incrementally maintained set of vault paths. */
 
-export type VaultPathResolution = string | "unresolved" | "ambiguous";
+/** Vault path on success, or the literal "unresolved" or "ambiguous". */
+export type VaultPathResolution = string;
 
 export type VaultPathIdentityLookup = (reference: string) => readonly string[];
 

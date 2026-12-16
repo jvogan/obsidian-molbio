@@ -291,7 +291,7 @@ export function canonicalAlignmentFromPairwise(
       + "provide referenceStart explicitly for local alignment results.",
     );
   }
-  const resolvedReferenceStart = referenceStart as number;
+  const resolvedReferenceStart = referenceStart;
   const alignedReference = referenceIsA ? result.alignedA : result.alignedB;
   const alignedObserved = referenceIsA ? result.alignedB : result.alignedA;
   if (typeof alignedReference !== "string" || typeof alignedObserved !== "string") {
@@ -587,7 +587,7 @@ function analyzeCds(
     );
     if (frameDelta !== 0 || crossesFrameshift) continue;
     if (!complete) continue;
-    const observedCodon = codonColumns.map((column) => column!.observedBase).join("");
+    const observedCodon = codonColumns.map((column) => column.observedBase).join("");
     const affectedByIndel = eventAffectedCodons.has(codonIndex);
     const indeterminateByIndel = indeterminateEventCodons.has(codonIndex);
     if (affectedByIndel && !indeterminateByIndel) continue;

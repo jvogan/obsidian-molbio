@@ -402,7 +402,7 @@ export function buildNativeCloningRun<
     contentFingerprint,
     runWitness,
     report,
-  }) as NativeCloningRun<Parameters, Result>;
+  });
 }
 
 /**

@@ -163,14 +163,14 @@ async function boxStocks(app: App, index: InventoryStockIndex, boxes: readonly B
     if (note.ordinary) return false;
     const entry = index.get(note.path);
     const recovered = [entry?.claims, ...entry?.alternateClaims ?? []].filter(claim => !!claim);
-    const claims = recovered.filter(claim => claim!.unknownBox || Object.keys(claim!.location).length
-      || !recovered.some(candidate => Object.keys(candidate!.location).length));
+    const claims = recovered.filter(claim => claim.unknownBox || Object.keys(claim.location).length
+      || !recovered.some(candidate => Object.keys(candidate.location).length));
     // A damaged note with a known box cannot occupy a different box. Unknown container fields
     // still refuse: recovery must not guess whether the note belongs to this move.
     if (note.readFailure || !claims.length) return true;
-    return claims.some(claim => claim!.unknownBox || !claim!.location.box || boxes.some(box =>
-      (["freezer", "shelf", "box"] as const).every(key => !normalizeInventoryIdentity(claim!.location[key] ?? "")
-        || normalizeInventoryIdentity(claim!.location[key]) === normalizeInventoryIdentity(box[key] ?? ""))));
+    return claims.some(claim => claim.unknownBox || !claim.location.box || boxes.some(box =>
+      (["freezer", "shelf", "box"] as const).every(key => !normalizeInventoryIdentity(claim.location[key] ?? "")
+        || normalizeInventoryIdentity(claim.location[key]) === normalizeInventoryIdentity(box[key] ?? ""))));
   });
   const malformedLocation = skipped.find(note => note.locationField);
   if (malformedLocation) throw new Error(malformedLocation.reason);
@@ -216,18 +216,24 @@ async function writeHistory(app: App, histories: History[]): Promise<void> {
 }
 
 /** Replaying either direction is idempotent, including a crash between a note and its history. */
-async function apply(app: App, path: string, record: BoxMoveJournal, source: string, direction: "finish" | "undo", stockIndex: InventoryStockIndex): Promise<void> {
+async function apply(
+  app: App, path: string, record: BoxMoveJournal, source: string, direction: "finish" | "undo",
+  stockIndex: InventoryStockIndex, reviewedFile: TFile,
+): Promise<void> {
+  const journal = reviewedFile ?? app.vault.getAbstractFileByPath(path);
+  if (!(journal instanceof TFile)) throw new Error(`${path} changed. Reopen move recovery.`);
+  const { size, mtime, ctime } = journal.stat ?? {};
+  const sameJournal = () => journal.path === path && app.vault.getAbstractFileByPath(path) === journal
+    && journal.stat?.size === size && journal.stat?.mtime === mtime && journal.stat?.ctime === ctime;
   const states = await inspectBoxMove(app, record);
   const conflict = states.find((state) => state.state === "changed" || state.state === "unreadable");
   if (conflict) throw new Error(`${conflict.path} ${conflict.state === "changed" ? "changed" : "cannot be read"}. Nothing else was moved.`);
   await validateBoxes(app, record, stockIndex);
   await checkHistory(app, record.targets.flatMap((target) => [...target.history, ...target.undoHistory]));
   const assertJournal = async () => {
-    const file = app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || computeVaultRevision(await app.vault.read(file)) !== computeVaultRevision(source)) {
+    if (!sameJournal() || await app.vault.read(journal) !== source || !sameJournal()) {
       throw new Error(`${path} changed. Reopen move recovery.`);
     }
-    return file;
   };
   await prepareInventoryStockOwnership(app.vault, record.targets.map(target =>
     parseInventoryItemMarkdown(direction === "finish" ? target.after : target.before, target.path)));
@@ -249,7 +255,10 @@ async function apply(app: App, path: string, record: BoxMoveJournal, source: str
   const final = await inspectBoxMove(app, record);
   if (final.some((state) => state.state !== (direction === "finish" ? "new" : "old"))) throw new Error("Box contents changed during the move. Reopen move recovery.");
   await validateBoxes(app, record, stockIndex);
-  await app.vault.delete(await assertJournal());
+  await assertJournal();
+  // The final read can yield to a rename, replacement or write.
+  if (await app.vault.read(journal) !== source || !sameJournal()) throw new Error(`${path} changed. Reopen move recovery.`);
+  await app.vault.delete(journal);
 }
 
 /** No team box-move command exists: in a team vault both box-move entry points refuse and say what to do instead. */
@@ -313,8 +322,8 @@ export async function moveInventoryBox(app: App, preview: readonly InventoryItem
     await ensureFolder(app, INVENTORY_TRANSACTIONS_FOLDER);
     const path = journalPath(operationId);
     const source = JSON.stringify(record);
-    await writeMoveNote(path, () => app.vault.create(path, source));
-    try { await apply(app, path, record, source, "finish", stockIndex); }
+    const journal = await writeMoveNote(path, () => app.vault.create(path, source));
+    try { await apply(app, path, record, source, "finish", stockIndex, journal); }
     catch (error) {
       console.error("[molbio] box move paused", error);
       const detail = error instanceof BoxMoveWriteError || error instanceof BoxMoveStateError ? ` ${error.message}` : "";
@@ -342,11 +351,13 @@ export async function recoverBoxMove(app: App, path: string, reviewedSource: str
       if (direction === "undo") record.undoPaths = states.filter((state) => state.state === "new").map((state) => state.path);
       const next = JSON.stringify(record);
       await app.vault.process(file, (current) => {
-        if (computeVaultRevision(current) !== computeVaultRevision(reviewedSource)) throw new Error("Move journal changed. Reopen move recovery.");
+        if (file.path !== path || app.vault.getAbstractFileByPath(path) !== file || current !== reviewedSource) {
+          throw new Error("Move journal changed. Reopen move recovery.");
+        }
         return next;
       });
       reviewedSource = next;
     }
-    await apply(app, path, record, reviewedSource, direction, stockIndex);
+    await apply(app, path, record, reviewedSource, direction, stockIndex, file);
   }, writtenKeys);
 }

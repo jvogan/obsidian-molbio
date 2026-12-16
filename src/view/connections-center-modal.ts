@@ -1,3 +1,4 @@
+import { viewAction } from "./view-action";
 import { notebookNodeTitle } from "../notebook-graph";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { localDateTime } from "../util/local-date.ts";
@@ -960,7 +961,7 @@ export class ConnectionsCenterModal extends MolBioModal {
       metadataCache?: { getFileCache?: (file: TFile) => { frontmatter?: unknown } | null };
     }).metadataCache;
     const frontmatter = file instanceof TFile && metadataCache?.getFileCache
-      ? metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined
+      ? metadataCache.getFileCache(file)?.frontmatter
       : undefined;
     return noteDisplayName({ path, frontmatter, constructName }).title;
   }
@@ -1464,7 +1465,7 @@ export class ConnectionsCenterModal extends MolBioModal {
     // Pass the chip + icon span so the export
     // method can show an is-loading state (spinner + disabled) during the
     // async write. Idempotency: re-clicks while loading are a no-op.
-    exportChip.addEventListener("click", () => this.exportToExcalidraw(exportChip, exportIcon));
+    exportChip.addEventListener("click", viewAction("Export connections", () => this.exportToExcalidraw(exportChip, exportIcon)));
 
     // "Show in Inventory" jump chip.
     // Mirrors the plasmid view's chip — hidden via display:none when the
@@ -1768,7 +1769,7 @@ export class ConnectionsCenterModal extends MolBioModal {
       const file = this.app.vault.getAbstractFileByPath(this.input.targetPath);
       if (file instanceof TFile) {
         const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter
-          ?? null) as Record<string, unknown> | null;
+          ?? null);
         let raw: unknown = undefined;
         for (const key of STOCK_KEYS) {
           if (fm?.[key] != null) { raw = fm[key]; break; }
@@ -2465,12 +2466,12 @@ export class ConnectionsCenterModal extends MolBioModal {
           const inOther = !!file && file === otherPath;
           const ev = detail();
           if (properties.length) {
-            ev.createEl("span", {
+            ev.createSpan({
               text: namedInWording(properties, inOther ? "other" : file && file === node.path ? "self" : "file"),
               cls: "molbio-connections-detail-evidence-key",
             });
           } else if (inOther) {
-            ev.createEl("span", { text: "In the linked note", cls: "molbio-connections-detail-evidence-key" });
+            ev.createSpan({ text: "In the linked note", cls: "molbio-connections-detail-evidence-key" });
           }
           if (file && !inOther) {
             const link = ev.createEl("button", {
@@ -4427,7 +4428,7 @@ export class ConnectionsCenterModal extends MolBioModal {
     if (raw === "semantic" && !this.smartConnections.isInstalled()) {
       return null;
     }
-    return raw as LensKey;
+    return raw;
   }
 
   private restoreScalarsFromSettings(): void {
@@ -4466,7 +4467,7 @@ export class ConnectionsCenterModal extends MolBioModal {
       if (saved.activeLens === "semantic" && !this.smartConnections.isInstalled()) {
         this.activeLens = "all";
       } else {
-        this.activeLens = saved.activeLens as LensKey;
+        this.activeLens = saved.activeLens;
       }
     }
     // Only carry positions across sessions when target path matches; sparse
@@ -4528,7 +4529,7 @@ export class ConnectionsCenterModal extends MolBioModal {
         if (k === targetPath) continue;
         if (typeof v !== "string") continue;
         if (!(LENS_ORDER as readonly string[]).includes(v)) continue;
-        next[k] = v as ConnectionsLens | "all" | "semantic";
+        next[k] = v;
       }
     }
     next[targetPath] = activeLens;
@@ -5110,7 +5111,7 @@ export function groupEdgesByNote(incoming: readonly ConnectionsEdge[], outgoing:
     const blocks = relations.flatMap((relation) => {
       const mine = edges.filter((edge) => plainWords(edge.relation) === relation);
       const proven = mine.filter(proves), bare = mine.filter((edge) => !proves(edge));
-      if (!proven.length) return [{ relations: [relation], files: [], stamps: [] } as EvidenceBlock];
+      if (!proven.length) return [{ relations: [relation], files: [], stamps: [] }];
       const files = new Map<string | null, string[]>();
       for (const edge of proven) {
         const found = edge.evidence!;

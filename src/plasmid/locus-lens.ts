@@ -14,7 +14,7 @@ export interface LocusLensRange {
   endBp: number;
 }
 
-export interface LocusLensSegment extends LocusLensRange {}
+export type LocusLensSegment = LocusLensRange;
 
 export interface LocusLensWindow extends LocusLensRange {
   centerBp: number;

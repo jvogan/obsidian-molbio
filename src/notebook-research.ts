@@ -302,7 +302,7 @@ export interface ResearchNoteBuildResult {
 export interface ResearchObjectCreationInput extends Omit<ResearchObject, "createdAt" | "updatedAt" | "sensitivity" | "private"> {
   createdAt?: string;
   updatedAt?: string;
-  sensitivity?: ResearchSensitivity | string;
+  sensitivity?: string;
   private?: boolean;
 }
 
@@ -546,7 +546,7 @@ function frontmatterString(value: unknown): string | undefined {
 
 /** Normalize user-facing sensitivity labels without accepting arbitrary
  * strings into the typed research-object model. */
-export function normalizeResearchSensitivity(value: ResearchSensitivity | string | undefined): ResearchSensitivity | undefined {
+export function normalizeResearchSensitivity(value: string | undefined): ResearchSensitivity | undefined {
   if (typeof value !== "string") return undefined;
   const clean = value.trim().toLowerCase();
   if ((RESEARCH_SENSITIVITY_VALUES as readonly string[]).includes(clean)) return clean as ResearchSensitivity;

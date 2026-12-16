@@ -442,8 +442,8 @@ function buildSvgOverlay(
     const duplicated = seenBaseIdx.has(bp.index);
     let node = duplicated ? undefined : cache.bases.get(bp.index);
     if (!node) {
-      const g = document.createElementNS(svgNS, "g") as SVGGElement;
-      const text = document.createElementNS(svgNS, "text") as SVGTextElement;
+      const g = document.createElementNS(svgNS, "g");
+      const text = document.createElementNS(svgNS, "text");
       g.classList.add("molbio-chrom-base", qualityToClass(bp.quality));
       text.setAttribute("text-anchor", "middle");
       text.setAttribute("class", `molbio-chrom-base-letter molbio-chrom-base-${bp.base}`);
@@ -484,8 +484,8 @@ function buildSvgOverlay(
     const tick = layout.ticks[i];
     let node = cache.ticks.get(i);
     if (!node) {
-      const g = document.createElementNS(svgNS, "g") as SVGGElement;
-      const line = document.createElementNS(svgNS, "line") as SVGLineElement;
+      const g = document.createElementNS(svgNS, "g");
+      const line = document.createElementNS(svgNS, "line");
       line.setAttribute("y1", String(TICK_LABEL_Y));
       line.setAttribute("class", "molbio-chrom-tick");
       g.appendChild(line);
@@ -497,7 +497,7 @@ function buildSvgOverlay(
     setAttrIfChanged(node.line, "y2", String(traceHeight));
     if (visibleTickLabels.has(tick)) {
       if (!node.label) {
-        const label = document.createElementNS(svgNS, "text") as SVGTextElement;
+        const label = document.createElementNS(svgNS, "text");
         label.setAttribute("text-anchor", "middle");
         label.setAttribute("class", "molbio-chrom-tick-label");
         label.textContent = tick.label;
@@ -716,7 +716,7 @@ export function renderChromatogram(
 
   // ── SVG overlay for base letters and ticks ───────────────────────────────
   const svgNS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(svgNS, "svg") as SVGSVGElement;
+  const svg = document.createElementNS(svgNS, "svg");
   svg.classList.add("molbio-chrom-overlay");
   svg.setAttribute("width",  String(canvasWidth));
   svg.setAttribute("height", String(traceHeight));
@@ -787,7 +787,7 @@ export function updateChromatogram(
   traceLineWidth?: number,
 ): void {
   const colors = resolveBaseColors(canvas);
-  const container = canvas.parentElement as HTMLElement | null;
+  const container = canvas.parentElement;
   if (container) {
     container.style.width = `${canvasWidth}px`;
     container.style.height = `${traceHeight}px`;

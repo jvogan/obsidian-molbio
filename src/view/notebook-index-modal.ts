@@ -1,3 +1,4 @@
+import { reportViewFailure, viewAction } from "./view-action";
 import { prepareStandaloneExport, writeWithPrivateOwnership, StandaloneExportCancelled } from "../standalone-export-privacy";
 import { findLibraryAnnotationUpdates } from "../plasmid/library-annotation-updates";
 import { renderLibraryAnnotationReview, reviewLibraryAnnotationRepair } from "./library-annotation-review";
@@ -115,6 +116,7 @@ import {
   type ClassifiedKind,
 } from "../notebook-classify";
 import { exportRootsFromPaths, isDefaultScopePath, isLegacyProvenanceSidecarPath } from "../vault-scope";
+import type { VaultScopeHost } from "../vault-scope";
 import { getVaultNoteIndex, withoutRepresentedTraces, type VaultNoteIndex, type VaultNoteIndexEntry } from "../vault-note-index";
 import type { VisualizeHubModalPlugin } from "./visualize-hub-modal";
 import { normalizeNotebookSearchQuery, normalizeNotebookSearchText, sortByNotebookRank, type NotebookSearchFields } from "./search-rank";
@@ -978,7 +980,7 @@ export class NotebookIndexModal extends MolBioModal {
     super.open();
   }
 
-  async onOpen(): Promise<void> {
+  onOpen(): void {
     super.onOpen();
     this.offNoteIndex?.();
     this.offNoteIndex = null;
@@ -1008,7 +1010,7 @@ export class NotebookIndexModal extends MolBioModal {
     this.tableBodyDelegationAttached = false;
     this.renderedRowsByPath.clear();
     this.buildUi();
-    void this.startScan(scanGeneration, scanController, modalSession);
+    this.startScan(scanGeneration, scanController, modalSession).catch(error => reportViewFailure("Scan notebook", error));
   }
 
   onClose(): void {
@@ -1209,7 +1211,7 @@ export class NotebookIndexModal extends MolBioModal {
         ? await this.noteIndex.ensureReady().then(() => this.noteIndex!.query({
           includeExports: true,
           excludeShareExports: true,
-          includeUiFixtures: Boolean((globalThis as any).__molbioIncludeUiFixtures),
+          includeUiFixtures: Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures),
         }).length)
       : this.app.vault.getFiles().length;
     if (!this.isCurrentScan(generation, controller, session)) return;
@@ -1371,15 +1373,15 @@ export class NotebookIndexModal extends MolBioModal {
     if (this.noteIndex) {
       await this.noteIndex.ensureReady();
       this.includeExports = this.noteIndex.includeExports;
-      const includeUiFixtures = Boolean((globalThis as any).__molbioIncludeUiFixtures);
+      const includeUiFixtures = Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures);
       indexEntries = this.noteIndex.query({ includeExports: true, includeUiFixtures, excludeShareExports: true });
       files = indexEntries.map((entry) => entry.file);
       exportRoots = this.noteIndex.getExportRoots();
     } else {
-      files = this.app.vault.getFiles() as TFile[];
+      files = this.app.vault.getFiles();
       exportRoots = exportRootsFromPaths(files.map((file) => file.path));
     }
-    const includeUiFixtures = Boolean((globalThis as any).__molbioIncludeUiFixtures);
+    const includeUiFixtures = Boolean((globalThis as VaultScopeHost).__molbioIncludeUiFixtures);
     const notebookTemplatesFolder = entryTemplatesFolder(this.app);
     const scopeOptions = { excludeShareExports: true, exportRoots, notebookTemplatesFolder };
     const recheckAttachmentInScope = (file: TFile, link: string): boolean => {
@@ -1502,7 +1504,7 @@ export class NotebookIndexModal extends MolBioModal {
       }
 
       const cache = this.app.metadataCache.getFileCache(file);
-      let fm = (indexedEntry?.frontmatter ?? cache?.frontmatter) as Record<string, unknown> | undefined;
+      let fm: Record<string, unknown> | undefined = indexedEntry?.frontmatter ?? cache?.frontmatter;
       let content = "";
       if (ext === "md" || ext === "canvas") {
         if (indexedEntry?.notebookRelevant === false) continue;
@@ -2137,7 +2139,7 @@ export class NotebookIndexModal extends MolBioModal {
         placeholder: "Search notes and attachment names…",
         "aria-label": "Search Notebook",
       },
-    }) as HTMLInputElement;
+    });
     const applySearch = rafDebounce(() => {
       if (!search.isConnected) return;
       this.query = normalizeNotebookSearchQuery(search.value);
@@ -2268,7 +2270,7 @@ export class NotebookIndexModal extends MolBioModal {
     const staleLabel = toggles.createEl("label", { cls: "molbio-notebook-checkbox" });
     const stale = staleLabel.createEl("input", {
       attr: { type: "checkbox", name: "molbio-notebook-stale" },
-    }) as HTMLInputElement;
+    });
     this.staleCheckbox = stale;
     staleLabel.createSpan({ text: "Needs metadata sync" });
     stale.addEventListener("change", () => {
@@ -2285,7 +2287,7 @@ export class NotebookIndexModal extends MolBioModal {
     });
     const exportsToggle = exportsLabel.createEl("input", {
       attr: { type: "checkbox", name: "molbio-notebook-exports" },
-    }) as HTMLInputElement;
+    });
     exportsToggle.checked = this.includeExports;
     this.exportsToggle = exportsToggle;
     this.exportsCountEl = exportsLabel.createSpan({ text: `Include exports (${this.excludedExportCount})` });
@@ -2978,7 +2980,7 @@ export class NotebookIndexModal extends MolBioModal {
     label.createSpan({ text: labelText });
     const select = label.createEl("select", {
       attr: { name: `molbio-notebook-${labelText.toLowerCase().replace(/[^a-z0-9]+/g, "-")}` },
-    }) as HTMLSelectElement;
+    });
     for (const value of values) {
       select.createEl("option", { value, text: this.filterOptionLabel(value) });
     }
@@ -3087,7 +3089,7 @@ export class NotebookIndexModal extends MolBioModal {
     this.tableBody.addEventListener("keydown", (ev) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
-      const tr = target.closest("tr.molbio-notebook-row") as HTMLElement | null;
+      const tr = target.closest<HTMLElement>("tr.molbio-notebook-row");
       if (!tr) return;
       // Only the focusable row itself owns these shortcuts. Nested buttons keep
       // their native Enter/Space activation; preventing default on a bubbled
@@ -3680,7 +3682,7 @@ export class NotebookIndexModal extends MolBioModal {
     if (this.activeTab === "research" || this.activeTab === "projects") this.renderResearchEvidenceSummary(this.tabIntroEl);
     const laneStats = this.laneStats(this.activeTab);
     if (laneStats) {
-      const stats = this.tabIntroEl.createEl("span", {
+      const stats = this.tabIntroEl.createSpan({
         cls: "molbio-notebook-lane-stats",
         attr: { title: this.scopeNote() },
       });
@@ -3924,7 +3926,7 @@ export class NotebookIndexModal extends MolBioModal {
     });
     btn.createEl("strong", { text: card.label });
     if (card.desc) {
-      btn.createEl("span", { text: card.desc });
+      btn.createSpan({ text: card.desc });
       btn.setAttribute("aria-label", `${card.label}: ${card.desc}`);
     }
     btn.addEventListener("click", () => {
@@ -4002,14 +4004,14 @@ export class NotebookIndexModal extends MolBioModal {
       const displayName = this.operationDisplayName(op.name);
       const title = card.createEl("strong", { text: displayName });
       title.setAttribute("aria-label", op.name);
-      const desc = card.createEl("span", { text: op.description });
+      const desc = card.createSpan({ text: op.description });
       desc.setAttribute("aria-label", op.description);
       const chips = card.createDiv({ cls: "molbio-notebook-operation-chips" });
       chips.createSpan({ text: op.requiresWrites ? "Write" : "Read", cls: `molbio-notebook-operation-chip${op.requiresWrites ? " is-write" : ""}` });
       chips.createSpan({ text: hasActivePlasmid ? "Ready" : "Needs note", cls: `molbio-notebook-operation-chip${hasActivePlasmid ? " is-ready" : ""}` });
       const actions = card.createDiv({ cls: "molbio-notebook-operation-actions" });
       const copy = actions.createEl("button", { text: "Copy", attr: { type: "button", "aria-label": `Copy operation name ${op.name}` } });
-      copy.addEventListener("click", async () => {
+      copy.addEventListener("click", viewAction("Copy name", async () => {
         const session = this.captureModalSession();
         if (!this.isModalSessionCurrent(session)) return;
         if (!navigator.clipboard?.writeText) {
@@ -4025,7 +4027,7 @@ export class NotebookIndexModal extends MolBioModal {
         } finally {
           if (this.isModalSessionCurrent(session)) copy.disabled = false;
         }
-      });
+      }));
       const mappedCommand = operationCommands[op.name];
       const commandId = mappedCommand ?? "construct-workflow";
       const run = actions.createEl("button", {

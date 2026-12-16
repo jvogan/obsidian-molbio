@@ -17,6 +17,7 @@
  *     pointer events resume the loop.
  *   - Pending fetch can be aborted by closing the modal.
  */
+import { reportViewFailure } from "./view-action";
 import { App, TFile, setIcon } from "obsidian";
 import { notify } from "../util/notify";
 import {
@@ -1100,7 +1101,7 @@ export class PpiModal extends MolBioModal {
     }
 
     this.removeEmptyState();
-    this.warmupAndPaint();
+    this.warmupAndPaint().catch(error => reportViewFailure("Draw interaction network", error));
     // refresh list-panel content + count badge for the new network.
     this.refreshListToggleLabel();
     this.refreshListItems();
@@ -2031,7 +2032,7 @@ function deriveSeedFromActiveNote(app: App): string | null {
   const file = app.workspace.getActiveFile();
   if (!file || !(file instanceof TFile)) return null;
   const cache = app.metadataCache.getFileCache(file);
-  const fm = (cache?.frontmatter ?? null) as Record<string, unknown> | null;
+  const fm: Record<string, unknown> | null = cache?.frontmatter ?? null;
   if (!fm) return null;
   for (const key of FRONTMATTER_UNIPROT_KEYS) {
     const value = fm[key];

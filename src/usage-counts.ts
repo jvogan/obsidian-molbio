@@ -173,7 +173,7 @@ function resolveStorage(): StorageLike | null {
   if (injected) return injected;
   try {
     return typeof window !== "undefined" && window.localStorage
-      ? (window.localStorage as StorageLike)
+      ? (window.localStorage)
       : null;
   } catch {
     return null;
