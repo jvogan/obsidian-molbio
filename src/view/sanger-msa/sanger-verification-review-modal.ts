@@ -4,7 +4,7 @@ import { App } from "obsidian";
 import { MolBioModal } from "../molbio-modal";
 import { confirmDialog } from "../modal-utils";
 import { sangerCoveragePercent, type SangerVerificationGate } from "./sanger-verification";
-import { parseSangerDifferenceKey, parseSangerReviewedSpan, sangerDifferenceInSpan, type SangerDifferenceDecision, type SangerReviewedSpan } from "../../plasmid/identity";
+import { reviewedFeatureKey, parseSangerDifferenceKey, parseSangerReviewedSpan, sangerDifferenceInSpan, type SangerDifferenceDecision, type SangerReviewedSpan, type SangerReviewedFeature } from "../../plasmid/identity";
 
 export const SANGER_VERIFICATION_REVIEW_TITLE = "Review alignment";
 export const SANGER_VERIFICATION_CONFIRM_TEXT = "Save review";
@@ -50,6 +50,7 @@ export function buildSangerVerificationReviewModel(
     explanation: "Save the measured scope and findings.",
     warnings: gate.warningReasons.map(sentenceCase).filter(Boolean),
     metrics: [
+      ...(gate.ambiguousPlacementReads?.length ? [{ label: "Ambiguous placement (excluded)", value: gate.ambiguousPlacementReads.join(", ") }] : []),
       { label: "Evidence reads", value: String(gate.accepted) },
       { label: "Evidence bases", value: `${gate.informativeBases.toLocaleString()} bp` },
       ...(gate.reviewedSpan ? [{
@@ -68,11 +69,11 @@ export interface SangerVerificationReviewModalOptions {
   gate: SangerVerificationGate;
   onDecision: (confirmed: boolean) => void;
   /** Recompute the verdict for the scientist's current decisions and reviewed span. */
-  reassess?: (decisions: SangerDifferenceDecision[], span: SangerReviewedSpan | null) => SangerVerificationGate;
+  reassess?: (decisions: SangerDifferenceDecision[], span: SangerReviewedSpan | null, feature?: SangerReviewedFeature | null) => SangerVerificationGate;
   /** Receives the decisions and reviewed span just before a confirmed save. */
-  onDecisions?: (decisions: SangerDifferenceDecision[], span: SangerReviewedSpan | null) => void;
+  onDecisions?: (decisions: SangerDifferenceDecision[], span: SangerReviewedSpan | null, feature?: SangerReviewedFeature | null) => void;
   /** Spans the scientist can review; shown as a select when there is a choice. */
-  spanChoices?: Array<{ label: string; span: SangerReviewedSpan | null }>;
+  spanChoices?: Array<{ label: string; span: SangerReviewedSpan | null; feature?: SangerReviewedFeature }>;
   /** Every difference in accepted reads, so a wider span can still be decided. */
   differenceSites?: SangerVerificationGate["differenceSites"];
 }
@@ -94,6 +95,7 @@ export class SangerVerificationReviewModal extends MolBioModal {
   private readonly sites: SangerVerificationGate["differenceSites"];
   private readonly decisions = new Map<string, SangerDifferenceDecision>();
   private span: SangerReviewedSpan | null;
+  private feature: SangerReviewedFeature | null;
   private readonly topology: "linear" | "circular";
   private spanValid = true;
   private confirmBtn: HTMLButtonElement | null = null;
@@ -147,6 +149,7 @@ export class SangerVerificationReviewModal extends MolBioModal {
     this.onDecisions = opts.onDecisions;
     this.spanChoices = opts.spanChoices ?? [];
     this.sites = opts.differenceSites ?? opts.gate.differenceSites ?? [];
+    this.feature = opts.gate.reviewedFeature ?? null;
     this.span = opts.gate.reviewedSpan ?? null;
     for (const decision of opts.gate.decisions ?? []) this.decisions.set(decision.key, { ...decision });
     this.openedWith = this.decisionState();
@@ -155,7 +158,7 @@ export class SangerVerificationReviewModal extends MolBioModal {
   /** The decisions, their reasons and the span, in one comparable string. */
   private decisionState(): string {
     return JSON.stringify([
-      this.span ? `${this.span.start}..${this.span.end}` : "",
+      this.feature, this.span ? `${this.span.start}..${this.span.end}` : "",
       [...this.decisions.values()].map((d) => [d.key, d.decision, d.reason ?? ""]).sort(),
     ]);
   }
@@ -316,7 +319,7 @@ export class SangerVerificationReviewModal extends MolBioModal {
     confirmBtn.disabled = !this.spanValid || !this.gate.allowed;
     confirmBtn.addEventListener("click", () => {
       if (!this.spanValid || !this.gate.allowed) return;
-      this.onDecisions?.([...this.decisions.values()], this.span);
+      this.onDecisions?.([...this.decisions.values()], this.span, this.feature);
       this.finish(true);
     });
 
@@ -345,7 +348,7 @@ export class SangerVerificationReviewModal extends MolBioModal {
 
   private update(refresh: () => void): void {
     if (!this.reassess) return;
-    this.gate = this.reassess([...this.decisions.values()], this.span);
+    this.gate = this.reassess([...this.decisions.values()], this.span, this.feature);
     this.model = buildSangerVerificationReviewModel(this.gate);
     refresh();
   }
@@ -353,7 +356,12 @@ export class SangerVerificationReviewModal extends MolBioModal {
   /** Whole reference, an annotated feature, or inclusive reference coordinates. */
   private renderSpanChoice(section: HTMLElement, refresh: () => void): void {
     if (!this.reassess) return;
-    const choices = this.spanChoices.length ? this.spanChoices : [{ label: "Whole reference", span: null }];
+    const choices = this.spanChoices.length ? [...this.spanChoices] : [{ label: "Whole reference", span: null }];
+    // Keep a named selection even when it spans the entire reference or falls beyond the menu limit.
+    if (this.feature && !choices.some(choice => reviewedFeatureKey(choice.feature) === reviewedFeatureKey(this.feature!))) {
+      choices.push({ label: this.feature.name + " (" + this.feature.start + "–" + this.feature.end + ")",
+        span: this.span, feature: this.feature });
+    }
     const key = (span: SangerReviewedSpan | null): string => span ? `${span.start}..${span.end}` : "";
     const row = section.createDiv({ cls: "molbio-smsa-verification-review-span" });
     row.createEl("label", {
@@ -363,9 +371,16 @@ export class SangerVerificationReviewModal extends MolBioModal {
     const select = row.createEl("select", {
       cls: "dropdown", attr: { id: `${this.uid}-span-select` },
     });
-    for (const choice of choices) select.createEl("option", { text: choice.label, attr: { value: key(choice.span) } });
+    const values = choices.map((choice, index) => {
+      const value = choices.findIndex(other => key(other.span) === key(choice.span)) === index
+        ? key(choice.span) : key(choice.span) + "#" + index;
+      select.createEl("option", { text: choice.label, attr: { value } });
+      return value;
+    });
     select.createEl("option", { text: "Custom span", attr: { value: "custom" } });
-    select.value = choices.some((choice) => key(choice.span) === key(this.span)) ? key(this.span) : "custom";
+    const initial = choices.findIndex(choice => key(choice.span) === key(this.span)
+      && reviewedFeatureKey(choice.feature) === reviewedFeatureKey(this.feature ?? undefined));
+    select.value = values[initial] ?? "custom";
     const custom = section.createDiv();
     const customRow = custom.createDiv({ cls: "molbio-smsa-verification-review-span" });
     customRow.createEl("label", { text: "Reference bases (start..end)", attr: { for: `${this.uid}-span-input` } });
@@ -378,7 +393,9 @@ export class SangerVerificationReviewModal extends MolBioModal {
     const error = custom.createEl("p", { attr: { id: `${this.uid}-span-error`, role: "alert" } });
     const change = (): void => {
       custom.hidden = select.value !== "custom";
-      const span = custom.hidden ? choices.find((choice) => key(choice.span) === select.value)?.span ?? null
+      const choice = custom.hidden ? choices[values.indexOf(select.value)] : undefined;
+      this.feature = choice?.feature ?? null;
+      const span = custom.hidden ? choice?.span ?? null
         : parseSangerReviewedSpan(input.value, this.gate.templateLength, this.topology);
       this.spanValid = custom.hidden || span !== null;
       input.setAttribute("aria-invalid", String(!this.spanValid));

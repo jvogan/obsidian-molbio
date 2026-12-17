@@ -19,7 +19,7 @@ import { parsePlasmidBlock } from "../plasmid/parse";
 import { needlemanWunschYielding, smithWatermanYielding, MAX_PAIRWISE_PLASMID_LENGTH, PAIRWISE_LENGTH_LIMIT_MESSAGE } from "../plasmid/align";
 import { alignmentRowLabels, renderAlignment } from "../plasmid/alignment-render";
 import {
-  prepareCircularPairwiseAlignment, chooseCircularPairwiseResult, consolidatePairwiseResult, type PairwiseSequenceSource,
+  prepareCircularPairwiseAlignment, applyCircularPairwiseEvidence, chooseCircularPairwiseResult, consolidatePairwiseResult, type PairwiseSequenceSource,
 } from "../plasmid/circular-pairwise-alignment";
 import { renderCodeblockError } from "../plasmid/render";
 import { coerceStringField } from "./yaml-coerce";
@@ -205,11 +205,12 @@ async function _renderAlignmentBlock(
   const kernel = modeRaw === "local" ? smithWatermanYielding : needlemanWunschYielding;
   const align = (b: string) => kernel(seqA, b, undefined, signal);
   const unrotated = await align(seqB);
-  const result = consolidatePairwiseResult(prepared.rotationB
+  const chosen = prepared.rotationB
     ? chooseCircularPairwiseResult(
         unrotated, await align(prepared.sequenceB), prepared.rotationB, seqBFull.length,
       )
-    : unrotated, modeRaw);
+    : unrotated;
+  const result = consolidatePairwiseResult(applyCircularPairwiseEvidence(chosen, prepared), modeRaw);
 
   if (signal.aborted) return;
 

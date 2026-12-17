@@ -288,8 +288,12 @@ function scanPcrPrimerBindings(
       const binding = { start, annealing, tail: upper.slice(0, upper.length - length), tm };
       hits.push(binding);
       // A reverse site may close a product across the origin even when its
-      // footprint extends beyond the second copy of the sequence.
-      if (circular && !forward) hits.push({ ...binding, start: anchor + n });
+      // footprint extends beyond the second copy of the sequence, including an
+      // origin-crossing forward primer overlapping a circular reverse primer.
+      if (circular && !forward) {
+        hits.push({ ...binding, start: anchor + n });
+        hits.push({ ...binding, start: anchor + 2 * n });
+      }
       break;
     }
   }
@@ -633,7 +637,7 @@ export function simulatePcr(input: PcrInput): PcrResult {
 
   const MAX_PRODUCT = 20000;
 
-  const seenProducts = new Set<string>(); // deduplicate by (fwdStart, revEnd)
+  const seenProducts = new Set<string>();
   const products: PcrProduct[] = [];
 
   for (const fwd of fwdHits) {
@@ -670,11 +674,6 @@ export function simulatePcr(input: PcrInput): PcrResult {
       // Map positions back to the original template (0-based).
       const templateStart0 = fwdPos % origLen;
       const templateEnd0 = productEnd % origLen;
-
-      // Deduplicate.
-      const key = `${templateStart0}:${templateEnd0}`;
-      if (seenProducts.has(key)) continue;
-      seenProducts.add(key);
 
       // Extract the template-defined amplicon, then replace both terminal
       // binding regions with the oligonucleotide sequences that are actually
@@ -724,6 +723,14 @@ export function simulatePcr(input: PcrInput): PcrResult {
       }
       const productSeq = fwd.tail + productBases.join("") + reverseComplement(rev.tail);
       if (productSeq.length > MAX_PRODUCT) continue;
+
+      // Deduplicate complete validated annealing interpretations so distinct
+      // tail/annealing splits or full-circle inverse-PCR spans at the same
+      // outer coordinates never shadow one another across circular rotations.
+      const key = `${templateStart0}:${templateEnd0}:${productLen}:${fwdAnnealing.length}:${revRC.length}:${fwd.tail}:${rev.tail}:${productSeq}`;
+      if (seenProducts.has(key)) continue;
+      seenProducts.add(key);
+
       const gcPct = gcContent(productSeq);
 
       // Remap features.
@@ -768,8 +775,16 @@ export function simulatePcr(input: PcrInput): PcrResult {
     };
   }
 
-  // Sort by product size ascending.
-  products.sort((a, b) => a.length - b.length);
+  // Deterministic ordering by product size, sequence, and tails so circular
+  // templates yield the same product list regardless of origin placement.
+  products.sort((a, b) =>
+    a.length - b.length
+    || a.sequence.localeCompare(b.sequence)
+    || (a.forwardTail ?? "").localeCompare(b.forwardTail ?? "")
+    || (a.reverseTail ?? "").localeCompare(b.reverseTail ?? "")
+    || a.templateStart - b.templateStart
+    || a.templateEnd - b.templateEnd,
+  );
 
   return { ok: true, products, ...(template.multipart?.features.length ? { warnings: [MULTIPART_OMISSION] } : {}) };
 }

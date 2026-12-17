@@ -13,9 +13,11 @@ import { STANDARD_CODE, translateFeatureForAction } from "../../plasmid/bio";
 import { synthesizeTrace } from "../../plasmid/synth-trace";
 import {
   parseSangerMSAYaml,
+  isUntrustedSangerRead,
   computeSangerReferenceFingerprint,
   computeSangerReviewedReferenceFingerprint,
-  computeSangerVerificationEvidenceHash,
+  sangerScientificHash,
+  sangerReviewedFeatureMaterial,
   emptyAlignment,
   sangerReferencePosition,
   MAX_SANGER_MSA_AB1_SOURCE_BYTES,
@@ -57,8 +59,8 @@ import type { IndexedSequence } from "../../plasmid/vault-sequence-index";
 import { resolveSangerMsaReadIdentities } from "../../plasmid/sanger-msa-read-identity";
 import { captureSangerSourceRevision, type SangerSourceRevision } from "../../plasmid/sanger-source-revision";
 import type { SangerTemplateReference } from "../../plasmid/sanger-msa";
-import { computeVaultRevision } from "../../vault-revision";
-import { readMsaVerificationSnapshot, type SangerReviewEvidenceHashes } from "../../vault-metadata";
+import { computeVaultBinaryRevision, computeVaultRevision } from "../../vault-revision";
+import { readFlatMsaSnapshot, msaReviewRecords, type SangerReviewEvidenceHashes } from "../../vault-metadata";
 import { extractWorkbenchMsaBlockSlices } from "../molecular-workbench-msa-block-parser";
 import { getMolBioPlugin } from "../../plugin-id";
 
@@ -82,6 +84,33 @@ export type BuildResult = DocumentBuildResult | DocumentBuildError;
 
 type SourceContents = ReadonlyMap<string, string | ArrayBuffer>;
 
+/** A persisted identity wins. Legacy blocks use their stable read inventory, independent of view settings. */
+export function sangerReviewBlockId(value: unknown): string {
+  const block = value as { blockId?: unknown; buildAttemptId?: unknown; reads?: unknown };
+  for (const id of [block?.blockId, block?.buildAttemptId]) {
+    if (typeof id === "string" && id.trim()) return id.trim();
+  }
+  return computeVaultRevision(JSON.stringify(block?.reads ?? []));
+}
+
+/** Disambiguate copied fences without relying on line numbers, which shift
+ * whenever review frontmatter or Markdown is written above the block. */
+export function sangerReviewBlocks(source: string) {
+  const blocks = extractWorkbenchMsaBlockSlices(source).filter(block => block.kind === "molbio-sanger-msa");
+  const ids = blocks.map(block => {
+    try { return sangerReviewBlockId(parseYaml(block.body)); }
+    catch { return undefined; }
+  });
+  const counts = new Map<string, number>();
+  for (const id of ids) if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return blocks.map((block, index) => {
+    const id = ids[index];
+    const blockId = id && counts.get(id)! > 1
+      ? computeVaultRevision(JSON.stringify([id, index, counts.get(id)])) : id;
+    return { ...block, blockId };
+  });
+}
+
 const reviewEvidenceCache = new WeakMap<TFile, {
   key: string; hashes: ReadonlySet<string>; references: ReadonlyMap<string, string | undefined>;
 }>();
@@ -93,6 +122,7 @@ const reviewEvidenceCache = new WeakMap<TFile, {
  */
 export async function loadSangerReviewEvidenceHashes(
   app: App, reviewPaths: Iterable<string>, signal?: AbortSignal,
+  liveFields?: ReadonlyMap<string, Record<string, unknown>>,
 ): Promise<SangerReviewEvidenceHashes> {
   const sourceEvidenceHashes = new Set<string>();
   const result = Object.assign(new Map<string, ReadonlySet<string>>(), { sourceEvidenceHashes });
@@ -104,82 +134,90 @@ export async function loadSangerReviewEvidenceHashes(
     if (signal?.aborted) break;
     const file = app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) continue;
-    const snapshot = readMsaVerificationSnapshot(app, file);
-    // No recorded verdict: retain legacy wording. A hashless verdict must still
-    // supply an empty evidence set, so summaries fail closed like the open view.
-    if (!snapshot?.status && !snapshot?.evidenceHash && snapshot?.evidenceVersion == null) continue;
-    const hashes = new Set<string>();
-    result.set(path, hashes); // Missing, invalid or unreadable blocks verify nothing.
-    if (!snapshot?.evidenceHash) continue;
-    try {
-      const before = { ...file.stat };
-      const source = await app.vault.read(file);
-      if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
-        || app.vault.getAbstractFileByPath(path) !== file) continue;
-      const blocks = extractWorkbenchMsaBlockSlices(source).filter((block) => block.kind === "molbio-sanger-msa");
-      const dependencies = () => (snapshot.reviewedSources ?? []).filter((entry) => entry.path !== path)
-        .map((entry) => {
-          const current = app.vault.getAbstractFileByPath(entry.path) as TFile | null;
-          return [entry.path, current?.stat?.mtime, current?.stat?.size];
-        });
-      // Read each dependency once per lookup, including a warm cache hit. Stats
-      // alone miss replacements copied with their original size and timestamp.
-      const dependencyStats = dependencies();
-      const sourceContents = new Map<string, string | ArrayBuffer>();
-      const dependenciesByPath = new Map((snapshot.reviewedSources ?? []).filter(entry => entry.path !== path).map(entry => [entry.path, entry]));
-      const currentRevisions = new Map<string, string>();
-      const revisions = await Promise.all([...dependenciesByPath.values()].map(async entry => {
-        const current = app.vault.getAbstractFileByPath(entry.path);
-        if (!(current instanceof TFile)) return null;
-        if (entry.kind === "binary" && current.stat.size > MAX_SANGER_MSA_AB1_SOURCE_BYTES) throw new Error("Trace source limit exceeded");
-        const before = fileState(current);
-        const source = entry.kind === "binary" ? await app.vault.readBinary(current) : await app.vault.read(current);
-        if (fileStateChanged(current, before, app)) throw new Error(sourceChangedMessage(entry.path));
-        sourceContents.set(entry.path, source);
-        const revision = captureSangerSourceRevision(entry.path, source, before).revision;
-        currentRevisions.set(entry.path, revision);
-        return revision;
-      }));
-      const key = JSON.stringify([blocks.map((block) => block.body), dependencyStats, revisions]);
-      if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
-        || app.vault.getAbstractFileByPath(path) !== file
-        || JSON.stringify(dependencyStats) !== JSON.stringify(dependencies())) continue;
-      const checkSources = (references: ReadonlyMap<string, string | undefined>): void => {
-        const scientificHash = /^(fnv1a64:[0-9a-f]{16}):/.exec(snapshot.evidenceHash!)?.[1];
-        if (!scientificHash || !references.has(scientificHash)) return;
-        // Saving rewrites the host and reference Markdown. Only the resolved
-        // alignment identifies that reference; a frontmatter alias cannot exempt a read.
-        const referencePath = references.get(scientificHash);
-        if (snapshot.reviewedSources?.length && snapshot.reviewedSources.every(entry => entry.path === path
-          || (entry.kind === "text" && entry.path === referencePath)
-          || currentRevisions.get(entry.path) === entry.revision)) sourceEvidenceHashes.add(snapshot.evidenceHash!);
-      };
-      const held = reviewEvidenceCache.get(file);
-      if (held?.key === key) {
-        result.set(path, held.hashes);
-        checkSources(held.references);
-        continue;
-      }
-      const references = new Map<string, string | undefined>();
-      for (const block of blocks) {
-        const built = await buildSangerMSADocument(block.body, app, signal, sourceContents);
-        if (built.ok && !built.doc.missingReadNames?.length) {
-          await alignAllReadsAsync(built.doc, { signal, worker });
-          const hash = computeSangerVerificationEvidenceHash(built.doc);
-          hashes.add(hash);
-          references.set(hash, built.doc.template.sourcePath);
+    const fm = liveFields?.get(path) ?? app.metadataCache.getFileCache(file)?.frontmatter;
+    if (!fm) continue;
+    const combined = new Set<string>();
+    for (const record of msaReviewRecords(fm)) {
+      const snapshot = readFlatMsaSnapshot(record);
+      // No recorded verdict: retain legacy wording. A hashless verdict must still
+      // supply an empty evidence set, so summaries fail closed like the open view.
+      if (!snapshot?.status && !snapshot?.evidenceHash && snapshot?.evidenceVersion == null) continue;
+      const hashes = new Set<string>();
+      result.set(path, combined); // Missing, invalid or unreadable blocks verify nothing.
+      if (!snapshot?.evidenceHash) continue;
+      try {
+        const before = { ...file.stat };
+        const source = await app.vault.read(file);
+        if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
+          || app.vault.getAbstractFileByPath(path) !== file) continue;
+        const blocks = sangerReviewBlocks(source);
+        const matching = blocks.filter(block => !snapshot.blockId || snapshot.blockId === block.blockId);
+        if (matching.length !== 1) continue;
+        const dependencies = () => (snapshot.reviewedSources ?? []).filter((entry) => entry.path !== path)
+          .map((entry) => {
+            const current = app.vault.getAbstractFileByPath(entry.path) as TFile | null;
+            return [entry.path, current?.stat?.mtime, current?.stat?.size];
+          });
+        // Read each dependency once per lookup, including a warm cache hit. Stats
+        // alone miss replacements copied with their original size and timestamp.
+        const dependencyStats = dependencies();
+        const sourceContents = new Map<string, string | ArrayBuffer>();
+        const dependenciesByPath = new Map((snapshot.reviewedSources ?? []).filter(entry => entry.path !== path).map(entry => [entry.path, entry]));
+        const currentRevisions = new Map<string, string>();
+        const revisions = await Promise.all([...dependenciesByPath.values()].map(async entry => {
+          const current = app.vault.getAbstractFileByPath(entry.path);
+          if (!(current instanceof TFile)) return null;
+          if (entry.kind === "binary" && current.stat.size > MAX_SANGER_MSA_AB1_SOURCE_BYTES) throw new Error("Trace source limit exceeded");
+          const before = fileState(current);
+          const source = entry.kind === "binary" ? await app.vault.readBinary(current) : await app.vault.read(current);
+          if (fileStateChanged(current, before, app)) throw new Error(sourceChangedMessage(entry.path));
+          sourceContents.set(entry.path, source);
+          const revision = typeof source === "string" ? computeVaultRevision(source) : computeVaultBinaryRevision(source);
+          currentRevisions.set(entry.path, revision);
+          return revision;
+        }));
+        const key = JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), dependencyStats, revisions]);
+        if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
+          || app.vault.getAbstractFileByPath(path) !== file
+          || JSON.stringify(dependencyStats) !== JSON.stringify(dependencies())) continue;
+        const checkSources = (references: ReadonlyMap<string, string | undefined>): void => {
+          const scientificHash = /^(fnv1a64:[0-9a-f]{16}):/.exec(snapshot.evidenceHash!)?.[1];
+          if (!scientificHash || !references.has(scientificHash)) return;
+          // Saving rewrites the host and reference Markdown. Only the resolved
+          // alignment identifies that reference; a frontmatter alias cannot exempt a read.
+          const referencePath = references.get(scientificHash);
+          if (snapshot.reviewedSources?.length && snapshot.reviewedSources.every(entry => entry.path === path
+            || (entry.kind === "text" && snapshot.reviewedReferenceFingerprint && entry.path === referencePath)
+            || currentRevisions.get(entry.path) === entry.revision)) sourceEvidenceHashes.add(snapshot.evidenceHash!);
+        };
+        const held = reviewEvidenceCache.get(file);
+        if (held?.key === key) {
+          for (const hash of held.hashes) combined.add(hash);
+          checkSources(held.references);
+          continue;
         }
+        const references = new Map<string, string | undefined>();
+        for (const block of matching) {
+          const built = await buildSangerMSADocument(block.body, app, signal, sourceContents);
+          if (built.ok && !built.doc.missingReadNames?.length) {
+            await alignAllReadsAsync(built.doc, { signal, worker });
+            const hash = sangerScientificHash(built.doc, snapshot);
+            hashes.add(hash);
+            references.set(hash, built.doc.template.sourcePath);
+          }
+        }
+        if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
+          || app.vault.getAbstractFileByPath(path) !== file
+          || key !== JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), dependencies(), revisions])) hashes.clear();
+        else {
+          reviewEvidenceCache.set(file, { key, hashes, references });
+          for (const hash of hashes) combined.add(hash);
+          checkSources(references);
+        }
+      } catch {
+        // A summary cannot claim verification when its evidence cannot be loaded.
+        hashes.clear();
       }
-      if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
-        || app.vault.getAbstractFileByPath(path) !== file
-        || key !== JSON.stringify([blocks.map((block) => block.body), dependencies(), revisions])) hashes.clear();
-      else {
-        reviewEvidenceCache.set(file, { key, hashes, references });
-        checkSources(references);
-      }
-    } catch {
-      // A summary cannot claim verification when its evidence cannot be loaded.
-      hashes.clear();
     }
   }
   return result;
@@ -235,11 +273,19 @@ export async function buildSangerMSADocument(
       const inlineSeq = yaml.template.replace(/\s/g, "").toUpperCase();
       const INLINE_DNA_RE = /^[ACGTNRYSWKMBDHV]+$/;
       if (INLINE_DNA_RE.test(inlineSeq) && inlineSeq.length >= 10) {
+        const readAnchor = yaml.templateSource === "read" || yaml.templateSource.startsWith("read:");
+        const anchorName = yaml.templateSource.slice(5).trim();
         const displayName = yaml.templateName
-          ?? (yaml.templateSource.startsWith("read:") ? yaml.templateSource.slice(5)
+          ?? (readAnchor ? anchorName || "Reference read"
             : yaml.templateSource === "synthesized" ? "Synthesized consensus"
             : "External template");
         template = {
+          templateSource: yaml.templateSource === "synthesized" ? "synthesized"
+            : readAnchor ? "read" : "inline",
+          ...(readAnchor ? {
+            ...yaml.templateOrigin, sourceReadIds: yaml.templateOrigin?.sourceReadIds?.length
+              ? yaml.templateOrigin.sourceReadIds : anchorName ? [anchorName] : [],
+          } : {}),
           name:       displayName,
           sequence:   inlineSeq,
           topology:   "linear",
@@ -345,6 +391,7 @@ export async function buildSangerMSADocument(
   if (template === null) {
     try {
       template = await computeConsensusTemplate(reads, signal);
+      if (!template.sequence) return { ok: false, errors: ["No trusted reads are available to synthesize a reference."], warnings };
     } catch (err) {
       if (signal?.aborted) return { ok: false, errors: ["Aborted"], warnings };
       throw err;
@@ -358,7 +405,14 @@ export async function buildSangerMSADocument(
     warnings.push("The reference changed. Saved read offsets and reference translations were cleared; reads will align again.");
   }
 
+  for (const lane of yaml.options.customTranslations) {
+    if (lane.sourceKind === "read" && lane.sourceReadId == null && lane.sourceIndex != null) {
+      lane.sourceReadId = readIdentities.identities[lane.sourceIndex]?.id;
+    }
+  }
   const doc: SangerMSADocument = {
+    blockId: sangerReviewBlockId(raw),
+    blockRevision: computeVaultRevision(source.replace(/\r\n?/g, "\n").trim()),
     template,
     reads,
     ...(missingReadNames.length ? { missingReadNames } : {}),
@@ -403,10 +457,11 @@ function sourceChangedMessage(path: string): string {
 function indexedTemplate(entry: IndexedSequence, revision?: SangerSourceRevision): SangerTemplate {
   const features: SangerTemplateFeature[] = (entry.features ?? []).map((feature) => ({
     ...feature,
-    strand: feature.strand === -1 ? -1 : 1,
+    strand: feature.strand ?? 0,
     kind: String(feature.type ?? "misc_feature"),
   }));
   return {
+    templateSource: revision?.kind === "binary" ? "read" : "vault",
     name: entry.name,
     sequence: entry.sequence,
     topology: entry.topology ?? "linear",
@@ -414,6 +469,7 @@ function indexedTemplate(entry: IndexedSequence, revision?: SangerSourceRevision
     sourcePath: entry.notePath,
     sourceReference: templateReferenceFromIndexedSequence(entry),
     sourceRevision: revision,
+    signalFingerprint: revision?.signalFingerprint,
   };
 }
 
@@ -422,14 +478,18 @@ function indexedTemplate(entry: IndexedSequence, revision?: SangerSourceRevision
  * resolved as resolveTemplateReference resolves it. A saved review is about
  * this note only while its fingerprint is among them.
  */
-export function sangerReferenceFingerprints(source: string, path: string): Set<string> {
+export function sangerReferenceFingerprints(source: string, path: string, reviewedDoc?: SangerMSADocument): Set<string> {
   const entries = parseNoteForSequences(source, path);
   const fingerprints = new Set<string>();
   for (const entry of entries) {
     // A shared identity cannot be resolved, so it supports no review.
     if (entry.ambiguousRecordIdentity || entries.some((other) => other !== entry && other.source === entry.source
       && other.blockId === entry.blockId && other.recordIndex === entry.recordIndex)) continue;
-    fingerprints.add(computeSangerReviewedReferenceFingerprint(indexedTemplate(entry)));
+    const template = indexedTemplate(entry);
+    if ((reviewedDoc?.reviewSnapshot?.reviewedFeature || reviewedDoc?.reviewSnapshot?.reviewedSpanLabel) &&
+        JSON.stringify(sangerReviewedFeatureMaterial(template, reviewedDoc.reviewSnapshot))
+          !== JSON.stringify(sangerReviewedFeatureMaterial(reviewedDoc.template, reviewedDoc.reviewSnapshot))) continue;
+    fingerprints.add(computeSangerReviewedReferenceFingerprint(template));
   }
   return fingerprints;
 }
@@ -447,7 +507,7 @@ export async function resolveTemplateReference(reference: SangerTemplateReferenc
       if (fileStateChanged(file, before, app)) return { ok: false, error: sourceChangedMessage(before.path) };
       if (bytes.byteLength > MAX_SANGER_MSA_AB1_SOURCE_BYTES) return { ok: false, error: `Reference "${reference.path}" exceeds the AB1 source limit` };
       entries = parseAb1Buffer(bytes, before.path);
-      revision = captureSangerSourceRevision(before.path, bytes, before);
+      revision = captureSangerSourceRevision(before.path, bytes, before, entries[0]?.sourceRevision);
     } else {
       const source = await readSourceText(app, file, sourceContents);
       if (fileStateChanged(file, before, app)) return { ok: false, error: sourceChangedMessage(before.path) };
@@ -499,9 +559,7 @@ async function resolveTemplate(name: string, app: App, sourceContents?: SourceCo
  * Derive a synthetic template from loaded reads (consensus-only mode).
  *
  * Thin wrapper around `synthConsensus` (canonical algorithm in
- * `src/plasmid/synth-consensus.ts`). Adapts the `SangerRead[]` input shape
- * to the utility's `{ sequence }[]` shape and wraps the result in a
- * `SangerTemplate`.
+ * `src/plasmid/synth-consensus.ts`). Keep source metadata for deduplication.
  *
  * Empty-input fallback keeps the "ATCG" sentinel so downstream
  * consumers that assert `sequence.length > 0` keep working.
@@ -510,8 +568,12 @@ async function computeConsensusTemplate(reads: SangerRead[], signal?: AbortSigna
   if (reads.length === 0) {
     return { name: "Consensus (from reads)", sequence: "ATCG", topology: "linear", features: [], sourcePath: "" };
   }
-  const consensus = await synthConsensusAsync(reads.map((r) => ({ sequence: r.sequence })), signal);
+  const consensus = await synthConsensusAsync(reads.map(read => ({
+    ...read, untrusted: read.trace?.untrusted || read.sourceRevision?.untrusted,
+    signalFingerprint: read.signalFingerprint ?? read.trace?.signalFingerprint,
+  })), signal);
   return {
+    templateSource: "synthesized",
     name:       "Consensus (from reads)",
     sequence:   consensus,
     topology:   "linear",
@@ -752,7 +814,7 @@ async function resolveAb1Read(
       // recover the source file and re-emit a `- file: <path>` entry (instead of
       // inline-flattening, which would drop the chromatogram on the second Build).
       sourcePath: before.path,
-      sourceRevision: captureSangerSourceRevision(before.path, buf, before),
+      sourceRevision: captureSangerSourceRevision(before.path, buf, before, trace),
     }),
     warnings,
   };
@@ -836,6 +898,7 @@ function buildRead(args: {
     sequence,
     quality,
     trace: effectiveTrace,
+    signalFingerprint: trace?.signalFingerprint,
     sourcePath:    args.sourcePath,
     sourceRevision: args.sourceRevision,
     strand:        layout?.strand ?? 1,
@@ -1045,6 +1108,7 @@ export function resolveTemplateFeatureTranslation(
   feature: Pick<SangerTemplateFeature, "start" | "end" | "strand" | "notes">,
   topology: "linear" | "circular" = "circular",
 ): { codons: FeatureTranslatedCodon[]; unavailableReason?: string } {
+  if (feature.strand !== 1 && feature.strand !== -1) return { codons: [], unavailableReason: "unstranded CDS" };
   const upper = sequence.toUpperCase();
   const len = upper.length;
   const { start, end } = feature;
@@ -1127,13 +1191,21 @@ export interface ResolvedCustomLane {
 }
 
 /** Supported consensus deletions consume columns but no translated bases. */
-export function consensusTranslationBases(consensus: string, startBp = 1): { bases: string; sourceColumns: number[] } {
+export function consensusTranslationBases(
+  consensus: string | Pick<ReturnType<typeof computeSangerDocumentConsensus>, "bases" | "insertions">,
+  startBp = 1, endBp?: number,
+): { bases: string; sourceColumns: number[] } {
+  const text = typeof consensus === "string" ? consensus : consensus.bases.slice(startBp - 1, endBp);
+  const inserted = new Map(typeof consensus === "string" ? [] : consensus.insertions.map(run => [run.after, run.bases]));
   const bases: string[] = [];
   const sourceColumns: number[] = [];
-  for (let i = 0; i < consensus.length; i++) {
-    if (consensus[i] === "-") continue;
-    bases.push(/^[ACGTN]$/i.test(consensus[i]) ? consensus[i].toUpperCase() : "N");
-    sourceColumns.push(startBp + i);
+  for (let i = 0; i < text.length; i++) {
+    const pos = startBp + i;
+    for (const call of text[i] + (endBp == null || pos < endBp ? inserted.get(pos) ?? "" : "")) {
+      if (call === "-") continue;
+      bases.push(/^[ACGTN]$/i.test(call) ? call.toUpperCase() : "N");
+      sourceColumns.push(pos);
+    }
   }
   return { bases: bases.join(""), sourceColumns };
 }
@@ -1169,13 +1241,12 @@ export function getCustomLaneBases(
     if (doc.reads.length === 0) {
       return { bases: "N".repeat(end - start + 1), error: "consensus-no-reads" };
     }
-    const { bases: consensus } = computeSangerDocumentConsensus(doc);
-    const slice = consensus.slice(start - 1, end);
-    return consensusTranslationBases(slice, start);
+    return consensusTranslationBases(computeSangerDocumentConsensus(doc), start, end);
   }
 
   // sourceKind === "read"
-  const idx = lane.sourceIndex ?? -1;
+  const idx = lane.sourceReadId == null ? lane.sourceIndex ?? -1
+    : doc.reads.findIndex(read => read.id === lane.sourceReadId);
   if (idx < 0 || idx >= doc.reads.length) {
     return { bases: "N".repeat(end - start + 1), error: "missing-read" };
   }
@@ -1191,8 +1262,8 @@ export function getCustomLaneBases(
     for (let i = 0; i < a.alignedTemplate.length; i++) {
       const t = a.alignedTemplate[i];
       const r = a.alignedRead[i];
-      const referencePos = sangerReferencePosition(a, templatePos);
-      if (referencePos >= start && referencePos <= end) {
+      const referencePos = sangerReferencePosition(a, t === "-" ? templatePos - 1 : templatePos);
+      if (referencePos >= start && (t === "-" ? referencePos < end : referencePos <= end)) {
         const calls = alignedBases.get(referencePos) ?? [];
         if (r !== "-") calls.push((r || "N").toUpperCase());
         alignedBases.set(referencePos, calls);
@@ -1288,9 +1359,10 @@ function computeSourceTag(
   if (lane.sourceKind === "template")  return "Template";
   if (lane.sourceKind === "consensus") return "Consensus";
   // read
-  const idx = lane.sourceIndex ?? -1;
+  const idx = lane.sourceReadId == null ? lane.sourceIndex ?? -1
+    : doc.reads.findIndex(read => read.id === lane.sourceReadId);
   const read = idx >= 0 && idx < doc.reads.length ? doc.reads[idx] : undefined;
-  if (!read) return `Read ${idx + 1}`;
+  if (!read) return lane.sourceReadId ? `Missing read: ${lane.sourceReadId}` : `Read ${idx + 1}`;
   return `Read ${idx + 1}: ${read.name}`;
 }
 
@@ -1336,13 +1408,14 @@ export function classifyMismatch(tBase: string, rBase: string): "transition" | "
  */
 export function flipReadStrand(read: SangerRead, template: SangerTemplate): SangerRead {
   const newStrand: 1 | -1 = read.strand === 1 ? -1 : 1;
-  const aligned = alignReadOnStrand(read.sequence, template.sequence, newStrand, template.topology);
+  const aligned = alignReadOnStrand(read.sequence, template.sequence, newStrand, template.topology,
+    read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read) ? read.quality : undefined);
 
   return {
     ...read,
     strand:        newStrand,
     manualStrand:  newStrand,
-    alignment:     applyReadCoverage(aligned.result, read, template),
+    alignment:     applyReadCoverage(aligned.result, { ...read, manualStrand: newStrand, manualOffset: null }, template),
     manualOffset:  null,   // old manual offset is invalid after a strand flip
   };
 }
@@ -1385,8 +1458,14 @@ export function applyReadTrim(
   read:     SangerRead,
   trim:     SangerReadTrimRequest,
   template: SangerTemplate,
+  autoOrient = true,
 ): SangerRead {
-  const source = read.trimSource ?? trimSourceForRead(read);
+  const source = read.trimSource ?? {
+    ...trimSourceForRead(read),
+    ...(read.manualOffset != null && {
+      originalPlacement: { offset: read.manualOffset, manualStrand: read.manualStrand },
+    }),
+  };
   const len = source.sequence.length;
   const offset5p = Math.max(0, Math.min(len, Math.trunc(trim.offset5p)));
   const offset3p = Math.max(0, Math.min(len - offset5p, Math.trunc(trim.offset3p)));
@@ -1394,15 +1473,28 @@ export function applyReadTrim(
   const trimmedSeq  = source.sequence.slice(offset5p, end);
   const trimmedQual = source.quality.slice(offset5p, end);
 
+  const quality = read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read) ? trimmedQual : undefined;
+  // A manual coordinate belongs to a particular aligned call. Drop it when
+  // either aligned terminus is removed, or a reset restores earlier calls.
+  const left = (source.traceLeftTrim ?? 0) + offset5p - (read.traceLeftTrim ?? 0);
+  const right = read.sequence.length - left - trimmedSeq.length;
+  const a = read.alignment;
+  const original = source.originalPlacement;
+  const restoreOriginal = offset5p === 0 && offset3p === 0 && original
+    && original.manualStrand === read.manualStrand
+    && (read.manualOffset == null || read.manualOffset === original.offset);
+  const changedTerminus = !a || left < 0 || right < 0 || (a.readReversed ? right : left) >= a.readStart
+    || (a.readReversed ? left : right) > read.sequence.length - a.readEnd;
+  const manualOffset = restoreOriginal ? original.offset : changedTerminus ? null : read.manualOffset;
   const { result, strand } = read.manualStrand === 1 || read.manualStrand === -1
-    ? alignReadOnStrand(trimmedSeq, template.sequence, read.manualStrand, template.topology)
-    : alignRead(trimmedSeq, template.sequence, true, template.topology);
+    ? alignReadOnStrand(trimmedSeq, template.sequence, read.manualStrand, template.topology, quality)
+    : alignRead(trimmedSeq, template.sequence, autoOrient, template.topology, quality);
   const aligned = trimmedSeq.length > 0
     ? (
-        read.manualOffset !== null && result.templateStart > 0
+        manualOffset !== null && result.templateStart > 0
           ? applyManualOffsetView(
               result,
-              read.manualOffset - result.templateStart,
+              manualOffset - result.templateStart,
               template.sequence,
               trimmedSeq.length,
             )
@@ -1412,6 +1504,7 @@ export function applyReadTrim(
 
   const trimmed: SangerRead = {
     ...read,
+    manualOffset,
     sequence:  trimmedSeq,
     quality:   trimmedQual,
     strand,
@@ -1430,42 +1523,45 @@ export function applyReadTrim(
       },
     },
   };
-  trimmed.alignment = applyReadCoverage(aligned, trimmed, template);
+  trimmed.alignment = applyReadCoverage(aligned, trimmed, template, undefined, undefined, autoOrient);
+  trimmed.strand = trimmed.alignment.readReversed ? -1 : 1;
   return trimmed;
 }
 
 /** Cancellable interactive counterpart; only the alignment work is asynchronous. */
 export async function applyReadTrimAsync(
   read: SangerRead, trim: SangerReadTrimRequest, template: SangerTemplate,
-  options: WorkerSmithWatermanOptions = {},
+  options: WorkerSmithWatermanOptions & { autoOrient?: boolean } = {},
 ): Promise<SangerRead> {
   if (options.signal?.aborted) throw new DOMException("Trim aborted", "AbortError");
   // Reuse the immutable trim projection without running a synchronous DP.
-  const trimmed = applyReadTrim(read, trim, { ...template, sequence: "" });
+  const trimmed = applyReadTrim(read, trim, { ...template, sequence: "" }, options.autoOrient);
+  const quality = trimmed.trace && !trimmed.trace.synthesized && !isUntrustedSangerRead(trimmed) ? trimmed.quality : undefined;
   const aligned = read.manualStrand === 1 || read.manualStrand === -1
-    ? await alignReadOnStrandAsync(trimmed.sequence, template.sequence, read.manualStrand, options.worker, options.signal, template.topology)
-    : await alignReadAsync(trimmed.sequence, template.sequence, true, options.worker, options.signal, template.topology);
+    ? await alignReadOnStrandAsync(trimmed.sequence, template.sequence, read.manualStrand, options.worker, options.signal, template.topology, quality)
+    : await alignReadAsync(trimmed.sequence, template.sequence, options.autoOrient ?? true, options.worker, options.signal, template.topology, quality);
   if (options.signal?.aborted) throw new DOMException("Trim aborted", "AbortError");
-  const alignment = read.manualOffset !== null && aligned.result.templateStart > 0
-    ? applyManualOffsetView(aligned.result, read.manualOffset - aligned.result.templateStart, template.sequence, trimmed.sequence.length)
+  const alignment = trimmed.manualOffset !== null && aligned.result.templateStart > 0
+    ? applyManualOffsetView(aligned.result, trimmed.manualOffset - aligned.result.templateStart, template.sequence, trimmed.sequence.length)
     : aligned.result;
-  return { ...trimmed, strand: aligned.strand, alignment: await applyReadCoverageAsync(alignment, trimmed, template, options) };
+  const covered = await applyReadCoverageAsync(alignment, trimmed, template, options);
+  return { ...trimmed, strand: covered.readReversed ? -1 : 1, alignment: covered };
 }
 
 export async function resetReadTrimAsync(
-  read: SangerRead, template: SangerTemplate, options: WorkerSmithWatermanOptions = {},
+  read: SangerRead, template: SangerTemplate, options: WorkerSmithWatermanOptions & { autoOrient?: boolean } = {},
 ): Promise<SangerRead> {
-  if (!read.trimSource) return resetReadTrim(read, template);
+  if (!read.trimSource) return resetReadTrim(read, template, options.autoOrient);
   const reset = await applyReadTrimAsync(read, { offset5p: 0, offset3p: 0, phredMin: 0 }, template, options);
   const { trimSource: _discarded, ...rest } = reset;
   return { ...rest, viewState: { ...reset.viewState, trim: null } };
 }
 
 /**
- * Restore the immutable pre-trim called bases while preserving any strand or
- * placement decisions the operator made after the first trim.
+ * Restore the immutable pre-trim called bases and retain explicit strand choices.
+ * A changed aligned terminus invalidates the previous manual start.
  */
-export function resetReadTrim(read: SangerRead, template: SangerTemplate): SangerRead {
+export function resetReadTrim(read: SangerRead, template: SangerTemplate, autoOrient = true): SangerRead {
   const source = read.trimSource;
   if (!source) {
     return {
@@ -1473,29 +1569,9 @@ export function resetReadTrim(read: SangerRead, template: SangerTemplate): Sange
       viewState: { ...read.viewState, trim: null },
     };
   }
-  const { trimSource: _discarded, ...rest } = read;
-  const oriented = read.manualStrand === 1 || read.manualStrand === -1
-    ? alignReadOnStrand(source.sequence, template.sequence, read.manualStrand, template.topology)
-    : alignRead(source.sequence, template.sequence, true, template.topology);
-  const alignment = read.manualOffset !== null && oriented.result.templateStart > 0
-    ? applyManualOffsetView(
-        oriented.result,
-        read.manualOffset - oriented.result.templateStart,
-        template.sequence,
-        source.sequence.length,
-      )
-    : oriented.result;
-  const reset: SangerRead = {
-    ...rest,
-    sequence: source.sequence,
-    quality: [...source.quality],
-    traceLeftTrim: source.traceLeftTrim,
-    strand: oriented.strand,
-    alignment,
-    viewState: { ...read.viewState, trim: null },
-  };
-  reset.alignment = applyReadCoverage(alignment, reset, template);
-  return reset;
+  const reset = applyReadTrim(read, { offset5p: 0, offset3p: 0, phredMin: 0 }, template, autoOrient);
+  const { trimSource: _discarded, ...rest } = reset;
+  return { ...rest, viewState: { ...reset.viewState, trim: null } };
 }
 
 /**

@@ -25,7 +25,7 @@ import {
   msaReviewState,
   msaReviewVerdict,
   MSA_REVIEW_NO_VERDICT_LABEL,
-  readMsaVerificationSnapshot,
+  readMsaVerificationSnapshot, msaReviewForBlock, readFlatMsaSnapshot,
   type SangerReviewEvidenceHashes,
 } from "../../vault-metadata";
 import { notify } from "../../util/notify";
@@ -41,7 +41,10 @@ import {
 import { captureSangerMsaReloadFocus, type SangerMsaReloadFocus } from "./sanger-msa-reload-focus";
 import { handleMarkVerifiedClick } from "./sanger-verification-action";
 import { buildSangerPdf, type SangerPdfInput } from "../../util/pdf-export";
-import { sangerAlignmentFailureReason, sangerAlignmentFailureSummary } from "../../plasmid/sanger-alignment-policy";
+import { parseSourceFrontmatter } from "../../util/source-frontmatter";
+import { computeVaultRevision } from "../../vault-revision";
+import { independentSangerReads, measuredRead, sangerObservationReads } from "../../plasmid/sanger-consensus";
+import { sangerPlacementLabel, sangerAlignmentFailureReason, sangerAlignmentFailureSummary } from "../../plasmid/sanger-alignment-policy";
 import { localDateTime } from "../../util/local-date";
 import { configuredReportFolder, ensureGeneratedOutputFolder, findUnusedVaultPath } from "../../vault-names";
 import { getMolBioPlugin } from "../../plugin-id";
@@ -70,6 +73,7 @@ import {
   resolveTemplateFeatureTranslation,
   sangerReferenceFingerprints,
   loadSangerReviewEvidenceHashes,
+  sangerReviewBlocks,
   type BuildResult,
 } from "./sanger-msa-document";
 import { AddTranslationLaneModal, type AddTranslationLaneSource } from "./add-translation-lane-modal";
@@ -141,6 +145,7 @@ import type { AlignedCell, AlignedCellSource } from "./sanger-msa-layout";
 import type { ReadDensityMode } from "./sanger-msa-layout";
 import {
   assessSangerVerification,
+  isSangerVerificationEvidenceFresh,
   defaultSangerReviewSpan,
   sangerProteinImpacts,
   sangerReadNonEvidenceLabel,
@@ -181,7 +186,7 @@ export {
 } from "./sanger-verification";
 import {
   alignmentConfidence,
-  computeSangerVerificationEvidenceHash,
+  sangerScientificHash,
   isAcceptedAlignment,
   isOriginSpanningAlignment,
   sangerAlignedReferenceLength,
@@ -318,6 +323,8 @@ function setPassiveSangerHint(el: HTMLElement, label: string | undefined): void 
 /** Optional hooks installed as the viewer's panels mount. */
 type ViewerBody = AssemblyViewport & {
   __jumpToMismatch?: (index: number, options?: { scroll?: boolean }) => void;
+  __refreshMismatchDensity?: () => void;
+  __rebuildConsensusRow?: () => void;
   __rebuildReadTracks?: () => void;
   __rebuildTranslation?: () => void;
   __rebuildCustomTranslations?: () => void;
@@ -689,9 +696,9 @@ async function _renderSangerMsaBlock(
   if (signal.aborted) return;
 
   // ── 1. Build document (vault lookups + ab1 parsing) ───────────────────────
-  const hostRevision = prebuiltDocument
-    ? undefined
-    : await captureSangerHostRevision(app, msaSourcePath, source);
+  let hostBlocks: ReturnType<typeof sangerReviewBlocks> = [];
+  const hostRevision = surface === "trace-review" ? undefined
+    : await captureSangerHostRevision(app, msaSourcePath, source, blocks => { hostBlocks = blocks; });
   if (signal.aborted) return;
   const buildResult = prebuiltDocument ?? await buildSangerMSADocument(source, app, signal);
 
@@ -705,6 +712,15 @@ async function _renderSangerMsaBlock(
   // ── 2. Run alignment pipeline ─────────────────────────────────────────────
   let doc = buildResult.doc;
   if (!prebuiltDocument) doc.sourceRevision = hostRevision;
+  if (hostBlocks.length > 1) {
+    doc.multipleBlocks = true;
+    const normalize = (s: string) => s.replace(/\r\n?/g, "\n").trim();
+    const matches = hostBlocks.filter(block => normalize(block.body) === normalize(source));
+    const section = getSectionInfo?.();
+    const selected = matches.length === 1 ? matches[0] : matches.find(block => block.lineStart === section?.lineStart);
+    doc.blockId = selected?.blockId;
+    if (!doc.blockId) doc.sourceRevision = undefined;
+  } else if (hostBlocks[0]?.blockId && !doc.blockId) doc.blockId = hostBlocks[0].blockId;
   if (!prebuiltDocument?.aligned) {
     const alignmentStatus = doc.reads.length > 0
       ? el.createDiv({ cls: "molbio-modal-loading-panel" })
@@ -774,7 +790,7 @@ async function _renderSangerMsaBlock(
     const ref = app.vault.on?.("modify", (file) => {
       if (file.path !== referencePath || !(file instanceof TFile) || signal.aborted) return;
       void app.vault.cachedRead(file).then((text) => {
-        if (!signal.aborted && el.isConnected && !sangerReferenceFingerprints(text, referencePath).has(reviewed)) return reloadSources();
+        if (!signal.aborted && el.isConnected && !sangerReferenceFingerprints(text, referencePath, doc).has(reviewed)) return reloadSources();
       }).catch((error) => notify.error("Could not reload the alignment.", error));
     });
     if (ref) cleanups.push(() => app.vault.offref(ref));
@@ -1327,6 +1343,81 @@ function visibleReadCount(doc: SangerMSADocument): number {
   return doc.reads.reduce((count, read) => count + (read.viewState.hidden ? 0 : 1), 0);
 }
 
+const CONSENSUS_ONLY_REVIEW = "Consensus only · no independent reference";
+
+function ambiguousReadLabels(doc: SangerMSADocument): string[] {
+  return doc.reads.filter(r => !r.viewState.hidden && r.alignment.placement?.status === "ambiguous")
+    .map(r => `${r.name}: ${sangerPlacementLabel(r.alignment.placement, r.alignment.circularReferenceLength)} (excluded)`);
+}
+
+function hydrateReviewDecisions(doc: SangerMSADocument): boolean {
+  const fresh = isSangerVerificationEvidenceFresh(doc.reviewSnapshot, doc);
+  doc.differenceDecisions = fresh ? doc.reviewSnapshot?.differenceDecisions ?? [] : [];
+  return fresh;
+}
+
+function referenceFreeReview(doc: SangerMSADocument): string {
+  return doc.template.templateSource === "synthesized" && !doc.options.consensusOnly
+    ? "Reference-free synthesized consensus · no independent reference" : CONSENSUS_ONLY_REVIEW;
+}
+
+/** Resolve saved claims and source bytes afresh before producing a report. */
+export async function prepareSangerReviewForExport(source: SangerMSADocument, app = sangerExportApps.get(source)): Promise<SangerMSADocument> {
+  const snapshot = source.reviewSnapshot;
+  const stale = (): SangerMSADocument => ({
+    ...source, reviewSnapshot: undefined, differenceDecisions: [],
+    reviewExportWarning: "Saved evidence is stale or unavailable. Review again.",
+  });
+  if (!app) return source;
+  if (!snapshot) return source.multipleBlocks || source.sourceRevision?.revision
+    ? { ...source, differenceDecisions: [], reviewExportWarning: "This alignment has no saved review." } : source;
+  const path = source.sourceRevision?.path ?? snapshot.reviewedSources?.[0]?.path;
+  const reference = source.template.sourcePath;
+  if (!path || !reference || !snapshot.evidenceHash || !isSangerVerificationEvidenceFresh(snapshot, source)) return stale();
+  try {
+    const host = app.vault.getAbstractFileByPath(path);
+    if (!(host instanceof TFile)) return stale();
+    const text = await app.vault.read(host);
+    const fields = parseSourceFrontmatter(text).frontmatter;
+    const blocks = sangerReviewBlocks(text);
+    const block = blocks.filter(candidate => !source.blockId || source.blockId === candidate.blockId);
+    if (!fields || block.length !== 1 || (source.blockRevision
+      && source.blockRevision !== computeVaultRevision(block[0].body.replace(/\r\n?/g, "\n").trim()))) return stale();
+    const record = msaReviewForBlock(fields, source.blockId, blocks.length > 1);
+    const saved = record && readFlatMsaSnapshot(record);
+    if (!saved || saved.evidenceHash !== snapshot.evidenceHash || !isSangerVerificationEvidenceFresh(saved, source)) return stale();
+    const live = new Map([[path, fields]]);
+    const hashes = await loadSangerReviewEvidenceHashes(app, [path], undefined, live);
+    const fingerprints = () => new Set([computeSangerReviewedReferenceFingerprint(source.template)]);
+    const state = msaReviewState(app, path, reference, live, fingerprints, hashes, source.blockId);
+    if (!hashes.sourceEvidenceHashes?.has(snapshot.evidenceHash) || state !== saved.status
+      || app.vault.getAbstractFileByPath(path) !== host || await app.vault.read(host) !== text) return stale();
+    return { ...source, reviewSnapshot: saved, differenceDecisions: saved.differenceDecisions ?? [] };
+  } catch { return stale(); }
+}
+
+/** Derive a fresh export without mutating the interactive document. */
+function reviewForExport(source: SangerMSADocument) {
+  const doc = { ...source };
+  const unchecked = !!source.reviewSnapshot && !!source.reviewSnapshot.reviewedSources?.length && sangerExportApps.has(source);
+  const fresh = !unchecked && hydrateReviewDecisions(doc);
+  if (!fresh) doc.differenceDecisions = [];
+  const stale = !!doc.reviewExportWarning || (!!doc.reviewSnapshot?.status || !!doc.multipleBlocks) && !fresh;
+  const gate = doc.options.consensusOnly || doc.template.templateSource === "synthesized" ? null : assessSangerVerification(doc, {
+    reviewedSpan: fresh ? doc.reviewSnapshot?.reviewedSpan ?? null : stale ? null : defaultSangerReviewSpan(doc),
+    reviewedFeature: fresh ? doc.reviewSnapshot?.reviewedFeature ?? null : undefined,
+  });
+  if (gate && stale) {
+    gate.warningReasons.push(doc.reviewExportWarning ?? "No current saved review for this alignment.");
+    gate.status = "unverified";
+    gate.verdictLabel = "Review required";
+  } else if (gate?.status === "verified" && fresh && doc.reviewSnapshot?.status !== "verified") {
+    gate.status = doc.reviewSnapshot?.status ?? "unverified";
+    gate.verdictLabel = gate.status === "warning" ? "Warning" : "Review required";
+  }
+  return { doc, gate };
+}
+
 function isEvidenceRead(read: SangerRead): boolean {
   return !read.viewState.hidden && isAcceptedAlignment(read.alignment) && !sangerReadNonEvidenceLabel(read);
 }
@@ -1350,7 +1441,7 @@ export function isSelfConsensusRead(
 }
 
 function alignedReadCount(doc: SangerMSADocument): number {
-  return doc.reads.filter(isEvidenceRead).length;
+  return independentSangerReads(sangerObservationReads(doc)).filter(isEvidenceRead).length;
 }
 
 function confidenceCounts(doc: SangerMSADocument): Record<SangerAlignmentConfidence, number> {
@@ -1368,13 +1459,13 @@ function confidenceCounts(doc: SangerMSADocument): Record<SangerAlignmentConfide
 
 function measuredTraceCount(doc: SangerMSADocument): number {
   return doc.reads.reduce((count, read) => (
-    read.viewState.hidden || !read.trace || read.trace.synthesized ? count : count + 1
+    read.viewState.hidden || !read.trace || read.trace.synthesized || read.trace.untrusted ? count : count + 1
   ), 0);
 }
 
 /** The Q20+ count: evidence reads only, so it never sits beside "no read gives Q20 evidence". */
 function evidenceQualityValue(doc: SangerMSADocument): string {
-  const passing = doc.reads.filter((read) => {
+  const passing = independentSangerReads(sangerObservationReads(doc)).filter((read) => {
     const meanQ = isEvidenceRead(read) ? computeMeanQuality(read.quality) : null;
     return meanQ !== null && meanQ >= doc.options.qualityThreshold;
   }).length;
@@ -1426,7 +1517,11 @@ function refreshHeaderSummary(root: HTMLElement, doc: SangerMSADocument, state: 
   if (subtitle) {
     subtitle.textContent = `${visibleReads} visible of ${doc.reads.length} read${doc.reads.length !== 1 ? "s" : ""} · ${doc.template.sequence.length.toLocaleString()} bp`;
   }
-  updateHeaderMetric(root, "aligned", "used as evidence", `${alignedReads} of ${visibleReads} reads`);
+  const ambiguous = ambiguousReadLabels(doc);
+  updateHeaderMetric(root, "placement", "ambiguous placement", String(ambiguous.length));
+  const placementMetric = root.querySelector<HTMLElement>("[data-summary-metric='placement']");
+  if (placementMetric && ambiguous.length) setPassiveSangerHint(placementMetric, ambiguous.join(" · "));
+  updateHeaderMetric(root, "aligned", doc.options.consensusOnly ? "measured" : "used as evidence", `${alignedReads} of ${visibleReads} reads`);
   const counts = confidenceCounts(doc);
   updateHeaderMetric(root, "weak", "weak", String(counts.weak));
   updateHeaderMetric(root, "unaligned", "does not align", String(counts.unaligned));
@@ -1440,7 +1535,10 @@ function refreshHeaderSummary(root: HTMLElement, doc: SangerMSADocument, state: 
   );
 
   // With a save control, its render shows the gate it saves (with any saved decisions).
-  if (!state.refreshVerificationControl || state.surface === "trace-review") {
+  if (doc.options.consensusOnly || doc.template.templateSource === "synthesized") {
+    const verdict = root.querySelector<HTMLElement>("[data-summary-role='verdict']");
+    if (verdict) verdict.textContent = referenceFreeReview(doc);
+  } else if (!state.refreshVerificationControl || state.surface === "trace-review") {
     renderHeaderVerdict(root, assessSangerVerification(doc, {
       reviewedSpan: state.surface === "trace-review" ? null : defaultSangerReviewSpan(doc),
     }));
@@ -2883,7 +2981,7 @@ function refreshExactReviewVariant(
   const read = doc.reads.find((candidate) => (
     candidate.id === previous.readId && !candidate.viewState.hidden
   ));
-  if (!read || alignmentConfidence(read.alignment) === "unaligned") return null;
+  if (!read || !isAcceptedAlignment(read.alignment)) return null;
   const cell = alignedCellSourceForRead(read).cellAtAlignmentCol(previous.alignmentCol);
   if (!cell) return null;
   const kind = verificationKindForCell(read, cell);
@@ -3110,10 +3208,8 @@ export function buildEnrichedMismatchIndex(
     Math.floor(Number.isFinite(filter.minQuality) ? filter.minQuality ?? 0 : 0),
   );
   observeMismatchCacheVisibility(doc.reads);
-  const eligibleReads = doc.reads.filter((read) => (
-    !read.viewState.hidden
-    && alignmentConfidence(read.alignment) !== "unaligned"
-    && (filter.readIds === undefined || filter.readIds.has(read.id))
+  const eligibleReads = independentSangerReads(sangerObservationReads(doc)).filter((read) => (
+    (filter.readIds === undefined || filter.readIds.has(read.id))
   ));
   const stratified: EnrichedMismatch[] = [];
   let totalCount = 0;
@@ -3261,7 +3357,8 @@ function renderMSA(
 ): void {
   const reviewFile = app && msaSourcePath ? app.vault.getAbstractFileByPath(msaSourcePath) : null;
   if (app && reviewFile instanceof TFile) {
-    doc.differenceDecisions = readMsaVerificationSnapshot(app, reviewFile)?.differenceDecisions ?? [];
+    doc.reviewSnapshot = readMsaVerificationSnapshot(app, reviewFile, doc.blockId, doc.multipleBlocks) ?? undefined;
+    hydrateReviewDecisions(doc);
   }
   const root = el.createDiv({
     cls:  `molbio-smsa-root${surface === "trace-review" ? " is-trace-review" : ""}`,
@@ -3853,6 +3950,7 @@ function renderMSA(
 
   // Declare rebuild before it's needed in header
   function rebuildReadTracks(): void {
+    hydrateReviewDecisions(doc);
     const savedScrollLeft = body.scrollLeft;
     syncCanvasReadLaneMode(root, doc, state);
     state.virtualReadLanes.clear();
@@ -3896,6 +3994,11 @@ function renderMSA(
       );
     }
     updateMismatchNavDisplay(root, state);
+
+    body.__refreshMismatchDensity?.();
+    body.__rebuildConsensusRow?.();
+    if (doc.options.consensusOnly) body.__rebuildTranslation?.();
+    body.__rebuildCustomTranslations?.();
 
     // Re-insert read tracks
     const covTrack = body.querySelector<HTMLElement>(".molbio-smsa-coverage-track");
@@ -4013,6 +4116,7 @@ function renderMSA(
       renderCustomTranslationLanes(body, doc, cw, state.cellPx, state);
     }
     if (state.showConsensusRow) renderConsensusRow(body, doc, cw, state);
+    else body.__rebuildConsensusRow = undefined;
     if (isConsensusOnly) renderCustomTranslationLanes(body, doc, cw, state.cellPx, state);
   }
   renderReferenceTracks();
@@ -4306,6 +4410,7 @@ function renderHeaderBar(
     attr: { "data-summary-role": "subtitle" },
   });
   addHeaderMetric(metricsWrap, "aligned", "used as evidence", `${alignedReads} of ${visibleReads} reads`);
+  addHeaderMetric(metricsWrap, "placement", "ambiguous placement", "0");
   addHeaderMetric(metricsWrap, "weak", "weak", String(counts.weak));
   addHeaderMetric(metricsWrap, "unaligned", "does not align", String(counts.unaligned));
   addHeaderMetric(metricsWrap, "hidden", "hidden", String(doc.reads.length - visibleReads));
@@ -4754,8 +4859,8 @@ function renderHeaderBar(
           if (offsets.offset5p + offsets.offset3p >= raw.sequence.length) { skipped++; continue; }
           if (offsets.offset5p === (read.viewState.trim?.offset5p ?? 0) && offsets.offset3p === (read.viewState.trim?.offset3p ?? 0)) continue;
           const next = offsets.offset5p || offsets.offset3p
-            ? await applyReadTrimAsync(read, { ...offsets, phredMin: q }, doc.template, { signal: renderSignal })
-            : await resetReadTrimAsync(read, doc.template, { signal: renderSignal });
+            ? await applyReadTrimAsync(read, { ...offsets, phredMin: q }, doc.template, { signal: renderSignal, autoOrient: doc.options?.autoOrient })
+            : await resetReadTrimAsync(read, doc.template, { signal: renderSignal, autoOrient: doc.options?.autoOrient });
           updates.push({ read, prior, next });
         }
         if (renderSignal?.aborted || !bulk.isConnected) return;
@@ -4982,7 +5087,7 @@ function renderHeaderBar(
       const priorAlignments = doc.reads.map((read) => read.alignment);
       const pendingDoc = { ...doc, reads: doc.reads.map((read) => ({
         ...(resetTrims && read.viewState.trim !== null
-          ? resetReadTrim(read, { ...doc.template, sequence: "" }) : read),
+          ? resetReadTrim(read, { ...doc.template, sequence: "" }, doc.options?.autoOrient) : read),
         manualOffset: null,
       })) };
       realignBtn.disabled = true;
@@ -5558,7 +5663,7 @@ function renderHeaderBar(
     // The initial document was resolved from the saved block. Keep saved
     // evidence apart from live hide/layout edits until their write settles.
     let savedEvidence: SangerReviewEvidenceHashes = new Map([
-      [msaSourcePath ?? "", new Set([computeSangerVerificationEvidenceHash(doc)])],
+      [msaSourcePath ?? "", new Set([sangerScientificHash(doc, doc.reviewSnapshot)])],
     ]);
     let fingerprints: ReadonlySet<string> = new Set([computeSangerReviewedReferenceFingerprint(doc.template)]);
     let generation = 0;
@@ -5710,7 +5815,8 @@ function renderMarkVerifiedButton(
   refreshControl?: () => void,
   showHidden?: () => void,
 ): void {
-  let verificationGate = assessSangerVerification(doc, { reviewedSpan: defaultSangerReviewSpan(doc) });
+  if (doc.options.consensusOnly || doc.template.templateSource === "synthesized") return;
+  let verificationGate = assessSangerVerification(doc, { decisions: [], reviewedSpan: defaultSangerReviewSpan(doc) });
   const plasmidPath = doc.template.sourcePath?.trim();
   // ctx.sourcePath is "" for Obsidian's own preview shim in some
   // edge cases (e.g. embedded codeblocks rendered outside an MD file). We
@@ -5737,20 +5843,23 @@ function renderMarkVerifiedButton(
   let unsaved = false;
   let unchecked = false;
   if (msaTFile && plasmidPath) {
-    const snapshot = readMsaVerificationSnapshot(app, msaTFile);
-    if (snapshot?.status) {
+    const snapshot = readMsaVerificationSnapshot(app, msaTFile, doc.blockId, doc.multipleBlocks);
+    doc.reviewSnapshot = snapshot ?? undefined;
+    const fresh = hydrateReviewDecisions(doc);
+    const sibling = !snapshot && !!doc.multipleBlocks;
+    if (fresh && snapshot?.status) {
       verificationGate = assessSangerVerification(doc, {
         decisions: snapshot.differenceDecisions,
-        reviewedSpan: snapshot.reviewedSpan ?? null,
+        reviewedSpan: snapshot.reviewedSpan ?? null, reviewedFeature: snapshot.reviewedFeature ?? null,
       });
     }
-    const savedState = msaReviewState(app, msaTFile.path, plasmidPath, undefined, referenceFingerprints, savedEvidence);
-    const savedVerdict = msaReviewVerdict(app, msaTFile.path, plasmidPath, referenceFingerprints, savedEvidence);
+    const savedState = sibling ? null : msaReviewState(app, msaTFile.path, plasmidPath, undefined, referenceFingerprints, savedEvidence, doc.blockId);
+    const savedVerdict = sibling ? null : msaReviewVerdict(app, msaTFile.path, plasmidPath, referenceFingerprints, savedEvidence, doc.blockId);
     isStaleVerification = savedVerdict === "Verdict out of date";
-    unsaved = !isStaleVerification && !!savedEvidence?.has(msaTFile.path)
-      && !savedEvidence.get(msaTFile.path)!.has(computeSangerVerificationEvidenceHash(doc));
-    savedWarning = savedState === "warning" && !unsaved && verificationGate.status === "warning" && verificationGate.allowed;
-    isVerified = savedState === "verified" && !unsaved && verificationGate.status === "verified";
+    unsaved = !sibling && !isStaleVerification && !!savedEvidence?.has(msaTFile.path)
+      && !savedEvidence.get(msaTFile.path)!.has(sangerScientificHash(doc, doc.reviewSnapshot));
+    savedWarning = fresh && savedState === "warning" && !unsaved && verificationGate.status === "warning" && verificationGate.allowed;
+    isVerified = fresh && savedState === "verified" && !unsaved && verificationGate.status === "verified";
     unchecked = savedState === "unchecked" && !unsaved;
     noVerdict = savedVerdict === MSA_REVIEW_NO_VERDICT_LABEL;
   }
@@ -5760,12 +5869,13 @@ function renderMarkVerifiedButton(
   if (missingReadNames.length) { isStaleVerification = true; isVerified = false; }
   renderHeaderVerdict(bar.closest(".molbio-smsa-header"), verificationGate);
   const hidden = doc.reads.filter(read => read.viewState.hidden).length;
-  if (isStaleVerification || unsaved || unchecked || noVerdict) {
+  const unreviewedBlock = doc.multipleBlocks && !doc.reviewSnapshot?.status;
+  if (isStaleVerification || unsaved || unchecked || noVerdict || unreviewedBlock) {
     const header = bar.closest(".molbio-smsa-header")?.querySelector<HTMLElement>("[data-summary-role='verdict']");
     if (header) {
       header.className = "molbio-smsa-header-verdict is-warning";
       header.textContent = isStaleVerification ? `Verdict out of date${missingReadNames.length ? ` · Read missing: ${missingReadNames.join(", ")}` : ""}` : unsaved ? (hidden ? "Reads hidden" : "Unsaved changes")
-        : unchecked ? "Verified earlier" : MSA_REVIEW_NO_VERDICT_LABEL;
+        : unchecked ? "Verified earlier" : unreviewedBlock ? "Review required" : MSA_REVIEW_NO_VERDICT_LABEL;
     }
   }
   const btn = bar.createEl("button", {
@@ -5873,7 +5983,7 @@ function renderMarkVerifiedButton(
   }
 
   let needsReload = isStaleVerification && !!msaTFile && !!savedEvidence?.has(msaTFile.path)
-    && !savedEvidence.get(msaTFile.path)!.has(computeSangerVerificationEvidenceHash(doc));
+    && !savedEvidence.get(msaTFile.path)!.has(sangerScientificHash(doc, doc.reviewSnapshot));
   btn.addEventListener("click", () => {
     if (needsReload && reloadSources) {
       if (btn.disabled) return;
@@ -6221,11 +6331,12 @@ function renderFindPanel(
       });
       row.style.height = `${rowHeight}px`;
       setPassiveSangerHint(row, `${differenceLabel(mm)} · Q${qStr} · ${mm.readName}`);
-      const alignment = doc.reads.find(read => read.id === mm.readId)?.alignment;
-      if (alignment) {
+      const read = doc.reads.find(read => read.id === mm.readId);
+      const alignment = read?.alignment;
+      if (read && alignment && isAcceptedAlignment(alignment) && !sangerReadNonEvidenceLabel(read, doc.template)) {
         let impacts = impactsByAlignment.get(alignment);
         if (!impacts) {
-          impacts = sangerProteinImpacts(doc.template, alignment);
+          impacts = sangerProteinImpacts(doc.template, measuredRead(read).alignment);
           impactsByAlignment.set(alignment, impacts);
         }
         for (const text of impacts.get(mm.alignmentCol) ?? []) row.createSpan({ cls: "molbio-smsa-protein-impact", text });
@@ -6648,7 +6759,9 @@ function renderReadDetailsPopover(
 
   if (a.templateStart > 0) {
     const confidence = alignmentConfidence(a);
-    const nonEvidence = sangerReadNonEvidenceLabel(read);
+    const nonEvidence = sangerReadNonEvidenceLabel(read, doc.template);
+    if (a.placement) addFieldRow("Placement:", sangerPlacementLabel(a.placement, a.circularReferenceLength),
+      a.placement.status === "ambiguous" ? "is-yellow" : undefined);
     const selfConsensus = !nonEvidence && isSelfConsensusRead(doc, read);
     addFieldRow(
       "Status:",
@@ -6860,7 +6973,7 @@ function renderTemplateTrack(
   const seqArea = seqWrap.createDiv({ cls: "molbio-smsa-seq-area" });
   seqArea.style.width = `${cw}px`;
 
-  renderTemplateOverviewStrip(seqArea, doc, state.cellPx);
+  (parent as ViewerBody).__refreshMismatchDensity = renderTemplateOverviewStrip(seqArea, doc, state.cellPx);
 
   // Position ruler (major every 10, minor every 5)
   renderRuler(seqArea, doc.template.sequence.length, state.cellPx, state);
@@ -6903,7 +7016,7 @@ function renderTemplateTrack(
   renderTemplateBaseRow(seqArea, doc.template.sequence, state);
 }
 
-function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument, cellPx = BASE_CELL_PX): void {
+function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument, cellPx = BASE_CELL_PX): (() => void) | undefined {
   const template = doc.template;
   const templateLen = template.sequence.length;
   const overview = parent.createDiv({
@@ -6934,21 +7047,26 @@ function renderTemplateOverviewStrip(parent: HTMLElement, doc: SangerMSADocument
     }
   }
 
-  const mismatchPositions = (function* (): Generator<number> {
-    for (const read of doc.reads) yield* (read.alignment?.mismatchPositions ?? []);
-  })();
-  const densityBins = buildMismatchDensityBins(mismatchPositions, templateLen, 240);
   const mismatchLayer = overview.createDiv({ cls: "molbio-smsa-template-overview-mismatch-layer" });
-  for (const bin of densityBins) {
-    const seg = mismatchLayer.createDiv({
-      cls: `molbio-smsa-template-overview-mismatch is-${bin.level}`,
-      attr: {
-        "data-count": String(bin.count),
-      },
-    });
-    seg.style.left = `${bin.startFrac * templateLen * cellPx}px`;
-    seg.style.width = `${Math.max(2, (bin.endFrac - bin.startFrac) * templateLen * cellPx)}px`;
-  }
+  const refresh = () => {
+    mismatchLayer.replaceChildren();
+    const mismatchPositions = (function* (): Generator<number> {
+      for (const read of independentSangerReads(sangerObservationReads(doc))) yield* (read.alignment?.mismatchPositions ?? []);
+    })();
+    const densityBins = buildMismatchDensityBins(mismatchPositions, templateLen, 240);
+    for (const bin of densityBins) {
+      const seg = mismatchLayer.createDiv({
+        cls: `molbio-smsa-template-overview-mismatch is-${bin.level}`,
+        attr: {
+          "data-count": String(bin.count),
+        },
+      });
+      seg.style.left = `${bin.startFrac * templateLen * cellPx}px`;
+      seg.style.width = `${Math.max(2, (bin.endFrac - bin.startFrac) * templateLen * cellPx)}px`;
+    }
+  };
+  refresh();
+  return refresh;
 }
 
 function renderRuler(
@@ -7396,6 +7514,7 @@ export interface AddLaneDragTarget {
   sourceKind: "template" | "consensus" | "read";
   /** Index into `doc.reads` when sourceKind === "read"; undefined otherwise. */
   sourceIndex?: number;
+  sourceReadId?: string;
   /** The track element whose seq-area is the drag container. */
   trackEl: HTMLElement;
   /** The seq-area element where the overlay rect should live. */
@@ -7438,7 +7557,7 @@ export function resolveAddLaneDragTarget(
     if (!id) return null;
     const idx = reads.findIndex(r => r.id === id);
     if (idx < 0) return null;
-    return { sourceKind: "read", sourceIndex: idx, trackEl, seqAreaEl };
+    return { sourceKind: "read", sourceIndex: idx, sourceReadId: id, trackEl, seqAreaEl };
   }
   return null;
 }
@@ -7477,7 +7596,7 @@ export function buildSourceDisplayName(
     return "Consensus";
   }
   // read
-  const idx = target.sourceIndex ?? 0;
+  const idx = target.sourceReadId == null ? target.sourceIndex ?? 0 : doc.reads.findIndex(read => read.id === target.sourceReadId);
   const read = doc.reads[idx];
   if (!read) return `Read ${idx + 1}`;
   return `Read ${idx + 1}: ${read.name}`;
@@ -7681,6 +7800,7 @@ function openAddTranslationLaneModal(opts: {
   const source: AddTranslationLaneSource = {
     sourceKind:  opts.target.sourceKind,
     sourceIndex: opts.target.sourceIndex,
+    sourceReadId: opts.target.sourceReadId,
     displayName,
   };
   const existingIds = new Set(opts.doc.options.customTranslations.map(l => l.id));
@@ -7691,7 +7811,7 @@ function openAddTranslationLaneModal(opts: {
     sources: [
       ...(!opts.doc.options.consensusOnly ? [{ sourceKind: "template" as const, displayName: `Template (${opts.doc.template.name})` }] : []),
       { sourceKind: "consensus", displayName: "Consensus" },
-      ...opts.doc.reads.map((read, sourceIndex) => ({ sourceKind: "read" as const, sourceIndex, displayName: `Read ${sourceIndex + 1}: ${read.name}` })),
+      ...opts.doc.reads.map((read, sourceIndex) => ({ sourceKind: "read" as const, sourceIndex, sourceReadId: read.id, displayName: `Read ${sourceIndex + 1}: ${read.name}` })),
     ],
     defaultStartBp:   opts.startBp,
     defaultEndBp:     opts.endBp,
@@ -8021,10 +8141,10 @@ function renderFeatureLane(
       bar.dataset.start = String(segment.start);
       bar.dataset.end = String(segment.end);
       if (isOverflow) bar.dataset.overflow = "true";
-      setPassiveSangerHint(bar, `${feat.name} (${feat.kind}) ${segment.start}-${segment.end} ${feat.strand === -1 ? "minus" : "plus"}`);
+      setPassiveSangerHint(bar, `${feat.name} (${feat.kind}) ${segment.start}-${segment.end} ${feat.strand === -1 ? "minus" : feat.strand === 1 ? "plus" : "unstranded"}`);
 
       const arrow = feat.strand === -1 ? "◀" : "▶";
-      bar.createSpan({ cls: "molbio-smsa-feature-arrow", text: arrow });
+      if (feat.strand !== 0) bar.createSpan({ cls: "molbio-smsa-feature-arrow", text: arrow });
 
       // Inline label: always render, visibility controlled by width classes
       const label = bar.createSpan({ cls: "molbio-smsa-feature-label", text: feat.name });
@@ -8210,7 +8330,9 @@ function renderConsensusRow(
   state:  MSAViewState,
 ): void {
   const templateLen = doc.template.sequence.length;
-  const { bases, coverage, disagreements, unresolvedIndels } = computeSangerDocumentConsensus(doc);
+  const consensus = computeSangerDocumentConsensus(doc);
+  const { bases, coverage, disagreements, unresolvedIndels } = consensus;
+  const inserted = new Map(consensus.insertions.map(run => [run.after, run.bases]));
   const isConsensusOnly = doc.options.consensusOnly;
 
   const disagreeSet = new Set(disagreements);
@@ -8220,6 +8342,14 @@ function renderConsensusRow(
     cls: "molbio-smsa-track molbio-smsa-consensus-track",
     attr: { role: "group" },
   });
+  (parent as ViewerBody).__rebuildConsensusRow = () => {
+    if (track.parentElement !== parent) return;
+    const anchor = track.nextSibling;
+    disposeVirtualReferenceLanesIn(track);
+    track.remove();
+    renderConsensusRow(parent, doc, cw, state);
+    parent.insertBefore(parent.lastElementChild!, anchor);
+  };
   addPassiveSangerMsaRegionLabel(track, "Consensus sequence row");
   track.style.minWidth = trackMinWidth(cw);
   if (!state.showConsensusRow) track.hide();
@@ -8263,7 +8393,7 @@ function renderConsensusRow(
       if (state.translationFrame === "off") {
         state.selectedSourceCodon = null;
       } else {
-        const projected = consensusTranslationBases(bases);
+        const projected = consensusTranslationBases(consensus);
         const strip = buildTranslationLane(projected.bases, state.translationFrame, state.cellPx, "Consensus", projected.sourceColumns, templateLen, state);
         const baseRow = seqArea.querySelector(".molbio-smsa-base-row");
         seqArea.insertBefore(strip, baseRow);
@@ -8315,7 +8445,9 @@ function renderConsensusRow(
         : base === "N" && cov === 0
         ? "no base call in the covering reads"
         : `${cov} read${cov !== 1 ? "s" : ""}${isDisagree ? ", disagrees with template" : ""}`;
-      setPassiveSangerHint(cell, `pos ${pos}: ${base} (${coverageNote})`);
+      const insertion = inserted.get(pos);
+      if (insertion) cell.dataset.insertion = insertion;
+      setPassiveSangerHint(cell, `pos ${pos}: ${base} (${coverageNote})${insertion ? " · insertion +" + insertion : ""}`);
 
       if (opacity < 1) cell.style.opacity = String(opacity);
       frag.appendChild(cell);
@@ -8504,8 +8636,8 @@ function renderExportMenu(
     // ── 2. Copy consensus as FASTA (always enabled) ───────────────────────────
     const consensusFastaItem = createMenuItem("Copy consensus as FASTA");
     onExport(consensusFastaItem, (doc, privacy) => {
-      // Inserted bases stay in the molecule; gap glyphs become N for valid FASTA.
-      const consensusSeq = sangerConsensusSequence(computeSangerDocumentConsensus(doc)).replace(/−/g, "N");
+      // Molecules retain insertions, omit deletions and mark uncovered positions with N.
+      const consensusSeq = sangerConsensusSequence(computeSangerDocumentConsensus(doc));
       const fasta = buildFastaRecord("Consensus", consensusSeq);
       navigator.clipboard.writeText(privacy.text(fasta, ";")).then(
         () => flash(consensusFastaItem, "Copied!", "Copy consensus as FASTA"),
@@ -8634,7 +8766,7 @@ function renderExportMenu(
             : [state.translationFrame];
         const fasta = buildTranslationFasta(
           doc.options.consensusOnly ? "Consensus" : doc.template.name,
-          doc.options.consensusOnly ? consensusTranslationBases(computeSangerDocumentConsensus(doc).bases).bases : doc.template.sequence,
+          doc.options.consensusOnly ? consensusTranslationBases(computeSangerDocumentConsensus(doc)).bases : doc.template.sequence,
           frames,
           translateTemplate,
         );
@@ -8656,7 +8788,7 @@ function renderExportMenu(
     onExport(allFramesItem, (doc, privacy) => {
       const fasta = buildTranslationFasta(
         doc.options.consensusOnly ? "Consensus" : doc.template.name,
-        doc.options.consensusOnly ? consensusTranslationBases(computeSangerDocumentConsensus(doc).bases).bases : doc.template.sequence,
+        doc.options.consensusOnly ? consensusTranslationBases(computeSangerDocumentConsensus(doc)).bases : doc.template.sequence,
         [1, 2, 3, -1, -2, -3],
         translateTemplate,
       );
@@ -8710,14 +8842,24 @@ function renderExportMenu(
       });
     }
 
+    const copyReport = createMenuItem("Copy Markdown Report");
+    onExport(copyReport, async (doc, privacy) => {
+      const checked = await prepareSangerReviewForExport(doc, app);
+      const report = privacy.text(buildAlignmentReport(checked, state, privacy.isPrivate), ">");
+      await privacy.assertCurrent();
+      await navigator.clipboard.writeText(report);
+      flash(copyReport, "Copied!", "Copy Markdown Report");
+      closeMenu();
+    });
+
     // ── 6. Download alignment report (Markdown) ───────────────────────────────
     const reportItem = createMenuItem("Download alignment report (Markdown)");
     onExport(reportItem, async (doc, privacy) => {
       if (app) {
-        privacy = await prepareStandaloneReportSave(app, privacy, buildAlignmentReport(originalDoc, state, privacy.isPrivate));
+        privacy = await prepareStandaloneReportSave(app, privacy, buildAlignmentReport(await prepareSangerReviewForExport(originalDoc, app), state, privacy.isPrivate));
         if (privacy.isPrivate) doc = originalDoc;
       }
-      const report = privacy.text(buildAlignmentReport(doc, state, privacy.isPrivate), ">");
+      const report = privacy.text(buildAlignmentReport(await prepareSangerReviewForExport(doc, app), state, privacy.isPrivate), ">");
       await privacy.assertCurrent();
       downloadTextFile(`${doc.template.name}-alignment-report.md`, report, "text/markdown");
       closeMenu();
@@ -8840,10 +8982,10 @@ function buildFastaRecord(name: string, seq: string): string {
  * own allocation preflight; raw visible-read FASTA remains the unaligned
  * recovery path. PDF intentionally contains summary and consensus context.
  */
-function buildAlignmentReport(doc: SangerMSADocument, state: MSAViewState, isPrivate = false): string {
+export function buildAlignmentReport(source: SangerMSADocument, state: MSAViewState, isPrivate = false): string {
+  const { doc, gate } = reviewForExport(source);
   const now = localDateTime();
   const counts = confidenceCounts(doc);
-  const gate = assessSangerVerification(doc);
   const lines: string[] = [
     "---",
     "molbio-kind: alignment",
@@ -8858,24 +9000,29 @@ function buildAlignmentReport(doc: SangerMSADocument, state: MSAViewState, isPri
       ? `- Alignment: ${doc.template.sequence.length.toLocaleString()} columns; no template`
       : `- Template: ${doc.template.name} (${doc.template.sequence.length.toLocaleString()} bp)`,
     `- Reads: ${visibleReadCount(doc)} visible of ${doc.reads.length}`,
-    `- Accepted: ${counts.accepted}; Weak: ${counts.weak}; Does not align: ${counts.unaligned}; Hidden: ${doc.reads.length - visibleReadCount(doc)}`,
-    `- Review: ${gate.status}; ${gate.verdictLabel}`,
-    `- Scope: ${gate.intervalSummary}`,
-    "- Alignment evidence alone does not verify the whole reference; use the saved review and its reference intervals.",
+    `- Accepted: ${gate?.accepted ?? counts.accepted}; Weak: ${counts.weak}; Does not align: ${counts.unaligned}; Hidden: ${doc.reads.length - visibleReadCount(doc)}`,
+    ...(gate ? [
+      `- Review: ${gate.status}; ${gate.verdictLabel}`,
+      `- Scope: ${gate.scopeSummary}`,
+      ...gate.warningReasons.map(reason => `- ${reason}`),
+      "- Alignment evidence alone does not verify the whole reference; use the saved review and its reference intervals.",
+    ] : [`- Review: ${referenceFreeReview(doc)}`, ...ambiguousReadLabels(doc).map(label => `- ${label}`)]),
     "",
     `## Reads`,
     "",
     doc.options.consensusOnly
-      ? "| Read | Alignment columns | Length | Consensus identity | Differences |"
-      : "| Read | Reference range | Length | Identity | Differences |",
-    "|------|-----------------|--------|----------|------------|",
+      ? "| Read | Alignment columns | Length | Consensus identity | Differences | Placement |"
+      : "| Read | Reference range | Length | Identity | Differences | Placement |",
+    "|------|-----------------|--------|----------|------------|-----------|",
   ];
   for (const read of doc.reads) {
     if (read.viewState.hidden) continue;
     const a = read.alignment;
     const idPct = a.templateStart > 0 ? formatIdentityPct(a.pairwiseIdentity) : "—";
+    const placement = sangerPlacementLabel(a.placement, a.circularReferenceLength) || alignmentConfidence(a);
+    const exclusion = gate?.participation.get(read) === "duplicate" ? "Duplicate trace" : sangerReadNonEvidenceLabel(read, doc.template);
     lines.push(
-      `| ${read.name} | ${formatReadRange(read, doc.template)} | ${read.sequence.length} | ${idPct} | ${readDifferenceCount(read)} |`
+      `| ${read.name} | ${formatReadRange(read, doc.template)} | ${read.sequence.length} | ${idPct} | ${readDifferenceCount(read)} | ${placement}${exclusion ? " · " + exclusion : ""} |`
     );
   }
 
@@ -8989,7 +9136,8 @@ function renderDifferenceOverview(doc: SangerMSADocument, reads: SangerRead[]): 
     caption: `Read placements and differences (red marks) · ${shown.length} of ${reads.length} visible reads` };
 }
 
-export function buildSangerPdfInputFromDoc(doc: SangerMSADocument): SangerPdfInput {
+export function buildSangerPdfInputFromDoc(source: SangerMSADocument): SangerPdfInput {
+  const { doc, gate } = reviewForExport(source);
   const templateLen = doc.template.sequence.length;
   const visibleReads = doc.reads.filter((r) => !r.viewState.hidden);
   const reads = visibleReads.map((r) => {
@@ -9003,23 +9151,24 @@ export function buildSangerPdfInputFromDoc(doc: SangerMSADocument): SangerPdfInp
       identity: a.pairwiseIdentity ?? 0,
       coverage,
       length:   r.sequence.length,
-      status: alignmentConfidence(a),
+      status: a.placement?.status === "ambiguous" ? "ambiguous" as const : alignmentConfidence(a),
+      placement: sangerPlacementLabel(a.placement, a.circularReferenceLength),
+      exclusion: sangerReadNonEvidenceLabel(r, doc.template) || (gate?.participation.get(r) === "duplicate" ? "Duplicate trace" : undefined),
       rawLength: a.coverageReadLength ?? r.sequence.length,
       alignedLength: a.alignedReadBases,
       rawCoverage: a.readCoverage,
     };
   });
-  // Replace gap glyphs with N so the consensus is a valid sequence string.
-  const consensus = sangerConsensusSequence(computeSangerDocumentConsensus(doc)).replace(/−/g, "N");
-  const gate = assessSangerVerification(doc);
+  const consensus = sangerConsensusSequence(computeSangerDocumentConsensus(doc));
   const gridPng = renderDifferenceOverview(doc, visibleReads);
   return {
     ...(gridPng ? { gridPng } : {}),
     title:    `${doc.template.name} — Sanger MSA`,
     template: { name: doc.template.name, sequence: doc.template.sequence },
-    consensusOnly: doc.options.consensusOnly,
+    consensusOnly: doc.options.consensusOnly || doc.template.templateSource === "synthesized",
     hiddenReads: doc.reads.length - visibleReads.length,
-    reviewSummary: `${gate.status}; ${gate.verdictLabel}. ${gate.intervalSummary.replace(/–/g, "-")}${doc.missingReadNames?.length ? ` · Read missing: ${doc.missingReadNames.join(", ")}` : ""}`,
+    reviewSummary: [gate ? `${gate.status}; ${gate.verdictLabel}. ${gate.scopeSummary.replace(/–/g, "-")}` : referenceFreeReview(doc),
+      ...(doc.reviewExportWarning ? [doc.reviewExportWarning] : []), ...ambiguousReadLabels(doc), ...(doc.missingReadNames?.length ? ["Read missing: " + doc.missingReadNames.join(", ")] : [])].join(" · "),
     reads,
     consensus,
   };
@@ -9063,7 +9212,7 @@ export async function exportSangerMsaPdf(
   const pdfPath = findUnusedVaultPath(app, desiredPath);
 
   try {
-    const input = buildSangerPdfInputFromDoc(doc);
+    const input = buildSangerPdfInputFromDoc(await prepareSangerReviewForExport(doc, app));
     input.title += prepared.privacy.notices.size ? ". " + [...prepared.privacy.notices].join(" ") : "";
     const pdfBytes = buildSangerPdf(input);
     // vault.createBinary takes ArrayBuffer; slice to the exact length so
@@ -9253,12 +9402,20 @@ export async function downloadMsaPng(doc: SangerMSADocument, state: MSAViewState
 
   // Consensus row
   if (state.showConsensusRow) {
-    const { bases } = computeSangerDocumentConsensus(doc);
+    const { bases, insertions } = computeSangerDocumentConsensus(doc);
+    ctx.textAlign = "left";
     ctx.fillStyle = "#aaa";
-    ctx.fillText("Consensus", 4, rowY + ROW_H / 2 + 3);
+    ctx.font = "11px sans-serif";
+    ctx.fillText(insertions.length ? "Consensus (+ insert)" : "Consensus", 4, rowY + ROW_H / 2 + 3, NAME_W - 8);
     const consensusDrawLen = Math.min(bases.length, drawableCols);
     for (let i = 0; i < consensusDrawLen; i++) {
       drawBase(bases[i], i, rowY);
+    }
+    ctx.fillStyle = "#e38b00";
+    ctx.textAlign = "center";
+    ctx.font = "bold 10px monospace";
+    for (const { after } of insertions) if (after <= drawableCols) {
+      ctx.fillText("+", NAME_W + after * CELL - 1, rowY + 8);
     }
     rowY += ROW_H;
   }
@@ -9266,7 +9423,9 @@ export async function downloadMsaPng(doc: SangerMSADocument, state: MSAViewState
   // Read rows
   for (const read of visibleReads) {
     ctx.fillStyle = "#888";
-    ctx.fillText(read.name.slice(0, 18), 4, rowY + ROW_H / 2 + 3);
+    ctx.textAlign = "left";
+    ctx.font = "11px sans-serif";
+    ctx.fillText(read.name.slice(0, 18), 4, rowY + ROW_H / 2 + 3, NAME_W - 8);
     const start = read.alignment.templateStart > 0 ? read.alignment.templateStart - 1 : 0;
     const wraps = doc.template.topology === "circular"
       && read.alignment.circularReferenceLength === templateLen;
@@ -9389,12 +9548,17 @@ export function buildMsaSnapshotSvg(
 
   // Consensus row
   if (state.showConsensusRow) {
-    const { bases } = computeSangerDocumentConsensus(doc);
+    const { bases, insertions } = computeSangerDocumentConsensus(doc);
     parts.push(
-      `<text x="4" y="${rowY + ROW_H / 2 + 3}" fill="#aaa" font-family="sans-serif" font-size="9">Consensus</text>`,
+      `<text x="4" y="${rowY + ROW_H / 2 + 3}" fill="#aaa" font-family="sans-serif" font-size="9">${insertions.length ? "Consensus (+ insert)" : "Consensus"}</text>`,
     );
     for (let i = 0; i < Math.min(bases.length, drawableCols); i++) {
       parts.push(drawBaseSvg(bases[i], i, rowY));
+    }
+    for (const { after, bases: inserted } of insertions) if (after <= drawableCols) {
+      parts.push('<text x="' + (NAME_W + after * CELL - 1) + '" y="' + (rowY + 8)
+        + '" fill="#e38b00" text-anchor="middle" font-size="10"><title>Insertion after ' + after + ' of '
+        + inserted.length + ' bp</title>+</text>');
     }
     rowY += ROW_H;
   }
@@ -9640,7 +9804,9 @@ function wireDragHandle(
     if (canCommit && dxBp !== 0) commitStart(startOffset + dxBp);
   }
 
-  function commitStart(nextStart: number): void {
+  function boundedStart(nextStart: number): number {
+    const length = doc.template.sequence.length;
+    if (doc.template.topology === "circular" && length) return ((nextStart - 1) % length + length) % length + 1;
     const templateSpan = Math.max(
       1,
       read.alignment.alignedTemplate.replace(/-/g, "").length,
@@ -9649,7 +9815,11 @@ function wireDragHandle(
       1,
       doc.template.sequence.length - templateSpan + 1,
     );
-    const newStart = Math.min(maxStart, Math.max(1, nextStart));
+    return Math.min(maxStart, Math.max(1, nextStart));
+  }
+
+  function commitStart(nextStart: number): void {
+    const newStart = boundedStart(nextStart);
     const delta    = newStart - (read.alignment.templateStart || newStart);
     read.manualOffset = newStart;
     read.alignment = applyManualOffsetView(
@@ -9702,7 +9872,7 @@ function wireDragHandle(
     if (!dragDocument || e.pointerId !== pointerId) return;
     const dx   = e.clientX - startClientX;
     currentDxBp = Math.round(dx / state.cellPx);
-    const proposed = Math.max(1, startOffset + currentDxBp);
+    const proposed = boundedStart(startOffset + currentDxBp);
 
     // Snap to integer positions (already at integer; update ghost label)
     const dxPx = currentDxBp * state.cellPx;
@@ -9838,7 +10008,7 @@ function renderReadNamePanel(
   nameText.className = "molbio-smsa-read-name-text";
   nameText.textContent = read.name;
   nameEl.appendChild(nameText);
-  const nonEvidence = sangerReadNonEvidenceLabel(read);
+  const nonEvidence = sangerReadNonEvidenceLabel(read, doc.template);
   const referenceOnly = nonEvidence === "Reference, not evidence";
   const selfConsensus = !nonEvidence && isSelfConsensusRead(doc, read);
   const identity = document.createElement("span");
@@ -9852,7 +10022,13 @@ function renderReadNamePanel(
     : `Identity against ${doc.options.consensusOnly ? "consensus" : "template"}: ${identityText === "—" ? "unaligned" : identityText}`);
   if (!referenceOnly) nameEl.appendChild(identity);
   nameEl.dataset.fullText = read.name;
-  setPassiveSangerHint(nameEl, read.name);
+  if (read.alignment.placement?.status === "ambiguous") {
+    const label = sangerPlacementLabel(read.alignment.placement, read.alignment.circularReferenceLength);
+    const badge = nameEl.createSpan({ cls: "molbio-sanger-placement-badge", text: "Ambiguous" });
+    badge.setAttribute("aria-label", label);
+    setPassiveSangerHint(badge, label);
+    setPassiveSangerHint(nameEl, `${read.name} · ${label}`);
+  } else setPassiveSangerHint(nameEl, read.name);
   topRow.appendChild(nameEl);
 
   // A narrow pane truncates the name. Hover shows it in full and a
@@ -9981,7 +10157,9 @@ function renderReadNamePanel(
         const reason = document.createElement("div");
         reason.className = "molbio-smsa-read-alignment-reason";
         const verdict = confidence === "weak" ? "Weak" : "Does not align";
-        reason.textContent = `${verdict}: ${sangerAlignmentFailureSummary(read.alignment, read.sequence.length)}`;
+        reason.textContent = read.alignment.placement?.status === "ambiguous"
+          ? sangerPlacementLabel(read.alignment.placement, read.alignment.circularReferenceLength)
+          : `${verdict}: ${sangerAlignmentFailureSummary(read.alignment, read.sequence.length)}`;
         // The basis and the aligned, retained and raw counts stay in the tooltip.
         setPassiveSangerHint(reason, `${verdict}: ${sangerAlignmentFailureReason(read.alignment, read.sequence.length)}`);
         // A read that is not evidence leads with why. The reason names the
@@ -11296,7 +11474,9 @@ function renderCoverageMap(
   covBody.setAttribute("aria-valuemin", "1");
   covBody.setAttribute("aria-valuemax", String(templateLength));
   setCoveragePositionValue(currentCoveragePosition());
-  setPassiveSangerHint(covBody, "Click or use arrow keys to scroll to a position");
+  const excluded = ambiguousReadLabels(doc);
+  setPassiveSangerHint(covBody, ["Click or use arrow keys to scroll to a position", ...excluded].join(" · "));
+  if (excluded.length) setPassiveSangerHint(panel, excluded.join(" · "));
   covBody.addEventListener("click", (e: MouseEvent) => {
     const rect    = covBody.getBoundingClientRect();
     const clickX  = e.clientX - rect.left;
@@ -11336,7 +11516,8 @@ function renderCoverageMap(
   covBody.createDiv({ cls: "molbio-smsa-cov-template" });
 
   // Per-read bars
-  const acceptedReadCount = Math.max(1, doc.reads.filter(read => !read.viewState.hidden && isAcceptedAlignment(read.alignment)).length);
+  const accepted = new Set(independentSangerReads(sangerObservationReads(doc)));
+  const acceptedReadCount = Math.max(1, accepted.size);
   const pitch = Math.min(10, (COVERAGE_HEIGHT - 8) / acceptedReadCount);
   const barH = Math.min(8, pitch, Math.max(1, Math.floor(pitch) - 1));
   let acceptedReadIndex = 0;
@@ -11345,7 +11526,7 @@ function renderCoverageMap(
     const a    = read.alignment;
     const activeMismatch = currentMismatch(state);
 
-    if (read.viewState.hidden || !isAcceptedAlignment(a)) continue;
+    if (!accepted.has(read)) continue;
     const mismatchMarkerBudget = markerBudgetPerLane(
       SANGER_COVERAGE_MARKER_TOTAL_BUDGET,
       acceptedReadCount,
@@ -11695,8 +11876,8 @@ function renderTrimPanel(
     void (async () => {
       try {
         const trimmed = offset5p === 0 && offset3p === 0
-          ? await resetReadTrimAsync(read, doc.template, { signal: controller.signal })
-          : await applyReadTrimAsync(read, { offset5p, offset3p, phredMin }, doc.template, { signal: controller.signal });
+          ? await resetReadTrimAsync(read, doc.template, { signal: controller.signal, autoOrient: doc.options?.autoOrient })
+          : await applyReadTrimAsync(read, { offset5p, offset3p, phredMin }, doc.template, { signal: controller.signal, autoOrient: doc.options?.autoOrient });
         if (controller.signal.aborted || !panel.isConnected || read.alignment !== priorAlignment) return;
         Object.assign(read, trimmed);
         invalidateEnrichedMismatchCache(read);

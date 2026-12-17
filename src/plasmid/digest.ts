@@ -111,8 +111,10 @@ export interface DigestEndDetail {
   overhangEndPosition: number;
   overhangLength: number;
   overhangKind: RestrictionOverhangKind;
-  /** Sticky-end sequence read 5'→3' on the protruding strand, when known. */
+  /** Sticky-end sequence read 5'→3' on the protruding strand, when resolved. */
   overhangSequence?: string;
+  /** Sticky-end stagger bases read 5'→3' on the fragment's top strand, retaining IUPAC symbols. */
+  topStrandOverhang?: string;
   typeIIs: boolean;
   /**
    * Multiple enzymes can share the same top-strand nick while producing
@@ -290,6 +292,7 @@ function digestEndDetailForSite(
   sequence: string | undefined,
   topology: "circular" | "linear",
 ): DigestEndDetail {
+  const topStrandOverhang = digestTopStrandOverhangForSite(geometry, sequence, topology);
   return {
     enzyme: site.enzyme.name,
     recognition: site.enzyme.recognition,
@@ -300,8 +303,21 @@ function digestEndDetailForSite(
     overhangLength: geometry.overhangLength,
     overhangKind: geometry.overhangKind,
     overhangSequence: digestOverhangSequenceForSite(site, geometry, sequence, topology),
+    ...(topStrandOverhang ? { topStrandOverhang } : {}),
     typeIIs: site.enzyme.typeIIs != null,
   };
+}
+
+function digestTopStrandOverhangForSite(
+  geometry: RestrictionCutGeometry,
+  sequence: string | undefined,
+  topology: "circular" | "linear",
+): string | undefined {
+  if (!sequence || geometry.overhangLength === 0) return undefined;
+  const raw = sliceOverhangSequence(sequence, geometry.overhangStartPosition, geometry.overhangEndPosition, topology);
+  const normalized = raw.trim().toUpperCase().replace(/U/g, "T");
+  if (normalized.length !== geometry.overhangLength) return undefined;
+  return isDnaIupacSequence(normalized) ? normalized : undefined;
 }
 
 function digestOverhangSequenceForSite(
@@ -358,6 +374,7 @@ function digestEndDetailKey(detail: DigestEndDetail): string {
     detail.overhangLength,
     detail.overhangKind,
     detail.overhangSequence ?? "",
+    detail.topStrandOverhang ?? "",
     detail.typeIIs ? "iis" : "ii",
   ].join("|");
 }
@@ -501,9 +518,12 @@ export function restrictionCutGeometry(
     }
     overhangLength = meta.overhangLength;
     overhangKind = meta.overhangSide;
-    const overhangStart = Math.min(topCutRaw, bottomCutRaw);
-    const overhangEnd = Math.max(topCutRaw, bottomCutRaw);
-    if (topology === "linear" && (overhangStart < 0 || overhangEnd > plasmidLength)) return null;
+    if (
+      topology === "linear"
+      && (topCutRaw < 1 || topCutRaw >= plasmidLength || bottomCutRaw < 1 || bottomCutRaw >= plasmidLength)
+    ) {
+      return null;
+    }
   } else {
     const k = enzyme.overhang;
 
@@ -519,9 +539,12 @@ export function restrictionCutGeometry(
       }
       overhangLength = Math.abs(k);
       overhangKind = k > 0 ? "5prime" : k < 0 ? "3prime" : "blunt";
-      const overhangStart = Math.min(topCutRaw, bottomCutRaw);
-      const overhangEnd = Math.max(topCutRaw, bottomCutRaw);
-      if (topology === "linear" && (overhangStart < 0 || overhangEnd > plasmidLength)) return null;
+      if (
+        topology === "linear"
+        && (topCutRaw < 1 || topCutRaw >= plasmidLength || bottomCutRaw < 1 || bottomCutRaw >= plasmidLength)
+      ) {
+        return null;
+      }
     } else {
 
       let offset: number;
@@ -555,9 +578,12 @@ export function restrictionCutGeometry(
         topCutRaw = start0 + (L - bottomCutOffset);
         bottomCutRaw = start0 + (L - topCutOffset);
       }
-      const overhangStart = Math.min(topCutRaw, bottomCutRaw);
-      const overhangEnd = Math.max(topCutRaw, bottomCutRaw);
-      if (topology === "linear" && (overhangStart < 0 || overhangEnd > plasmidLength)) return null;
+      if (
+        topology === "linear"
+        && (topCutRaw < 1 || topCutRaw >= plasmidLength || bottomCutRaw < 1 || bottomCutRaw >= plasmidLength)
+      ) {
+        return null;
+      }
     }
   }
 

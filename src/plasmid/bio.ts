@@ -63,17 +63,45 @@ const RNA_2BIT_LUT = (() => {
   return lut;
 })();
 
-/** 128-entry ASCII LUT marking valid DNA IUPAC symbols [ACGTNRYSWKMBDHV] (any case). */
-const DNA_IUPAC_VALID_LUT = (() => {
-  const lut = new Uint8Array(128);
-  const chars = "ACGTNRYSWKMBDHV";
-  for (let i = 0; i < chars.length; i++) {
-    const code = chars.charCodeAt(i);
-    lut[code] = 1;
-    lut[code | 32] = 1;
+/** Each IUPAC symbol selects a subset of A, C, G, T in two-bit index order. */
+const DNA_MASKS = (() => {
+  const masks = new Uint8Array(128);
+  const symbols = "-ACMGRSVTWYHKDBN";
+  for (let i = 1; i < symbols.length; i++) {
+    const code = symbols.charCodeAt(i);
+    masks[code] = masks[code | 32] = i;
   }
-  return lut;
+  return masks;
 })();
+
+const ambiguityCache = new WeakMap<Uint8Array, Uint8Array>();
+
+/** Resolve a complete triplet only if every expansion has the same meaning.
+ * At a complete CDS start, apply the initiator rule to each expansion first. */
+function resolveAmbiguousCodon(
+  c0: number, c1: number, c2: number, amino: Uint8Array, starts?: Uint8Array, rna = false,
+): number {
+  const mask = (c: number) => rna && (c === 85 || c === 117) ? 8 : DNA_MASKS[c];
+  const a = mask(c0), b = mask(c1), c = mask(c2);
+  if (!a || !b || !c) return _X;
+  const key = (a << 8) | (b << 4) | c;
+  const table = starts ?? amino;
+  let cache = ambiguityCache.get(table);
+  if (!cache) ambiguityCache.set(table, cache = new Uint8Array(4096));
+  if (cache[key]) return cache[key];
+  let result = 0;
+  for (let i = 0; i < 4; i++) if (a & (1 << i)) {
+    for (let j = 0; j < 4; j++) if (b & (1 << j)) {
+      for (let k = 0; k < 4; k++) if (c & (1 << k)) {
+        const index = (i << 4) | (j << 2) | k;
+        const residue = starts?.[index] ? _M : amino[index];
+        if (result && result !== residue) return cache[key] = _X;
+        result = residue;
+      }
+    }
+  }
+  return cache[key] = result;
+}
 
 const VALIDATED_DNA_CACHE_MAX = 64;
 const validatedDnaSequences = new Set<string>();
@@ -88,7 +116,7 @@ function isValidDnaIupacSequenceCached(sequence: string): boolean {
   if (len === 0) return false;
   for (let i = 0; i < len; i++) {
     const code = sequence.charCodeAt(i);
-    if (code >= 128 || DNA_IUPAC_VALID_LUT[code] === 0) return false;
+    if (code >= 128 || DNA_MASKS[code] === 0) return false;
   }
   validatedDnaSequences.add(sequence);
   if (validatedDnaSequences.size > VALIDATED_DNA_CACHE_MAX) {
@@ -193,7 +221,7 @@ export const DEFAULT_GENETIC_CODE_ID: GeneticCodeId = "standard";
 
 /**
  * Standard genetic code (NCBI transl_table=1). Amino acid one-letter codes.
- * Stop codons → "*". Codons containing N or any non-ACGT character → "X".
+ * Concrete stop codons map to "*". Translation resolves IUPAC triplets separately.
  */
 export const STANDARD_CODE: Readonly<Record<string, string>> = {
   TTT: "F", TTC: "F", TTA: "L", TTG: "L",
@@ -245,8 +273,8 @@ export interface TranslateOptions {
 }
 
 /**
- * Translate a DNA sequence into a protein. Uses the standard genetic code.
- * Unknown / partial codons become "X". Stops become "*" unless stopAtStop.
+ * Translate complete DNA triplets under the selected code. Unresolved
+ * codons become "X". Stops become "*" unless stopAtStop.
  */
 export function translate(seq: string, opts: TranslateOptions = {}): string {
   if (typeof seq !== "string") throw new TypeError("translate: sequence must be a string");
@@ -278,7 +306,8 @@ export function translate(seq: string, opts: TranslateOptions = {}): string {
     const b0 = c0 < 128 ? DNA_2BIT_LUT[c0] : -1;
     const b1 = c1 < 128 ? DNA_2BIT_LUT[c1] : -1;
     const b2 = c2 < 128 ? DNA_2BIT_LUT[c2] : -1;
-    const aa = (b0 | b1 | b2) >= 0 ? aaLut[(b0 << 4) | (b1 << 2) | b2] : _X;
+    const aa = (b0 | b1 | b2) >= 0 ? aaLut[(b0 << 4) | (b1 << 2) | b2]
+      : resolveAmbiguousCodon(c0, c1, c2, aaLut);
     if (aa === _STAR) {
       if (stopAtStop) {
         if (includeStop) out[outLen++] = _STAR;
@@ -335,7 +364,7 @@ export function translateCds(sequence: string, options: CdsTranslationOptions = 
       const idx = (b0 << 4) | (b1 << 2) | b2;
       out[outLen++] = i === 0 && checkInitiator && startLut[idx] === 1 ? _M : aaLut[idx];
     } else {
-      out[outLen++] = _X;
+      out[outLen++] = resolveAmbiguousCodon(c0, c1, c2, aaLut, i === 0 && checkInitiator ? startLut : undefined, true);
     }
   }
   if (!options.includeTerminalStop && outLen > 0 && out[outLen - 1] === _STAR) {
@@ -621,6 +650,10 @@ export function translateFeatureForAction(plasmid: Plasmid, feature: Feature): F
     const partial = importedPartialEnds(plasmid, feature);
     const partialStart = partial.partial5;
     const protein = translateAnnotatedCds(plasmid, feature, { includeTerminalStop: true }) ?? "";
+    const initiator = sequence.slice(0, 3).toUpperCase().replace(/U/g, "T");
+    const initiatorApplied = codonStart === 1 && !partialStart && initiator.length === 3
+      && resolveAmbiguousCodon(initiator.charCodeAt(0), initiator.charCodeAt(1), initiator.charCodeAt(2),
+        CODON_AA_LUTS[table.ncbiId], START_CODON_LUTS[table.ncbiId]) === _M;
     const rules = [
       `CDS, transl_table ${table.ncbiId}`,
       ...(codonStart !== 1 ? [`codon_start ${codonStart}`] : []),
@@ -631,7 +664,7 @@ export function translateFeatureForAction(plasmid: Plasmid, feature: Feature): F
       appliedRules: {
         codonStart, translTable: table.ncbiId,
         initiatorRule: "table-start-codon-at-complete-start",
-        initiatorApplied: codonStart === 1 && !partialStart && table.startCodons.includes(sequence.slice(0, 3).toUpperCase().replace(/U/g, "T")),
+        initiatorApplied,
         ...partial, includeTerminalStop: true,
       },
     };
@@ -649,19 +682,26 @@ export function translateFeatureForAction(plasmid: Plasmid, feature: Feature): F
   }
 }
 
-/** Stop-codon summary for a translated protein that keeps its terminal "*". */
-export function translationStopSummary(protein: string, mode: "cds" | "plain"): string {
+function formatTranslationStops(protein: string, mode: "cds" | "plain" | "short"): string {
   const stops = (protein.match(/\*/g) || []).length;
-  if (stops === 0) return "no stop";
-  if (stops === 1 && protein.endsWith("*")) return mode === "cds" ? "clean CDS" : "terminal stop";
-  return `${stops} stops (first at aa ${protein.indexOf("*") + 1})`;
+  const unresolved = protein.includes("X");
+  if (!stops) return unresolved ? "no definite stop, unresolved codons" : "no stop";
+  if (stops === 1 && protein.endsWith("*")) {
+    if (unresolved) return "terminal stop, unresolved codons";
+    return mode === "cds" ? "clean CDS" : "terminal stop";
+  }
+  const location = mode === "short" ? "" : ` (first at aa ${protein.indexOf("*") + 1})`;
+  return `${stops} stops${location}${unresolved ? ", unresolved codons" : ""}`;
 }
 
-/** The live sheet's stop wording, for a one-line subtitle: no stop, terminal stop or N stops. */
+/** Stop-codon summary for a translated protein that keeps its terminal "*". */
+export function translationStopSummary(protein: string, mode: "cds" | "plain"): string {
+  return formatTranslationStops(protein, mode);
+}
+
+/** Use compact stop wording in a one-line subtitle. */
 export function translationStopShort(protein: string): string {
-  const stops = (protein.match(/\*/g) || []).length;
-  if (stops === 0) return "no stop";
-  return stops === 1 && protein.endsWith("*") ? "terminal stop" : `${stops} stops`;
+  return formatTranslationStops(protein, "short");
 }
 
 /** Residue count, not counting a terminal "*". */
@@ -758,6 +798,8 @@ export interface Orf {
   geneticCodeTable?: number;
   /** Length in amino acids (excluding stop). */
   lengthAa: number;
+  /** The reported span includes at least one unresolved codon. */
+  hasUnresolvedCodons?: true;
   /** Translated protein (without the trailing stop). */
   protein: string;
 }
@@ -964,10 +1006,7 @@ export async function findOrfsAsync(
   };
   throwIfAborted();
 
-  // Rust uses the standard stop table (TAA/TAG/TGA) shared by tables 1 and 11.
-  // Alternative initiators and non-standard code tables stay on the O(L) TS path.
-  if (!opts.allowAlternativeStarts && useWasmOrfFinderResolver()
-    && ([1, 11].includes(resolveGeneticCodeNcbiId(opts.geneticCode)))) {
+  if (!opts.allowAlternativeStarts && useWasmOrfFinderResolver()) {
     try {
       // Dynamic import keeps orf-wasm.ts out of the critical path for users
       // who have not enabled the flag.
@@ -978,6 +1017,8 @@ export async function findOrfsAsync(
         opts.circular ?? false,
         opts.minLengthAa ?? 30,
         [],
+        resolveGeneticCodeNcbiId(opts.geneticCode),
+        { maxResults: opts.maxResults, maxTotalProteinAa: opts.maxTotalProteinAa },
       );
       throwIfAborted();
       const contextualOrfs = withOrfContexts(orfs, opts.geneticCode);
@@ -1037,7 +1078,8 @@ function translateOrfCodingRange(
     const b0 = c0 < 128 ? DNA_2BIT_LUT[c0] : -1;
     const b1 = c1 < 128 ? DNA_2BIT_LUT[c1] : -1;
     const b2 = c2 < 128 ? DNA_2BIT_LUT[c2] : -1;
-    buf[outIdx++] = (b0 | b1 | b2) >= 0 ? aaLut[(b0 << 4) | (b1 << 2) | b2] : _X;
+    buf[outIdx++] = (b0 | b1 | b2) >= 0 ? aaLut[(b0 << 4) | (b1 << 2) | b2]
+      : resolveAmbiguousCodon(c0, c1, c2, aaLut);
   }
   return DNA_DECODER.decode(buf.subarray(0, lengthAa));
 }
@@ -1073,37 +1115,37 @@ function scanFrame(
     const b1 = c1 < 128 ? DNA_2BIT_LUT[c1] : -1;
     const b2 = c2 < 128 ? DNA_2BIT_LUT[c2] : -1;
 
-    if ((b0 | b1 | b2) >= 0) {
-      const idx = (b0 << 4) | (b1 << 2) | b2;
-      if (aaLut[idx] === _STAR) {
-        const endStop1 = pos + 3; // 1-based inclusive end of stop codon
-        for (let k = 0; k < openStarts.length; k++) {
-          const start = openStarts[k];
-          if (circular && pos + 3 - start > originalLength) continue;
-          const lengthAa = (pos - start) / 3;
-          if (lengthAa < minAa) continue;
-          assertOrfBudgetAllows(lengthAa, budget);
-          const protein = translateOrfCodingRange(s, start, pos, aaLut);
-          out.push({
-            start: start + 1,
-            end: endStop1,
-            strand,
-            frame: frame0,
-            frameLabel,
-            geneticCode: codeContext.id,
-            geneticCodeName: codeContext.name,
-            geneticCodeTable: codeContext.ncbiTable,
-            lengthAa,
-            protein,
-          });
-          budget.resultCount++;
-          budget.totalProteinAa += lengthAa;
-        }
-        openStarts.length = 0;
-      } else if (startLut[idx] === 1) {
-        if (!circular || pos < originalLength) {
-          openStarts.push(pos);
-        }
+    const idx = (b0 | b1 | b2) >= 0 ? (b0 << 4) | (b1 << 2) | b2 : -1;
+    const aa = idx < 0 ? resolveAmbiguousCodon(c0, c1, c2, aaLut) : aaLut[idx];
+    if (aa === _STAR) {
+      const endStop1 = pos + 3; // 1-based inclusive end of stop codon
+      for (let k = 0; k < openStarts.length; k++) {
+        const start = openStarts[k];
+        if (circular && pos + 3 - start > originalLength) continue;
+        const lengthAa = (pos - start) / 3;
+        if (lengthAa < minAa) continue;
+        assertOrfBudgetAllows(lengthAa, budget);
+        const protein = translateOrfCodingRange(s, start, pos, aaLut);
+        out.push({
+          start: start + 1,
+          end: endStop1,
+          strand,
+          frame: frame0,
+          frameLabel,
+          geneticCode: codeContext.id,
+          geneticCodeName: codeContext.name,
+          geneticCodeTable: codeContext.ncbiTable,
+          lengthAa,
+          protein,
+          ...(protein.includes("X") ? { hasUnresolvedCodons: true as const } : {}),
+        });
+        budget.resultCount++;
+        budget.totalProteinAa += lengthAa;
+      }
+      openStarts.length = 0;
+    } else if (idx >= 0 && startLut[idx] === 1) {
+      if (!circular || pos < originalLength) {
+        openStarts.push(pos);
       }
     }
 

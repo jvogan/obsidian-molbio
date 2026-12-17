@@ -8,7 +8,7 @@ import { notebookRowMatchesSavedView } from "../notebook-home";
 import { analyzeNotebookSubject } from "../notebook-review";
 import { primerLinkHeading } from "../plasmid/primer-library";
 import { teamInventoryAccessMode } from "../team-inventory-access";
-import { readBuiltAgainst, readMolBioFrontmatterRecord, type SangerReviewEvidenceHashes } from "../vault-metadata";
+import { readBuiltAgainstPaths, readMolBioFrontmatterRecord, type SangerReviewEvidenceHashes } from "../vault-metadata";
 import { exportRootsFromPaths } from "../vault-scope";
 import { localDate } from "../util/local-date";
 import { getVaultNoteIndex, noteIdentityKeys, type VaultNoteIndexEntry } from "../vault-note-index";
@@ -673,10 +673,10 @@ export function mountProjectEntriesCard(app: App, el: HTMLElement, project: TFil
     }
   };
   const changed = (file: TFile) => {
-    const reference = readBuiltAgainst(app, file);
-    if (watched.has(file.path) || (reference && constructPaths.has(reference)) || linkInputs().signature !== linksSignature) {
+    const linked = readBuiltAgainstPaths(app, file).some(reference => constructPaths.has(reference));
+    if (watched.has(file.path) || (linked) || linkInputs().signature !== linksSignature) {
       refresh();
-      if (reference && constructPaths.has(reference)) watched.set(file.path, index?.get(file.path));
+      if (linked) watched.set(file.path, index?.get(file.path));
     }
   };
   const deleted = (file: { path: string }) => {

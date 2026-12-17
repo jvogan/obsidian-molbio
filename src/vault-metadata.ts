@@ -1,15 +1,17 @@
+import { extractWorkbenchMsaBlockSlices } from "./view/molecular-workbench-msa-block-parser";
 import { directVerificationNeedsReview } from "./notebook-bases-metadata";
 import { maskFencedCode as sharedMaskFencedCode } from "../addons/gbrain/src/genbank-archive-privacy.mjs";
 import type { App, TAbstractFile, TFile } from "obsidian";
 import { sangerScopedVerdict, type MolBioVerificationRecord, type MolBioVerificationStatus, type SangerDifferenceDecision, type SangerReviewedSpan } from "./plasmid/identity";
 import {
   createMolBioId,
+  computeDirectVerificationEvidenceHash, reviewedFeatureKey, type SangerReviewedFeature,
   sangerVerdictLabel,
   sangerVerificationScopeSummary,
   normalizeProteinConsequenceStatus,
 } from "./plasmid/identity";
 import { SafeProcessConflictError, safeProcessFrontMatter, type SafeProcessOptions } from "./util/frontmatter-safe";
-import type { SangerSourceRevision } from "./plasmid/sanger-source-revision";
+import { SANGER_SOURCE_FIELDS as SOURCE_FIELDS, type SangerSourceRevision } from "./plasmid/sanger-source-revision";
 import { computeVaultRevision, isVaultRevision } from "./vault-revision";
 import { computeSavedSangerReviewEvidenceHash, SANGER_MSA_REVIEW_EVIDENCE_VERSION } from "./plasmid/sanger-msa";
 import { atomicProcessVaultText, mutateSourceFrontmatter, parseSourceFrontmatter } from "./util/source-frontmatter";
@@ -42,6 +44,16 @@ function asString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
 
+function readReviewedFeature(raw: unknown): SangerReviewedFeature | undefined {
+  if (typeof raw !== "string") return;
+  try {
+    const feature = JSON.parse(raw);
+    if (asString(feature?.name) && Number.isSafeInteger(feature.start) && Number.isSafeInteger(feature.end)
+      && (feature.id === undefined || asString(feature.id))
+      && (feature.strand === undefined || [-1, 0, 1].includes(feature.strand))) return feature;
+  } catch { return; }
+}
+
 function asProteinConsequence(v: unknown): MolBioVerificationRecord["proteinConsequence"] {
   return normalizeProteinConsequenceStatus(v);
 }
@@ -71,8 +83,19 @@ function readReviewedSources(value: unknown): SangerSourceRevision[] | undefined
     const source = item as Record<string, unknown>;
     if (!asString(source.path) || (source.kind !== "text" && source.kind !== "binary")
       || !isVaultRevision(source.revision) || asNumber(source.mtime) == null
+      || (source.signalFingerprint !== undefined && (source.kind !== "binary" || !isVaultRevision(source.signalFingerprint)))
+      || (source.untrusted !== undefined && (source.kind !== "binary" || typeof source.untrusted !== "boolean"))
       || !Number.isSafeInteger(source.size) || (source.size as number) < 0) return undefined;
+    const participation = source.participation;
+    if (participation != null && participation !== "evidence" && participation !== "weak" && participation !== "unaligned"
+      && participation !== "outside-span" && participation !== "ambiguous" && participation !== "hidden" && participation !== "non-evidence" && participation !== "duplicate") return undefined;
     sources.push({
+      ...(participation ? { participation } : {}),
+      ...(isVaultRevision(source.signalFingerprint) ? { signalFingerprint: source.signalFingerprint } : {}),
+      ...(source.untrusted === true ? { untrusted: true } : {}),
+      ...(asString(source.placementLabel) ? { placementLabel: asString(source.placementLabel) } : {}),
+      ...(asNumber(source.alignedIdentity) != null ? { alignedIdentity: asNumber(source.alignedIdentity) } : {}),
+      ...(asNumber(source.coverage) != null ? { coverage: asNumber(source.coverage) } : {}),
       path: source.path as string, kind: source.kind, revision: source.revision,
       mtime: source.mtime as number, size: source.size as number,
     });
@@ -82,8 +105,8 @@ function readReviewedSources(value: unknown): SangerSourceRevision[] | undefined
 
 const SCOPE_FIELDS = ["referenceStart", "referenceEnd", "referenceLength", "readStart", "readEnd",
   "readLength", "readOffset", "searchedReadLength", "searchedReferenceLength", "informativeAlignedBases",
-  "readCoverage", "referenceCoverage", "confidence", "searchTruncated", "evidenceSummary"] as const;
-const SOURCE_FIELDS = ["path", "kind", "revision", "mtime", "size"] as const;
+  "readCoverage", "referenceCoverage", "confidence", "searchTruncated", "evidenceSummary",
+  "placementStatus", "placementAmbiguous", "rawReadLength"] as const;
 const PLASMID_SCOPE_PREFIX = "molbio-verification-scope-";
 const PLASMID_SOURCE_PREFIX = "molbio-verification-source-";
 const MSA_REVIEW_PREFIX = "molbio-msa-review-";
@@ -114,7 +137,7 @@ function readFlatScope(fm: Record<string, unknown>): MolBioVerificationRecord["r
 function writeFlatSources(fm: Record<string, unknown>, prefix: string, sources: readonly SangerSourceRevision[]): void {
   fm[`${prefix}reviewed-sources`] = sources.length;
   sources.forEach((source, index) => {
-    for (const field of SOURCE_FIELDS) fm[`${prefix}source-${index + 1}-${field}`] = source[field];
+    for (const field of SOURCE_FIELDS) if (source[field] != null) fm[`${prefix}source-${index + 1}-${field}`] = source[field];
   });
 }
 
@@ -168,7 +191,15 @@ export function renameDirectReviewSource(source: string, kind: "binary" | "text"
   const { verification: review } = readMolBioFrontmatterFromSource(source);
   if (!review?.reviewedSources?.some(item => item.kind === kind && item.path === oldPath)) return source;
   if (kind === "binary" && review.traceFile !== oldPath) return source;
+  const valid = review.evidenceHash === computeDirectVerificationEvidenceHash(review);
+  // Unsigned legacy reviews may follow a move, but must remain unsigned.
+  if (!valid && (review.evidenceHash != null || review.evidenceVersion != null)) return source;
+  const basename = (path: string) => path.split("/").pop()!.replace(/\.md$/i, "");
+  const referenceName = kind !== "text" ? review.referenceName
+    : review.referenceName === oldPath ? newPath
+    : review.referenceName === basename(oldPath) ? basename(newPath) : review.referenceName;
   const next = mutateSourceFrontmatter(source, fm => {
+    if (referenceName) fm["molbio-verification-reference"] = referenceName;
     if (kind === "binary") fm["molbio-verification-trace"] = newPath;
     const old = fm["molbio-verification-reviewed-sources"];
     if (Array.isArray(old)) {
@@ -180,6 +211,10 @@ export function renameDirectReviewSource(source: string, kind: "binary" | "text"
         if (item.kind === kind && item.path === oldPath) fm[`${PLASMID_SOURCE_PREFIX}${index + 1}-path`] = newPath;
       }
     }
+    if (valid) fm["molbio-verification-evidence-hash"] = computeDirectVerificationEvidenceHash({
+      ...review, referenceName, traceFile: kind === "binary" ? newPath : review.traceFile, reviewedSources: review.reviewedSources!.map(item =>
+        item.kind === kind && item.path === oldPath ? { ...item, path: newPath } : item),
+    });
   });
   const start = "<!-- molbio:plasmid-review:start -->", end = "<!-- molbio:plasmid-review:end -->";
   const masked = maskFencedCode(next);
@@ -192,8 +227,8 @@ export function renameDirectReviewSource(source: string, kind: "binary" | "text"
 }
 
 async function writeFrontmatterAndReview(
-  app: App, file: TFile, mutator: (fm: Record<string, unknown>) => void,
-  name: string, body: string | null, opts?: Pick<SafeProcessOptions, "expectedMtime" | "expectedRevision" | "assertCurrent">,
+  app: App, file: TFile, mutator: (fm: Record<string, unknown>, source?: string) => void,
+  name: string, body: string | null | (() => string), opts?: Pick<SafeProcessOptions, "expectedMtime" | "expectedRevision" | "assertCurrent">,
 ): Promise<void> {
   if (body == null) {
     await safeProcessFrontMatter(app, file, mutator, opts);
@@ -221,12 +256,22 @@ async function writeFrontmatterAndReview(
       throw new SafeProcessConflictError(file, opts?.expectedMtime ?? beforeMtime, file.stat.mtime);
     }
     opts?.assertCurrent?.();
-    return appendReviewBody(mutateSourceFrontmatter(source, mutator), name, body);
+    const next = mutateSourceFrontmatter(source, fm => mutator(fm, source));
+    return appendReviewBody(next, name, typeof body === "function" ? body() : body);
   });
 }
 
 const VERIFICATION_DETAIL_KEYS = [
   "molbio-verification-at",
+  "molbio-verification-evidence-hash",
+  "molbio-verification-reviewed-span",
+  "molbio-verification-reviewed-span-label",
+  "molbio-verification-reviewed-feature",
+  "molbio-verification-accepted-differences",
+  "molbio-verification-read-errors",
+  "molbio-verification-unresolved-differences",
+  "molbio-verification-outside-span-differences",
+  "molbio-verification-decisions",
   "molbio-verification-evidence-version",
   "molbio-verification-trace",
   "molbio-verification-sample",
@@ -278,6 +323,8 @@ export function readMolBioFrontmatterRecord(
   const proteinConsequence = asProteinConsequence(
     fm?.["molbio-verification-protein-consequence"],
   );
+  const span = /^(\d+)\.\.(\d+)$/.exec(asString(fm?.["molbio-verification-reviewed-span"]) ?? "");
+  const outside = fm?.["molbio-verification-outside-span-differences"];
   const verification =
     status === "unverified"
       && summary == null
@@ -289,6 +336,15 @@ export function readMolBioFrontmatterRecord(
       : {
           status: needsReview ? "warning" as const : status,
           evidenceVersion,
+          evidenceHash: asString(fm?.["molbio-verification-evidence-hash"]),
+          reviewedSpan: span ? { start: Number(span[1]), end: Number(span[2]) } : undefined,
+          reviewedFeature: readReviewedFeature(fm?.["molbio-verification-reviewed-feature"]),
+          reviewedSpanLabel: asString(fm?.["molbio-verification-reviewed-span-label"]),
+          acceptedDifferences: asNumber(fm?.["molbio-verification-accepted-differences"]),
+          readErrors: asNumber(fm?.["molbio-verification-read-errors"]),
+          unresolvedDifferences: asNumber(fm?.["molbio-verification-unresolved-differences"]),
+          outsideReviewedSpan: Array.isArray(outside) ? outside.filter((v): v is string => typeof v === "string") : undefined,
+          differenceDecisions: fm ? readFlatDecisions(fm, "molbio-verification-") : undefined,
           needsReview,
           verifiedAt: asString(fm?.["molbio-verification-at"]),
           traceFile: asString(fm?.["molbio-verification-trace"]),
@@ -405,7 +461,7 @@ export async function writeVerificationRecord(
     // optional key first so a newer trace cannot inherit stale sample,
     // reference, or legacy consequence values from an earlier verification.
     for (const key of VERIFICATION_DETAIL_KEYS) delete fm[key];
-    clearFlatFields(fm, [PLASMID_SCOPE_PREFIX, PLASMID_SOURCE_PREFIX]);
+    clearFlatFields(fm, [PLASMID_SCOPE_PREFIX, PLASMID_SOURCE_PREFIX, "molbio-verification-decision-"]);
     if (record == null) {
       fm["molbio-verification-status"] = "unverified";
       return;
@@ -445,6 +501,18 @@ export async function writeVerificationRecord(
       // an operation-report JSON cell, never in plasmid frontmatter.
       fm["molbio-verification-protein-consequence"] = safeProteinConsequence;
     }
+    if (record.reviewedSpan) fm["molbio-verification-reviewed-span"] = `${record.reviewedSpan.start}..${record.reviewedSpan.end}`;
+    if (record.reviewedFeature) fm["molbio-verification-reviewed-feature"] = reviewedFeatureKey(record.reviewedFeature);
+    if (record.reviewedSpanLabel) fm["molbio-verification-reviewed-span-label"] = record.reviewedSpanLabel;
+    if (record.acceptedDifferences != null) fm["molbio-verification-accepted-differences"] = record.acceptedDifferences;
+    if (record.readErrors != null) fm["molbio-verification-read-errors"] = record.readErrors;
+    if (record.unresolvedDifferences != null) fm["molbio-verification-unresolved-differences"] = record.unresolvedDifferences;
+    if (record.outsideReviewedSpan) fm["molbio-verification-outside-span-differences"] = [...record.outsideReviewedSpan];
+    writeFlatDecisions(fm, "molbio-verification-", record.differenceDecisions);
+    if (record.evidenceVersion != null) fm["molbio-verification-evidence-hash"] = computeDirectVerificationEvidenceHash({
+      ...record, referenceId, alignmentIdentity: asNumber(fm["molbio-verification-identity"]),
+      proteinConsequence: safeProteinConsequence,
+    });
     if (record.summary != null) fm["molbio-verification-summary"] = record.summary;
   }, "plasmid-review", record?.reviewedScope || record?.reviewedSources
     ? reviewBody(record.reviewedScope, record.reviewedSources) : "", opts);
@@ -545,12 +613,20 @@ function verificationTarget(app: App, entry: string, fromPath: string): string {
  * namespaced spellings.
  */
 export function readBuiltAgainst(app: App, file: TFile): string | null {
-  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
-  if (!fm) return null;
+  return readBuiltAgainstPaths(app, file)[0] ?? null;
+}
+
+export function readBuiltAgainstPaths(app: App, file: TFile): string[] {
+  const fields = app.metadataCache.getFileCache(file)?.frontmatter;
+  if (!fields) return [];
+  return [...new Set(msaReviewRecords(fields).flatMap(record => msaRecordReference(app, file.path, record) ?? []))];
+}
+
+export function msaRecordReference(app: App, path: string, fm: Record<string, unknown>): string | null {
   for (const key of BUILT_AGAINST_KEYS) {
     const value = fm[key];
     if (typeof value === "string" && value.trim().length > 0) {
-      return builtAgainstPaths(app, value, file.path).at(-1)!;
+      return builtAgainstPaths(app, value, path).at(-1)!;
     }
   }
   return null;
@@ -597,6 +673,39 @@ export function isVerifiedMsaReview(
   return msaReviewState(app, msaPath, referencePath, frontmatterByPath, referenceFingerprints, evidenceHashes) === "verified";
 }
 
+/** Project a block's flat Properties into the same schema used for a single review. */
+export function msaReviewRecords(fm: Record<string, unknown>): Record<string, unknown>[] {
+  const siblings = new Map<string, Record<string, unknown>>();
+  for (const [key, value] of Object.entries(fm)) {
+    const match = /^molbio-msa-review-block-(\d+)-(.+)$/.exec(key);
+    if (!match) continue;
+    const record = siblings.get(match[1]) ?? {};
+    record[match[2] === "reference-path" ? CANONICAL_BUILT_AGAINST_KEY : MSA_REVIEW_PREFIX + match[2]] = value;
+    siblings.set(match[1], record);
+  }
+  return [fm, ...siblings.values()];
+}
+
+/** Every saved block contributes its own dependencies and, when current, its scope. */
+export function readMsaReviewSnapshots(
+  app: App, file: TFile,
+  verifiedFor?: { path: string; fingerprints: () => ReadonlySet<string>; evidence?: SangerReviewEvidenceHashes },
+): MsaVerificationSnapshot[] {
+  const fields = app.metadataCache.getFileCache(file)?.frontmatter;
+  if (!fields) return [];
+  return msaReviewRecords(fields).flatMap(record => {
+    if (verifiedFor && reviewStateForRecord(app, file, record, verifiedFor.path,
+      verifiedFor.fingerprints, verifiedFor.evidence) !== "verified") return [];
+    return readFlatMsaSnapshot(record) ?? [];
+  });
+}
+
+export function msaReviewForBlock(fm: Record<string, unknown>, blockId?: string, multiple = false) {
+  const records = msaReviewRecords(fm);
+  return records.find(record => blockId && record[MSA_REVIEW_PREFIX + "block-id"] === blockId)
+    ?? (!multiple && records.length === 1 && (!blockId || !fm[MSA_REVIEW_PREFIX + "block-id"]) ? fm : undefined);
+}
+
 /**
  * Shared saved-review freshness rule. null: no current verdict (no verdict, an older evidence
  * version, another reference, a deleted one, a reference that no longer holds
@@ -611,7 +720,7 @@ export function msaReviewState(
   app: App, msaPath: string, referencePath: string,
   frontmatterByPath?: ReadonlyMap<string, Record<string, unknown> | null>,
   referenceFingerprints?: () => ReadonlySet<string>,
-  evidenceHashes?: SangerReviewEvidenceHashes,
+  evidenceHashes?: SangerReviewEvidenceHashes, blockId?: string,
 ): MolBioVerificationStatus | "unchecked" | null {
   const clean = msaPath.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
   const file = app.metadataCache.getFirstLinkpathDest?.(clean, referencePath)
@@ -622,6 +731,15 @@ export function msaReviewState(
   const fm = frontmatterByPath?.has(file.path) ? frontmatterByPath.get(file.path)
     : app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm || isRepairStubFrontmatter(fm)) return null;
+  const candidates = blockId ? [msaReviewForBlock(fm, blockId)] : msaReviewRecords(fm);
+  const states = candidates.map(record => record && reviewStateForRecord(app, file, record, referencePath, referenceFingerprints, evidenceHashes));
+  return states.find(state => state === "verified") ?? states.find(state => state != null) ?? null;
+}
+
+function reviewStateForRecord(
+  app: App, file: TFile, fm: Record<string, unknown>, referencePath: string,
+  referenceFingerprints?: () => ReadonlySet<string>, evidenceHashes?: SangerReviewEvidenceHashes,
+): MolBioVerificationStatus | "unchecked" | null {
   const snapshot = readFlatMsaSnapshot(fm);
   // A scoped verdict may retain differences outside its span. Inside it,
   // every difference must be resolved; read errors are counted separately.
@@ -641,7 +759,7 @@ export function msaReviewState(
   // The review note and the reference are rewritten by saving; the reads are not.
   let touched = false;
   for (const source of snapshot.reviewedSources ?? []) {
-    if (source.path === file.path || source.path === referencePath) continue;
+    if (source.kind === "text" && (source.path === file.path || source.path === referencePath)) continue;
     const trace = app.vault.getAbstractFileByPath(source.path);
     const stat = trace && "stat" in trace ? trace.stat : null;
     if (!stat || typeof stat !== "object" || !("size" in stat) || stat.size !== source.size) return null;
@@ -740,13 +858,16 @@ export function readOutdatedMsaPaths(
  */
 export function msaReviewVerdict(
   app: App, msaPath: string, referencePath: string, referenceFingerprints?: () => ReadonlySet<string>,
-  evidenceHashes?: SangerReviewEvidenceHashes,
+  evidenceHashes?: SangerReviewEvidenceHashes, blockId?: string,
 ): string | null {
   const file = app.metadataCache.getFirstLinkpathDest?.(msaPath, referencePath) ?? app.vault.getAbstractFileByPath?.(msaPath);
   if (!isReviewFile(file)) return null;
-  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
+  const fields = app.metadataCache.getFileCache(file)?.frontmatter;
+  if (!fields) return null;
+  const state = msaReviewState(app, msaPath, referencePath, undefined, referenceFingerprints, evidenceHashes, blockId);
+  const fm = blockId ? msaReviewForBlock(fields, blockId)
+    : msaReviewRecords(fields).find(record => state && reviewStateForRecord(app, file, record, referencePath, referenceFingerprints, evidenceHashes) === state) ?? fields;
   if (!fm) return null;
-  const state = msaReviewState(app, msaPath, referencePath, undefined, referenceFingerprints, evidenceHashes);
   const snapshot = readFlatMsaSnapshot(fm);
   const saved = fm[`${MSA_REVIEW_PREFIX}status`];
   if (state === "unchecked") return "Verified earlier";
@@ -824,7 +945,7 @@ function appendReverseVerificationLink(app: App, fromPath: string, fm: Record<st
 /**
  * Write the forward-verification link on an MSA note. Sets
  * `built_against: <plasmidPath>` so the MSA carries a back-pointer to the
- * plasmid that was reviewed. Always overwrites (single-value field).
+ * plasmid that was reviewed. Additional blocks retain their own references.
  *
  * Stamps `molbio-msa-reviewed-at`; only a verified snapshot also receives
  * `molbio-msa-verified-at`. A warning review must not create a positive link.
@@ -851,6 +972,7 @@ export async function writeMsaBuiltAgainst(
      * the separate `writeMsaBuiltAgainstAtConstruction` writer.
      */
     snapshot?: MsaVerificationSnapshot;
+    multipleBlocks?: boolean;
   },
 ): Promise<void> {
   const trimmed = plasmidPath.trim();
@@ -858,12 +980,26 @@ export async function writeMsaBuiltAgainst(
     throw new Error("writeMsaBuiltAgainst: plasmidPath is empty");
   }
   const verifiedAt = opts?.verifiedAt ?? new Date().toISOString();
-  await writeFrontmatterAndReview(app, msaFile, (fm) => {
+  let siblings: Record<string, unknown>[] = [];
+  await writeFrontmatterAndReview(app, msaFile, (fm, source) => {
+    const multiple = source ? extractWorkbenchMsaBlockSlices(source).filter(block => block.kind === "molbio-sanger-msa").length > 1
+      : opts?.multipleBlocks || msaReviewRecords(fm).length > 1;
+    siblings = opts?.snapshot?.blockId && multiple ? msaReviewRecords(fm).filter(record => {
+      const id = record[MSA_REVIEW_PREFIX + "block-id"];
+      return id && id !== opts.snapshot?.blockId;
+    }).map(record => ({ ...record })) : [];
+    if (opts?.snapshot?.blockId && multiple) {
+      for (const record of siblings) {
+        const reference = msaRecordReference(app, msaFile.path, record);
+        if (reference) record[CANONICAL_BUILT_AGAINST_KEY] = reference;
+      }
+    }
     fm[CANONICAL_BUILT_AGAINST_KEY] = trimmed;
     // An MSA may live in its reference note. Both directions then belong to
     // this one transaction; a second write would conflict with our own hash.
     if (msaFile.path === trimmed) {
-      if (opts?.snapshot?.status === "verified") appendReverseVerificationLink(app, msaFile.path, fm, msaFile.path);
+      if (opts?.snapshot?.status === "verified" || siblings.some(record =>
+        record[CANONICAL_BUILT_AGAINST_KEY] === trimmed && readFlatMsaSnapshot(record)?.status === "verified")) appendReverseVerificationLink(app, msaFile.path, fm, msaFile.path);
       else removeReverseVerificationFromFrontmatter(app, msaFile.path, fm, msaFile.path);
     }
     fm["molbio-msa-reviewed-at"] = verifiedAt;
@@ -873,8 +1009,22 @@ export async function writeMsaBuiltAgainst(
       for (const key of MSA_VERIFICATION_SNAPSHOT_KEYS) delete fm[key];
       clearFlatFields(fm, [MSA_REVIEW_PREFIX]);
       Object.assign(fm, serializeFlatSnapshot(opts.snapshot));
+      siblings.forEach((record, index) => {
+        const prefix = MSA_REVIEW_PREFIX + "block-" + (index + 1) + "-";
+        if (record[CANONICAL_BUILT_AGAINST_KEY]) fm[prefix + "reference-path"] = record[CANONICAL_BUILT_AGAINST_KEY];
+        for (const [key, value] of Object.entries(record)) {
+          if (key.startsWith(MSA_REVIEW_PREFIX) && !/^molbio-msa-review-block-\d+-/.test(key)) {
+            fm[prefix + key.slice(MSA_REVIEW_PREFIX.length)] = value;
+          }
+        }
+      });
     }
-  }, "msa-review", opts?.snapshot ? msaSnapshotBody(opts.snapshot) : null,
+  }, "msa-review", opts?.snapshot ? () => [
+    msaSnapshotBody(opts.snapshot!), ...siblings.flatMap(record => {
+      const saved = readFlatMsaSnapshot(record);
+      return saved ? [msaSnapshotBody(saved)] : [];
+    }),
+  ].join("\n\n") : null,
   { expectedMtime: opts?.expectedMtime, expectedRevision: opts?.expectedRevision, assertCurrent: opts?.assertCurrent });
 }
 
@@ -891,6 +1041,7 @@ export async function writeMsaBuiltAgainst(
 // ────────────────────────────────────────────────────────────────────────────
 
 export interface MsaVerificationSnapshot {
+  blockId?: string;
   /**
    * All loaded/reviewed read inputs at verification time. This deliberately
    * includes accepted, weak, unaligned, and hidden reads; use the explicit
@@ -931,6 +1082,7 @@ export interface MsaVerificationSnapshot {
   unresolvedDifferences?: number;
   differenceDecisions?: SangerDifferenceDecision[];
   reviewedSpan?: SangerReviewedSpan;
+  reviewedFeature?: SangerReviewedFeature;
   reviewedSpanLabel?: string;
   outsideSpanDifferences?: number;
   /** Version of the evidence-material contract used for freshness checks. */
@@ -1036,23 +1188,18 @@ function serializeFlatSnapshot(s: MsaVerificationSnapshot): Record<string, unkno
     [`${MSA_REVIEW_PREFIX}hidden-reads`]: s.hiddenReads,
     [`${MSA_REVIEW_PREFIX}alignment-summary`]: s.alignmentSummary,
   };
+  if (s.blockId) fm[`${MSA_REVIEW_PREFIX}block-id`] = s.blockId;
   if (s.status) fm[`${MSA_REVIEW_PREFIX}status`] = s.status;
   if (s.variantCalls !== undefined) fm[`${MSA_REVIEW_PREFIX}differences`] = s.variantCalls;
   if (s.ambiguousCalls !== undefined) fm[`${MSA_REVIEW_PREFIX}ambiguous-calls`] = s.ambiguousCalls;
   if (s.readErrors !== undefined) fm[`${MSA_REVIEW_PREFIX}read-errors`] = s.readErrors;
   if (s.acceptedDifferences !== undefined) fm[`${MSA_REVIEW_PREFIX}accepted-differences`] = s.acceptedDifferences;
   if (s.unresolvedDifferences !== undefined) fm[`${MSA_REVIEW_PREFIX}unresolved-differences`] = s.unresolvedDifferences;
+  if (s.reviewedFeature) fm[`${MSA_REVIEW_PREFIX}reviewed-feature`] = reviewedFeatureKey(s.reviewedFeature);
   if (s.reviewedSpanLabel) fm[`${MSA_REVIEW_PREFIX}reviewed-span-label`] = s.reviewedSpanLabel;
   if (s.outsideSpanDifferences !== undefined) fm[`${MSA_REVIEW_PREFIX}outside-span-differences`] = s.outsideSpanDifferences;
   if (s.reviewedSpan) fm[`${MSA_REVIEW_PREFIX}reviewed-span`] = `${s.reviewedSpan.start}..${s.reviewedSpan.end}`;
-  if (s.differenceDecisions?.length) {
-    fm[`${MSA_REVIEW_PREFIX}decisions`] = s.differenceDecisions.length;
-    s.differenceDecisions.forEach((d, index) => {
-      for (const field of DECISION_FIELDS) {
-        if (d[field] !== undefined) fm[`${MSA_REVIEW_PREFIX}decision-${index + 1}-${field}`] = d[field];
-      }
-    });
-  }
+  writeFlatDecisions(fm, MSA_REVIEW_PREFIX, s.differenceDecisions);
   if (s.evidenceVersion !== undefined) fm[`${MSA_REVIEW_PREFIX}evidence-version`] = s.evidenceVersion;
   if (s.evidenceHash) fm[`${MSA_REVIEW_PREFIX}evidence-hash`] = s.evidenceHash;
   if (s.reviewedSources) writeFlatSources(fm, MSA_REVIEW_PREFIX, s.reviewedSources);
@@ -1066,17 +1213,29 @@ function serializeFlatSnapshot(s: MsaVerificationSnapshot): Record<string, unkno
 
 const DECISION_FIELDS = ["key", "decision", "by", "at", "reason"] as const;
 
-function readFlatDecisions(fm: Record<string, unknown>): SangerDifferenceDecision[] | undefined {
-  const count = asNumber(fm[`${MSA_REVIEW_PREFIX}decisions`]);
+function writeFlatDecisions(fm: Record<string, unknown>, prefix: string, decisions?: readonly SangerDifferenceDecision[]): void {
+  if (!decisions?.length) return;
+  fm[`${prefix}decisions`] = decisions.length;
+  decisions.forEach((d, index) => {
+    for (const field of DECISION_FIELDS) {
+      const value = field === "reason" ? d.reason?.trim() || undefined : d[field];
+      if (value !== undefined) fm[`${prefix}decision-${index + 1}-${field}`] = value;
+    }
+  });
+}
+
+function readFlatDecisions(fm: Record<string, unknown>, prefix = MSA_REVIEW_PREFIX): SangerDifferenceDecision[] | undefined {
+  const count = asNumber(fm[`${prefix}decisions`]);
   if (count === undefined) return undefined;
   const out: SangerDifferenceDecision[] = [];
-  for (let index = 1; index <= Math.min(count, 1000); index++) {
+  const limit = Math.min(count, Object.keys(fm).length);
+  for (let index = 1; index <= limit; index++) {
     const field = (name: string): string | undefined => {
-      const value = fm[`${MSA_REVIEW_PREFIX}decision-${index}-${name}`];
+      const value = fm[`${prefix}decision-${index}-${name}`];
       // A YAML reader may turn an unquoted ISO time into a Date.
       return value instanceof Date ? value.toISOString() : asString(value);
     };
-    const key = field("key"), decision = field("decision"), by = field("by"), at = field("at"), reason = field("reason");
+    const key = field("key"), decision = field("decision"), by = field("by"), at = field("at"), reason = field("reason")?.trim() || undefined;
     if (!key || (decision !== "accepted" && decision !== "rejected" && decision !== "read-error") || !by || !at) continue;
     out.push({ key, decision, by, at, ...(reason ? { reason } : {}) });
   }
@@ -1084,7 +1243,7 @@ function readFlatDecisions(fm: Record<string, unknown>): SangerDifferenceDecisio
 }
 
 function msaSnapshotBody(s: MsaVerificationSnapshot): string {
-  const lines = ["### Reviewed alignment", `- Template: ${JSON.stringify(s.anchorTemplate)}.`,
+  const lines = ["### Reviewed alignment", ...(s.blockId ? ["- Block " + JSON.stringify(s.blockId)] : []), `- Template: ${JSON.stringify(s.anchorTemplate)}.`,
     `- Reads: ${s.totalReads} total; ${s.alignmentSummary}.`,
     `- Mean Phred quality by read: ${s.meanQualityPerRead.map(q => q < 0 ? "—" : q).join(", ")}.`];
   if (s.status) {
@@ -1137,6 +1296,7 @@ export function readFlatMsaSnapshot(fm: Record<string, unknown>): MsaVerificatio
   const spanMatch = /^(\d+)\.\.(\d+)$/.exec(asString(raw("reviewed-span")) ?? "");
   const reviewedSpan = spanMatch ? { start: Number(spanMatch[1]), end: Number(spanMatch[2]) } : undefined;
   return {
+    ...(asString(raw("block-id")) ? { blockId: asString(raw("block-id")) } : {}),
     totalReads, totalBp, meanQualityPerRead, readsAboveQ20, anchorTemplate,
     acceptedReads, weakReads, unalignedReads, hiddenReads,
     ...(raw("status") === "verified" || raw("status") === "warning" || raw("status") === "unverified"
@@ -1148,6 +1308,7 @@ export function readFlatMsaSnapshot(fm: Record<string, unknown>): MsaVerificatio
     ...(asNumber(raw("unresolved-differences")) !== undefined ? { unresolvedDifferences: asNumber(raw("unresolved-differences")) } : {}),
     ...(decisions ? { differenceDecisions: decisions } : {}),
     ...(reviewedSpan ? { reviewedSpan } : {}),
+    ...(raw("reviewed-feature") ? { reviewedFeature: readReviewedFeature(raw("reviewed-feature")) } : {}),
     ...(asString(raw("reviewed-span-label")) !== undefined ? { reviewedSpanLabel: asString(raw("reviewed-span-label")) } : {}),
     ...(asNumber(raw("outside-span-differences")) !== undefined ? { outsideSpanDifferences: asNumber(raw("outside-span-differences")) } : {}),
     alignmentSummary: asString(raw("alignment-summary")) ?? `${acceptedReads} accepted, ${weakReads} weak, ${unalignedReads} unaligned`,
@@ -1169,9 +1330,10 @@ export function readFlatMsaSnapshot(fm: Record<string, unknown>): MsaVerificatio
  */
 export function readMsaVerificationSnapshot(
   app: App,
-  file: TFile,
+  file: TFile, blockId?: string, multiple = false,
 ): MsaVerificationSnapshot | null {
-  const fm: Record<string, unknown> | undefined = app.metadataCache.getFileCache(file)?.frontmatter;
+  const fields = app.metadataCache.getFileCache(file)?.frontmatter;
+  const fm = fields && (blockId || multiple ? msaReviewForBlock(fields, blockId, multiple) : fields);
   if (!fm) return null;
   const flat = readFlatMsaSnapshot(fm);
   if (flat) return flat;

@@ -94,8 +94,8 @@ export function parseMultipart(raw: unknown, p: Plasmid): MultipartCollection {
 export function persistedMultipart(m: MultipartCollection): object {
   return { version: m.version, binding: m.binding, features: m.features };
 }
-export function multipartSequence(p: Plasmid, feature: MultipartFeature): string {
-  if (!multipartBindingMatches(p) || !p.multipart?.features.some(f => f === feature)) throw new Error(inactiveReason);
+export function multipartSequence(p: Plasmid, feature: MultipartFeature, options?: { bindingVerified?: boolean }): string {
+  if ((!options?.bindingVerified && !multipartBindingMatches(p)) || !p.multipart?.features.some(f => f === feature)) throw new Error(inactiveReason);
   const joined = feature.parts.map(([a, b], i) => {
     const part = p.sequence!.slice(a - 1, b);
     return feature.partStrands?.[i] === -1 ? reverseComplement(part) : part;
@@ -105,9 +105,13 @@ export function multipartSequence(p: Plasmid, feature: MultipartFeature): string
 export function multipartFasta(p: Plasmid, f: MultipartFeature): string {
   return emitFasta(f.name, multipartSequence(p, f), "spliced multipart annotation");
 }
-export function translateMultipartFeature(p: Plasmid, f: MultipartFeature): FeatureTranslation {
+export function translateMultipartFeature(
+  p: Plasmid,
+  f: MultipartFeature,
+  options?: { bindingVerified?: boolean },
+): FeatureTranslation {
   try {
-    const sequence = multipartSequence(p, f);
+    const sequence = multipartSequence(p, f, options);
     const cds = f.key.toLowerCase() === "cds";
     const values = cds ? readCdsFrameQualifiers(f.qualifiers) : new Map<string, string>();
     for (const [raw, value] of f.qualifiers) {
@@ -125,7 +129,14 @@ export function translateMultipartFeature(p: Plasmid, f: MultipartFeature): Feat
     if (cds && !/^[ACGT]+$/.test(sequence)) throw new Error("The spliced CDS contains unresolved bases; export the original to review it.");
     if (cds && (sequence.length - codonStart + 1) % 3 !== 0) throw new Error("The spliced CDS has an incomplete terminal codon; export the original to review it.");
     const protein = cds ? translateCds(sequence, { codonStart, translTable: table.ncbiId, includeTerminalStop: true }) : translate(sequence);
-    if (cds && values.has("translation") && protein.replace(/\*$/, "") !== values.get("translation")!.replace(/\s/g, "").toUpperCase().replace(/\*$/, "")) throw new Error("The retained /translation does not match the spliced DNA; export the original to review it.");
+    if (cds && values.has("translation")) {
+      const claimedRaw = values.get("translation")!.replace(/\s/g, "").toUpperCase();
+      const claimsTrailingStop = claimedRaw.endsWith("*");
+      if ((claimsTrailingStop && !protein.endsWith("*"))
+        || protein.replace(/\*$/, "") !== claimedRaw.replace(/\*$/, "")) {
+        throw new Error("The retained /translation does not match the spliced DNA; export the original to review it.");
+      }
+    }
     return { ok: true, mode: cds ? "cds" : "plain", sequence, protein, rules: `Spliced ${f.parts.length} parts, codon_start ${codonStart}, transl_table ${table.ncbiId}`,
       appliedRules: { codonStart, translTable: table.ncbiId, initiatorRule: cds ? "table-start-codon-at-complete-start" : "plain-first-codon", initiatorApplied: cds && codonStart === 1 && table.startCodons.includes(sequence.slice(0, 3)), partial5: false, partial3: false, includeTerminalStop: true } };
   } catch (e) { return { ok: false, reason: "invalid-cds", message: e instanceof Error ? e.message : String(e) }; }

@@ -7,30 +7,19 @@
  *   1. `src/view/sanger-msa/sanger-msa-document.ts → computeConsensusTemplate`
  *   2. `src/plasmid/msa-builder-parse.ts → synthesizeTemplate`
  *
- * Two perf caps apply:
- *
- *   - 60 bp alignment-scoring sample (not full-overlap scoring)
- *   - 800 bp max-offset cap
- *
- * Algorithm:
- *   1. Sort reads by length, descending. Longest = anchor.
- *   2. For each non-anchor read, test forward and reverse-complement
- *      orientations against the growing scaffold. Reject placements with
- *      <20 informative bases or <70% identity.
- *   3. Build a positional pile in shared coordinate space. Each pile cell
- *      counts {A, C, G, T}; 'N' and ambiguity-codes are ignored.
- *      Whole reads are added, including 5′/3′ overhangs, so tiled reads may
- *      extend the consensus beyond the longest input read.
- *   4. Majority-call per position. Ties tie-break to the existing scaffold
- *      base where possible. Uncovered positions emit 'N'.
+ * Score whole overlaps in both orientations. Only eligible, uniquely
+ * placed reads extend the scaffold. Reconsider deferred reads whenever
+ * additional observations can break a tie or bridge a missing interval.
  *
  * Pure. No file I/O, no DOM, no Obsidian APIs. Safe for unit tests + workers.
  */
 
+import { baseSetToIupac, distinctSangerSources } from "./sanger-consensus";
+import type { SangerSourceIdentity } from "./sanger-msa";
 import { reverseComplement } from "./bio";
 
 /** Minimal input shape — only `sequence` is required. */
-export interface SynthConsensusRead {
+export interface SynthConsensusRead extends SangerSourceIdentity {
   sequence: string;
 }
 
@@ -39,8 +28,7 @@ type Base = (typeof BASES)[number];
 const PILE_KEYS = new Set<string>(BASES);
 
 const MIN_OVERLAP_BP = 20;
-const MIN_PLACEMENT_IDENTITY = 0.7;
-const ALIGNMENT_SAMPLE_BP = 240;
+const MIN_IDENTITY_PERCENT = 70;
 
 /**
  * Compute a majority-call consensus from a set of overlapping reads.
@@ -52,7 +40,18 @@ const ALIGNMENT_SAMPLE_BP = 240;
  * orientations by sliding-window offset against the growing scaffold.
  * Accepted reads contribute their complete sequence, including overhangs.
  */
+export interface SynthConsensusReport {
+  sequence: string;
+  /** Zero-based input indices. Equally supported placements abstain. */
+  ambiguousReads: number[];
+  unplacedReads: number[];
+}
+
 export function synthConsensus(reads: SynthConsensusRead[]): string {
+  return synthConsensusReport(reads).sequence;
+}
+
+export function synthConsensusReport(reads: SynthConsensusRead[]): SynthConsensusReport {
   const steps = synthConsensusSteps(reads);
   let step = steps.next();
   while (!step.done) step = steps.next();
@@ -65,16 +64,17 @@ export async function synthConsensusAsync(reads: SynthConsensusRead[], signal?: 
   for (;;) {
     if (signal?.aborted) throw new DOMException("Consensus synthesis aborted", "AbortError");
     const step = steps.next();
-    if (step.done) return step.value;
+    if (step.done) return step.value.sequence;
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
 }
 
-function* synthConsensusSteps(reads: SynthConsensusRead[]): Generator<void, string> {
+function* synthConsensusSteps(reads: SynthConsensusRead[]): Generator<void, SynthConsensusReport> {
   if (!Array.isArray(reads)) {
     throw new TypeError("Consensus reads must be an array.");
   }
-  const normalizedReads = reads.map((read, index) => {
+  const candidates = reads.flatMap((read, index) => {
+    if (read?.untrusted || read?.trace?.untrusted || read?.sourceRevision?.untrusted) return [];
     if (!read || typeof read !== "object" || typeof read.sequence !== "string") {
       throw new TypeError(`Consensus read ${index + 1} must contain a string sequence.`);
     }
@@ -82,10 +82,12 @@ function* synthConsensusSteps(reads: SynthConsensusRead[]): Generator<void, stri
     if (!/^[ACGTNRYSWKMBDHV]*$/.test(sequence)) {
       throw new RangeError(`Consensus read ${index + 1} contains non-IUPAC DNA symbols.`);
     }
-    return { sequence };
+    return [{ ...read, sequence, index }];
   });
-  if (normalizedReads.length === 0) return "";
-  if (normalizedReads.length === 1) return normalizedReads[0].sequence;
+  const normalizedReads = distinctSangerSources(candidates);
+  if (normalizedReads.length < 2) return {
+    sequence: normalizedReads[0]?.sequence ?? "", ambiguousReads: [], unplacedReads: [],
+  };
 
   // Anchor = longest normalized read. Sorting the raw strings allowed
   // formatting whitespace to make a biologically shorter read win anchor
@@ -112,26 +114,15 @@ function* synthConsensusSteps(reads: SynthConsensusRead[]): Generator<void, stri
   // Seed pile with the anchor at offset 0.
   for (let i = 0; i < anchorSeq.length; i++) addToPile(i, anchorSeq[i]);
 
-  const callPosition = (pos: number): Base | "N" => {
+  const callPosition = (pos: number): string => {
     const counts = pile.get(pos);
     if (!counts) return "N";
     const anchorBase = pos >= 0 && pos < anchorSeq.length
       ? anchorSeq[pos]
       : "N";
-    let best: Base = PILE_KEYS.has(anchorBase) ? anchorBase as Base : "A";
-    let bestCount = -1;
-    for (const base of BASES) {
-      if (counts[base] > bestCount) {
-        best = base;
-        bestCount = counts[base];
-      } else if (
-        counts[base] === bestCount
-        && base === anchorBase
-      ) {
-        best = base;
-      }
-    }
-    return bestCount > 0 ? best : "N";
+    const max = Math.max(counts.A, counts.C, counts.G, counts.T);
+    if (PILE_KEYS.has(anchorBase) && counts[anchorBase as Base] === max) return anchorBase;
+    return baseSetToIupac(new Set(BASES.filter(base => counts[base] === max)));
   };
 
   const scaffold = (): { sequence: string; start: number } => {
@@ -140,102 +131,71 @@ function* synthConsensusSteps(reads: SynthConsensusRead[]): Generator<void, stri
     return { sequence, start: minPos };
   };
 
-  // For each non-anchor read, find a biologically credible placement in
-  // either orientation and add the complete read (not merely its overlap).
-  for (let ri = 1; ri < sorted.length; ri++) {
-    const forward = sorted[ri].sequence;
-    if (forward.length < MIN_OVERLAP_BP) continue;
-    const current = scaffold();
-    const candidates = [forward, reverseComplement(forward)];
-    let best: Placement | null = null;
-    for (const query of candidates) {
-      const placement = yield* findBestPlacement(current.sequence, query);
-      if (!placement) continue;
-      if (
-        best === null
-        || placement.identity > best.identity
-        || (
-          placement.identity === best.identity
-          && placement.informativeCompared > best.informativeCompared
-        )
-      ) {
-        best = { ...placement, sequence: query };
+  let pending = sorted.slice(1);
+  const ambiguous = new Set<number>();
+  while (pending.length) {
+    const deferred: typeof pending = [];
+    for (const read of pending) {
+      const current = scaffold();
+      const best = yield* findBestPlacement(current.sequence, read.sequence);
+      if (!best || best.tied) {
+        if (best?.tied) ambiguous.add(read.index);
+        else ambiguous.delete(read.index);
+        deferred.push(read);
+        continue;
       }
+      ambiguous.delete(read.index);
+      const globalOffset = current.start + best.offset;
+      for (let i = 0; i < best.sequence.length; i++) addToPile(globalOffset + i, best.sequence[i]);
+      minPos = Math.min(minPos, globalOffset);
+      maxPos = Math.max(maxPos, globalOffset + best.sequence.length - 1);
     }
-    if (
-      !best
-      || best.informativeCompared < MIN_OVERLAP_BP
-      || best.identity < MIN_PLACEMENT_IDENTITY
-    ) {
-      continue;
-    }
-
-    const globalOffset = current.start + best.offset;
-    for (let i = 0; i < best.sequence.length; i++) {
-      addToPile(globalOffset + i, best.sequence[i]);
-    }
-    minPos = Math.min(minPos, globalOffset);
-    maxPos = Math.max(maxPos, globalOffset + best.sequence.length - 1);
+    if (deferred.length === pending.length) break;
+    pending = deferred;
   }
-
-  // Majority-call. Ties prefer the anchor base for positions inside its span;
-  // outside the anchor's span, ties prefer "A" (deterministic fallback so the
-  // function stays pure — runs on the same inputs always return same output).
-  let consensus = "";
-  for (let pos = minPos; pos <= maxPos; pos++) consensus += callPosition(pos);
-  return consensus;
+  return {
+    sequence: scaffold().sequence,
+    ambiguousReads: [...ambiguous].sort((a, b) => a - b),
+    unplacedReads: pending.map(read => read.index).filter(index => !ambiguous.has(index)).sort((a, b) => a - b),
+  };
 }
 
 interface Placement {
   offset: number;
-  identity: number;
-  informativeCompared: number;
+  score: number;
   sequence: string;
+  tied: boolean;
 }
 
-function* findBestPlacement(reference: string, query: string): Generator<void, Placement | null> {
+/** +2 per match and -1 per mismatch rewards the amount of evidence.
+ * Partial scores can only gain two points per remaining column. */
+function* findBestPlacement(reference: string, forward: string): Generator<void, Placement | null> {
   let best: Placement | null = null;
-  const minOffset = -query.length + MIN_OVERLAP_BP;
-  const maxOffset = reference.length - MIN_OVERLAP_BP;
-  for (let offset = minOffset; offset <= maxOffset; offset++) {
-    if ((offset - minOffset) % 256 === 0) yield;
-    const referenceStart = Math.max(0, offset);
-    const queryStart = Math.max(0, -offset);
-    const overlap = Math.min(
-      reference.length - referenceStart,
-      query.length - queryStart,
-    );
-    if (overlap < MIN_OVERLAP_BP) continue;
-
-    const sampleCount = Math.min(overlap, ALIGNMENT_SAMPLE_BP);
-    const stride = overlap / sampleCount;
-    let matches = 0;
-    let informativeCompared = 0;
-    for (let sample = 0; sample < sampleCount; sample++) {
-      const i = Math.min(overlap - 1, Math.floor(sample * stride));
-      const referenceBase = reference[referenceStart + i];
-      const queryBase = query[queryStart + i];
-      if (!PILE_KEYS.has(referenceBase) || !PILE_KEYS.has(queryBase)) continue;
-      informativeCompared++;
-      if (referenceBase === queryBase) matches++;
-    }
-    const identity = informativeCompared > 0
-      ? matches / informativeCompared
-      : 0;
-    if (
-      best === null
-      || identity > best.identity
-      || (
-        identity === best.identity
-        && informativeCompared > best.informativeCompared
-      )
-    ) {
-      best = {
-        offset,
-        identity,
-        informativeCompared,
-        sequence: query,
-      };
+  let work = 0;
+  for (const query of new Set([forward, reverseComplement(forward)])) {
+    const minOffset = -query.length + MIN_OVERLAP_BP;
+    const maxOffset = reference.length - MIN_OVERLAP_BP;
+    for (let offset = minOffset; offset <= maxOffset; offset++) {
+      const r = Math.max(0, offset);
+      const q = Math.max(0, -offset);
+      const overlap = Math.min(reference.length - r, query.length - q);
+      let matches = 0, compared = 0;
+      const threshold: number = best?.score ?? 0;
+      let i = 0;
+      for (; i < overlap; i++) {
+        if (++work >= 65536) { work = 0; yield; }
+        const remaining = overlap - i;
+        if (3 * matches - compared + 2 * remaining < threshold
+          || 100 * (matches + remaining) < MIN_IDENTITY_PERCENT * (compared + remaining)) break;
+        const left = reference[r + i], right = query[q + i];
+        if (!PILE_KEYS.has(left) || !PILE_KEYS.has(right)) continue;
+        compared++;
+        if (left === right) matches++;
+      }
+      if (i !== overlap || compared < MIN_OVERLAP_BP || 100 * matches < MIN_IDENTITY_PERCENT * compared) continue;
+      const score = 3 * matches - compared;
+      if (!best || score > best.score) best = { offset, score, sequence: query, tied: false };
+      else if (score === best.score) best.tied = true;
     }
   }
   return best;

@@ -65,8 +65,11 @@ export interface ParsedSequence {
    * preserves the trace channels for the chromatogram renderer.
    */
   vaultFilePath?: string;
+  signalFingerprint?: string;
+  untrusted?: boolean;
+  sourcePath?: string;
   /** Path and exact bytes selected for an existing trace. */
-  sourceRevision?: Pick<SangerSourceRevision, "path" | "revision">;
+  sourceRevision?: Pick<SangerSourceRevision, "path" | "revision" | "signalFingerprint" | "untrusted">;
 }
 
 // Multiple sequences parsed from a single file (FASTA with N records).
@@ -502,11 +505,14 @@ export interface AnchorConfig {
  *  4. Uncovered positions emit 'N'.
  */
 export function synthesizeTemplate(sequences: ParsedSequence[]): string {
-  // Thin wrapper around the canonical `synthConsensus` algorithm in
-  // `./synth-consensus.ts`. Just adapts ParsedSequence → { sequence } and
-  // delegates. See the synth-consensus doc-comment for algorithm
-  // details + perf-cap rationale.
-  return synthConsensus(sequences.map((seq) => ({ sequence: seq.manualStrand === -1 ? reverseComplement(seq.sequence) : seq.sequence })));
+  return synthConsensus(sequences.map(seq => synthesisRead(seq, seq.sequence)));
+}
+
+function synthesisRead(seq: ParsedSequence, sequence: string) {
+  return { sequence: seq.manualStrand === -1 ? reverseComplement(sequence) : sequence,
+    id: seq.id, sourceRevision: seq.sourceRevision, sourcePath: seq.vaultFilePath ?? seq.sourcePath, trace: seq.ab1Result,
+    signalFingerprint: seq.signalFingerprint ?? seq.ab1Result?.signalFingerprint,
+    untrusted: seq.untrusted || seq.ab1Result?.untrusted || seq.sourceRevision?.untrusted };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -533,7 +539,7 @@ export async function buildMsaCodeblockWithAnchorAsync(
   if (anchor.type === "synthesize") {
     const reads = sequences.map((seq) => {
       const sequence = seq.effectiveSequence ?? seq.sequence;
-      return { sequence: seq.manualStrand === -1 ? reverseComplement(sequence) : sequence };
+      return synthesisRead(seq, sequence);
     }).filter((read) => read.sequence.length > 0);
     if (reads.length > 0) synthesized = await synthConsensusAsync(reads, signal);
   }
@@ -558,6 +564,7 @@ export function buildMsaCodeblockWithAnchor(
 
   let templateSeq: string | null = null;
   let templateSource: string | null = null;
+  let templateOrigin: Record<string, string[]> | undefined;
   let templateDisplayName: string | null = null;
   let readsToInclude = sequences;
   const anchorSequence = (seq: ParsedSequence): string => seq.effectiveSequence ?? seq.sequence;
@@ -577,6 +584,12 @@ export function buildMsaCodeblockWithAnchor(
         }
         templateSeq = picked.manualStrand === -1 ? reverseComplement(effective) : effective;
         templateSource = `read:${picked.name}`;
+        const origin = synthesisRead(picked, effective);
+        templateOrigin = {
+          sourceReadIds: [picked.id ?? picked.name], sourcePaths: origin.sourcePath ? [origin.sourcePath] : [],
+          sourceSignalFingerprints: origin.signalFingerprint ? [origin.signalFingerprint] : [],
+          sourceRevisions: origin.sourceRevision ? [origin.sourceRevision.revision] : [],
+        };
         readsToInclude = sequences.filter(s => s.id !== picked.id);
       } else throw new Error("The reference read is no longer in the builder. Choose another read.");
       break;
@@ -591,6 +604,7 @@ export function buildMsaCodeblockWithAnchor(
         ...seq,
         sequence: anchorSequence(seq),
       })));
+      if (!templateSeq) throw new Error("No trusted reads are available to synthesize a reference.");
       templateSource = "synthesized";
       break;
     }
@@ -636,6 +650,7 @@ export function buildMsaCodeblockWithAnchor(
   if (templateSeq !== null && templateSource !== null) {
     lines.push(`template: ${vaultReference ? yamlString(templateSeq) : templateSeq}`);
     lines.push(`templateSource: ${yamlString(templateSource)}`);
+    if (templateOrigin) lines.push("templateOrigin: " + JSON.stringify(templateOrigin));
     if (templateDisplayName) lines.push(`templateName: ${yamlString(templateDisplayName)}`);
     if (vaultReference) {
       if (anchor.referenceFingerprint) lines.push(`referenceFingerprint: ${yamlString(anchor.referenceFingerprint)}`);

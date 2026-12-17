@@ -16,6 +16,7 @@ export interface SmithWatermanWorkerLike {
 }
 
 export interface WorkerSmithWatermanOptions {
+  alignmentOptions?: AlignmentOptions;
   worker?: SmithWatermanWorkerLike | null;
   signal?: AbortSignal;
 }
@@ -32,11 +33,11 @@ export async function smithWatermanWithWorkerFallback(
   throwIfAborted(options.signal);
 
   if (!options.worker) {
-    return smithWatermanYielding(seqA, seqB, undefined, options.signal);
+    return smithWatermanYielding(seqA, seqB, options.alignmentOptions, options.signal);
   }
 
   try {
-    const result = await raceAbort(options.worker.sw(seqA, seqB, undefined, options.signal), options.signal);
+    const result = await raceAbort(options.worker.sw(seqA, seqB, options.alignmentOptions, options.signal), options.signal);
     throwIfAborted(options.signal);
     return result;
   } catch (err) {
@@ -44,7 +45,7 @@ export async function smithWatermanWithWorkerFallback(
       throw createAbortError(options.signal);
     }
     throwIfAborted(options.signal);
-    return smithWatermanYielding(seqA, seqB, undefined, options.signal);
+    return smithWatermanYielding(seqA, seqB, options.alignmentOptions, options.signal);
   }
 }
 

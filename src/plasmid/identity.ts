@@ -6,6 +6,8 @@
  * renderers, note serializers, the HTTP bridge, and tests.
  */
 
+// @ts-expect-error TS5097 -- native tests need the runtime extension.
+import { computeVaultRevision } from "../vault-revision.ts";
 import type { AlignmentResult } from "./align";
 // @ts-expect-error TS5097 -- native consensus tests need the runtime extension.
 import { circularReferencePosition } from "./sanger-circular-alignment.ts";
@@ -15,7 +17,7 @@ import type {
 } from "./protein-consequence";
 import type { Feature, Plasmid } from "./types";
 // @ts-expect-error TS5097 -- native consensus tests need the runtime extension.
-import { classifySangerAlignmentConfidence, projectAlignmentEvidence } from "./sanger-alignment-policy.ts";
+import { alignmentPlacement, classifySangerAlignmentConfidence, projectAlignmentEvidence, sangerReferenceCoverableReadLength, type SangerPlacementAssessment } from "./sanger-alignment-policy.ts";
 // @ts-expect-error TS5097 -- native tests need the runtime extension.
 import { SANGER_VERIFICATION_EVIDENCE_VERSION, type SangerAlignmentConfidence } from "./sanger-msa.ts";
 import type { SangerSourceRevision } from "./sanger-source-revision";
@@ -43,6 +45,9 @@ export interface SangerReviewedScope {
   evidenceSummary?: string;
   confidence: SangerAlignmentConfidence;
   searchTruncated: boolean;
+  placementStatus?: SangerPlacementAssessment["status"];
+  placementAmbiguous?: boolean;
+  rawReadLength?: number;
 }
 
 /** Number of distinct reference bases in a saved, at-most-one-turn scope. */
@@ -95,6 +100,7 @@ export function sangerVerificationScopeSummary(scope: SangerReviewedScope, perce
 
 export interface MolBioVerificationRecord {
   status: MolBioVerificationStatus;
+  evidenceHash?: string;
   evidenceVersion?: number;
   needsReview?: boolean;
   verifiedAt?: string;
@@ -138,8 +144,27 @@ export interface MolBioVerificationRecord {
   unresolvedDifferences?: number;
   differenceDecisions?: SangerDifferenceDecision[];
   reviewedSpan?: SangerReviewedSpan;
+  reviewedFeature?: SangerReviewedFeature;
   /** "Verified, 1 accepted difference", "Differences found", … */
   verdict?: string;
+}
+
+/** Canonical binding for a direct review, independent of YAML key order and generated prose. */
+export function computeDirectVerificationEvidenceHash(record: MolBioVerificationRecord): string {
+  const scope = record.reviewedScope;
+  return computeVaultRevision(JSON.stringify([
+    record.evidenceVersion, record.status, record.referenceFingerprint,
+    record.traceFile, record.traceSample, record.referenceId, record.referenceName, record.verifiedAt,
+    record.alignmentIdentity, record.alignedLength, reviewedFeatureKey(record.reviewedFeature),
+    scope && Object.keys(scope).sort().filter(key => scope[key as keyof SangerReviewedScope] != null)
+      .map(key => [key, scope[key as keyof SangerReviewedScope]]),
+    record.reviewedSpan && [record.reviewedSpan.start, record.reviewedSpan.end], record.reviewedSpanLabel,
+    record.mismatches, record.insertions, record.deletions, record.ambiguousCalls ?? 0, record.netLengthChange,
+    record.proteinConsequence, record.acceptedDifferences, record.readErrors, record.unresolvedDifferences,
+    record.outsideReviewedSpan ?? [],
+    (record.differenceDecisions ?? []).map(d => [d.key, d.decision, d.by, d.at, d.reason?.trim() || undefined]),
+    record.reviewedSources?.map(s => [s.path, s.kind, s.revision, s.mtime, s.size]),
+  ]));
 }
 
 export interface FeatureMutationCounts {
@@ -495,6 +520,19 @@ export interface SangerDifferenceDecision {
 /** Inclusive 1-based reference interval a verdict covers; absent means the whole reference.
  * On a circular reference, start > end crosses the origin (2600..100). */
 export interface SangerReviewedSpan { start: number; end: number }
+export interface SangerReviewedFeature extends SangerReviewedSpan {
+  id?: string;
+  name: string;
+  strand?: 1 | -1 | 0;
+}
+
+export function reviewedFeature({ id, name, start, end, strand }: SangerReviewedFeature): SangerReviewedFeature {
+  return { ...(id ? { id } : {}), name, start, end, ...(strand != null ? { strand } : {}) };
+}
+
+export function reviewedFeatureKey(feature?: SangerReviewedFeature): string | undefined {
+  return feature && JSON.stringify(reviewedFeature(feature));
+}
 
 /** True when a reference base lies in the span, including a span across the origin. */
 export function sangerPositionInSpan(position: number, span?: SangerReviewedSpan | null): boolean {
@@ -509,10 +547,19 @@ export function sangerPositionInSpan(position: number, span?: SangerReviewedSpan
  */
 export function defaultSangerReviewedSpan(
   features: ReadonlyArray<{ name?: string; start: number; end: number }>, referenceLength: number,
+  topology: "linear" | "circular" = "linear",
 ): SangerReviewedSpan | null {
+  const insert = defaultSangerReviewedFeature(features, referenceLength, topology);
+  return insert ? { start: insert.start, end: insert.end } : null;
+}
+
+export function defaultSangerReviewedFeature(
+  features: ReadonlyArray<SangerReviewedSpan & Partial<SangerReviewedFeature>>, referenceLength: number,
+  topology: "linear" | "circular" = "linear",
+): SangerReviewedFeature | undefined {
   const inserts = features.filter((feature) => /\binsert\b/i.test(feature.name ?? "")
-    && feature.start >= 1 && feature.end >= feature.start && feature.end <= referenceLength);
-  return inserts.length === 1 ? { start: inserts[0].start, end: inserts[0].end } : null;
+    && parseSangerReviewedSpan(`${feature.start}..${feature.end}`, referenceLength, topology));
+  return inserts.length === 1 ? reviewedFeature(inserts[0] as SangerReviewedFeature) : undefined;
 }
 
 /** Shared UI/bridge validation for an inclusive reference interval. */
@@ -595,12 +642,15 @@ export function sangerReviewedColumns(
   covered: number;
   matched: number[];
   insertionAnchors: number[];
+  /** Anchors followed by another reference column in this traversal. */
+  transitions: number[];
   findings: Array<{ position: number; column: number; kind: string; key?: string }>;
 } {
   const out: ReturnType<typeof sangerReviewedColumns> = {
-    keys: [], ambiguous: 0, covered: 0, matched: [], insertionAnchors: [], findings: [],
+    keys: [], ambiguous: 0, covered: 0, matched: [], insertionAnchors: [], transitions: [], findings: [],
   };
   let referencePosition = referenceStart - 1;
+  let previous: number | undefined;
   for (let i = 0; i < reference.length; i++) {
     if (reference[i] === "-") {
       const position = referenceLength > 0
@@ -627,6 +677,8 @@ export function sangerReviewedColumns(
     if (reference[i] !== "-") referencePosition++;
     const position = referenceLength > 0
       ? ((referencePosition - 1) % referenceLength + referenceLength) % referenceLength + 1 : referencePosition;
+    if (previous !== undefined) out.transitions.push(previous);
+    previous = position;
     if (!sangerPositionInSpan(position, span)) continue;
     if (reference[i] !== "-") out.covered++;
     const kind = classifyVerificationColumn(read[i] ?? "-", reference[i]);
@@ -640,7 +692,9 @@ export function sangerReviewedColumns(
   return out;
 }
 
-interface SangerReadErrorSupport {
+export interface SangerReadErrorSupport {
+  transitions?: ReadonlySet<number>;
+  variantPositions?: ReadonlySet<number>;
   keys: ReadonlySet<string>;
   matched: ReadonlySet<number>;
   covered: ReadonlySet<number>;
@@ -672,15 +726,22 @@ export function sangerReadErrorEvidence(
     ? ((at - 1) % reference.length + reference.length) % reference.length + 1 : at;
   const left = flank(key.includes(":->") ? position : position - 1);
   const right = flank(position + 1);
-  const showing = reads.filter((read) => read.keys.has(key)).length;
-  const calling = reads.filter((read) => {
-    if (read.keys.has(key)) return false;
-    // A matching anchor base can accompany an insertion. Any occupied
-    // insertion anchor, including an ambiguous run, rules out a reference vote.
-    if (parsed?.kind === "insertion" && read.insertionAnchors.has(position)) return false;
-    return read.matched.has(position) && read.covered.has(left) && read.covered.has(right);
-  }).length;
-  return { showing, calling, allowed: calling > 0 && calling >= showing };
+  if (!parsed) return { showing: 0, calling: 0, allowed: false };
+  const insertion = parsed.kind === "insertion";
+  let showing = 0, calling = 0;
+  let observed = false;
+  for (const read of reads) {
+    // Substitutions and deletions compete at the base. Insertions compete
+    // at the following slot, independently of the base at the anchor.
+    if (read.keys.has(key)) observed = true;
+    const variant = insertion ? read.insertionAnchors.has(position)
+      : read.variantPositions?.has(position)
+        ?? [...read.keys].some(k => k.startsWith(`${position}:`) && !k.includes(":->"));
+    if (variant) { showing++; continue; }
+    if (insertion && !read.transitions?.has(position)) continue;
+    if (read.matched.has(position) && read.covered.has(left) && read.covered.has(right)) calling++;
+  }
+  return { showing, calling, allowed: observed && showing > 0 && calling >= showing };
 }
 
 /** Accepted changes and recorded read errors are resolved; rejected sites remain differences. */
@@ -702,6 +763,7 @@ export function resolveSangerDifferences(
 }
 
 export const MIN_SANGER_VERIFICATION_MEAN_QUALITY = 20;
+export const MIN_SANGER_VERIFICATION_INFORMATIVE_BASES = 20;
 
 /** Mask calls without measured Q20 support; gaps have no measured basecall. */
 export function sangerEvidenceBases(
@@ -714,6 +776,18 @@ export function sangerEvidenceBases(
     index++;
     return measured && Number.isFinite(q) && q >= MIN_SANGER_VERIFICATION_MEAN_QUALITY ? base : "?";
   }).join("");
+}
+
+/** Walk the actual Q20-masked traversal, including a crossed circular origin.
+ * A read end never supplies a flank for the opposite end. */
+export function sangerHasMeasuredFlank(masked: string, column: number, step: 1 | -1): boolean {
+  while (masked[column] === "-") column += step;
+  return /^[ACGT]$/i.test(masked[column] ?? "");
+}
+
+export function sangerHasMeasuredDeletion(masked: string, column: number): boolean {
+  return masked[column] === "-" && sangerHasMeasuredFlank(masked, column, -1)
+    && sangerHasMeasuredFlank(masked, column, 1);
 }
 
 export function sangerCoverageSpans(coverage: readonly number[]): Array<{ start: number; end: number }> {
@@ -793,6 +867,10 @@ export function summarizeVerification(
     forceStatus?: MolBioVerificationStatus;
     /** Complete input lengths before a bounded alignment search. */
     readLength?: number;
+    /** Full call count before slicing. readOffset is in original trace order. */
+    rawReadLength?: number;
+    trimmedReadLength?: number;
+    placement?: SangerPlacementAssessment;
     referenceLength?: number;
     referenceTopology?: "linear" | "circular";
     quality?: readonly number[];
@@ -807,14 +885,17 @@ export function summarizeVerification(
     proteinConsequence?: ProteinConsequenceReport | null;
     /** Reference interval the verdict covers. Default: the whole reference. */
     reviewedSpan?: SangerReviewedSpan | null;
+    reviewedFeature?: SangerReviewedFeature;
     reviewedSpanLabel?: string;
     differenceDecisions?: readonly SangerDifferenceDecision[];
   } = {},
 ): MolBioVerificationRecord {
   const proteinStatus = normalizeProteinConsequenceStatus(opts.proteinConsequence?.status)
     ?? "not-evaluated";
-  const readLength = Math.max(0, Math.trunc(opts.readLength ?? 0));
+  const readLength = Math.max(0, Math.trunc(opts.trimmedReadLength ?? opts.readLength ?? 0));
   const referenceLength = Math.max(0, Math.trunc(opts.referenceLength ?? 0));
+  const rawLength = opts.rawReadLength ?? readLength;
+  const offset = opts.readOffset ?? 0;
   const searchedReadLength = Math.min(readLength, opts.searchedReadLength ?? readLength);
   const searchedReferenceLength = Math.min(referenceLength, opts.searchedReferenceLength ?? referenceLength);
   const circular = opts.referenceTopology === "circular";
@@ -827,8 +908,19 @@ export function summarizeVerification(
     : traversalEnd - traversalStart + 1;
   const readStart = result.startA ?? 0;
   const readEnd = result.endA ?? 0;
-  const evidence = projectAlignmentEvidence(result.alignedB, result.alignedA, referenceStart, readLength);
-  const coordinatesValid = readStart > 0 && readEnd >= readStart && readEnd <= searchedReadLength
+  const evidence = projectAlignmentEvidence(result.alignedB, result.alignedA, referenceStart, rawLength);
+  const placement = alignmentPlacement(result, opts.placement);
+  const retained = placement.status === "resolved-by-raw";
+  const shift = retained || opts.rawReadLength === undefined ? 0 : opts.readReversed ? rawLength - offset - readLength : offset;
+  const templateEnd = referenceStart + referenceSpan - 1;
+  const eligible = sangerReferenceCoverableReadLength({
+    templateStart: referenceStart, templateEnd, alignedReadBases: evidence.alignedReadBases,
+    readStart: readStart + shift, readEnd: readEnd + shift,
+    circularReferenceLength: circular ? referenceLength : undefined,
+  }, retained ? readLength : rawLength, referenceLength);
+  const coordinatesValid = Number.isSafeInteger(rawLength) && Number.isSafeInteger(offset) && offset >= 0
+    && (opts.rawReadLength === undefined || offset + readLength <= rawLength)
+    && readStart > 0 && readEnd >= readStart && readEnd <= searchedReadLength
     && referenceStart > 0 && referenceSpan > 0
     && (circular && (traversalEnd > referenceLength || traversalEnd < traversalStart)
       ? searchedReferenceLength === referenceLength && referenceSpan <= referenceLength
@@ -837,17 +929,35 @@ export function summarizeVerification(
     && result.alignedA.replace(/-/g, "").length === readEnd - readStart + 1
     && result.alignedB.replace(/-/g, "").length === referenceSpan;
   const confidence = coordinatesValid
-    ? classifySangerAlignmentConfidence({ ...evidence, templateStart: referenceStart, templateEnd: referenceStart + referenceSpan - 1 })
+    ? classifySangerAlignmentConfidence({ ...evidence, placement,
+      readCoverage: eligible > 0 ? evidence.alignedReadBases / eligible : 0,
+      templateStart: referenceStart, templateEnd })
     : "unaligned";
   const searchTruncated = opts.searchTruncated === true
     || searchedReadLength < readLength || searchedReferenceLength < referenceLength;
-  const measuredBases = sangerEvidenceBases(result.alignedA, opts.quality ?? [], readStart,
+  const quality = opts.quality ?? [];
+  const selectedQuality = opts.rawReadLength !== undefined && quality.length === rawLength
+    ? quality.slice(offset, offset + readLength) : quality;
+  const measuredBases = sangerEvidenceBases(result.alignedA, selectedQuality, readStart,
     opts.measuredTrace === true, opts.readReversed);
   const measuredColumns = sangerReviewedColumns(measuredBases, result.alignedB, traversalStart, referenceLength);
   const coverage = new Array<number>(referenceLength).fill(0);
   if (confidence === "accepted") {
     for (const position of [...measuredColumns.matched, ...measuredColumns.findings
       .filter((f) => f.kind === "substitution").map((f) => f.position)]) coverage[position - 1] = 1;
+  }
+  const informativeBases = coverage.filter(Boolean).length;
+  const all = sangerReviewedColumns(result.alignedA, result.alignedB, traversalStart, referenceLength);
+  // One read cannot supply independent support for a read-error dismissal.
+  const decisions = opts.differenceDecisions?.filter((d) => d.decision !== "read-error");
+  const allResolved = resolveSangerDifferences(all.keys, decisions);
+  if (confidence === "accepted" && allResolved.accepted) {
+    const accepted = new Set(allResolved.decisions.filter(d => d.decision === "accepted").map(d => d.key));
+    for (const { kind, key, column, position } of measuredColumns.findings) {
+      if (kind === "deletion" && key && accepted.has(key) && sangerHasMeasuredDeletion(measuredBases, column)) {
+        coverage[position - 1] = 1;
+      }
+    }
   }
   const coveredPositions = coverage.filter(Boolean).length;
   const referenceCoverage = referenceLength > 0 ? coveredPositions / referenceLength : 0;
@@ -858,29 +968,27 @@ export function summarizeVerification(
     referenceStart, referenceEnd, referenceLength, readStart, readEnd, readLength,
     readOffset: opts.readOffset ?? 0,
     searchedReadLength, searchedReferenceLength,
-    informativeAlignedBases: evidence.informativeAlignedBases,
+    informativeAlignedBases: informativeBases,
     readCoverage: evidence.readCoverage,
+    ...(opts.rawReadLength !== undefined ? { rawReadLength: rawLength } : {}),
+    ...(placement ? { placementStatus: placement.status, placementAmbiguous: placement.status === "ambiguous" } : {}),
     referenceCoverage, evidenceSummary, confidence, searchTruncated,
   };
   // A local match can support its reviewed span. Only complete informative
   // reference coverage can support the note's whole-reference status.
-  const span = opts.reviewedSpan && opts.reviewedSpan.start >= 1
-    && opts.reviewedSpan.end >= opts.reviewedSpan.start && opts.reviewedSpan.end <= referenceLength
-    ? { start: opts.reviewedSpan.start, end: opts.reviewedSpan.end } : null;
+  const span = opts.reviewedSpan ? parseSangerReviewedSpan(
+    `${opts.reviewedSpan.start}..${opts.reviewedSpan.end}`, referenceLength, opts.referenceTopology,
+  ) : null;
   const reviewed = sangerReviewedColumns(result.alignedA, result.alignedB, traversalStart, referenceLength, span);
-  const all = sangerReviewedColumns(result.alignedA, result.alignedB, traversalStart, referenceLength);
   // Decision keys identify allele events, while these report fields retain
   // per-base mutation semantics. They also preserve a
   // deletion opposite an ambiguous reference symbol, whose key is not a valid
   // scientist-decision identity.
-  const insertions = all.findings.filter((finding) => finding.kind === "insertion").length;
+  const insertions = countAlignmentMutations(result).insertions;
   const deletions = all.findings.filter((finding) => finding.kind === "deletion").length;
   const counts = { mismatches: all.findings.filter((finding) => finding.kind === "substitution").length,
     ambiguousCalls: all.ambiguous, insertions, deletions, netLengthChange: insertions - deletions };
-  // One read: no other read can call the reference base, so no read error applies.
-  const decisions = opts.differenceDecisions?.filter((d) => d.decision !== "read-error");
   const resolved = resolveSangerDifferences(reviewed.keys, decisions);
-  const allResolved = resolveSangerDifferences(all.keys, decisions);
   const measuredReviewed = span
     ? sangerReviewedColumns(measuredBases, result.alignedB, traversalStart, referenceLength, span)
     : measuredColumns;
@@ -894,8 +1002,9 @@ export function summarizeVerification(
   const outsideReviewedSpan = [...new Set(all.keys.filter((key) => !sangerDifferenceInSpan(key, span) && !readErrorKeys.has(key)))];
   const reviewedSpanLabel = span ? opts.reviewedSpanLabel || sangerReviewedSpanLabel(span) : undefined;
   // With a reviewed span, every base in it must lie inside the aligned read.
-  const completeReference = !searchTruncated && (span
-    ? coverage.slice(span.start - 1, span.end).every(Boolean) : referenceCoverage === 1);
+  const completeReference = !searchTruncated && (!opts.reviewedSpan || !!span)
+    && informativeBases >= MIN_SANGER_VERIFICATION_INFORMATIVE_BASES
+    && coverage.every((depth, index) => depth > 0 || !sangerPositionInSpan(index + 1, span));
   const assessedStatus = sangerVerificationVerdict({
     accepted: confidence === "accepted",
     completeReference,
@@ -903,12 +1012,20 @@ export function summarizeVerification(
     ambiguousCalls: reviewed.ambiguous,
     conflicts: insertionEvidenceGaps.length,
   });
+  // Report a wholly low-quality trace as a quality warning. Its placement
+  // stays unsupported, with no accepted calls or reference coverage.
+  const qualityWarning = coordinatesValid && confidence === "weak" && opts.measuredTrace
+    && placement?.reason === "insufficient-discriminating-quality"
+    && selectedQuality.length > 0 && !selectedQuality.some(q => q >= 20);
   const status = opts.forceStatus === "warning" || opts.forceStatus === "unverified"
-    ? opts.forceStatus
-    : assessedStatus;
+    ? opts.forceStatus : qualityWarning ? "warning" : assessedStatus;
   const alignmentIdentity = evidence.informativeAlignedBases > 0 ? evidence.pairwiseIdentity : undefined;
   const summaryParts = [
     sangerVerificationScopeSummary(reviewedScope),
+    ...(placement && placement.status !== "unique" && placement.status !== "resolved-by-raw"
+      ? [`Placement ${placement.status} (${placement.reason})`] : []),
+    ...(informativeBases < MIN_SANGER_VERIFICATION_INFORMATIVE_BASES
+      ? [`Verification needs ${MIN_SANGER_VERIFICATION_INFORMATIVE_BASES} measured Q20 aligned bases`] : []),
     ...(!opts.measuredTrace && measuredBases.includes("?") ? ["No trace: not evidence"] : []),
     alignmentIdentity === undefined ? "Informative identity unavailable"
       : `${Math.round(alignmentIdentity * 1000) / 10}% informative identity`,
@@ -948,7 +1065,7 @@ export function summarizeVerification(
     readErrors: allResolved.readErrors,
     unresolvedDifferences: resolved.unresolved,
     ...(allResolved.decisions.length ? { differenceDecisions: allResolved.decisions } : {}),
-    ...(span ? { reviewedSpan: span } : {}),
+    ...(span ? { reviewedSpan: span, reviewedFeature: opts.reviewedFeature } : {}),
     verdict: sangerVerdictLabel(status, resolved.unresolved, resolved.accepted, {
       reviewedSpan: span, reviewedSpanLabel, outsideSpanDifferences: outsideReviewedSpan.length,
       readErrors: allResolved.readErrors, evidenceGaps: insertionEvidenceGaps,

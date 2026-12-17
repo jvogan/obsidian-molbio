@@ -1,4 +1,6 @@
 // @ts-expect-error TS5097 -- native test runner needs the runtime extension.
+import { sangerPlacementLabel } from "../../plasmid/sanger-alignment-policy.ts";
+// @ts-expect-error TS5097 -- native test runner needs the runtime extension.
 import { computeSangerDocumentConsensus } from "../../plasmid/sanger-consensus.ts";
 /**
  * sanger-msa/sanger-msa-copy.ts
@@ -211,6 +213,7 @@ function coordinatePlacementEvidence(placement: CoordinatePlacement): string {
     : 0;
   return [
     `confidence=${placement.confidence}`,
+    ...(read.alignment.placement ? [sangerPlacementLabel(read.alignment.placement, read.alignment.circularReferenceLength)] : []),
     `identity=${(identity * 100).toFixed(2)}%`,
     `read-coverage=${(coverage * 100).toFixed(1)}%`,
     placement.circularReferenceLength && placement.templateEnd > placement.circularReferenceLength
@@ -671,14 +674,16 @@ function buildSangerFullCoordinateAlignmentFromAnalysis(
     insertionWidths,
     coordinateColumns,
   } = analysis;
-  const displayedSource = doc.options?.consensusOnly
-    ? computeSangerDocumentConsensus(doc).bases.replace(/−/g, "N")
-    : templateSequence;
+  const consensus = doc.options?.consensusOnly ? computeSangerDocumentConsensus(doc) : null;
+  const displayedSource = consensus?.bases.replace(/−/g, "N") ?? templateSequence;
+  const insertions = new Map(consensus?.insertions.map(run => [
+    doc.template.topology === "circular" && run.after === templateLength ? 0 : run.after, run.bases,
+  ]));
   const buildTemplateRow = (): string => {
     const parts: string[] = [];
     const pending = { value: "" };
     for (let boundary = 0; boundary <= templateLength; boundary++) {
-      appendChunk(parts, pending, "-".repeat(insertionWidths?.[boundary] ?? 0));
+      appendChunk(parts, pending, (insertions.get(boundary) ?? "").padEnd(insertionWidths?.[boundary] ?? 0, "-"));
       if (boundary < templateLength) {
         appendChunk(parts, pending, (displayedSource[boundary] ?? "N").toUpperCase());
       }

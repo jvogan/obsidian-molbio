@@ -22,7 +22,11 @@
 // Public types
 // ────────────────────────────────────────────────────────────────────────────
 
+import { createHash } from "crypto";
+
 export interface Ab1ParseResult {
+  /** Canonical analyzed signal, independent of calls, qualities and sample labels. */
+  signalFingerprint?: string;
   ok: boolean;
   sampleName: string;
   /** Map from channel base letter (A/C/G/T) → { base, values: Int16 trace }. */
@@ -32,9 +36,10 @@ export interface Ab1ParseResult {
   errors: string[];
   warnings: string[];
   /** True when this trace was synthesized from base calls (idealized Gaussian
-   *  peaks), not decoded from measured .ab1 fluorescence. parseAb1 never sets
-   *  it (stays falsy → treated as a measured trace everywhere). */
+   *  peaks) instead of decoded from measured .ab1 fluorescence. */
   synthesized?: boolean;
+  /** Damaged analyzed payloads may be displayed, but supply no quality evidence. */
+  untrusted?: boolean;
 }
 
 /**
@@ -331,6 +336,7 @@ function resolveDyeOrder(
   dv: DataView,
   dirMap: Map<string, DirEntry>,
   warnings: string[],
+  damage: (message: string) => void,
 ): readonly string[] {
   const entry = dirMap.get("FWO_:1");
   if (!entry) {
@@ -345,11 +351,12 @@ function resolveDyeOrder(
     entry.dataOffset,
     Math.min(4, Math.max(0, entry.numElems)),
   ).toUpperCase();
-  if (raw.length === 4 && /^[ACGT]{4}$/.test(raw) && new Set(raw).size === 4) {
+  if (entry.elemType === 2 && entry.elemSize === 1 && entry.numElems === 4 && entry.dataSize === 4
+    && raw.length === 4 && /^[ACGT]{4}$/.test(raw) && new Set(raw).size === 4) {
     return [...raw];
   }
 
-  warnings.push(
+  damage(
     `Invalid FWO_:1 dye order "${raw || "(empty)"}"; falling back to conventional G/A/T/C channel order`,
   );
   return FALLBACK_DYE_ORDER;
@@ -471,6 +478,14 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
     return result;
   }
   const dirMap = new Map<string, DirEntry>();
+  const damage = (message: string): void => {
+    result.untrusted = true;
+    warnings.push(message);
+  };
+  if (dirOffset < 34 || ![1023, 1028].includes(dv.getUint16(14))
+    || dv.getUint16(16) !== 28 || dv.getInt32(22) !== numDirEntries * 28) {
+    damage("Invalid ABIF root directory type, width, size or offset");
+  }
   for (let i = 0; i < numDirEntries; i++) {
     const entry = parseDirEntry(dv, dirOffset + i * 28);
     if (!entry) {
@@ -478,6 +493,9 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
       continue;
     }
     const key = `${entry.tagName.replace(/\0/g, "")}:${entry.tagNum}`;
+    if (dirMap.has(key) && /^(FWO_:1|DATA:(9|10|11|12)|(PBAS|PLOC|PCON):2)$/.test(key)) {
+      damage(`Duplicate analyzed payload ${key}`);
+    }
     dirMap.set(key, entry);
     if (i > 0 && i % 512 === 0) yield;
   }
@@ -501,9 +519,51 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
     return result;
   }
 
+  // Check the analyzed entries against all external payloads, including
+  // the raw channels and original calls. Inline values live in their own
+  // directory entries and occupy no separate range.
+  const analyzed: Record<string, number[]> = {
+    "PBAS:2": [2], "PCON:2": [1, 2], "PLOC:2": [3, 4, 5],
+    "DATA:9": [4], "DATA:10": [4], "DATA:11": [4], "DATA:12": [4],
+  };
+  for (const [key, types] of Object.entries(analyzed)) {
+    const entry = dirMap.get(key);
+    if (!entry) continue;
+    const { elemType, elemSize, numElems, dataSize, dataOffset, isInline } = entry;
+    const width = ELEM_SIZE[elemType];
+    if (!types.includes(elemType)) {
+      damage(`Unsupported ${key} element type ${elemType}`);
+      dirMap.delete(key);
+      continue;
+    }
+    if (elemSize !== width || numElems < 0 || dataSize !== numElems * width || dataOffset < 0
+      || dataOffset + dataSize > dv.byteLength) {
+      damage(`Invalid ${key} element width, count, size or payload range`);
+    }
+    if (!isInline) {
+      const end = dataOffset + dataSize;
+      if (dataOffset < 34 || (dataOffset < dirOffset + numDirEntries * 28 && end > dirOffset)) {
+        damage(`${key} overlaps the ABIF header or directory`);
+      }
+      for (const [otherKey, other] of dirMap) {
+        if (other === entry || other.isInline || other.dataOffset < 0) continue;
+        if (dataOffset < other.dataOffset + other.dataSize && end > other.dataOffset) {
+          damage(`${key} payload overlaps ${otherKey}`);
+          break;
+        }
+      }
+    }
+    // Keep partial traces viewable without reading beyond the declared
+    // payload, even if a damaged inline count points past its four bytes.
+    if (key.startsWith("DATA") && numElems > MAX_TRACE_SAMPLES) {
+      damage(`DATA ${entry.tagNum} numElems ${numElems} exceeds cap (${MAX_TRACE_SAMPLES})`);
+    }
+    entry.numElems = Math.min(numElems, Math.max(0, Math.floor(dataSize / width)));
+  }
+
   // ── 6. Extract DATA 9–12 (fluorescence trace channels) ──────────────────
   let maxTraceLen = 0;
-  const dyeOrder = resolveDyeOrder(dv, dirMap, warnings);
+  const dyeOrder = resolveDyeOrder(dv, dirMap, warnings, damage);
   for (let channelIndex = 0; channelIndex < 4; channelIndex++) {
     const tagNum = channelIndex + 9;
     const base = dyeOrder[channelIndex];
@@ -540,12 +600,27 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
     }
   }
   result.traceLength = maxTraceLen;
+  if (result.channels.size !== 4) {
+    damage(`Only ${result.channels.size} of 4 fluorescence channels found — file may be truncated or corrupted`);
+  } else if ([...result.channels.values()].some(channel => channel.values.length !== maxTraceLen)) {
+    damage("Analyzed fluorescence channels have inconsistent sample counts");
+  } else if (!result.untrusted) {
+    // DATA samples are signed 16-bit big-endian. Hash those exact bytes in
+    // base order so reordering the dyes and their payloads preserves identity.
+    const hash = createHash("sha256");
+    for (const base of "ACGT") {
+      const entry = dirMap.get(`DATA:${9 + dyeOrder.indexOf(base)}`)!;
+      hash.update(`${base}:${entry.numElems}:`);
+      hash.update(new Uint8Array(buffer, entry.dataOffset, entry.dataSize));
+    }
+    result.signalFingerprint = `sha256:${hash.digest("hex")}`;
+  }
 
   // ── 7. Extract PBAS 2 (base calls string) ───────────────────────────────
   let baseCallStr = "";
   const pbasEntry = dirMap.get("PBAS:2");
   if (!pbasEntry) {
-    warnings.push("Missing PBAS:2 tag — no base calls available");
+    damage("Missing PBAS:2 tag — no base calls available");
   } else {
     try {
       baseCallStr = readAsciiString(dv, pbasEntry.dataOffset, pbasEntry.numElems);
@@ -558,7 +633,7 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
   let peakPositions: number[] = [];
   const plocEntry = dirMap.get("PLOC:2");
   if (!plocEntry) {
-    warnings.push("Missing PLOC:2 tag — peak positions unavailable");
+    damage("Missing PLOC:2 tag — peak positions unavailable");
   } else {
     try {
       // ABIF element types are part of the payload contract: type 3 is an
@@ -586,7 +661,7 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
   let qualityScores: number[] = [];
   const pconEntry = dirMap.get("PCON:2");
   if (!pconEntry) {
-    warnings.push("Missing PCON:2 tag — quality scores unavailable");
+    damage("Missing PCON:2 tag — quality scores unavailable");
   } else {
     try {
       // ABIF PCON uses element type BYTE (unsigned). Reading it as Int8 would
@@ -627,15 +702,22 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
 
   // ── 11. Assemble base calls ───────────────────────────────────────────────
   const numBases = baseCallStr.length;
+  if (pbasEntry && numBases !== pbasEntry.numElems) damage("Truncated PBAS:2 base calls");
+  if (plocEntry && peakPositions.length !== numBases) damage("PLOC:2 peak count does not match PBAS:2");
+  if (peakPositions.some((peak, i) => peak < 0 || peak >= maxTraceLen || (i > 0 && peak <= peakPositions[i - 1]))) {
+    damage("PLOC:2 peak positions must increase strictly within the fluorescence sample range");
+  }
+  if (pconEntry && qualityScores.length !== numBases) damage("PCON:2 quality count does not match PBAS:2");
+  if (result.untrusted) warnings.push("Untrusted trace structure. Quality scores are unavailable for verification.");
   const invalidBaseCharacters = new Set<string>();
   let invalidBaseCallCount = 0;
   for (let i = 0; i < numBases; i++) {
     const base = baseCallStr[i].toUpperCase();
     const peakPos = peakPositions[i] ?? 0;
-    const quality = qualityScores[i] ?? 0;
+    const quality = result.untrusted ? 0 : qualityScores[i] ?? 0;
 
     // Validate base character
-    const validBases = "ACGTNRYSWKMBDHV-";
+    const validBases = "ACGTNRYSWKMBDHV";
     const isValidBase = validBases.includes(base);
     if (!isValidBase) {
       invalidBaseCharacters.add(base);
@@ -670,14 +752,6 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
     );
   }
 
-  // Warn when expected trace data is missing or inconsistent.
-  // Covers both mid-record truncation (trace present but PBAS past EOF →
-  // baseCalls empty) and genuine channel-missing files.
-  if (result.channels.size < 4) {
-    warnings.push(
-      `Only ${result.channels.size} of 4 fluorescence channels found — file may be truncated or corrupted`,
-    );
-  }
   if (result.baseCalls.length === 0 && result.traceLength > 0) {
     warnings.push(
       `No base calls decoded (PBAS empty or past EOF) despite ${result.traceLength} trace samples — file may be truncated`,

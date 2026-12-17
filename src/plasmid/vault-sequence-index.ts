@@ -44,7 +44,7 @@ export type SequenceSource = SangerTemplateSource;
 
 export interface IndexedSequence {
   /** Exact trace bytes used by this index entry, checked when building. */
-  sourceRevision?: Pick<SangerSourceRevision, "path" | "revision">;
+  sourceRevision?: Pick<SangerSourceRevision, "path" | "revision" | "signalFingerprint" | "untrusted">;
   name: string;
   sequence: string;
   length: number;
@@ -309,7 +309,8 @@ export function parseAb1Buffer(
       sequence: cleaned,
       length: cleaned.length,
       source: "ab1",
-      sourceRevision: { path: filePath, revision: computeVaultBinaryRevision(buffer) },
+      sourceRevision: { path: filePath, revision: computeVaultBinaryRevision(buffer),
+        signalFingerprint: result.signalFingerprint, untrusted: result.untrusted },
       notePath: filePath,
       noteTitle: stem,
       sourceLineNo: 1,

@@ -6,18 +6,19 @@ import {
   SANGER_MSA_REVIEW_EVIDENCE_VERSION,
   type SangerMSADocument,
 } from "../../plasmid/sanger-msa";
+import { sangerPlacementLabel } from "../../plasmid/sanger-alignment-policy";
 import type { SangerSourceRevision } from "../../plasmid/sanger-source-revision";
-import { sangerCoveragePercent, sangerScopedVerdict, type SangerDifferenceDecision, type SangerReviewedSpan } from "../../plasmid/identity";
+import { sangerCoveragePercent, sangerScopedVerdict, type SangerDifferenceDecision, type SangerReviewedSpan, type SangerReviewedFeature } from "../../plasmid/identity";
 import {
   computeMsaVerificationSnapshot,
-  readMsaVerificationSnapshot,
+  readMsaVerificationSnapshot, msaReviewRecords, readFlatMsaSnapshot,
   writeMsaBuiltAgainst,
   writeReverseVerificationLink,
   removeReverseVerificationLink,
 } from "../../vault-metadata";
 import { SafeProcessConflictError } from "../../util/frontmatter-safe";
 import { notify } from "../../util/notify";
-import { assessSangerVerification, defaultSangerReviewSpan, sangerReviewSpanChoices, sangerVerdictHeadline, type SangerVerificationGate } from "./sanger-verification";
+import { isSangerVerificationEvidenceFresh, assessSangerVerification, defaultSangerReviewSpan, sangerReviewSpanChoices, sangerVerdictHeadline, type SangerVerificationGate } from "./sanger-verification";
 
 /**
  * The toast after a save. A span verdict names its span (a percentage of the
@@ -71,14 +72,20 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
   }
   // Earlier decisions and span carry over, so an accepted mutation is not asked
   // about twice. Without an earlier choice the span is the insert, if annotated.
-  const previous = readMsaVerificationSnapshot(app, msaTFile);
+  if (!doc.multipleBlocks && doc.sourceRevision?.reviewBlockId) {
+    doc.multipleBlocks = true;
+    doc.blockId = doc.sourceRevision.reviewBlockId;
+  }
+  const saved = readMsaVerificationSnapshot(app, msaTFile, doc.blockId, doc.multipleBlocks);
+  const previous = isSangerVerificationEvidenceFresh(saved, doc) ? saved : null;
   let decisions: SangerDifferenceDecision[] = previous?.differenceDecisions ?? [];
   let reviewedSpan: SangerReviewedSpan | null = previous?.status ? previous.reviewedSpan ?? null : defaultSangerReviewSpan(doc);
-  const assess = (next: readonly SangerDifferenceDecision[], span = reviewedSpan) =>
-    assessSangerVerification(doc, { decisions: next, reviewedSpan: span });
+  let feature: SangerReviewedFeature | null | undefined = previous ? previous.reviewedFeature ?? null : undefined;
+  const assess = (next: readonly SangerDifferenceDecision[], span = reviewedSpan, target = feature) =>
+    assessSangerVerification(doc, { decisions: next, reviewedSpan: span, reviewedFeature: target });
   let gate = assess(decisions);
   if (!gate.allowed) {
-    notify.warn(`Not enough measured Q20 calls; ${gate.summary}. Check the traces.`);
+    notify.warn(`Not enough measured Q20 calls; ${gate.summary}. ${gate.warningReasons.join(". ")} Check the traces.`);
     return;
   }
   const hostRevision = doc.sourceRevision;
@@ -93,10 +100,10 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
     return;
   }
   const reviewedSources: SangerSourceRevision[] = [hostRevision, referenceRevision];
-  for (const read of doc.reads) {
-    if (read.sourceRevision) reviewedSources.push(read.sourceRevision);
-  }
+  for (const read of doc.reads) if (read.sourceRevision) reviewedSources.push(read.sourceRevision);
   const reviewedHash = computeSangerVerificationEvidenceHash(doc);
+  const choices = sangerReviewSpanChoices(doc);
+  const featureContext = JSON.stringify(choices);
   const snapshot = computeMsaVerificationSnapshot(
     doc.reads.map((read) => ({
       quality: read.quality,
@@ -107,8 +114,21 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
     doc.template.name,
     { version: SANGER_MSA_REVIEW_EVIDENCE_VERSION, hash: reviewedHash },
   );
+  snapshot.blockId = doc.blockId;
   const recordVerdict = (): void => {
+    snapshot.reviewedFeature = gate.reviewedFeature;
+    snapshot.reviewedSources = [{ ...hostRevision }, { ...referenceRevision }];
+    for (const read of doc.reads) {
+      if (read.sourceRevision) snapshot.reviewedSources.push({
+        ...read.sourceRevision, participation: gate.participation.get(read),
+        placementLabel: read.alignment.placement?.status === "ambiguous"
+          ? sangerPlacementLabel(read.alignment.placement, read.alignment.circularReferenceLength) : undefined,
+        alignedIdentity: read.alignment.pairwiseIdentity * 100,
+        coverage: gate.readCoverage.get(read) ?? 0,
+      });
+    }
     snapshot.status = gate.status;
+    snapshot.acceptedReads = gate.accepted;
     snapshot.variantCalls = gate.variantCalls;
     snapshot.ambiguousCalls = gate.ambiguousCalls;
     snapshot.differences = gate.differences;
@@ -126,13 +146,14 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
     snapshot.reviewedReferenceSpans = gate.coveredReferenceSpans.map((span) => ({ ...span }));
     snapshot.evidenceHash = computeSangerVerificationEvidenceHash(doc, snapshot);
   };
-  snapshot.reviewedSources = reviewedSources.map((source) => ({ ...source }));
   snapshot.reviewedReferenceFingerprint = computeSangerReviewedReferenceFingerprint(doc.template);
 
   let writing = false;
   const assertCurrent = (): void => {
     if (
       (!writing && !btn.isConnected)
+      || doc.blockId !== snapshot.blockId
+      || JSON.stringify(sangerReviewSpanChoices(doc)) !== featureContext
       || computeSangerVerificationEvidenceHash(doc) !== reviewedHash
     ) throw new AlignmentReviewChangedError();
     if (
@@ -157,11 +178,12 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
     assertCurrent();
     if ((reviewedSpan !== null || gate.requiresConfirmation || previous?.status === "verified") && !await reviewSangerVerificationEvidence(app, gate, {
       reassess: assess,
-      onDecisions: (next, span) => {
+      onDecisions: (next, span, target) => {
+        if (span !== undefined) feature = target ?? null;
         decisions = next;
         if (span !== undefined) reviewedSpan = span;
       },
-      spanChoices: sangerReviewSpanChoices(doc),
+      spanChoices: choices,
       topology: doc.template.topology,
       differenceSites: assessSangerVerification(doc, { decisions, includeProtein: true }).differenceSites,
     })) return;
@@ -177,13 +199,16 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
       expectedMtime: hostRevision.mtime,
       expectedRevision: hostRevision.revision,
       assertCurrent,
-      snapshot,
+      snapshot, multipleBlocks: doc.multipleBlocks,
     });
     if (plasmidPath !== msaSourcePath && plasmidTFile.extension.toLowerCase() === "md") {
       try {
         await assertSangerSourceRevisions(app, reviewedSources.filter((source) => source.path !== msaSourcePath));
         assertCurrent();
-        const writeLink = gate.status === "verified" ? writeReverseVerificationLink : removeReverseVerificationLink;
+        const siblingPass = doc.multipleBlocks && msaReviewRecords(app.metadataCache.getFileCache(msaTFile)?.frontmatter ?? {})
+          .some(record => record.built_against === plasmidPath && record["molbio-msa-review-block-id"] !== doc.blockId
+            && readFlatMsaSnapshot(record)?.status === "verified");
+        const writeLink = gate.status === "verified" || siblingPass ? writeReverseVerificationLink : removeReverseVerificationLink;
         await writeLink(app, plasmidTFile, msaSourcePath, {
           expectedMtime: referenceRevision.mtime,
           expectedRevision: referenceRevision.revision,
@@ -195,6 +220,8 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
         return;
       }
     }
+    doc.reviewSnapshot = snapshot;
+    doc.differenceDecisions = snapshot.differenceDecisions ?? [];
     complete = true;
     notify.ok(sangerSavedReviewNotice(gate));
     if (btn.isConnected) {

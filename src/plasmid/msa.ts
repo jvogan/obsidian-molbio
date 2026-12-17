@@ -1065,11 +1065,24 @@ async function alignWithSupportedEndsUnanchored(a: string, b: string, opts?: Ali
   return run({ ...opts, freeEndGaps: false }, fraction => onProgress?.(0.5 + fraction * 0.5));
 }
 
-async function alignContainedFragment(longSequence: string, fragment: string, opts?: AlignmentOptions, signal?: AbortSignal, onProgress?: (fraction: number) => void, workspace?: AlignmentTraceWorkspace): Promise<AlignmentResult | null> {
+async function alignContainedFragment(
+  longSequence: string, fragment: string, opts?: AlignmentOptions, signal?: AbortSignal,
+  onProgress?: (fraction: number) => void, workspace?: AlignmentTraceWorkspace, onRepeat?: () => void,
+  circularLong = false,
+): Promise<AlignmentResult | null> {
   if (fragment.length >= longSequence.length * 0.6) return null;
   const local = await alignMsaProfileYielding(longSequence, fragment, true, opts, signal, onProgress, workspace);
   if (local.startB !== 1 || local.endB !== fragment.length
     || local.startA === undefined || local.endA === undefined) return null;
+  // An identical target span supports the same traceback, even for a
+  // fragment with substitutions or gaps. Include overlapping and circular-seam repeats.
+  const span = longSequence.slice(local.startA - 1, local.endA);
+  const searchTarget = circularLong && span.length > 1
+    ? longSequence + longSequence.slice(0, span.length - 1)
+    : longSequence;
+  const firstHit = span ? searchTarget.indexOf(span) : -1;
+  const secondHit = firstHit >= 0 ? searchTarget.indexOf(span, firstHit + 1) : -1;
+  if (secondHit >= 0 && secondHit < longSequence.length) onRepeat?.();
   const prefix = longSequence.slice(0, local.startA - 1);
   const suffix = longSequence.slice(local.endA);
   return {
@@ -1184,6 +1197,7 @@ async function mergeGroups(
   rowAnchors: (BackboneAnchor[] | undefined)[][] = [],
   independentAnchors = false,
   balancedAnchors = false,
+  onRepeat?: () => void,
 ): Promise<string[]> {
   // A guide-tree cluster is an alignment, not a bag of ungapped rows. Align
   // its profile once and apply the same inserted columns to every member of
@@ -1244,7 +1258,8 @@ async function mergeGroups(
     backboneAnchors = carryRowAnchors(backboneAnchors ?? [], rowAnchors, [groupAligned, newSequences], [left, right], b.length, independentAnchors, balancedAnchors);
   }
   const probeWeight = linearQuery && b.length < a.length * 0.6 ? 0.5 : 0;
-  const pw = (linearQuery ? await alignContainedFragment(a, b, opts, signal, fraction => onProgress?.(probeWeight * fraction), workspace) : null)
+  const circularBackbone = circularMembers[0].some(Boolean);
+  const pw = (linearQuery ? await alignContainedFragment(a, b, opts, signal, fraction => onProgress?.(probeWeight * fraction), workspace, onRepeat, circularBackbone) : null)
     ?? await alignWithSupportedEnds(a, b, opts, signal,
       fraction => onProgress?.(probeWeight + (1 - probeWeight) * fraction), true, workspace, circularPair, backboneAnchors,
       [unanimous(groupAligned, left), unanimous(newSequences, right)]);
@@ -1552,6 +1567,12 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
       fraction: preparationWeight + (1 - preparationWeight)
         * (phase === "pairs" ? done : totalPairs + done) / (totalPairs + totalMerges) });
   };
+  const markRepeat = (...indices: number[]) => () => {
+    for (const i of indices) {
+      const adjustment = prepared.adjustments[order[i]];
+      if (adjustment) adjustment.placementAmbiguous = true;
+    }
+  };
   const finish = async (result: MsaResult): Promise<MsaResult> => {
     if (!statisticsWork) return result;
     const reference = referenceInputs[0];
@@ -1572,9 +1593,9 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
         let pw = pwGet(a, b)!;
         const progress = (fraction: number) => report("merges", alignmentMerges + i - 1 + fraction);
         if (!sequences[b].circular && seqs[a].length > seqs[b].length) {
-          pw = await alignContainedFragment(seqs[a], seqs[b], options, signal, progress, workspace) ?? pw;
+          pw = await alignContainedFragment(seqs[a], seqs[b], options, signal, progress, workspace, markRepeat(b), Boolean(sequences[a].circular)) ?? pw;
         } else if (!sequences[a].circular && seqs[b].length > seqs[a].length) {
-          const fragment = await alignContainedFragment(seqs[b], seqs[a], options, signal, progress, workspace);
+          const fragment = await alignContainedFragment(seqs[b], seqs[a], options, signal, progress, workspace, markRepeat(a), Boolean(sequences[b].circular));
           if (fragment) pw = { alignedA: fragment.alignedB, alignedB: fragment.alignedA };
         }
         pairRows = [
@@ -1585,6 +1606,9 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
         const pair = await progressiveAlign({ sequences: pairInputs, alphabet, options: input.options, signal,
           onAlignmentProgress: progress => report("merges", alignmentMerges + i - 1 + progress.fraction),
         }, workspace);
+        for (const adjustment of pair.inputAdjustments ?? []) {
+          if (adjustment.placementAmbiguous) markRepeat(names.indexOf(adjustment.name))();
+        }
         pairRows = pair.aligned;
       }
       throwIfAborted();
@@ -1673,9 +1697,9 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
     // pwResults[0][1] — no swap needed (and pwGet would yield the same result).
     let pw = pwResults[0][1]!;
     if (!sequences[1].circular && seqs[0].length > seqs[1].length) {
-      pw = await alignContainedFragment(seqs[0], seqs[1], options, signal, fraction => report("merges", fraction), workspace) ?? pw;
+      pw = await alignContainedFragment(seqs[0], seqs[1], options, signal, fraction => report("merges", fraction), workspace, markRepeat(1), Boolean(sequences[0].circular)) ?? pw;
     } else if (!sequences[0].circular && seqs[1].length > seqs[0].length) {
-      const fragmentAlignment = await alignContainedFragment(seqs[1], seqs[0], options, signal, fraction => report("merges", fraction), workspace);
+      const fragmentAlignment = await alignContainedFragment(seqs[1], seqs[0], options, signal, fraction => report("merges", fraction), workspace, markRepeat(0), Boolean(sequences[1].circular));
       if (fragmentAlignment) pw = { alignedA: fragmentAlignment.alignedB, alignedB: fragmentAlignment.alignedA };
     }
     const aligned = inInputOrder([
@@ -1721,7 +1745,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
       const a = leftGroup.indices[0], b = rightGroup.indices[0];
       const cached = pwGet(a, b)!;
       const contained = !sequences[b].circular ? await alignContainedFragment(seqs[a], seqs[b], options, signal,
-        fraction => report("merges", mergeIndex + fraction), workspace) : null;
+        fraction => report("merges", mergeIndex + fraction), workspace, markRepeat(b), Boolean(sequences[a].circular)) : null;
       merged = contained ? [contained.alignedA, contained.alignedB] : [cached.alignedA, cached.alignedB];
     } else {
       // Canonical indices put the longest member first, so the group holding
@@ -1732,7 +1756,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
         fraction => report("merges", mergeIndex + fraction), workspace,
         [profile.indices.map(i => sequences[i].circular === true), query.indices.map(i => sequences[i].circular === true)],
         query.indices.every(i => !sequences[i].circular),
-        profile.indices.map(i => query.indices.map(j => anchorsBetween(i, j))), false, Boolean(containment && !contained));
+        profile.indices.map(i => query.indices.map(j => anchorsBetween(i, j))), false, Boolean(containment && !contained), markRepeat(...query.indices));
       merged = flip ? [...joined.slice(profile.indices.length), ...joined.slice(0, profile.indices.length)] : joined;
     }
     report("merges", mergeIndex + 1);
@@ -1774,7 +1798,7 @@ async function progressiveAlignInternal(input: MsaInput, workspace: AlignmentTra
     for (const query of profile.slice(2)) {
       current = await mergeGroups(current, [seqs[query]], options, signal,
         undefined, workspace, [placed.map(i => sequences[i].circular === true), [sequences[query].circular === true]],
-        !sequences[query].circular, placed.map(i => [anchorsBetween(i, query)]));
+        !sequences[query].circular, placed.map(i => [anchorsBetween(i, query)]), false, false, markRepeat(query));
       placed.push(query);
     }
     // Reinsert related contained rows together so their own pair survives.
@@ -2027,6 +2051,7 @@ export function alignedColumnDistance(
   a: string,
   b: string,
   alphabet?: MsaAlphabet,
+  missing = 0,
 ): number {
   if (a.length !== b.length) {
     throw new Error(`Aligned-column distance requires equal lengths; got ${a.length} and ${b.length}.`);
@@ -2047,11 +2072,9 @@ export function alignedColumnDistance(
     informative++;
     if (comparison === false) mismatches++;
   }
-  // No informative columns cannot support a claim of maximum divergence;
-  // returning 1 would fabricate a 0.5-branch-length split for two all-gap
-  // rows. Use the conservative zero-distance sentinel; callers still retain the
-  // original all-gap alignment and can report the absence of evidence.
-  return informative > 0 ? mismatches / informative : 0;
+  // Scalar callers historically use zero for empty comparisons. Tree
+  // matrices require a distinct sentinel so UPGMA counts only observations.
+  return informative > 0 ? mismatches / informative : missing;
 }
 
 export function alignedColumnDistanceMatrix(
@@ -2062,7 +2085,7 @@ export function alignedColumnDistanceMatrix(
   const distMatrix: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const dist = alignedColumnDistance(sequences[i], sequences[j], alphabet);
+      const dist = alignedColumnDistance(sequences[i], sequences[j], alphabet, NaN);
       distMatrix[i][j] = dist;
       distMatrix[j][i] = dist;
     }
@@ -2143,8 +2166,13 @@ export function deriveMsaTreeFromAligned(
   // only letters that would be mistaken for ambiguous nucleotide calls.
   const resolvedAlphabet = alphabet ?? (sequences.some(sequence => /[^\s-]/.test(sequence))
     ? detectMsaAlphabet(aligned) : "dna");
-  const root = upgma(names, alignedColumnDistanceMatrix(sequences, resolvedAlphabet));
-  return buildTreeMetadata(root, names, "derived", "aligned-column-p-distance");
+  const matrix = alignedColumnDistanceMatrix(sequences, resolvedAlphabet);
+  const tree = buildTreeMetadata(upgma(names, matrix), names, "derived", "aligned-column-p-distance");
+  const missing = matrix.reduce((sum, row, i) => sum + row.slice(i + 1).filter(value => !Number.isFinite(value)).length, 0);
+  if (missing) {
+    tree.warnings.push(`No distance could be estimated for ${missing} of ${names.length * (names.length - 1) / 2} pairs. Unmeasured pairs were excluded from derived tree distances.`);
+  }
+  return tree;
 }
 
 /**

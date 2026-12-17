@@ -161,9 +161,10 @@ function buildAbifBuffer(entries) {
     const tag = (p.tagName + "\0\0\0\0").slice(0, 4);
     for (let j = 0; j < 4; j++) u8[off + j] = tag.charCodeAt(j);
 
+    const elemSize = p.elemSize ?? (p.elemType === 3 || p.elemType === 4 ? 2 : p.elemType === 5 ? 4 : 1);
     dv.setInt32(off + 4, p.tagNum, false);
     dv.setInt16(off + 8, p.elemType, false);
-    dv.setInt16(off + 10, 1, false); // elemSize — simplified (1 byte per elem unit)
+    dv.setInt16(off + 10, elemSize, false);
     dv.setInt32(off + 12, p.numElems, false);
     dv.setInt32(off + 16, p.dataSize, false);
 
@@ -209,6 +210,27 @@ function asciiBytes(s) {
   const buf = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) buf[i] = s.charCodeAt(i);
   return buf;
+}
+
+/** Build directory entries for a structurally valid measured trace. */
+function measuredAbifEntries({ bases, peaks, quals, traceLen, sampleName }) {
+  const len = traceLen ?? Math.max(10, (peaks[peaks.length - 1] ?? 0) + 10);
+  const channel = int16Array(Array.from({ length: len }, (_, i) => (i % 10) * 50 + 100));
+  const entries = [
+    { tagName: "FWO_", tagNum: 1, elemType: 2, numElems: 4, data: asciiBytes("GATC") },
+    { tagName: "PBAS", tagNum: 2, elemType: 2, numElems: bases.length, data: asciiBytes(bases) },
+    { tagName: "PLOC", tagNum: 2, elemType: 4, numElems: peaks.length, data: int16Array(peaks) },
+    { tagName: "PCON", tagNum: 2, elemType: 1, numElems: quals.length, data: quals },
+    { tagName: "DATA", tagNum: 9, elemType: 4, numElems: len, data: channel },
+    { tagName: "DATA", tagNum: 10, elemType: 4, numElems: len, data: channel },
+    { tagName: "DATA", tagNum: 11, elemType: 4, numElems: len, data: channel },
+    { tagName: "DATA", tagNum: 12, elemType: 4, numElems: len, data: channel },
+  ];
+  if (sampleName != null) {
+    const smpl = pascalString(sampleName);
+    entries.unshift({ tagName: "SMPL", tagNum: 1, elemType: 18, numElems: smpl.length, data: smpl });
+  }
+  return entries;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -303,14 +325,13 @@ console.log("\n2. Directory parsing");
 }
 
 {
-  // PCON tag recognized
-  const bases = asciiBytes("ACGT");
-  const quals = int8Array([35, 25, 15, 40]);
-  const entries = [
-    { tagName: "PBAS", tagNum: 2, elemType: 2,  numElems: 4, data: bases },
-    { tagName: "PCON", tagNum: 2, elemType: 1,  numElems: 4, data: quals },
-  ];
-  const r = parseAb1(buildAbifBuffer(entries));
+  // PCON tag recognized on a measured trace
+  const r = parseAb1(buildAbifBuffer(measuredAbifEntries({
+    bases: "ACGT",
+    peaks: [10, 20, 30, 40],
+    quals: int8Array([35, 25, 15, 40]),
+  })));
+  ok(!r.untrusted, "measured trace is trusted");
   eq(r.baseCalls[0].quality, 35, "PCON first quality = 35");
   eq(r.baseCalls[2].quality, 15, "PCON third quality = 15");
 }
@@ -344,15 +365,13 @@ console.log("\n3. Base call parsing");
 
 {
   const baseStr = "ACGTACGTNN";
-  const bases = asciiBytes(baseStr);
-  const peaks = int16Array([5, 10, 15, 20, 25, 30, 35, 40, 45, 50]);
+  const peaks = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
   const quals = int8Array([40, 35, 30, 25, 20, 15, 10, 5, 2, 1]);
-  const entries = [
-    { tagName: "PBAS", tagNum: 2, elemType: 2, numElems: 10, data: bases },
-    { tagName: "PLOC", tagNum: 2, elemType: 4, numElems: 10, data: peaks },
-    { tagName: "PCON", tagNum: 2, elemType: 1, numElems: 10, data: quals },
-  ];
-  const r = parseAb1(buildAbifBuffer(entries));
+  const r = parseAb1(buildAbifBuffer(measuredAbifEntries({
+    bases: baseStr,
+    peaks,
+    quals,
+  })));
 
   eq(r.baseCalls.length, 10, "length matches PBAS count");
   ok(["A","C","G","T","N"].every(b => r.baseCalls.some(bc => bc.base === b)), "A/C/G/T/N all present");
@@ -467,6 +486,7 @@ console.log("\n6. Round-trip with synthetic buffer");
 
   const entries = [
     { tagName: "SMPL", tagNum: 1, elemType: 18, numElems: 1 + sampleName.length, data: pascalString(sampleName) },
+    { tagName: "FWO_", tagNum: 1, elemType: 2,  numElems: 4, data: asciiBytes("GATC") },
     { tagName: "PBAS", tagNum: 2, elemType: 2,  numElems: 20, data: asciiBytes(baseStr) },
     { tagName: "PLOC", tagNum: 2, elemType: 4,  numElems: 20, data: int16Array(peakVals) },
     { tagName: "PCON", tagNum: 2, elemType: 1,  numElems: 20, data: int8Array(qualVals) },
@@ -544,14 +564,14 @@ console.log("\n7. Error/warning surface");
 }
 
 {
-  // Quality values retain the unsigned PCON byte, including scores above 60.
-  const bases = asciiBytes("ATGC");
-  const quals  = int8Array([127, -1, 50, 100]);
+  // Quality values retain the unsigned PCON byte on a measured trace, including scores above 60.
+  const quals = int8Array([127, -1, 50, 100]);
   // The signed writer encodes -1 as 0xff; PCON decodes it as unsigned 255.
-  const r = parseAb1(buildAbifBuffer([
-    { tagName: "PBAS", tagNum: 2, elemType: 2, numElems: 4, data: bases },
-    { tagName: "PCON", tagNum: 2, elemType: 1, numElems: 4, data: quals },
-  ]));
+  const r = parseAb1(buildAbifBuffer(measuredAbifEntries({
+    bases: "ATGC",
+    peaks: [5, 10, 15, 20],
+    quals,
+  })));
   eq(JSON.stringify(r.baseCalls.map(bc => bc.quality)), JSON.stringify([127, 255, 50, 100]),
      "quality scores preserve unsigned PCON bytes");
 }
@@ -559,11 +579,23 @@ console.log("\n7. Error/warning surface");
 {
   // ABIF PCON element type BYTE is unsigned. A high byte must remain Q200,
   // not wrap negative under signed Int8 decoding and become a fabricated Q0.
-  const r = parseAb1(buildAbifBuffer([
-    { tagName: "PBAS", tagNum: 2, elemType: 2, numElems: 1, data: asciiBytes("A") },
-    { tagName: "PCON", tagNum: 2, elemType: 1, numElems: 1, data: new Uint8Array([200]) },
-  ]));
+  const r = parseAb1(buildAbifBuffer(measuredAbifEntries({
+    bases: "A",
+    peaks: [5],
+    quals: new Uint8Array([200]),
+  })));
   eq(r.baseCalls[0].quality, 200, "unsigned PCON byte 200 remains Q200 rather than wrapping to Q0");
+}
+
+{
+  // Traces missing fluorescence channels are marked untrusted and suppress quality evidence.
+  const r = parseAb1(buildAbifBuffer([
+    { tagName: "PBAS", tagNum: 2, elemType: 2, numElems: 4, data: asciiBytes("ACGT") },
+    { tagName: "PCON", tagNum: 2, elemType: 1, numElems: 4, data: new Uint8Array([40, 40, 40, 40]) },
+  ]));
+  eq(r.untrusted, true, "trace without fluorescence channels is marked untrusted");
+  eq(JSON.stringify(r.baseCalls.map(bc => bc.quality)), JSON.stringify([0, 0, 0, 0]),
+     "untrusted trace suppresses PCON quality scores to 0");
 }
 
 {

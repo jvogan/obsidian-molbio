@@ -43,6 +43,7 @@ import { sanitizeRetainedGenBankTranslations } from "./genbank-qualifiers";
 import { combinedDigestEndDetail, type DigestEndDetail, type DigestFragment } from "./digest";
 import { findEnzyme } from "./restrict";
 import { clipCdsReadingFrame, reverseComplement } from "./bio";
+import { dnaIupacBaseMask } from "./iupac-match";
 import { clippedName, coalesceFragmentFeatures } from "./fragment-features";
 import { createMolBioId } from "./identity";
 import { isFiniteInteger, positiveModulo, wrapBase1 } from "./coordinates";
@@ -166,7 +167,15 @@ function classifyJunction(
   ) {
     return "blunt";
   }
-  if (enzyme3 !== null && enzyme5 !== null && enzyme3 === enzyme5) return "compatible";
+  if (
+    enzyme3 !== null
+    && enzyme5 !== null
+    && enzyme3 === enzyme5
+    && !enzymeHasVariableOverhang(enzyme3, detail3)
+    && !enzymeHasVariableOverhang(enzyme5, detail5)
+  ) {
+    return "compatible";
+  }
   return "incompatible";
 }
 
@@ -196,22 +205,72 @@ function digestEndIsBlunt(detail: DigestEndDetail): boolean {
   return detail.overhangLength === 0 || detail.overhangKind === "blunt";
 }
 
+function digestEndTopStrandOverhang(detail: DigestEndDetail): string | undefined {
+  const raw = detail.topStrandOverhang ?? detail.overhangSequence;
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toUpperCase().replace(/U/g, "T");
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function canonicalFixedEnzymeOverhang(enzymeName: string | null | undefined, detail?: DigestEndDetail | null): string | undefined {
+  if (detail && isTypeIIsEndDetail(detail)) return undefined;
+  const enzyme = enzymeName ? findEnzyme(enzymeName) : null;
+  if (!enzyme || enzyme.typeIIs != null || enzyme.overhang === 0) return undefined;
+  const L = enzyme.recognition.length;
+  const k = Math.abs(enzyme.overhang);
+  let slice: string | null = null;
+  if (enzyme.cutGeometry) {
+    const start = Math.min(enzyme.cutGeometry.topCutOffset, enzyme.cutGeometry.bottomCutOffset);
+    const end = Math.max(enzyme.cutGeometry.topCutOffset, enzyme.cutGeometry.bottomCutOffset);
+    if (start >= 0 && end <= L && end - start === k) {
+      slice = enzyme.recognition.slice(start, end);
+    }
+  } else {
+    slice = overhangSequenceFor(enzyme.recognition, enzyme.overhang);
+  }
+  return slice && /^[ACGT]+$/i.test(slice) ? slice.toUpperCase() : undefined;
+}
+
+function isResolvedAcgtOverhang(value: string | undefined): value is string {
+  return !!value && /^[ACGT]+$/.test(value);
+}
+
+function overhangPatternsDisjoint(a: string, b: string): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    const maskA = dnaIupacBaseMask(a[i]) ?? 0;
+    const maskB = dnaIupacBaseMask(b[i]) ?? 0;
+    if ((maskA & maskB) === 0) return true;
+  }
+  return false;
+}
+
+function enzymeHasVariableOverhang(enzymeName: string | null | undefined, detail?: DigestEndDetail | null): boolean {
+  if (detail && isTypeIIsEndDetail(detail)) return true;
+  const enzyme = enzymeName ? findEnzyme(enzymeName) : null;
+  if (!enzyme) return true;
+  if (enzyme.typeIIs != null) return true;
+  if (enzyme.overhang === 0) return false;
+  return canonicalFixedEnzymeOverhang(enzymeName, detail) === undefined;
+}
+
 function digestEndDetailsCompatible(a: DigestEndDetail, b: DigestEndDetail): boolean {
   const aBlunt = digestEndIsBlunt(a);
   const bBlunt = digestEndIsBlunt(b);
   if (aBlunt || bBlunt) return aBlunt && bBlunt;
   if (a.overhangKind !== b.overhangKind) return false;
   if (a.overhangLength !== b.overhangLength) return false;
-  // Same-enzyme Type IIS cuts can expose different generated overhangs. If
-  // either side is Type IIS, both observed fusion-site sequences are required;
-  // an enzyme label alone is not compatibility evidence.
-  if (isTypeIIsEndDetail(a) || isTypeIIsEndDetail(b)) {
-    return !!a.overhangSequence
-      && !!b.overhangSequence
-      && a.overhangSequence === b.overhangSequence;
+  const seqA = digestEndTopStrandOverhang(a) ?? canonicalFixedEnzymeOverhang(a.enzyme, a);
+  const seqB = digestEndTopStrandOverhang(b) ?? canonicalFixedEnzymeOverhang(b.enzyme, b);
+  // Compare physical top-strand stagger sequences when observed or fixed by a
+  // registered non-degenerate enzyme. Unresolved IUPAC bases cannot certify
+  // unconditional compatibility, and variable or unregistered enzymes never
+  // fall back to label equality alone.
+  if (seqA || seqB) {
+    return isResolvedAcgtOverhang(seqA) && isResolvedAcgtOverhang(seqB) && seqA === seqB;
   }
-  if (a.overhangSequence && b.overhangSequence) {
-    return a.overhangSequence === b.overhangSequence;
+  if (enzymeHasVariableOverhang(a.enzyme, a) || enzymeHasVariableOverhang(b.enzyme, b)) {
+    return false;
   }
   return a.enzyme === b.enzyme;
 }
@@ -243,7 +302,8 @@ function describeDetailedEnd(detail?: DigestEndDetail | null): string | null {
   const labels = Array.from(new Set(options.map((item) => {
     if (digestEndIsBlunt(item)) return "blunt";
     const polarity = item.overhangKind === "5prime" ? "5'" : "3'";
-    const seq = item.overhangSequence ? ` ${item.overhangSequence}` : "";
+    const overhang = digestEndTopStrandOverhang(item);
+    const seq = overhang ? ` ${overhang}` : "";
     return `${item.overhangLength}-base ${polarity} overhang${seq}`;
   })));
   return labels.join(" / ");
@@ -255,7 +315,7 @@ function observedEndsForEnd(
 ): string | undefined {
   const detailSeqs = Array.from(new Set(
     digestEndDetailOptions(detail)
-      .map((item) => item.overhangSequence)
+      .map((item) => digestEndTopStrandOverhang(item))
       .filter((value): value is string => !!value),
   ));
   if (detailSeqs.length > 0) return detailSeqs.join("/");
@@ -339,8 +399,25 @@ function endMismatchProblem(
     };
   }
 
+  const detailOptionsA = digestEndDetailOptions(detailA);
+  const detailOptionsB = digestEndDetailOptions(detailB);
+  const ambiguousPair = detailOptionsA.some((optA) => detailOptionsB.some((optB) => {
+    if (digestEndIsBlunt(optA) || digestEndIsBlunt(optB)) return false;
+    if (optA.overhangKind !== optB.overhangKind || optA.overhangLength !== optB.overhangLength) return false;
+    const seqA = digestEndTopStrandOverhang(optA);
+    const seqB = digestEndTopStrandOverhang(optB);
+    if (!seqA || !seqB) {
+      return enzymeHasVariableOverhang(optA.enzyme, optA) || enzymeHasVariableOverhang(optB.enzyme, optB);
+    }
+    return (!isResolvedAcgtOverhang(seqA) || !isResolvedAcgtOverhang(seqB))
+      && !overhangPatternsDisjoint(seqA, seqB);
+  }));
+  const legacyVariableUnknown = !detailOptionsA.length && !detailOptionsB.length
+    && Boolean(enzymeA && enzymeB && enzymeA === enzymeB && enzymeHasVariableOverhang(enzymeA));
+  const unknownChemistry = ambiguousPair || legacyVariableUnknown;
+
   return {
-    kind: "end-mismatch",
+    kind: unknownChemistry ? "unknown-end" : "end-mismatch",
     junction,
     fragmentA,
     fragmentB,
@@ -348,8 +425,12 @@ function endMismatchProblem(
     enzymeB,
     observedEndsA,
     observedEndsB,
-    message: `Junction ${junction}: ${labelA} 3' end ${descA} cannot ligate with ${labelB} 5' end ${descB} — no matching sticky ends.`,
-    hint: `Re-cut both fragments with a matching enzyme pair (same overhang sequence) or use a single enzyme that cuts both flanks.`,
+    message: unknownChemistry
+      ? `Junction ${junction}: ${labelA} 3' end ${descA} and ${labelB} 5' end ${descB} have unresolved or variable overhang bases — compatibility is indeterminate.`
+      : `Junction ${junction}: ${labelA} 3' end ${descA} cannot ligate with ${labelB} 5' end ${descB} — no matching sticky ends.`,
+    hint: unknownChemistry
+      ? "Provide or resolve unambiguous overhang sequences before ligating."
+      : `Re-cut both fragments with a matching enzyme pair (same overhang sequence) or use a single enzyme that cuts both flanks.`,
   };
 }
 
@@ -385,10 +466,10 @@ function selfLigationRiskProblem(
   const resolvedSelfCompatibility =
     backboneSelfCompatibility === "compatible"
     && insertSelfCompatibility === "compatible";
-  const sameKnownTypeIIsEnzyme = sameSingleEnzyme
-    && findEnzyme(bFive)?.typeIIs != null;
+  const sameVariableOverhangEnzyme = sameSingleEnzyme
+    && enzymeHasVariableOverhang(bFive);
   const unresolvedConventionalSameEnzyme = sameSingleEnzyme
-    && !sameKnownTypeIIsEnzyme
+    && !sameVariableOverhangEnzyme
     && (backboneSelfCompatibility === null || insertSelfCompatibility === null);
   if (!allBlunt && !resolvedSelfCompatibility && !unresolvedConventionalSameEnzyme) return null;
   if (allBlunt) {
@@ -843,8 +924,18 @@ function validateLigationEndDetail(detail: DigestEndDetail | null | undefined): 
     return "detail blunt/sticky classification disagrees with its overhang length.";
   }
   if (detail.overhangSequence !== undefined) {
-    if (!/^[ACGT]+$/i.test(detail.overhangSequence) || detail.overhangSequence.length !== detail.overhangLength) {
+    if (typeof detail.overhangSequence !== "string" || !/^[ACGT]+$/i.test(detail.overhangSequence) || detail.overhangSequence.length !== detail.overhangLength) {
       return "detail overhang sequence must be unambiguous DNA matching the declared overhang length.";
+    }
+  }
+  if (detail.topStrandOverhang !== undefined) {
+    if (
+      typeof detail.topStrandOverhang !== "string"
+      || !/^[ACGTNRYSWKMBDHV]+$/i.test(detail.topStrandOverhang)
+      || detail.topStrandOverhang.length !== detail.overhangLength
+      || detail.overhangKind === "blunt"
+    ) {
+      return "detail top-strand overhang must be IUPAC DNA matching the declared sticky overhang length.";
     }
   }
   if (detail.coincidentDetails !== undefined) {
@@ -913,9 +1004,9 @@ export type ReversedLigationInsert =
  *
  * The bases past either top-strand end come from the source sequence. A
  * digest handoff carries only the fragment's own bases, so those then come
- * from the recorded overhang. A Type IIS overhang is recorded on the strand
- * away from its recognition site, which an end detail does not identify, so
- * the reversal refuses rather than guess.
+ * from the recorded top-strand overhang. Legacy Type IIS end details without
+ * `topStrandOverhang` carry only the protruding strand without identifying
+ * its orientation, so reversal refuses those rather than guessing.
  */
 export function reverseLigationInsert(plasmid: Plasmid, fragment: DigestFragment): ReversedLigationInsert {
   if (plasmid.multipart) return { ok: false, error: MULTIPART_TRANSFORM_REFUSAL };
@@ -1034,9 +1125,14 @@ function overhangBases(
   const options = digestEndDetailOptions(detail);
   let recorded: string | null | undefined;
   if (options.length > 0) {
-    // A conventional digest records the top-strand bases of the stagger.
-    if (options.some((option) => option.typeIIs)) return null;
-    recorded = options.find((option) => option.overhangSequence)?.overhangSequence;
+    const topStrand = options.find((option) => isResolvedAcgtOverhang(option.topStrandOverhang))?.topStrandOverhang;
+    if (topStrand) {
+      recorded = topStrand;
+    } else {
+      // A conventional digest records the top-strand bases of the stagger.
+      if (options.some((option) => option.typeIIs)) return null;
+      recorded = options.find((option) => option.overhangSequence)?.overhangSequence;
+    }
   } else {
     const enzyme = enzymeName ? findEnzyme(enzymeName) : null;
     recorded = enzyme && enzyme.palindromic && !enzyme.cutGeometry && !enzyme.typeIIs
@@ -1059,9 +1155,16 @@ function mirrorEndDetail(detail: DigestEndDetail | null | undefined, L: number):
       bottomCutPosition: wrapBase1(L - option.topCutPosition, L),
       overhangStartPosition: blunt ? topCutPosition : wrapBase1(L - option.overhangEndPosition + 1, L),
       overhangEndPosition: blunt ? topCutPosition : wrapBase1(L - option.overhangStartPosition + 1, L),
-      // Conventional digests record the stagger's top-strand bases, which the
-      // other strand reads as their reverse complement. Type IIS digests
-      // record the protruding strand itself, which reversal does not change.
+      // Reversing a fragment always reverse-complements the top-strand stagger
+      // sequence regardless of enzyme family. Keep legacy `overhangSequence`
+      // behavior for callers that inspect protruding-strand labels.
+      ...("topStrandOverhang" in option
+        ? {
+            topStrandOverhang: option.topStrandOverhang
+              ? reverseComplement(option.topStrandOverhang)
+              : option.topStrandOverhang,
+          }
+        : {}),
       ...("overhangSequence" in option
         ? {
             overhangSequence: option.overhangSequence && !option.typeIIs

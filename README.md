@@ -18,7 +18,7 @@ MolBio is an open-source molecular biology workbench for researchers and their A
 - A searchable research notebook, plasmid and primer libraries, and an inventory with freezer and plate maps
 - Custom enzymes, features, templates, themes, and command-line tools
 
-Use the AI agent you prefer. Claude Code, Codex, Gemini CLI, and other MCP clients run analyses and save results as notes through the MolBio MCP server's 128 tools.
+Use the AI agent you prefer. Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, Muse Code, and other MCP clients run analyses and save results as notes through the MolBio MCP server's 128 tools.
 
 Your Obsidian vault is a plain folder, so a team shares projects and inventory by syncing it through Obsidian Sync, Google Drive, or Dropbox. A Notion add-on gives the team a stock request queue, and Team memory writes selected notes as pages for GBrain.
 
@@ -26,7 +26,7 @@ Your Obsidian vault is a plain folder, so a team shares projects and inventory b
 
 ## Install
 
-**MolBio 0.1.4 is an alpha release.** Try it in a new vault first. It requires Obsidian desktop 1.12.7 or later.
+**MolBio 0.1.5 is an alpha release.** Try it in a new vault first. It requires Obsidian desktop 1.12.7 or later.
 
 ### From Obsidian Community plugins
 
@@ -44,7 +44,7 @@ Other options include [manual installation](#manual-install), [an AI agent](#ask
 
 To install from the release zip, which also holds an offline copy of the reference data and the optional [MCP server](#working-with-ai-agents):
 
-1. Download `obsidian-molbio-0.1.4.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
+1. Download `obsidian-molbio-0.1.5.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
 2. Extract the zip file. It contains two folders: `molbio/` (the plugin, licenses, CRISPR reference indexes, and *E. coli* regulatory data) and `mcp-server/` (the optional MCP server).
 3. Open your vault folder and find its `.obsidian/` folder. If you cannot see it, show hidden files: in Finder, press Command-Shift-Period; in Windows 11 File Explorer, select **View → Show → Hidden items**. If `.obsidian/` has no `plugins/` folder, create one.
 4. Copy the `molbio/` folder into `<vault>/.obsidian/plugins/`. If you plan to use `mcp-server/` later, keep it outside your vault.
@@ -55,7 +55,7 @@ You can also copy only `main.js`, `manifest.json`, and `styles.css` from the rel
 
 ### Ask your AI agent
 
-If you use an AI agent (such as Claude Code, Codex, or Gemini CLI), replace `/path/to/your/vault` with the folder path of your Obsidian vault and paste this request into your agent:
+If you use an AI agent (such as Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, or Muse Code), replace `/path/to/your/vault` with the folder path of your Obsidian vault and paste this request into your agent:
 
 ```text
 Install the MolBio Obsidian plugin from https://github.com/jvogan/obsidian-molbio
@@ -70,7 +70,7 @@ After your agent copies the files, open **Settings → Community plugins** in Ob
 If you are an AI agent installing MolBio from the latest GitHub release, follow these steps in sequence:
 
 1. Confirm the user's vault folder. An Obsidian vault is a folder that contains a `.obsidian/` subfolder. If the given path does not contain `.obsidian/`, ask the user for the vault path and stop.
-2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.4`). Release tags use bare version numbers with no `v` prefix.
+2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.5`). Release tags use bare version numbers with no `v` prefix.
 3. Replace `<version>` with that version string and download four files from `https://github.com/jvogan/obsidian-molbio/releases/download/<version>/` (following HTTP redirects) into the same temporary folder: `main.js`, `manifest.json`, `styles.css`, and `obsidian-molbio-<version>-checksums.txt`.
 4. Check `main.js`, `manifest.json`, and `styles.css` against `obsidian-molbio-<version>-checksums.txt`:
    1. Ignore blank lines and lines starting with `#`. Each remaining line has three fields separated by two spaces: `<64-hex SHA-256>  <path>  <bytes>`. Use the three lines whose `<path>` is `main.js`, `manifest.json`, or `styles.css`, and ignore the lines for other release files. Do not pass the checksums file straight to `sha256sum -c`, because it includes the byte-size column.
@@ -214,7 +214,7 @@ For a hands-on walkthrough with a 720 bp EGFP sequence (covering annotation, an 
 
 Your AI agent reads plasmids and notebook records, runs digests, and designs primers. When you allow writes, it saves results as notes.
 
-Your agent connects through the MolBio [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, which provides 128 tools to Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, and other MCP clients. The MCP server calls a local HTTP bridge inside the plugin (`127.0.0.1:7474`). The bridge is off by default.
+Your agent connects through the MolBio [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, which provides 128 tools to Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Grok Build, Muse Code, and other MCP clients. The MCP server calls a local HTTP bridge inside the plugin (`127.0.0.1:7474`). The bridge is off by default.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/diagrams/how-it-fits-together-dark.svg">
@@ -251,7 +251,7 @@ The MCP server requires Node.js 26 or later. To connect an MCP client, do the fo
    claude mcp add molbio -- node /absolute/path/to/mcp-server/molbio-mcp.js
    ```
 
-   Other clients launch `node` with the absolute path to `molbio-mcp.js` as an argument in their own configuration format. [mcp-server/README.md](mcp-server/README.md) shows MCP setup for Claude Desktop, Codex, Gemini CLI, and Grok Build, and lists all 128 tools.
+   Other clients launch `node` with the absolute path to `molbio-mcp.js` as an argument in their own configuration format. [mcp-server/README.md](mcp-server/README.md) shows MCP setup for Claude Desktop, Codex, Antigravity, Gemini CLI, Grok Build, and Muse Code, and lists all 128 tools.
 
 4. To test the connection, send a read-only prompt:
 
@@ -414,7 +414,7 @@ To support ongoing development, you can sponsor Jacob Vogan on [GitHub Sponsors]
 
 MolBio is free under the MIT License. Citing it is a request, not a license condition. If MolBio helps your research, please cite it using the metadata in [CITATION.cff](CITATION.cff) or the GitHub **Cite this repository** button:
 
-> Vogan, J. (2026). *MolBio* (Version 0.1.4) [Computer software]. https://github.com/jvogan/obsidian-molbio
+> Vogan, J. (2026). *MolBio* (Version 0.1.5) [Computer software]. https://github.com/jvogan/obsidian-molbio
 
 ## Third-party notices
 

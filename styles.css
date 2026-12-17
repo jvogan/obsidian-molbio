@@ -65154,6 +65154,30 @@ body.theme-dark .molbio-seq-root.molbio-seq-root--workbench {
   min-width: 0;
 }
 
+.molbio-sanger-placement-warning {
+  border-inline-start: 3px solid var(--text-warning);
+  background: var(--background-secondary);
+  padding: var(--molbio-space-2) var(--molbio-space-3);
+  overflow-wrap: anywhere;
+}
+
+.molbio-sanger-placement-badge,
+.molbio-smsa-header-metric[data-summary-metric="placement"] {
+  color: var(--text-warning);
+  font-weight: 600;
+}
+
+.molbio-sanger-placement-badge {
+  border: 1px solid currentColor;
+  border-radius: var(--radius-s);
+  padding-inline: var(--molbio-space-1);
+  font-size: var(--molbio-fs-sm);
+}
+
+.molbio-smsa-consensus-track [data-insertion] {
+  border-inline-end: 2px solid var(--text-accent);
+}
+
 .molbio-sanger-template-view-error {
   color: var(--text-muted);
 }

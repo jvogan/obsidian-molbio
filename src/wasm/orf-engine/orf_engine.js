@@ -4,7 +4,7 @@
  * Find all ORFs in all 6 reading frames and return a compact binary buffer.
  *
  * Parameters:
- *   sequence        — DNA sequence string (case-insensitive; ambiguity codons are unknown)
+ *   sequence        — DNA sequence string (case-insensitive; IUPAC-aware)
  *   is_circular     — whether to wrap the sequence for circular topology
  *   min_length_nt   — minimum ORF length in nucleotides (coding region only,
  *                     excluding stop); use 90 for 30 aa default
@@ -34,6 +34,28 @@ export function find_orfs_binary(sequence, is_circular, min_length_nt, alt_start
     var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v3;
+}
+
+/**
+ * Use the caller's genetic code registry for nonstandard stop sets.
+ * @param {string} sequence
+ * @param {boolean} is_circular
+ * @param {number} min_length_nt
+ * @param {string} alt_starts_json
+ * @param {string} stops_json
+ * @returns {Uint8Array}
+ */
+export function find_orfs_with_stops(sequence, is_circular, min_length_nt, alt_starts_json, stops_json) {
+    const ptr0 = passStringToWasm0(sequence, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(alt_starts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(stops_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.find_orfs_with_stops(ptr0, len0, is_circular, min_length_nt, ptr1, len1, ptr2, len2);
+    var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v4;
 }
 function __wbg_get_imports() {
     const import0 = {

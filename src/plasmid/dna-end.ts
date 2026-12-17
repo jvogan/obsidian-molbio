@@ -7,6 +7,7 @@
  */
 
 import { findEnzyme, type Enzyme } from "./restrict";
+import { dnaIupacBaseMask, isDnaIupacSequence } from "./iupac-match";
 
 export type DnaEndKind = "sticky-5" | "sticky-3" | "blunt" | "unknown";
 export type DnaEndSide = "left" | "right";
@@ -15,6 +16,8 @@ export interface DnaEnd {
   kind: DnaEndKind;
   side: DnaEndSide;
   overhangSequence?: string;
+  /** Raw normalized IUPAC overhang pattern when unresolved ambiguity codes were supplied. */
+  overhangPattern?: string;
   overhangLength?: number;
   enzymeName?: string;
   enzymeFamily?: string;
@@ -55,11 +58,14 @@ export function dnaEndFromEnzyme(
 ): DnaEnd {
   const overhangLength = Math.abs(enzyme.overhang);
   const kind: DnaEndKind = enzyme.overhang > 0 ? "sticky-5" : enzyme.overhang < 0 ? "sticky-3" : "blunt";
+  const overhangSequence = normalizeOverhang(opts.overhangSequence);
+  const overhangPattern = overhangSequence ? undefined : normalizeOverhangPattern(opts.overhangSequence);
   return {
     kind,
     side,
     overhangLength,
-    overhangSequence: normalizeOverhang(opts.overhangSequence),
+    overhangSequence,
+    ...(overhangPattern ? { overhangPattern } : {}),
     enzymeName: enzyme.name,
     enzymeFamily: enzyme.typeIIs ? "Type IIS" : "Type II",
     cutCoordinate: opts.cutCoordinate,
@@ -76,20 +82,7 @@ export function dnaEndsFromDigestFragment(fragment: LegacyDigestEndLabels, sourc
 }
 
 export function dnaEndsCompatible(left: DnaEnd, right: DnaEnd): boolean {
-  if (left.kind === "unknown" || right.kind === "unknown") return false;
-  if (left.kind === "blunt" || right.kind === "blunt") return left.kind === "blunt" && right.kind === "blunt";
-  if (left.kind !== right.kind) return false;
-  if (left.overhangLength !== right.overhangLength) return false;
-  if (!left.overhangSequence || !right.overhangSequence) {
-    // A Type IIS enzyme does not determine the sticky-end sequence: the
-    // flanking substrate bases do. Two BsaI (etc.) ends therefore cannot be
-    // called compatible from the enzyme label alone.
-    if (isTypeIIsEnd(left) || isTypeIIsEnd(right)) {
-      return false;
-    }
-    return !!left.enzymeName && left.enzymeName === right.enzymeName;
-  }
-  return left.overhangSequence === right.overhangSequence;
+  return dnaEndsCompatibleWithReason(left, right).compatible;
 }
 
 /**
@@ -132,8 +125,21 @@ export function dnaEndsCompatibleWithReason(left: DnaEnd, right: DnaEnd): DnaEnd
   if (left.overhangLength !== right.overhangLength) {
     return { compatible: false, reason: "overhang-mismatch" };
   }
-  if (!left.overhangSequence || !right.overhangSequence) {
-    if (isTypeIIsEnd(left) || isTypeIIsEnd(right)) {
+  const leftHasRaw = Boolean(left.overhangSequence?.trim() || left.overhangPattern?.trim());
+  const rightHasRaw = Boolean(right.overhangSequence?.trim() || right.overhangPattern?.trim());
+  const leftResolved = normalizeOverhang(left.overhangSequence) ?? (leftHasRaw ? undefined : canonicalFixedEnzymeOverhang(left));
+  const rightResolved = normalizeOverhang(right.overhangSequence) ?? (rightHasRaw ? undefined : canonicalFixedEnzymeOverhang(right));
+  const leftPattern = leftResolved ?? normalizeOverhangPattern(left.overhangSequence) ?? normalizeOverhangPattern(left.overhangPattern);
+  const rightPattern = rightResolved ?? normalizeOverhangPattern(right.overhangSequence) ?? normalizeOverhangPattern(right.overhangPattern);
+
+  if (!leftResolved || !rightResolved) {
+    if (leftPattern && rightPattern) {
+      if (!iupacOverhangsCanMatch(leftPattern, rightPattern)) {
+        return { compatible: false, reason: "overhang-mismatch" };
+      }
+      return { compatible: false, reason: "unknown-end" };
+    }
+    if (leftHasRaw || rightHasRaw || isTypeIIsEnd(left) || isTypeIIsEnd(right) || hasVariableOverhang(left) || hasVariableOverhang(right)) {
       return { compatible: false, reason: "unknown-end" };
     }
     if (!!left.enzymeName && left.enzymeName === right.enzymeName) {
@@ -141,7 +147,7 @@ export function dnaEndsCompatibleWithReason(left: DnaEnd, right: DnaEnd): DnaEnd
     }
     return { compatible: false, reason: "overhang-mismatch" };
   }
-  if (left.overhangSequence === right.overhangSequence) return { compatible: true };
+  if (leftResolved === rightResolved) return { compatible: true };
   return { compatible: false, reason: "overhang-mismatch" };
 }
 
@@ -158,9 +164,51 @@ function isTypeIIsEnd(end: DnaEnd): boolean {
   return end.enzymeFamily?.trim().toLowerCase() === "type iis";
 }
 
+function canonicalFixedEnzymeOverhang(end: DnaEnd): string | undefined {
+  const known = end.enzymeName ? findEnzyme(end.enzymeName) : null;
+  if (!known || known.typeIIs !== undefined || known.overhang === 0) return undefined;
+  const L = known.recognition.length;
+  const k = Math.abs(known.overhang);
+  let slice: string | null = null;
+  if (known.cutGeometry) {
+    const start = Math.min(known.cutGeometry.topCutOffset, known.cutGeometry.bottomCutOffset);
+    const endPos = Math.max(known.cutGeometry.topCutOffset, known.cutGeometry.bottomCutOffset);
+    if (start >= 0 && endPos <= L && endPos - start === k) {
+      slice = known.recognition.slice(start, endPos);
+    }
+  } else if ((L - k) % 2 === 0) {
+    const start = (L - k) / 2;
+    slice = known.recognition.slice(start, start + k);
+  }
+  return slice && /^[ACGT]+$/i.test(slice) ? slice.toUpperCase() : undefined;
+}
+
+function hasVariableOverhang(end: DnaEnd): boolean {
+  const known = end.enzymeName ? findEnzyme(end.enzymeName) : null;
+  if (!known) return true;
+  if (known.typeIIs !== undefined) return true;
+  if (known.overhang === 0) return false;
+  return canonicalFixedEnzymeOverhang(end) === undefined;
+}
+
+function iupacOverhangsCanMatch(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const maskA = dnaIupacBaseMask(a[i]) ?? 0;
+    const maskB = dnaIupacBaseMask(b[i]) ?? 0;
+    if ((maskA & maskB) === 0) return false;
+  }
+  return true;
+}
+
 function normalizeOverhang(value: string | undefined): string | undefined {
   const normalized = String(value ?? "").trim().toUpperCase().replace(/U/g, "T");
   // Compatibility is a claim about exact cohesive-end chemistry. An N is not
   // an observed base and must not compare equal to another unresolved N.
   return /^[ACGT]+$/.test(normalized) ? normalized : undefined;
+}
+
+function normalizeOverhangPattern(value: string | undefined): string | undefined {
+  const normalized = String(value ?? "").trim().toUpperCase().replace(/U/g, "T");
+  return normalized.length > 0 && isDnaIupacSequence(normalized) ? normalized : undefined;
 }

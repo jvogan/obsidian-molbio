@@ -3,14 +3,15 @@ import {
   captureSangerSourceRevision,
   type SangerSourceRevision,
 } from "../../plasmid/sanger-source-revision";
-import { extractWorkbenchMsaBlockSlices } from "../molecular-workbench-msa-block-parser";
+import { sangerReviewBlocks } from "./sanger-msa-document";
 
 /** Capture the saved note only when it contains the block being rendered. */
 export async function captureSangerHostRevision(
   app: App,
   path: string | undefined,
   blockBody: string,
-): Promise<SangerSourceRevision | undefined> {
+  identify?: (blocks: ReturnType<typeof sangerReviewBlocks>) => void,
+): Promise<(SangerSourceRevision & { reviewBlockId?: string }) | undefined> {
   if (!path) return undefined;
   const file = app.vault.getAbstractFileByPath(path);
   if (!(file instanceof TFile)) return undefined;
@@ -23,10 +24,15 @@ export async function captureSangerHostRevision(
       || file.stat.mtime !== stat.mtime
       || file.stat.size !== stat.size
     ) return undefined;
+    const blocks = sangerReviewBlocks(source);
+    identify?.(blocks);
     const normalize = (text: string): string => text.replace(/\r\n?/g, "\n").trim();
-    const matches = extractWorkbenchMsaBlockSlices(source).some((block) =>
-      block.kind === "molbio-sanger-msa" && normalize(block.body) === normalize(blockBody));
-    return matches ? captureSangerSourceRevision(path, source, stat) : undefined;
+    const match = blocks.find(block => normalize(block.body) === normalize(blockBody));
+    if (!match) return undefined;
+    const revision = captureSangerSourceRevision(path, source, stat);
+    // Callers that load the first matching fence without a Markdown section
+    // still need its host-specific identity when a note contains copies.
+    return !identify && blocks.length > 1 ? { ...revision, reviewBlockId: match.blockId } : revision;
   } catch {
     return undefined;
   }

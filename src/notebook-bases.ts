@@ -125,13 +125,22 @@ function normalizedStarterText(text: string): string {
   return `${text.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").trimEnd()}\n`;
 }
 
-// Complete formula lines emitted before Bases distinguished saved verification
-// from current evidence. All other lines must still match the generated file,
-// including any filters for the configured templates folder.
-const PREVIOUS_VERIFICATION_LINES = new Map([
-  ["effective_state", "24e4e5d0c40df044cefd32dd5595d9bbe2ae0053db4d015d46a490685468a636"],
-  ["effective_verification", "233481c21fe7d8bbbeb54a580bd6fab28a50e17ff1c6d031a734b4175cdcd968"],
-  ["effective_review_badges", "7ae9b9a09457b4e1a1900bc0c5c6b7f67a7590fa1961de184e3d647529a6b934"],
+// Complete formula lines emitted by earlier verification evidence versions.
+// All other lines must still match the generated file, including any filters
+// for the configured templates folder.
+const PREVIOUS_VERIFICATION_LINES = new Map<string, readonly string[]>([
+  ["effective_state", [
+    "24e4e5d0c40df044cefd32dd5595d9bbe2ae0053db4d015d46a490685468a636",
+    "39f7ad34498f02fc8cb3404b66143b2ccc25f22a1e382c9c4c9ea2c9efd502bc",
+  ]],
+  ["effective_verification", [
+    "233481c21fe7d8bbbeb54a580bd6fab28a50e17ff1c6d031a734b4175cdcd968",
+    "e28de8b3354b8d87ecd364f1558bccda950cb56941c7c15535c8a5b0ac29c101",
+  ]],
+  ["effective_review_badges", [
+    "7ae9b9a09457b4e1a1900bc0c5c6b7f67a7590fa1961de184e3d647529a6b934",
+    "67f456e89fff9f991ab3becc8cd3d6029814fe26b86f7558fce1bcb124ce6f3d",
+  ]],
 ]);
 
 function matchesPreviousVerificationStarter(existing: string, generated: string): boolean {
@@ -139,9 +148,9 @@ function matchesPreviousVerificationStarter(existing: string, generated: string)
   const expected = generated.split("\n");
   return lines.length === expected.length && lines.every((line, i) => {
     const key = /^ {2}(effective_\w+): /.exec(expected[i])?.[1];
-    const digest = key && PREVIOUS_VERIFICATION_LINES.get(key);
-    if (!digest) return line === expected[i];
-    return line.startsWith(`  ${key}: `) && sha256HexFromBytes(new TextEncoder().encode(line)) === digest;
+    const digests = key && PREVIOUS_VERIFICATION_LINES.get(key);
+    if (!digests) return line === expected[i];
+    return line.startsWith(`  ${key}: `) && digests.includes(sha256HexFromBytes(new TextEncoder().encode(line)));
   });
 }
 

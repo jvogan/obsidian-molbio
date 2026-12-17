@@ -1,3 +1,4 @@
+import type { SangerPlacement, SangerPlacementAssessment } from "./sanger-alignment-policy";
 import { MAX_PAIRWISE_PLASMID_LENGTH, PAIRWISE_LENGTH_LIMIT_MESSAGE, smithWaterman, type AlignmentResult } from "./align";
 import { smithWatermanWithWorkerFallback, type WorkerSmithWatermanOptions } from "./alignment-worker-client";
 import { reverseComplement } from "./bio";
@@ -145,23 +146,18 @@ interface CandidateWindow {
   end: number;
 }
 
-interface LocalizedWindows {
-  windows: CandidateWindow[] | null;
-  readHasNonAcgt: boolean;
-}
-
 function localizeCandidateWindows(
   read: string,
   targetLen: number,
   prepared: PreparedSangerReference,
-): LocalizedWindows {
+): CandidateWindow[] | null {
   const readLen = read.length;
   if (readLen < 24 || targetLen <= 2 * readLen + 512) {
-    return { windows: null, readHasNonAcgt: false };
+    return null;
   }
 
   const { seeds, refLen, circular } = prepared;
-  if (seeds.size === 0) return { windows: null, readHasNonAcgt: false };
+  if (seeds.size === 0) return null;
 
   // Any alignment with score > maxUnseededAlignmentScore(readLen) has total
   // reference-insertion drift D <= floor(readLen / 4) + 1, so this margin
@@ -180,14 +176,12 @@ function localizeCandidateWindows(
     }
   };
 
-  let readHasNonAcgt = false;
   let code = 0;
   let valid = 0;
   for (let i = 0; i < readLen; i++) {
     const c = read.charCodeAt(i);
     const b = c < 128 ? SANGER_BASE_2BIT[c] : -1;
     if (b < 0) {
-      readHasNonAcgt = true;
       code = 0;
       valid = 0;
       continue;
@@ -200,7 +194,7 @@ function localizeCandidateWindows(
     const hits = seeds.get(code);
     if (hits === undefined) continue;
     // Hyper-repetitive 12-mers fall back to exact full Smith-Waterman.
-    if (hits === -1) return { windows: null, readHasNonAcgt };
+    if (hits === -1) return null;
     const rPos = i - SEED_K + 1;
     if (typeof hits === "number") {
       pushHit(hits, rPos);
@@ -218,7 +212,7 @@ function localizeCandidateWindows(
     }
   }
 
-  if (rawStarts.length === 0) return { windows: [], readHasNonAcgt };
+  if (rawStarts.length === 0) return [];
 
   // Sort and merge overlapping candidate windows.
   const order = new Int32Array(rawStarts.length);
@@ -245,8 +239,8 @@ function localizeCandidateWindows(
   merged.push({ start: curStart, end: curEnd });
   totalSpan += curEnd - curStart;
 
-  if (totalSpan >= targetLen * 0.7) return { windows: null, readHasNonAcgt };
-  return { windows: merged, readHasNonAcgt };
+  if (totalSpan >= targetLen * 0.7) return null;
+  return merged;
 }
 
 function alignmentTouchesWindowEdge(
@@ -275,48 +269,21 @@ function emptyAlignmentResult(): AlignmentResult {
   };
 }
 
-export interface SangerPairwiseSearchOptions extends WorkerSmithWatermanOptions {
+export interface SangerPairwiseSearchOptions extends Omit<WorkerSmithWatermanOptions, "alignmentOptions"> {
   /** Prebuilt 12-mer template seed index shared across multi-read batches. */
   prepared?: PreparedSangerReference;
-  /** Known score on the opposite strand; allows skipping unseeded full-SW fallback when unbeatable. */
-  minScoreToBeat?: number;
+  /** Select the displayed strand while still checking competition on both strands. */
+  strand?: 1 | -1;
+  /** Phred values in the input read's original order. */
+  quality?: readonly number[];
 }
 
-/** Shared read=A / reference=B search for trace, inline and agent reviews. */
-export async function alignSangerPairwise(
-  read: string,
-  reference: string,
-  topology: string | undefined,
-  options: SangerPairwiseSearchOptions = {},
-): Promise<{ alignment: AlignmentResult; readReversed: boolean }> {
-  const prepared = options.prepared ?? prepareSangerReference(reference, topology);
-  const rcRead = reverseComplement(read);
-
-  // Align the strand with more 12-mer hits first on local runs so a certified
-  // optimal hit lets the unseeded opposite strand exit without full SW.
-  const reverseFirst = !options.worker
-    && countSangerSeedHits(rcRead, prepared) > countSangerSeedHits(read, prepared);
-
-  if (reverseFirst) {
-    const reverse = await alignSangerOrientedPairwise(rcRead, reference, topology, { ...options, prepared });
-    // Forward wins ties, so forward only needs to beat (reverse.score - 1).
-    const forward = await alignSangerOrientedPairwise(read, reference, topology, {
-      ...options,
-      prepared,
-      minScoreToBeat: reverse.score - 1,
-    });
-    const readReversed = reverse.score > forward.score;
-    return { alignment: readReversed ? reverse : forward, readReversed };
-  }
-
-  const forward = await alignSangerOrientedPairwise(read, reference, topology, { ...options, prepared });
-  const reverse = await alignSangerOrientedPairwise(rcRead, reference, topology, {
-    ...options,
-    prepared,
-    minScoreToBeat: forward.score,
-  });
-  const readReversed = reverse.score > forward.score;
-  return { alignment: readReversed ? reverse : forward, readReversed };
+// Under +2/-1/-6 (extend -1), every positive hit spans fewer than
+// three read lengths. Two capped windows must overlap by that full span.
+function exactCircularSearchFits(readLength: number, referenceLength: number): boolean {
+  const span = 3 * readLength;
+  const targetLength = referenceLength + Math.min(referenceLength, span);
+  return targetLength <= MAX_PAIRWISE_PLASMID_LENGTH || 2 * MAX_PAIRWISE_PLASMID_LENGTH - targetLength >= span;
 }
 
 /** Exact capped windows shared by synchronous viewer, worker viewer and bridge. */
@@ -324,132 +291,234 @@ function sangerSearchTarget(read: string, reference: string, topology: string | 
   if (read.length > MAX_PAIRWISE_PLASMID_LENGTH || reference.length > MAX_PAIRWISE_PLASMID_LENGTH) {
     throw new RangeError(PAIRWISE_LENGTH_LIMIT_MESSAGE);
   }
-  const circular = topology === "circular";
-  const target = circular ? extendCircularReference(reference, Math.min(reference.length, 3 * read.length)) : reference;
-  // Every positive-score hit spans fewer than three read lengths on the
-  // reference under the fixed +2/-1/-6 (extend -1) scoring. Overlapping capped
-  // windows are exact only when that entire span fits in their overlap.
-  if (target.length > MAX_PAIRWISE_PLASMID_LENGTH
-    && 2 * MAX_PAIRWISE_PLASMID_LENGTH - target.length < 3 * read.length) {
+  if (topology !== "circular") return reference;
+  if (!exactCircularSearchFits(read.length, reference.length)) {
     throw new RangeError("This circular reference needs a shorter read for an exact origin-crossing search; select a shorter read and align again.");
   }
-  return target;
+  return extendCircularReference(reference, Math.min(reference.length, 3 * read.length));
 }
 
-function chooseWindow(first: AlignmentResult, tail: AlignmentResult, offset: number): AlignmentResult {
-  const second = { ...tail, startB: tail.startB ? tail.startB + offset : tail.startB, endB: tail.endB ? tail.endB + offset : tail.endB };
-  // Full-matrix first maximum: read end first, reference end next.
-  return second.score > first.score || (second.score === first.score
-    && ((second.endA ?? 0) < (first.endA ?? 0)
-      || (second.endA === first.endA && (second.endB ?? 0) < (first.endB ?? 0)))) ? second : first;
+export interface SangerPairwiseHit {
+  alignment: AlignmentResult;
+  readReversed: boolean;
+  placement: SangerPlacementAssessment;
 }
 
-function offsetWindowResult(raw: AlignmentResult, offset: number): AlignmentResult {
-  if (offset === 0) return raw;
-  return {
-    ...raw,
-    startB: raw.startB ? raw.startB + offset : raw.startB,
-    endB: raw.endB ? raw.endB + offset : raw.endB,
+interface WindowRequest {
+  query: string;
+  target: string;
+  placementPeriodB?: number;
+  neutralQueryAmbiguity: boolean;
+}
+
+type Search = Generator<WindowRequest, SangerPairwiseHit, AlignmentResult>;
+
+function locus(hit: SangerPairwiseHit): SangerPlacement {
+  const { startA, endA, startB, endB } = hit.alignment;
+  return { referenceStart: startB!, referenceSpan: endB! - startB! + 1,
+    readStart: startA!, readEnd: endA!, strand: hit.readReversed ? -1 : 1 };
+}
+
+function windowHit(raw: AlignmentResult, offset: number, reversed: boolean, period?: number): SangerPairwiseHit {
+  const alignment = { ...raw };
+  const position = (base: number) => period ? (base + offset - 1) % period + 1 : base + offset;
+  if (raw.startB && raw.endB) {
+    alignment.startB = raw.startB + offset;
+    alignment.endB = raw.endB + offset;
+  }
+  const alt = raw.alternativePlacement;
+  const bestScore = raw.score;
+  const placement: SangerPlacementAssessment = bestScore <= 0
+    ? { status: "unknown", reason: "no-positive-score", bestScore }
+    : raw.ambiguousPlacement === true
+      ? { status: "ambiguous", reason: "equal-optima", bestScore,
+        alternative: alt && { referenceStart: position(alt.startB), referenceSpan: alt.endB - alt.startB + 1,
+          readStart: alt.startA, readEnd: alt.endA, strand: reversed ? -1 : 1 } }
+      : raw.ambiguousPlacement === false
+        ? { status: "unique", reason: "single-optimum", bestScore }
+        : { status: "unknown", reason: "missing-placement", bestScore };
+  if (alt) alignment.alternativePlacement = { ...alt, startB: position(alt.startB), endB: position(alt.startB) + alt.endB - alt.startB };
+  return { alignment, readReversed: reversed, placement };
+}
+
+/** On a score tie preserve the full-matrix traversal order, then combine
+ * witnesses. Coordinates remain unwrapped for ordering until the strand ends. */
+function reduceHits(a: SangerPairwiseHit, b: SangerPairwiseHit, period?: number, palindrome = false): SangerPairwiseHit {
+  const x = a.alignment, y = b.alignment;
+  if (x.score !== y.score) return x.score > y.score ? a : b;
+  const otherFirst = a.readReversed !== b.readReversed ? a.readReversed
+    : y.endA! < x.endA! || (y.endA === x.endA && y.endB! < x.endB!);
+  const [first, other] = otherFirst ? [b, a] : [a, b];
+  if (!x.score || first.placement.status === "ambiguous") return first;
+  const here = locus(first), there = locus(other);
+  if (period) {
+    here.referenceStart = (here.referenceStart - 1) % period + 1;
+    there.referenceStart = (there.referenceStart - 1) % period + 1;
+  }
+  if (here.referenceStart !== there.referenceStart || here.referenceSpan !== there.referenceSpan
+    || here.readStart !== there.readStart || here.readEnd !== there.readEnd
+    || (here.strand !== there.strand && !palindrome)) {
+    return { ...first, placement: { status: "ambiguous", reason: "equal-optima", bestScore: x.score, alternative: there } };
+  }
+  return other.placement.status !== "unique" ? { ...first, placement: other.placement } : first;
+}
+
+function* strandSearch(
+  query: string, prepared: PreparedSangerReference, reversed: boolean, worker: boolean, neutralQueryAmbiguity: boolean, minimumRelevantScore = 0,
+): Search {
+  const { reference, circular, refLen } = prepared;
+  const period = circular && refLen ? refLen : undefined;
+  const target = sangerSearchTarget(query, reference, circular ? "circular" : "linear");
+  const finish = (hit: SangerPairwiseHit) => period
+    ? { ...hit, alignment: normalizeCircularPairwiseAlignment(hit.alignment, "B", period) } : hit;
+  const run = function* (windows: CandidateWindow[]): Search {
+    let best: SangerPairwiseHit | undefined;
+    for (const { start, end } of windows) {
+      const raw = yield { query, target: target.slice(start, end), placementPeriodB: period, neutralQueryAmbiguity };
+      const hit = windowHit(raw, start, reversed, period);
+      best = best ? reduceHits(best, hit, period) : hit;
+    }
+    return best ?? windowHit(emptyAlignmentResult(), 0, reversed);
   };
+  if (!worker && !neutralQueryAmbiguity) {
+    const windows = localizeCandidateWindows(query, target.length, prepared);
+    const ceiling = maxUnseededAlignmentScore(query.length);
+    if (windows && windows.every(w => w.end - w.start <= MAX_PAIRWISE_PLASMID_LENGTH)) {
+      const hit = yield* run(windows);
+      const edge = windows.some(w => hit.alignment.startB! > w.start && hit.alignment.endB! <= w.end
+        && alignmentTouchesWindowEdge(hit.alignment, w, target.length));
+      // Equality is relevant even on the strand that loses the display tie.
+      if (!edge && Math.max(hit.alignment.score, minimumRelevantScore) > ceiling) return finish(hit);
+    }
+  }
+  const cap = MAX_PAIRWISE_PLASMID_LENGTH;
+  const full = [{ start: 0, end: Math.min(cap, target.length) }];
+  if (target.length > cap) full.push({ start: target.length - cap, end: target.length });
+  return finish(yield* run(full));
 }
 
-export function alignSangerOrientedPairwiseSync(
-  read: string,
-  reference: string,
-  topology: string | undefined,
-  prepared?: PreparedSangerReference,
-  minScoreToBeat?: number,
-): AlignmentResult {
-  const target = sangerSearchTarget(read, reference, topology);
-  const seedIndex = prepared ?? prepareSangerReference(reference, topology);
-  const { windows, readHasNonAcgt } = localizeCandidateWindows(read, target.length, seedIndex);
-  const unseededCeiling = (seedIndex.hasNonAcgt && readHasNonAcgt)
-    ? Number.POSITIVE_INFINITY
-    : maxUnseededAlignmentScore(read.length);
-  const unbeatableUnseeded = minScoreToBeat !== undefined && minScoreToBeat >= unseededCeiling;
+function* orientedSearch(
+  read: string, prepared: PreparedSangerReference, options: SangerPairwiseSearchOptions,
+  masked = false, palindrome?: SangerPairwiseHit,
+): Search {
+  const reverse = reverseComplement(read);
+  const worker = !!options.worker;
+  const reversed = options.strand ? options.strand === -1 : !worker
+    && countSangerSeedHits(reverse, prepared) > countSangerSeedHits(read, prepared);
+  const first = yield* strandSearch(reversed ? reverse : read, prepared, reversed, worker, masked);
+  const other = yield* strandSearch(reversed ? read : reverse, prepared, !reversed, worker, masked, first.alignment.score);
+  // Asymmetric quality can shorten opposite ends of the two orientations
+  // of a palindrome. They still describe one locus if both uniquely map
+  // their remaining calls to the identical unmasked coordinates.
+  const period = prepared.circular ? prepared.refLen : undefined;
+  if (palindrome && first.alignment.score === other.alignment.score
+    && supportsSameCalls(palindrome, first, period, true) && supportsSameCalls(palindrome, other, period, true)) {
+    return first.placement.status === "unique" ? other : first;
+  }
+  if (options.strand) {
+    if (other.alignment.score > 0 && other.alignment.score >= first.alignment.score
+      && (read !== reverse || other.alignment.score > first.alignment.score)) {
+      return { ...first, placement: { status: "ambiguous",
+        reason: other.alignment.score === first.alignment.score ? "equal-optima" : "opposite-strand",
+        bestScore: other.alignment.score, alternative: locus(other) } };
+    }
+    return first;
+  }
+  return reduceHits(first, other, undefined, read === reverse);
+}
 
-  if (windows !== null) {
-    if (windows.length === 0) {
-      if (unbeatableUnseeded) return emptyAlignmentResult();
-    } else {
-      let best: AlignmentResult | null = null;
-      let bestWin: CandidateWindow | null = null;
-      for (let i = 0; i < windows.length; i++) {
-        const win = windows[i];
-        const raw = smithWaterman(read, target.slice(win.start, win.end));
-        if (best === null) {
-          best = offsetWindowResult(raw, win.start);
-          bestWin = win;
-        } else {
-          const prev: AlignmentResult = best;
-          best = chooseWindow(best, raw, win.start);
-          if (best !== prev) bestWin = win;
-        }
+/** Compare the actual reference assignments of the retained, informative
+ * calls. Masking the ends can shorten a local alignment at either side. */
+function supportsSameCalls(raw: SangerPairwiseHit, masked: SangerPairwiseHit, period?: number, palindrome = false): boolean {
+  if (!palindrome && raw.readReversed !== masked.readReversed) return false;
+  const positions = (result: AlignmentResult) => {
+    const calls = new Map<number, number>();
+    let q = result.startA!, t = result.startB!;
+    for (let i = 0; i < result.alignedA.length; i++) {
+      const gap = result.alignedB[i] === "-";
+      if (result.alignedA[i] !== "-") {
+        if ("ACGT".includes(result.alignedA[i])) calls.set(q, gap ? 0 : period ? (t - 1) % period + 1 : t);
+        q++;
       }
-      if (best && bestWin && !alignmentTouchesWindowEdge(best, bestWin, target.length)) {
-        if (best.score > unseededCeiling || unbeatableUnseeded) {
-          return topology === "circular" ? normalizeCircularPairwiseAlignment(best, "B", reference.length) : best;
-        }
+      if (!gap) t++;
+    }
+    return calls;
+  };
+  const before = positions(raw.alignment), after = positions(masked.alignment);
+  let common = 0;
+  for (const [q, pos] of after) {
+    if (!before.has(q)) continue;
+    if (before.get(q) !== pos) return false;
+    if (pos) common++;
+  }
+  return common > 0;
+}
+
+function* search(read: string, reference: string, topology: string | undefined, options: SangerPairwiseSearchOptions): Search {
+  read = read.toUpperCase().replace(/U/g, "T");
+  reference = reference.replace(/[uU]/g, "T");
+  const prepared = options.prepared?.reference === reference && options.prepared.circular === (topology === "circular")
+    ? options.prepared : prepareSangerReference(reference, topology);
+  const winner = yield* orientedSearch(read, prepared, options);
+  const quality = options.quality;
+  if (winner.placement.status === "unique" && quality) {
+    const masked = Array.from(read, (base, i) => Number.isFinite(quality[i]) && quality[i] >= 20 ? base : "N").join("");
+    if (masked !== read) {
+      const palindrome = read === reverseComplement(read) ? winner : undefined;
+      const supported = yield* orientedSearch(masked, prepared, options, true, palindrome);
+      const a = winner.alignment, b = supported.alignment;
+      let same = supportsSameCalls(winner, supported, prepared.circular ? prepared.refLen : undefined, !!palindrome);
+      // Masking out another segment cannot improve the optimum of an exact
+      // local search. Keep all Q20 competitors. For adjacent calls that meet
+      // at opposite linear ends, require stronger, unique support spanning
+      // the junction and agreeing with both mappings. Keep the linear bounds.
+      if (!same && supported.placement.status === "unique" && winner.readReversed === supported.readReversed
+        && !prepared.circular && exactCircularSearchFits(read.length, prepared.refLen)
+        && ((a.startB === 1 && b.endB === prepared.refLen && b.endA! + 1 === a.startA)
+          || (b.startB === 1 && a.endB === prepared.refLen && a.endA! + 1 === b.startA))) {
+        const joint = yield* orientedSearch(masked, prepareSangerReference(reference, "circular"), options, true, palindrome);
+        same = joint.placement.status === "unique" && joint.alignment.score > b.score
+          && joint.alignment.endB! - joint.alignment.startB! < prepared.refLen
+          && supportsSameCalls(winner, joint, prepared.refLen) && supportsSameCalls(supported, joint, prepared.refLen);
+      }
+      if (supported.placement.reason === "missing-placement") {
+        winner.placement = { ...supported.placement, bestScore: winner.alignment.score };
+      } else if (!same || supported.placement.status !== "unique") {
+        winner.placement = { status: "ambiguous", reason: "insufficient-discriminating-quality",
+          bestScore: winner.alignment.score, alternative: same || !supported.alignment.score
+            ? supported.placement.alternative : locus(supported) };
       }
     }
   }
-
-  let result = smithWaterman(read, target.slice(0, MAX_PAIRWISE_PLASMID_LENGTH));
-  if (target.length > MAX_PAIRWISE_PLASMID_LENGTH) {
-    const offset = target.length - MAX_PAIRWISE_PLASMID_LENGTH;
-    result = chooseWindow(result, smithWaterman(read, target.slice(offset)), offset);
-  }
-  return topology === "circular" ? normalizeCircularPairwiseAlignment(result, "B", reference.length) : result;
+  winner.alignment.placement = winner.placement;
+  if (winner.placement.status === "unknown") delete winner.alignment.ambiguousPlacement;
+  else winner.alignment.ambiguousPlacement = winner.placement.status === "ambiguous";
+  return winner;
 }
 
-export async function alignSangerOrientedPairwise(
-  read: string,
-  reference: string,
-  topology: string | undefined,
-  options: SangerPairwiseSearchOptions = {},
-): Promise<AlignmentResult> {
-  const target = sangerSearchTarget(read, reference, topology);
-
-  // Preserve the exact full/capped worker protocol when an explicit worker is provided.
-  if (!options.worker && !options.signal?.aborted) {
-    const seedIndex = options.prepared ?? prepareSangerReference(reference, topology);
-    const { windows, readHasNonAcgt } = localizeCandidateWindows(read, target.length, seedIndex);
-    const unseededCeiling = (seedIndex.hasNonAcgt && readHasNonAcgt)
-      ? Number.POSITIVE_INFINITY
-      : maxUnseededAlignmentScore(read.length);
-    const unbeatableUnseeded = options.minScoreToBeat !== undefined && options.minScoreToBeat >= unseededCeiling;
-
-    if (windows !== null) {
-      if (windows.length === 0) {
-        if (unbeatableUnseeded) return emptyAlignmentResult();
-      } else {
-        let best: AlignmentResult | null = null;
-        let bestWin: CandidateWindow | null = null;
-        for (let i = 0; i < windows.length; i++) {
-          const win = windows[i];
-          const raw = await smithWatermanWithWorkerFallback(read, target.slice(win.start, win.end), options);
-          if (best === null) {
-            best = offsetWindowResult(raw, win.start);
-            bestWin = win;
-          } else {
-            const prev: AlignmentResult = best;
-            best = chooseWindow(best, raw, win.start);
-            if (best !== prev) bestWin = win;
-          }
-        }
-        if (best && bestWin && !alignmentTouchesWindowEdge(best, bestWin, target.length)) {
-          if (best.score > unseededCeiling || unbeatableUnseeded) {
-            return topology === "circular" ? normalizeCircularPairwiseAlignment(best, "B", reference.length) : best;
-          }
-        }
-      }
-    }
+/** Both drivers consume the same candidate, orientation and quality search. */
+export function alignSangerPairwiseSync(
+  read: string, reference: string, topology: string | undefined, options: SangerPairwiseSearchOptions = {},
+): SangerPairwiseHit {
+  const steps = search(read, reference, topology, options);
+  let step = steps.next();
+  while (!step.done) {
+    const { query, target, placementPeriodB, neutralQueryAmbiguity } = step.value;
+    step = steps.next(smithWaterman(query, target, { trackPlacement: true, placementPeriodB, neutralQueryAmbiguity }));
   }
+  return step.value;
+}
 
-  let result = await smithWatermanWithWorkerFallback(read, target.slice(0, MAX_PAIRWISE_PLASMID_LENGTH), options);
-  if (target.length > MAX_PAIRWISE_PLASMID_LENGTH) {
-    const offset = target.length - MAX_PAIRWISE_PLASMID_LENGTH;
-    result = chooseWindow(result, await smithWatermanWithWorkerFallback(read, target.slice(offset), options), offset);
+export async function alignSangerPairwise(
+  read: string, reference: string, topology: string | undefined, options: SangerPairwiseSearchOptions = {},
+): Promise<SangerPairwiseHit> {
+  const steps = search(read, reference, topology, options);
+  let step = steps.next();
+  while (!step.done) {
+    const { query, target, placementPeriodB, neutralQueryAmbiguity } = step.value;
+    step = steps.next(await smithWatermanWithWorkerFallback(query, target, {
+      ...options, alignmentOptions: { trackPlacement: true, placementPeriodB, neutralQueryAmbiguity },
+    }));
   }
-  return topology === "circular" ? normalizeCircularPairwiseAlignment(result, "B", reference.length) : result;
+  return step.value;
 }

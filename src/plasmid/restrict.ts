@@ -1469,95 +1469,214 @@ export function annotateRestrictionMethylationRange(
       const overlaps = rule.overlaps ?? (rule.overlapSequence ? [{ sequence: rule.overlapSequence, offset: 0 }] : []);
       if (overlaps.length === 0) continue;
 
-      let matches = false;
       const numOrient = isPalindromic ? 2 : 1;
-      for (let oi = 0; oi < numOrient; oi++) {
-        const orientation = isPalindromic ? (oi === 0 ? 1 : -1) : site.strand;
-        const requireAll = Boolean(rule.requireAllOverlaps);
-        let orientMatch = requireAll;
+      const requireAll = Boolean(rule.requireAllOverlaps);
+      const complementMask = (m: number): number =>
+        ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3);
 
-        for (let ov = 0; ov < overlaps.length; ov++) {
-          const overlap = overlaps[ov];
-          const ovSeq = overlap.sequence;
-          const ovLen = ovSeq.length;
-          let matched = false;
-          if (ovLen <= upperLen) {
-            const offset = overlap.offset ?? 0;
-            const ovMasks = getOverlapMasks(ovSeq);
-            if (ovMasks !== null) {
-              matched = true;
-              for (let i = 0; i < ovLen; i++) {
-                const rawIndex = orientation === 1
-                  ? basePos0 + offset + i
-                  : basePos0 + recognitionLength - 1 - offset - i;
-                let idx = rawIndex;
-                if (isLinear) {
-                  if (idx < 0 || idx >= upperLen) {
-                    matched = false;
+      const evalRuleWithAssignments = (assignedMasks?: ReadonlyMap<number, number>): { definite: boolean; possible: boolean } => {
+        let ruleDefinite = false;
+        let rulePossible = false;
+        for (let oi = 0; oi < numOrient; oi++) {
+          const orientation = isPalindromic ? (oi === 0 ? 1 : -1) : site.strand;
+          let orientDefinite = requireAll;
+          let orientPossible = requireAll;
+
+          for (let ov = 0; ov < overlaps.length; ov++) {
+            const overlap = overlaps[ov];
+            const ovSeq = overlap.sequence;
+            const ovLen = ovSeq.length;
+            let definiteMatch = false;
+            let possibleMatch = false;
+            if (ovLen <= upperLen) {
+              const offset = overlap.offset ?? 0;
+              const ovMasks = getOverlapMasks(ovSeq);
+              if (ovMasks !== null) {
+                definiteMatch = true;
+                possibleMatch = true;
+                // Track per-index constraints on circular DNA so a wrapped motif
+                // cannot satisfy conflicting base requirements at one position.
+                const requiredAtIndex = isLinear ? null : new Map<number, number>();
+                for (let i = 0; i < ovLen; i++) {
+                  const rawIndex = orientation === 1
+                    ? basePos0 + offset + i
+                    : basePos0 + recognitionLength - 1 - offset - i;
+                  let idx = rawIndex;
+                  if (isLinear) {
+                    if (idx < 0 || idx >= upperLen) {
+                      definiteMatch = false;
+                      possibleMatch = false;
+                      break;
+                    }
+                  } else {
+                    idx %= upperLen;
+                    if (idx < 0) idx += upperLen;
+                  }
+                  const ch = upperSequence.charCodeAt(idx);
+                  const rawMask = assignedMasks?.get(idx) ?? dnaIupacCodeMask(ch);
+                  const reqTopMask = orientation === 1
+                    ? ovMasks[i]
+                    : complementMask(ovMasks[i]);
+                  if (rawMask === 0 || (rawMask & reqTopMask) === 0) {
+                    definiteMatch = false;
+                    possibleMatch = false;
                     break;
                   }
-                } else {
-                  idx %= upperLen;
-                  if (idx < 0) idx += upperLen;
+                  if (requiredAtIndex) {
+                    const prevReq = requiredAtIndex.get(idx);
+                    const nextReq = prevReq === undefined ? reqTopMask : (prevReq & reqTopMask);
+                    if ((rawMask & nextReq) === 0) {
+                      definiteMatch = false;
+                      possibleMatch = false;
+                      break;
+                    }
+                    requiredAtIndex.set(idx, nextReq);
+                  }
+                  if ((rawMask & ~reqTopMask) !== 0) {
+                    definiteMatch = false;
+                  }
                 }
-                const ch = upperSequence.charCodeAt(idx);
-                const baseMask = orientation === 1
-                  ? dnaIupacCodeMask(ch)
-                  : (ch < 128 ? COMP_IUPAC_MASK_LUT[ch] : 15);
-                if (baseMask === 0 || (baseMask & ~ovMasks[i]) !== 0) {
-                  matched = false;
-                  break;
+              } else {
+                let window = "";
+                let inBounds = true;
+                for (let i = 0; i < ovLen; i++) {
+                  const rawIndex = orientation === 1
+                    ? basePos0 + offset + i
+                    : basePos0 + recognitionLength - 1 - offset - i;
+                  if (isLinear && (rawIndex < 0 || rawIndex >= upperLen)) {
+                    inBounds = false;
+                    break;
+                  }
+                  const idx = ((rawIndex % upperLen) + upperLen) % upperLen;
+                  const ch = upperSequence.charCodeAt(idx);
+                  window += orientation === 1
+                    ? upperSequence[idx]
+                    : String.fromCharCode(ch < 128 ? RESTRICT_COMP_LUT[ch] : RESTRICT_N_CODE);
                 }
+                definiteMatch = inBounds && getCachedMatcher(ovSeq)(window, 0);
+                possibleMatch = definiteMatch;
+              }
+            }
+
+            if (requireAll) {
+              if (!definiteMatch) orientDefinite = false;
+              if (!possibleMatch) {
+                orientPossible = false;
+                break;
               }
             } else {
-              let window = "";
-              let inBounds = true;
-              for (let i = 0; i < ovLen; i++) {
-                const rawIndex = orientation === 1
-                  ? basePos0 + offset + i
-                  : basePos0 + recognitionLength - 1 - offset - i;
-                if (isLinear && (rawIndex < 0 || rawIndex >= upperLen)) {
-                  inBounds = false;
-                  break;
-                }
-                const idx = ((rawIndex % upperLen) + upperLen) % upperLen;
-                const ch = upperSequence.charCodeAt(idx);
-                window += orientation === 1
-                  ? upperSequence[idx]
-                  : String.fromCharCode(ch < 128 ? RESTRICT_COMP_LUT[ch] : RESTRICT_N_CODE);
-              }
-              matched = inBounds && getCachedMatcher(ovSeq)(window, 0);
+              if (definiteMatch) orientDefinite = true;
+              if (possibleMatch) orientPossible = true;
+              if (orientDefinite) break;
             }
           }
 
-          if (requireAll) {
-            if (!matched) {
-              orientMatch = false;
-              break;
-            }
-          } else if (matched) {
-            orientMatch = true;
+          if (orientDefinite) {
+            ruleDefinite = true;
+            rulePossible = true;
             break;
           }
+          if (orientPossible) {
+            rulePossible = true;
+          }
         }
+        return { definite: ruleDefinite, possible: rulePossible };
+      };
 
-        if (orientMatch) {
-          matches = true;
-          break;
+      const initial = evalRuleWithAssignments();
+      let definiteMatches = initial.definite;
+      let possibleMatches = initial.possible;
+
+      // When a rule is only possible because of ambiguous bases, exhaustively
+      // resolve small correlated position sets (e.g. circular or cross-strand
+      // shared IUPAC positions) so universal blocks and impossible conflicts
+      // are reported accurately.
+      if (!definiteMatches && possibleMatches) {
+        const ambiguousPositions = new Map<number, number[]>();
+        for (let oi = 0; oi < numOrient; oi++) {
+          const orientation = isPalindromic ? (oi === 0 ? 1 : -1) : site.strand;
+          for (let ov = 0; ov < overlaps.length; ov++) {
+            const overlap = overlaps[ov];
+            const ovLen = overlap.sequence.length;
+            if (ovLen > upperLen) continue;
+            const offset = overlap.offset ?? 0;
+            for (let i = 0; i < ovLen; i++) {
+              const rawIndex = orientation === 1
+                ? basePos0 + offset + i
+                : basePos0 + recognitionLength - 1 - offset - i;
+              let idx = rawIndex;
+              if (isLinear) {
+                if (idx < 0 || idx >= upperLen) continue;
+              } else {
+                idx = ((idx % upperLen) + upperLen) % upperLen;
+              }
+              if (ambiguousPositions.has(idx)) continue;
+              const mask = dnaIupacCodeMask(upperSequence.charCodeAt(idx));
+              if (mask !== 0 && (mask & (mask - 1)) !== 0) {
+                const bits: number[] = [];
+                for (const bit of [1, 2, 4, 8]) {
+                  if ((mask & bit) !== 0) bits.push(bit);
+                }
+                ambiguousPositions.set(idx, bits);
+              }
+            }
+          }
+        }
+        const entries = [...ambiguousPositions.entries()];
+        let totalAssignments = 1;
+        for (const [, bits] of entries) {
+          totalAssignments *= bits.length;
+          if (totalAssignments > 256) break;
+        }
+        if (entries.length > 0 && totalAssignments <= 256) {
+          let allMatch = true;
+          let anyMatch = false;
+          const assigned = new Map<number, number>();
+          const dfs = (depth: number): void => {
+            if (!allMatch && anyMatch) return;
+            if (depth === entries.length) {
+              const res = evalRuleWithAssignments(assigned);
+              if (res.definite) anyMatch = true;
+              else allMatch = false;
+              return;
+            }
+            const [idx, bits] = entries[depth];
+            for (const bit of bits) {
+              assigned.set(idx, bit);
+              dfs(depth + 1);
+            }
+          };
+          dfs(0);
+          definiteMatches = allMatch && anyMatch;
+          possibleMatches = anyMatch;
         }
       }
 
-      if (!matches) continue;
-      const blocked = state === true;
-      warnings.push({
-        system: rule.system,
-        status: blocked ? "blocked" : "possibly-blocked",
-        motif: rule.system === "dam" ? "GATC" : "CCWGG",
-        modification: rule.system === "dam" ? "N6-methyladenine" : "C5-methylcytosine (internal C)",
-        message: blocked
-          ? `${site.enzyme.name} at ${site.position}: blocked by ${rule.system} methylation.`
-          : `${site.enzyme.name} at ${site.position}: possibly blocked by ${rule.system} methylation; host methylation is undeclared. Retained as a sequence-only cut.`,
-      });
+      if (!definiteMatches && !possibleMatches) continue;
+      const motif = rule.system === "dam" ? "GATC" : "CCWGG";
+      const modification = rule.system === "dam" ? "N6-methyladenine" : "C5-methylcytosine (internal C)";
+      if (definiteMatches) {
+        const blocked = state === true;
+        warnings.push({
+          system: rule.system,
+          status: blocked ? "blocked" : "possibly-blocked",
+          motif,
+          modification,
+          message: blocked
+            ? `${site.enzyme.name} at ${site.position}: blocked by ${rule.system} methylation.`
+            : `${site.enzyme.name} at ${site.position}: possibly blocked by ${rule.system} methylation; host methylation is undeclared. Retained as a sequence-only cut.`,
+        });
+      } else {
+        warnings.push({
+          system: rule.system,
+          status: "possibly-blocked",
+          motif,
+          modification,
+          message: state === true
+            ? `${site.enzyme.name} at ${site.position}: possibly blocked by ${rule.system} methylation depending on ambiguous flanking bases (could form ${motif}). Retained as a conditional cut.`
+            : `${site.enzyme.name} at ${site.position}: possibly blocked by ${rule.system} methylation (ambiguous flanking bases could form ${motif} and host methylation is undeclared). Retained as a sequence-only cut.`,
+        });
+      }
     }
     if (warnings.length) site.methylationWarnings = warnings;
     else if (site.methylationWarnings !== undefined) delete site.methylationWarnings;

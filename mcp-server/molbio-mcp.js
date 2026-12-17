@@ -3384,7 +3384,7 @@ const TOOLS = [
       'Align two DNA sequences using Needleman-Wunsch (global) or Smith-Waterman (local) algorithm. ' +
       'seqA and seqB can be raw DNA, unique plasmid names, or exact {path,id} selectors, up to 20,000 bp each. ' +
       'Uses the dialog’s exact alignment kernels and circular-origin score check; disconnecting cancels the analysis. ' +
-      'Returns alignedA, alignedB, score, identity (0–1), gaps, and alignmentLength.',
+      'Returns alignedA, alignedB, score, identity (0–1), gaps, and alignmentLength. Local searches flag ambiguousPlacement and report alternativePlacement when tied.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4163,7 +4163,7 @@ const TOOLS = [
     description:
       'Parse a Sanger sequencing trace from base64-encoded .ab1 binary data. ' +
       'Returns sample name, base calls (with quality scores and peak positions), ' +
-      'fluorescence channel data, and trace length.',
+      'fluorescence channel data, trace length and the untrusted flag for damaged traces.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4192,7 +4192,7 @@ const TOOLS = [
       'Align the base calls from a Sanger trace against a reference plasmid sequence using Smith-Waterman local alignment. ' +
       'Both the trace file and the reference plasmid must exist in the vault. ' +
       'Searches the whole reference, up to 20,000 bp each for the selected read and reference; larger inputs are rejected without truncation. ' +
-      'Returns alignedA, alignedB, score, identity, gaps, alignmentLength, verification and verificationReport.',
+      'Returns alignedA, alignedB, score, identity, gaps, alignmentLength, placement (status, reason and competing locus when available), verification and verificationReport. startA/endA and placement.alternative.readStart/readEnd are 1-based inclusive raw trace coordinates on either strand. A circular reviewedSpan can cross the origin.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4222,7 +4222,7 @@ const TOOLS = [
         },
         reviewedSpan: {
           type: 'string',
-          description: 'Optional reference bases the verdict covers, e.g. "516..972". Default: the one feature named as an insert, else the whole reference. verification.reviewedSpan reports the span used.',
+          description: 'Optional reference bases the verdict covers, e.g. "516..972". On a circular reference "32..11" crosses the origin. Default: the one feature named as an insert, else the whole reference. verification.reviewedSpan reports the span used.',
         },
         decisions: {
           type: 'array',

@@ -256,7 +256,7 @@ import {
   type WorkbenchStatusChip,
 } from "./molecular-workbench-status";
 import { renderMolecularWorkbenchWorkflowResults } from "./molecular-workbench-results";
-import { msaReviewVerdict, readMsaVerificationSnapshot, readVerificationsList } from "../vault-metadata";
+import { msaReviewVerdict, readMsaReviewSnapshots, readVerificationsList } from "../vault-metadata";
 import { loadSangerReviewEvidenceHashes, sangerReferenceFingerprints } from "./sanger-msa/sanger-msa-document";
 import {
   buildMolecularWorkbenchRelationsFromFacts,
@@ -16446,7 +16446,9 @@ function workbenchRelationAttachmentPaths(
   for (const link of verificationLinks) {
     const review = app.vault.getAbstractFileByPath(link.path);
     if (!(review instanceof TFile)) continue;
-    for (const dependency of readMsaVerificationSnapshot(app, review)?.reviewedSources ?? []) paths.add(dependency.path);
+    for (const snapshot of readMsaReviewSnapshots(app, review)) {
+      for (const dependency of snapshot.reviewedSources ?? []) paths.add(dependency.path);
+    }
   }
   return paths;
 }

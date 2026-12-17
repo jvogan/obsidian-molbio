@@ -183,7 +183,7 @@ import {
   readUnverdictedMsaPaths,
   readVerificationsList,
   readVerifiedMsaPaths,
-  readMsaVerificationSnapshot,
+  readMsaReviewSnapshots,
   readBuiltAgainst,
   writeReverseVerificationLink,
   type SangerReviewEvidenceHashes,
@@ -1742,8 +1742,8 @@ export class PlasmidView extends ItemView {
       }
       const reviewedSource = readVerificationsList(this.app, reference).msaPaths.some(path => {
         const review = this.app.vault.getAbstractFileByPath(path);
-        return review instanceof TFile && readMsaVerificationSnapshot(this.app, review)?.reviewedSources
-          ?.some(source => source.path === file.path || source.path === oldPath);
+        return review instanceof TFile && readMsaReviewSnapshots(this.app, review).some(snapshot =>
+          snapshot.reviewedSources?.some(source => source.path === file.path || source.path === oldPath));
       });
       if (reviewedSource) this.renderConnectionsList(reference);
     };
@@ -4699,7 +4699,7 @@ export class PlasmidView extends ItemView {
       const paths = [...new Set([...verifiedMsaPaths, ...reverseLinks])];
       if (paths.some(path => {
         const review = this.app.vault.getAbstractFileByPath(path);
-        return review instanceof TFile && !!readMsaVerificationSnapshot(this.app, review)?.evidenceHash;
+        return review instanceof TFile && readMsaReviewSnapshots(this.app, review).some(snapshot => !!snapshot.evidenceHash);
       })) void loadSangerReviewEvidenceHashes(this.app, paths).then(hashes => {
         if (generation === this.connectionsEvidenceGeneration && this.currentFile === file && this.connectionsBody.isConnected) {
           this.renderConnectionsList(file, hashes);
@@ -4858,20 +4858,23 @@ export class PlasmidView extends ItemView {
         });
         if (section.label === "Verified by") {
           const reviewFile = this.app.metadataCache.getFirstLinkpathDest(id, file.path);
-          const snapshot = reviewFile ? readMsaVerificationSnapshot(this.app, reviewFile) : null;
-          const span = snapshot?.reviewedSpan;
-          // The verdict's qualifiers, as its label names them.
-          const accepted = snapshot?.acceptedDifferences ?? 0;
-          const readErrors = snapshot?.readErrors ?? 0;
-          const outside = span ? snapshot?.outsideSpanDifferences ?? 0 : 0;
-          // The span in the words the Notebook uses: "Insert over 31–215 (185 of 815 bp)".
-          const feature = snapshot?.reviewedSpanLabel?.match(/^(.*) \d+\.\.\d+$/)?.[1];
-          li.createSpan({ text: (span
-            ? ` · ${feature && feature !== "reference" ? `${feature} ` : ""}${sangerScopedVerdict("", span, snapshot?.reviewedReferenceLength).trimStart()}`
-            : " · Whole reference")
-            + (accepted ? `, ${accepted} accepted difference${accepted === 1 ? "" : "s"}` : "")
-            + (readErrors ? `; ${readErrors} read error${readErrors === 1 ? "" : "s"} recorded` : "")
-            + (outside ? `; ${outside} difference${outside === 1 ? "" : "s"} outside the span` : "") });
+          if (reviewFile) for (const snapshot of readMsaReviewSnapshots(this.app, reviewFile, {
+            path: file.path, fingerprints: referenceFingerprints, evidence: evidenceHashes,
+          })) {
+            const span = snapshot.reviewedSpan;
+            // The verdict's qualifiers, as its label names them.
+            const accepted = snapshot.acceptedDifferences ?? 0;
+            const readErrors = snapshot.readErrors ?? 0;
+            const outside = span ? snapshot.outsideSpanDifferences ?? 0 : 0;
+            // The span in the words the Notebook uses: "Insert over 31–215 (185 of 815 bp)".
+            const feature = snapshot.reviewedSpanLabel?.match(/^(.*) \d+\.\.\d+$/)?.[1];
+            li.createSpan({ text: (span
+              ? ` · ${feature && feature !== "reference" ? `${feature} ` : ""}${sangerScopedVerdict("", span, snapshot.reviewedReferenceLength).trimStart()}`
+              : " · Whole reference")
+              + (accepted ? `, ${accepted} accepted difference${accepted === 1 ? "" : "s"}` : "")
+              + (readErrors ? `; ${readErrors} read error${readErrors === 1 ? "" : "s"} recorded` : "")
+              + (outside ? `; ${outside} difference${outside === 1 ? "" : "s"} outside the span` : "") });
+          }
         }
         if (section.action) {
           const action = li.createEl("button", {

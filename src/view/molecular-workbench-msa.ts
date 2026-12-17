@@ -23,7 +23,7 @@ import {
 } from "../plasmid/alignment-worker-client";
 import type { SangerMSADocument, SangerRead } from "../plasmid/sanger-msa";
 import { captureSangerSourceRevision, type SangerSourceRevision } from "../plasmid/sanger-source-revision";
-import { readVerificationsList, readMsaVerificationSnapshot } from "../vault-metadata";
+import { readVerificationsList } from "../vault-metadata";
 import { getMolBioPlugin } from "../plugin-id";
 import { copyStandaloneExport, StandaloneExportCancelled } from "../standalone-export-privacy";
 import { parseMsaBlockReviewModel, type MsaBlockReviewModel } from "./msa-block-review-model";
@@ -257,11 +257,21 @@ function summarizeInputAdjustments(adjustments: unknown): string {
   const notes: string[] = [];
   for (const item of adjustments) {
     if (!item || typeof item !== "object") continue;
-    const rec = item as { name?: unknown; orientation?: unknown; rotation?: unknown };
+    const rec = item as {
+      name?: unknown;
+      orientation?: unknown;
+      rotation?: unknown;
+      orientationUndecided?: unknown;
+      placementAmbiguous?: unknown;
+      rotationAmbiguous?: unknown;
+    };
     const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "";
     if (!name) continue;
     const parts: string[] = [];
     if (rec.orientation === "reverse-complement") parts.push("reverse-complemented");
+    if (rec.orientationUndecided === true) parts.push("automatic orientation undecided");
+    if (rec.placementAmbiguous === true) parts.push("multiple equivalent fragment placements");
+    if (rec.rotationAmbiguous === true) parts.push("multiple equivalent circular origins");
     if (typeof rec.rotation === "number" && Number.isFinite(rec.rotation) && rec.rotation > 0) {
       parts.push(`rotated +${Math.round(rec.rotation).toLocaleString()} bp`);
     }
@@ -438,7 +448,6 @@ async function renderWorkbenchSangerMsaSurface(
   if (buildResult.ok) {
     let doc = buildResult.doc;
     doc.sourceRevision = block.sourceRevision;
-    doc.differenceDecisions = readMsaVerificationSnapshot(app, block.file)?.differenceDecisions ?? [];
     try {
       doc = await alignAllReadsAsync(doc, {
         worker: resolveWorkbenchAlignmentWorker(app),

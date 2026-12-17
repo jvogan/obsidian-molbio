@@ -339,7 +339,7 @@ export function analyzeProteinConsequences(
     throw new Error("Protein consequence referenceStart must be a positive integer.");
   }
   if (referenceSequence.length === 0) {
-    return emptyReport("Reference sequence is empty.", warnings);
+    return indeterminateProteinConsequences("Reference sequence is empty.", warnings);
   }
   if (!Number.isSafeInteger(input.reference.length) || input.reference.length !== referenceSequence.length) {
     throw new Error(
@@ -348,7 +348,7 @@ export function analyzeProteinConsequences(
     );
   }
   if (alignment.alignedReference.length > budgets.maxAlignmentColumns) {
-    return emptyReport(
+    return indeterminateProteinConsequences(
       `Alignment has ${alignment.alignedReference.length} columns; `
       + `the protein-consequence limit is ${budgets.maxAlignmentColumns}.`, warnings,
     );
@@ -360,6 +360,14 @@ export function analyzeProteinConsequences(
     input.reference.topology,
     warnings,
   );
+  const seenPositions = new Set<number>();
+  for (const { referencePosition } of columns) {
+    if (referencePosition == null) continue;
+    if (seenPositions.has(referencePosition)) {
+      return indeterminateProteinConsequences(`Repeated reference position ${referencePosition}. Multiple traversals cannot establish one coding sequence.`, warnings);
+    }
+    seenPositions.add(referencePosition);
+  }
   const requested: readonly ProteinCdsSpec[] = input.cds
     ? input.cds
     : input.reference.features
@@ -553,6 +561,82 @@ function analyzeCds(
     const relativeStart = event.codingOffset - frameOffset;
     if (relativeStart < 0) continue;
     const firstAffected = Math.floor(relativeStart / 3);
+    if (!context.invalid && event.kind === "in-frame-indel" && event.frameDeltaBefore === 0) {
+      const frameLabel = formatReadingFrameLabel(context.strand, frameOffset);
+      const phase = relativeStart % 3;
+      const inserted = event.observedSequence.length;
+      const removed = event.referenceSequence.length;
+      const startCodon = context.codingSequence.slice(frameOffset, frameOffset + 3);
+      const stopCodon = context.codingSequence.slice(-3);
+      const splitsTerminalStop = firstAffected + removed / 3 === codonCount - 1
+        && !partial3p && isStopCodon(stopCodon, context.geneticCodeId);
+      // Walk observed triplets in coding order. A split deletion joins the
+      // prefix and suffix across the gap, while a split insertion contributes
+      // one additional triplet for each three inserted bases.
+      for (let k = -phase; k < inserted; k += 3) {
+        let observedCodon = "";
+        const alignmentColumns: number[] = [], referencePositions: number[] = [];
+        for (let index = k; index < k + 3; index++) {
+          if (index >= 0 && index < inserted) {
+            observedCodon += event.observedSequence[index];
+            alignmentColumns.push(event.alignmentColumns[index]);
+          } else {
+            const after = index >= inserted;
+            const offset = event.codingOffset + index + (after ? removed - inserted : 0);
+            const flank = codingColumns[offset];
+            const expected = event.alignmentColumns[0] + (index + (after ? removed : 0)) * context.strand;
+            if (!flank || flank.alignmentColumn !== expected) break;
+            observedCodon += flank.observedBase;
+            alignmentColumns.push(flank.alignmentColumn);
+            referencePositions.push(flank.referencePosition);
+          }
+        }
+        const aaIndex = (relativeStart + k) / 3 + 1;
+        const observed = { observedCodon, alignmentColumns, referencePositions, frameLabel };
+        if (!isConcreteCodon(observedCodon)) {
+          addCall(calls, { ...observed, kind: "indeterminate", aaIndex,
+            reason: "incomplete or ambiguous codon at the indel junction" }, budgets, budgetState);
+          continue;
+        }
+        const start = k < 0 && firstAffected === 0 && !partial5p && isStartCodon(startCodon, context.geneticCodeId);
+        const terminal = k + 3 > inserted && splitsTerminalStop;
+        const isStop = isStopCodon(observedCodon, context.geneticCodeId);
+        const lostStart = start && !isStartCodon(observedCodon, context.geneticCodeId);
+        if (lostStart || (terminal && !isStop)) {
+          addCall(calls, { ...observed, kind: lostStart ? "start-loss" : "stop-loss",
+            aaIndex: lostStart ? 1 : codonCount, referenceCodon: lostStart ? startCodon : stopCodon,
+            referenceAa: lostStart ? "M" : "*", observedAa: translateCodon(observedCodon, context.geneticCodeId),
+            reason: `in-frame ${event.type} changes the ${lostStart ? "start" : "terminal stop"} codon`,
+          }, budgets, budgetState);
+        }
+        if (isStop && splitsTerminalStop) break;
+        if (isStop) {
+          addCall(calls, { ...observed, kind: "nonsense", aaIndex, observedAa: "*",
+            reason: `in-frame ${event.type} introduces a stop codon`,
+          }, budgets, budgetState);
+        }
+      }
+      // A boundary insertion consumes none of the next reference codon.
+      if (event.type === "insertion" && phase === 0) continue;
+      if (event.type === "deletion") {
+        for (const codon of new Set([0, codonCount - 1])) {
+          const offset = frameOffset + 3 * codon;
+          if (codon < 0 || event.codingOffset > offset || event.codingOffset + event.length < offset + 3) continue;
+          const referenceCodon = context.codingSequence.slice(offset, offset + 3);
+          const start = codon === 0 && !partial5p && isStartCodon(referenceCodon, context.geneticCodeId);
+          const stop = codon === codonCount - 1 && !partial3p && isStopCodon(referenceCodon, context.geneticCodeId);
+          if (!start && !stop) continue;
+          const k = offset - event.codingOffset;
+          addCall(calls, {
+            kind: start ? "start-loss" : "stop-loss", aaIndex: codon + 1, frameLabel,
+            referenceCodon, referenceAa: start ? "M" : "*", observedCodon: "---", observedAa: "-",
+            referencePositions: context.codingCoordinates.slice(offset, offset + 3),
+            alignmentColumns: event.alignmentColumns.slice(k, k + 3),
+            reason: "in-frame deletion removes the complete codon",
+          }, budgets, budgetState);
+        }
+      }
+    }
     const lastAffected = event.type === "insertion"
       ? firstAffected
       : Math.floor((relativeStart + Math.max(0, event.length - 1)) / 3);
@@ -654,7 +738,11 @@ function analyzeCds(
     }
   }
 
-  const partialContext = partial5p || partial3p || !spansCdsStart || !spansCdsEnd;
+  const incomplete = coveredBases !== referenceBases || completeReferenceCodons !== codonCount;
+  const partialContext = partial5p || partial3p || !spansCdsStart || !spansCdsEnd || incomplete;
+  if (incomplete && spansCdsStart && spansCdsEnd) {
+    warnings.push(`Incomplete CDS coverage: ${referenceBases - coveredBases} interior coding bases are missing.`);
+  }
   if (!spansCdsStart || !spansCdsEnd) {
     warnings.push("Alignment does not cover the complete CDS coding context.");
   }
@@ -930,7 +1018,7 @@ function buildDeletionEvent(
     : !contiguous
       ? "deletion does not form a contiguous coding event"
       : undefined;
-  const topPositions = coding.map((entry) => entry.column.referencePosition!).sort((a, b) => a - b);
+  const topPositions = mapped.filter(entry => entry.codingIndex != null).map(entry => entry.column.referencePosition!);
   return {
     type: "deletion",
     referenceStart: topPositions[0],
@@ -1068,11 +1156,8 @@ function insertionBoundary(
     if (nextIndex != null) return nextIndex;
     return null;
   }
-  // In top-strand alignment order a reverse CDS runs from the larger coding
-  // index to the smaller one.  The boundary is therefore after the smaller
-  // of the two resolved indices (the next top-strand base), not after the
-  // previous top-strand base.
-  if (previousIndex != null && nextIndex != null) return Math.min(previousIndex, nextIndex) + 1;
+  // Top-strand traversal runs backwards in a reverse CDS. At a full
+  // circle's terminus the flanks are coding indices 0 and length - 1.
   if (previousIndex != null) return previousIndex;
   if (nextIndex != null) return nextIndex + 1;
   return null;
@@ -1143,7 +1228,7 @@ function positiveBudget(value: number | undefined, fallback: number): number {
     : Math.floor(value);
 }
 
-function emptyReport(warning: string, priorWarnings: string[] = []): ProteinConsequenceReport {
+export function indeterminateProteinConsequences(warning: string, priorWarnings: string[] = []): ProteinConsequenceReport {
   return {
     status: "indeterminate",
     cds: [],

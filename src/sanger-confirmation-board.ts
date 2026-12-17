@@ -6,9 +6,20 @@
  * to Notion without depending on either runtime.
  */
 
+import { escapeDelimitedField, neutralizeSpreadsheetFormula } from "./plasmid/feature-table-csv";
+import type { SangerTraceParticipation } from "./plasmid/sanger-source-revision";
+
+interface SangerBoardScope {
+  reviewNote?: string;
+  blockId?: string;
+  reviewedSpan?: { start: number; end: number };
+  reviewedSpanLabel?: string;
+  participation?: SangerTraceParticipation;
+}
+
 export type SangerConfirmationStatus = "pass" | "warn" | "fail" | "unreviewed";
 
-export interface SangerTraceFact {
+export interface SangerTraceFact extends SangerBoardScope {
   tracePath: string;
   sampleName?: string;
   referencePath?: string;
@@ -23,7 +34,7 @@ export interface SangerTraceFact {
   reviewer?: string;
 }
 
-export interface SangerConfirmationRow {
+export interface SangerConfirmationRow extends SangerBoardScope {
   key: string;
   tracePath: string;
   sampleName: string;
@@ -62,7 +73,7 @@ export interface SangerConfirmationBoard {
   warnings: string[];
 }
 
-export interface SangerConfirmationNotionRow {
+export interface SangerConfirmationNotionRow extends SangerBoardScope {
   molbioId: string;
   tracePath: string;
   sampleName: string;
@@ -76,6 +87,13 @@ export interface SangerConfirmationNotionRow {
   warningCount: number;
   reviewedAt?: string;
   reviewer?: string;
+}
+
+export function sangerFactKey(fact: SangerTraceFact): string {
+  const reference = clean(fact.referencePath) || clean(fact.constructPath) || clean(fact.referenceName) || "Unlinked reference";
+  const pair = clean(fact.tracePath) + "::" + reference;
+  const span = fact.reviewedSpan;
+  return span || fact.blockId ? JSON.stringify([pair, span?.start, span?.end, fact.reviewNote, fact.blockId]) : pair;
 }
 
 export function buildSangerConfirmationBoard(input: SangerConfirmationBoardInput): SangerConfirmationBoard {
@@ -100,8 +118,13 @@ export function buildSangerConfirmationBoard(input: SangerConfirmationBoardInput
     const referencePath = clean(trace.referencePath) || clean(trace.constructPath) || undefined;
     const reference = (referencePath ?? clean(trace.referenceName)) || "Unlinked reference";
     const row: SangerConfirmationRow = {
-      key: `${reference}::${tracePath}`,
+      key: sangerFactKey(trace),
+      reviewNote: trace.reviewNote, blockId: trace.blockId,
       tracePath,
+      reviewedSpan: trace.reviewedSpan,
+      reviewedSpanLabel: clean(trace.reviewedSpanLabel) || (trace.reviewedSpan
+        ? `${trace.reviewedSpan.start}..${trace.reviewedSpan.end}` : undefined),
+      participation: trace.participation,
       sampleName,
       reference,
       referencePath,
@@ -110,7 +133,8 @@ export function buildSangerConfirmationBoard(input: SangerConfirmationBoardInput
       meanQuality: finiteNumber(trace.meanQuality),
       alignedIdentity: finiteNumber(trace.alignedIdentity),
       coverage: finiteNumber(trace.coverage),
-      warnings: (trace.warnings ?? []).map((w: string) => clean(w)).filter(Boolean),
+      warnings: [...new Set([...(trace.warnings ?? []).map((w: string) => clean(w)).filter(Boolean),
+        ...(trace.participation === "outside-span" ? ["No independent measured calls inside the reviewed span."] : [])])],
       reviewedAt: normalizeIso(trace.reviewedAt),
       reviewer: clean(trace.reviewer) || undefined,
       notionRow: undefined as unknown as SangerConfirmationNotionRow,
@@ -152,11 +176,17 @@ function inferStatus(
   thresholds: { identity: number; coverage: number; meanQuality: number },
 ): SangerConfirmationStatus {
   const explicit = clean(trace.status);
-  if (explicit === "pass" || explicit === "warn" || explicit === "fail" || explicit === "unreviewed") return explicit;
+  if (explicit === "warn" || explicit === "fail" || explicit === "unreviewed") return explicit;
   const identity = finiteNumber(trace.alignedIdentity);
   const coverage = finiteNumber(trace.coverage);
   const meanQuality = finiteNumber(trace.meanQuality);
-  if (identity == null && coverage == null && meanQuality == null) return "unreviewed";
+  if (trace.warnings?.length || (trace.participation && trace.participation !== "evidence")) return "warn";
+  if (identity == null || coverage == null) {
+    return (meanQuality != null && meanQuality < thresholds.meanQuality) || (identity != null && identity < thresholds.identity)
+      || (coverage != null && coverage < thresholds.coverage) ? "warn" : "unreviewed";
+  }
+  if (identity < 0 || identity > 100 || coverage < 0 || coverage > 100) return "warn";
+  if (explicit === "pass") return "pass";
   if ((identity != null && identity < thresholds.identity - 2) || (coverage != null && coverage < thresholds.coverage - 20)) return "fail";
   if ((identity != null && identity < thresholds.identity) || (coverage != null && coverage < thresholds.coverage) || (meanQuality != null && meanQuality < thresholds.meanQuality)) return "warn";
   return "pass";
@@ -164,8 +194,12 @@ function inferStatus(
 
 function toNotionRow(row: SangerConfirmationRow): SangerConfirmationNotionRow {
   return {
-    molbioId: `sanger:${stableKey(row.tracePath)}`,
+    molbioId: `sanger:${stableKey(row.key)}`,
     tracePath: row.tracePath,
+    reviewNote: row.reviewNote, blockId: row.blockId,
+    reviewedSpan: row.reviewedSpan,
+    reviewedSpanLabel: row.reviewedSpanLabel,
+    participation: row.participation,
     sampleName: row.sampleName,
     reference: row.reference,
     referencePath: row.referencePath,
@@ -178,6 +212,14 @@ function toNotionRow(row: SangerConfirmationRow): SangerConfirmationNotionRow {
     reviewedAt: row.reviewedAt,
     reviewer: row.reviewer,
   };
+}
+
+export function sangerConfirmationBoardCsv(board: SangerConfirmationBoard): string {
+  return [
+    ["Sample", "Trace", "Reference", "Status", "Reviewed span", "Participation", "Identity", "Coverage", "Mean Q", "Warnings"],
+    ...board.rows.map(row => [row.sampleName, row.tracePath, row.reference, row.status, row.reviewedSpanLabel,
+      row.participation, row.alignedIdentity, row.coverage, row.meanQuality, row.warnings.join("; ")]),
+  ].map(row => row.map(cell => escapeDelimitedField(neutralizeSpreadsheetFormula(String(cell ?? "")), ",")).join(",")).join("\r\n");
 }
 
 function emptyStatusCounts(): Record<SangerConfirmationStatus, number> {

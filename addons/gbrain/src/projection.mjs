@@ -29,7 +29,7 @@ export const MOLBIO_GBRAIN_SCHEMA_VERSION = "molbio.gbrain-projection.v1";
 export const MOLBIO_GBRAIN_PACK_NAME = "molbio-team";
 // Must match the app's persisted direct-Sanger evidence contract. A focused
 // test binds this add-on constant to src/plasmid/sanger-msa.ts.
-export const DIRECT_SANGER_VERIFICATION_EVIDENCE_VERSION = 6;
+export const DIRECT_SANGER_VERIFICATION_EVIDENCE_VERSION = 7;
 
 export const GBRAIN_PROJECTION_PROFILES = ["coordination", "knowledge"];
 
@@ -802,6 +802,7 @@ function projectRecord(record, context) {
   const omittedFields = [];
   const redactions = [];
   const metadata = {};
+  const hasDirectMetadata = Object.keys(record.frontmatter).some(key => /^molbio[-_]verification[-_]/i.test(key));
   const rawDirectStatus = record.frontmatter["molbio-verification-status"];
   const directStatus = typeof rawDirectStatus === "string" ? rawDirectStatus.trim().toLowerCase() : null;
   const recognizedDirectStatus = ["verified", "warning", "unverified"].includes(directStatus) ? directStatus : null;
@@ -811,11 +812,15 @@ function projectRecord(record, context) {
   // so a team reader can distinguish review history from verified current evidence.
   const projectedStatus = savedReview
     ? (earlierPolicy && recognizedDirectStatus === "verified" ? "warning" : "unverified")
-    : recognizedDirectStatus;
+    : recognizedDirectStatus ?? (hasDirectMetadata ? "unverified" : null);
+  if (hasDirectMetadata && !recognizedDirectStatus) {
+    metadata.molbio_verification_status = "unverified";
+    metadata.molbio_verification_standing = "evidence-unchecked";
+  }
   for (const key of COORDINATION_FIELDS) {
     if (!(key in record.frontmatter)) continue;
     // Any canonical direct verdict wins over a conflicting descriptive alias.
-    if (key === "verification-status" && "molbio-verification-status" in record.frontmatter) continue;
+    if (key === "verification-status" && hasDirectMetadata) continue;
     if (SECRET_KEY.test(key) || isRawSequenceField(key)) {
       omittedFields.push(key);
       continue;

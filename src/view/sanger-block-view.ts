@@ -15,7 +15,8 @@ import { MAX_AB1_BYTES, parseAb1 } from "../plasmid/ab1";
 import { computeChromatogramLayout } from "../plasmid/chromatogram-layout";
 import { renderChromatogram, updateChromatogram } from "../plasmid/chromatogram-render";
 import { defaultTraceSamplesPerPixel } from "../plasmid/sanger-trace-review";
-import { alignSangerPairwise } from "../plasmid/sanger-pairwise-alignment";
+import { alignSangerTraceSlice } from "./sanger-msa/sanger-msa-aligner";
+import { sangerPlacementLabel } from "../plasmid/sanger-alignment-policy";
 import { renderAlignment } from "../plasmid/alignment-render";
 import { parsePlasmidBlock } from "../plasmid/parse";
 import { renderCodeblockError } from "../plasmid/render";
@@ -252,18 +253,18 @@ async function _renderSangerBlock(
             const warn = host.createDiv({ cls: "molbio-sanger-block-warning" });
             warn.setText(`"${refName}" has no sequence attached.`);
           } else {
-            // Slice the base calls to the region
-            const traceSeq = parsed.baseCalls
-              .slice(baseStart, baseEnd)
-              .map((bc) => bc.base)
-              .join("");
             const refSeq = refResult.plasmid.sequence;
 
             try {
-              const { alignment: alignResult, readReversed } = await alignSangerPairwise(traceSeq, refSeq, refResult.plasmid.topology, { signal });
+              const { alignment: alignResult, readReversed } = await alignSangerTraceSlice(parsed, baseStart, baseEnd, refSeq, refResult.plasmid.topology, { signal });
               if (signal.aborted) return;
               const alignEl = host.createDiv({ cls: "molbio-sanger-block-alignment" });
               alignEl.createEl("h4", { text: `Alignment vs ${refName}` });
+              if (parsed.untrusted || alignResult.placement?.status === "ambiguous" || alignResult.placement?.status === "unknown") {
+                alignEl.createEl("p", { cls: "molbio-sanger-placement-warning", attr: { role: "alert" },
+                  text: parsed.untrusted ? "Damaged trace. Excluded from evidence."
+                    : sangerPlacementLabel(alignResult.placement, refResult.plasmid.topology === "circular" ? refSeq.length : undefined) + ". Excluded from evidence." });
+              }
               const body = alignEl.createDiv();
               if (readReversed) alignEl.createEl("p", { text: "Reverse read: aligned as its reverse complement." });
               renderAlignment(body, alignResult);

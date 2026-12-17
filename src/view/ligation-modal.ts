@@ -22,7 +22,7 @@ import { inspectSavedEnzymeSets } from "../plasmid/saved-enzyme-sets";
 import { mergeRestrictionEnzymes, restrictionEnzymeNameResolver, sanitizeCustomRestrictionEnzymes } from "../plasmid/custom-restriction-enzymes";
 import { HOST_METHYLATION_PRESETS, digestFragmentFeatureSummary, digestWarningText, hostMethylationPreset, simulateDigest, type DigestEndDetail, type DigestFragment } from "../plasmid/digest";
 import { ligate } from "../plasmid/ligate";
-import { complement } from "../plasmid/bio";
+import { complement, reverseComplement } from "../plasmid/bio";
 import { dnaEndsCompatible } from "../plasmid/dna-end";
 import { plasmidAliasFrontmatter } from "./plasmid-note-aliases";
 import type { Feature, Plasmid } from "../plasmid/types";
@@ -356,20 +356,31 @@ function ligationEndBadgeClass(detail: DigestEndDetail | null | undefined): stri
   return base;
 }
 
-function digestDetailToDnaEnds(side: "left" | "right", detail: DigestEndDetail): Array<Parameters<typeof dnaEndsCompatible>[0]> {
+function digestDetailToDnaEnds(
+  side: "left" | "right",
+  detail: DigestEndDetail,
+  mirrored = false,
+): Array<Parameters<typeof dnaEndsCompatible>[0]> {
   const list = detail.coincidentDetails?.length ? detail.coincidentDetails : [detail];
-  return list.map((item) => ({
-    kind: item.overhangLength === 0 || item.overhangKind === "blunt"
-      ? "blunt"
-      : item.overhangKind === "5prime"
-        ? "sticky-5"
-        : "sticky-3",
-    side,
-    overhangLength: item.overhangLength,
-    overhangSequence: item.overhangSequence,
-    enzymeName: item.enzyme,
-    enzymeFamily: item.typeIIs ? "Type IIS" : "Type II",
-  }));
+  return list.map((item) => {
+    const isBlunt = item.overhangLength === 0 || item.overhangKind === "blunt";
+    const raw = isBlunt ? undefined : (item.topStrandOverhang ?? item.overhangSequence);
+    const oriented = raw && mirrored ? reverseComplement(raw) : raw;
+    const resolved = oriented && /^[ACGT]+$/i.test(oriented) ? oriented.toUpperCase() : undefined;
+    return {
+      kind: isBlunt
+        ? "blunt"
+        : item.overhangKind === "5prime"
+          ? "sticky-5"
+          : "sticky-3",
+      side,
+      overhangLength: item.overhangLength,
+      overhangSequence: resolved,
+      ...(oriented && !resolved ? { overhangPattern: oriented.toUpperCase() } : {}),
+      enzymeName: item.enzyme,
+      enzymeFamily: item.typeIIs ? "Type IIS" : "Type II",
+    };
+  });
 }
 
 function digestDetailsMatch(
@@ -377,9 +388,10 @@ function digestDetailsMatch(
   left: DigestEndDetail,
   rightSide: "left" | "right",
   right: DigestEndDetail,
+  mirrorRight = false,
 ): boolean {
-  const leftEnds = digestDetailToDnaEnds(leftSide, left);
-  const rightEnds = digestDetailToDnaEnds(rightSide, right);
+  const leftEnds = digestDetailToDnaEnds(leftSide, left, false);
+  const rightEnds = digestDetailToDnaEnds(rightSide, right, mirrorRight);
   return leftEnds.some((l) => rightEnds.some((r) => dnaEndsCompatible(l, r)));
 }
 
@@ -390,7 +402,7 @@ function fragmentsLigationCompatible(backbone: DigestFragment, insert: DigestFra
   const i3 = insert.endDetails.threePrime;
   if (!b5 || !b3 || !i5 || !i3) return true;
   const forwardOk = digestDetailsMatch("right", b3, "left", i5) && digestDetailsMatch("right", i3, "left", b5);
-  const reverseOk = digestDetailsMatch("right", b3, "right", i3) && digestDetailsMatch("left", i5, "left", b5);
+  const reverseOk = digestDetailsMatch("right", b3, "left", i3, true) && digestDetailsMatch("left", b5, "right", i5, true);
   return forwardOk || reverseOk;
 }
 

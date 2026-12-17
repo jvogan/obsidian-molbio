@@ -436,13 +436,49 @@ function findGibsonOverlapPrepared(
   };
 }
 
+function circularDnaEquivalent(seqA: string, seqB: string): boolean {
+  if (seqA.length !== seqB.length) return false;
+  if (seqA.length === 0) return true;
+  const doubled = seqA + seqA;
+  if (doubled.includes(seqB)) return true;
+  return doubled.includes(reverseComplement(seqB));
+}
+
+function assembleCircularWithFlipped(
+  upperSeqs: readonly string[],
+  flipIdx: number,
+  minOverlap: number,
+  maxOverlap: number,
+): string | null {
+  const n = upperSeqs.length;
+  const seqs = upperSeqs.map((seq, idx) => (idx === flipIdx ? reverseComplement(seq) : seq));
+  const prefixes = seqs.map((seq) => computeKmpPrefix(seq, seq.length));
+  const overlaps: number[] = [];
+  let assembled = "";
+  for (let i = 0; i < n; i++) {
+    const next = (i + 1) % n;
+    const { overlap } = findGibsonOverlapPrepared(seqs[i], 0, seqs[next], prefixes[next], minOverlap, maxOverlap);
+    if (!overlap) return null;
+    overlaps.push(overlap.length);
+    assembled += seqs[i].slice(0, seqs[i].length - overlap.length);
+  }
+  if (assembled.length === 0) return null;
+  for (let i = 0; i < n; i++) {
+    const prevOverlap = overlaps[(i - 1 + n) % n];
+    const nextOverlap = overlaps[i];
+    if (seqs[i].length > assembled.length || prevOverlap + nextOverlap > seqs[i].length) return null;
+  }
+  return assembled;
+}
+
 /**
  * Ends that can also join outside the listed order, found with the junction
  * rule itself. Each one lets the same mix make a second product (for example
- * A–C–B beside A–B–C). A fragment's end is tested against its own start
- * without its first base, so the whole fragment never matches itself.
- * `maxOverlap` limits the listed junctions only: longer homology anneals at
- * least as well, so any homology of `minOverlap` or more is reported.
+ * A–C–B beside A–B–C, or an inverted insert on dsDNA). A fragment's end is
+ * tested against its own start without its first base, so the whole fragment
+ * never matches itself. `maxOverlap` limits the listed junctions only: longer
+ * homology anneals at least as well, so any homology of `minOverlap` or more
+ * is reported.
  */
 function competingJoins(
   fragments: readonly AssemblyFragment[],
@@ -450,6 +486,7 @@ function competingJoins(
   kmpPrefixes: readonly Uint32Array[],
   minOverlap: number,
   maxOverlap: number,
+  assembledSeq?: string,
 ): AssemblyCompetingJoin[] {
   const joins: AssemblyCompetingJoin[] = [];
   const n = fragments.length;
@@ -474,6 +511,123 @@ function competingJoins(
           overlapLength: found.length,
           message: `The end of ${up.name} can also join ${i === j ? "its own start" : `the start of ${down.name}`} (${found.length} bp overlap${found.length > maxOverlap ? `, which exceeds the maximum of ${maxOverlap} bp` : ""}).`,
         });
+      }
+    }
+  }
+
+  // dsDNA exonuclease chewback exposes complementary single strands at both
+  // ends of every fragment, so inverted junctions (tail-to-tail, head-to-head,
+  // and inverted insert capture) also compete physically with the intended mix.
+  const rcSeqs = upperSeqs.map(reverseComplement);
+  const rcPrefixes = rcSeqs.map((seq) => computeKmpPrefix(seq, seq.length));
+
+  // Check whether flipping any individual fragment yields a genuinely distinct
+  // circular construct (not equivalent by circular rotation or whole-circle RC).
+  const invertedProductReported = new Set<number>();
+  const reportedAltProducts: string[] = [];
+  if (assembledSeq) {
+    for (let idx = 0; idx < n; idx++) {
+      const altProduct = assembleCircularWithFlipped(upperSeqs, idx, minOverlap, Infinity);
+      if (!altProduct || circularDnaEquivalent(assembledSeq, altProduct)) continue;
+      const prevIdx = (idx - 1 + n) % n;
+      const { overlap: leftFound } = findGibsonOverlapPrepared(
+        upperSeqs[prevIdx], 0, rcSeqs[idx], rcPrefixes[idx], minOverlap, Infinity,
+      );
+      const { overlap: rightFound } = findGibsonOverlapPrepared(
+        rcSeqs[idx], 0, upperSeqs[(idx + 1) % n], kmpPrefixes[(idx + 1) % n], minOverlap, Infinity,
+      );
+      if (leftFound && rightFound) {
+        invertedProductReported.add(idx);
+        if (reportedAltProducts.some((prev) => circularDnaEquivalent(prev, altProduct))) {
+          continue;
+        }
+        reportedAltProducts.push(altProduct);
+        const minArm = Math.min(leftFound.length, rightFound.length);
+        joins.push({
+          upstreamIdx: prevIdx,
+          downstreamIdx: idx,
+          overlapLength: minArm,
+          message: `${fragments[idx].name} can also assemble in the reverse-complement orientation between ${fragments[prevIdx].name} and ${fragments[(idx + 1) % n].name} (${leftFound.length} bp / ${rightFound.length} bp overlaps), yielding a distinct product.`,
+        });
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i; j < n; j++) {
+      // Flipping fragment k explains tailTail on {(k-1+n)%n, k} and headHead on {k, (k+1)%n}.
+      const tailTailExplained =
+        (j === (i + 1) % n && invertedProductReported.has(j))
+        || (i === (j + 1) % n && invertedProductReported.has(i));
+      const headHeadExplained =
+        (j === (i + 1) % n && invertedProductReported.has(i))
+        || (i === (j + 1) % n && invertedProductReported.has(j));
+
+      // Tail-to-tail: end(i) aligns to start(RC(j)) (i.e. rc(end(j))).
+      // For i === j, skip offset 0 so an entirely self-complementary fragment
+      // does not trivially match its own full length.
+      if (!tailTailExplained) {
+        const { overlap: tailTail } = findGibsonOverlapPrepared(
+          upperSeqs[i],
+          i === j ? 1 : 0,
+          rcSeqs[j],
+          rcPrefixes[j],
+          minOverlap,
+          Infinity,
+        );
+        if (tailTail) {
+          const selfPalindromic = i === j;
+          const flipTargets = !selfPalindromic && assembledSeq
+            ? (j === (i + 1) % n && i === (j + 1) % n ? [j, i] : j === (i + 1) % n ? [j] : i === (j + 1) % n ? [i] : [])
+            : [];
+          const alreadySameCircle = flipTargets.some((target) => {
+            const alt = assembleCircularWithFlipped(upperSeqs, target, minOverlap, Infinity);
+            return alt !== null && circularDnaEquivalent(assembledSeq!, alt);
+          });
+          if (!alreadySameCircle) {
+            joins.push({
+              upstreamIdx: i,
+              downstreamIdx: j,
+              overlapLength: tailTail.length,
+              message: selfPalindromic
+                ? `The 3' end of ${fragments[i].name} is self-complementary and can dimerize tail-to-tail (${tailTail.length} bp overlap).`
+                : `The 3' end of ${fragments[i].name} can join inverted to the 3' end of ${fragments[j].name} (${tailTail.length} bp overlap${tailTail.length > maxOverlap ? `, which exceeds the maximum of ${maxOverlap} bp` : ""}).`,
+            });
+          }
+        }
+      }
+
+      // Head-to-head: end(RC(i)) (i.e. rc(start(i))) aligns to start(j).
+      // For i === j, skip offset 0 to avoid trivial full-fragment self-matches.
+      if (!headHeadExplained) {
+        const { overlap: headHead } = findGibsonOverlapPrepared(
+          rcSeqs[i],
+          i === j ? 1 : 0,
+          upperSeqs[j],
+          kmpPrefixes[j],
+          minOverlap,
+          Infinity,
+        );
+        if (headHead) {
+          const selfPalindromic = i === j;
+          const flipTargets = !selfPalindromic && assembledSeq
+            ? (j === (i + 1) % n && i === (j + 1) % n ? [i, j] : j === (i + 1) % n ? [i] : i === (j + 1) % n ? [j] : [])
+            : [];
+          const alreadySameCircle = flipTargets.some((target) => {
+            const alt = assembleCircularWithFlipped(upperSeqs, target, minOverlap, Infinity);
+            return alt !== null && circularDnaEquivalent(assembledSeq!, alt);
+          });
+          if (!alreadySameCircle) {
+            joins.push({
+              upstreamIdx: i,
+              downstreamIdx: j,
+              overlapLength: headHead.length,
+              message: selfPalindromic
+                ? `The 5' start of ${fragments[i].name} is self-complementary and can dimerize head-to-head (${headHead.length} bp overlap).`
+                : `The 5' start of ${fragments[i].name} can join inverted to the 5' start of ${fragments[j].name} (${headHead.length} bp overlap${headHead.length > maxOverlap ? `, which exceeds the maximum of ${maxOverlap} bp` : ""}).`,
+            });
+          }
+        }
       }
     }
   }
@@ -852,6 +1006,65 @@ export function assembleFragments(
   // total construct length (the "seam" between last base and base 1).
   junctions[n - 1].position = assembledSeq.length;
 
+  // Report unrepresentable annotations before generic fragment-length geometry
+  // checks so feature-level diagnostics and passing junction metadata remain intact.
+  for (let i = 0; i < n; i++) {
+    const frag = fragments[i];
+    if (frag.features && frag.features.length > 0) {
+      const unrepresentable = frag.features.find(
+        (feature) => feature.end - feature.start + 1 > assembledSeq.length,
+      );
+      if (unrepresentable) {
+        return {
+          ok: false,
+          error:
+            `Feature "${unrepresentable.name}" on fragment ${i + 1} is longer than the ` +
+            `assembled circular construct (${assembledSeq.length} bp) and cannot be remapped without reusing bases.`,
+          junctions,
+          order,
+        };
+      }
+    }
+  }
+
+  // Guard: validate complete circular overlap geometry so no fragment or
+  // claimed homology junction can wrap around and reuse product coordinates.
+  for (let i = 0; i < n; i++) {
+    const fragLen = upperSeqs[i].length;
+    const prevOverlap = rawJunctions[(i - 1 + n) % n]!.length;
+    const nextOverlap = rawJunctions[i]!.length;
+    if (nextOverlap > assembledSeq.length) {
+      return {
+        ok: false,
+        error:
+          `Junction ${i + 1} (${fragments[i].name} → ${fragments[(i + 1) % n].name}) claims a ${nextOverlap} bp overlap, ` +
+          `which exceeds the assembled circular construct length (${assembledSeq.length} bp).`,
+        junctions,
+        order,
+      };
+    }
+    if (fragLen > assembledSeq.length) {
+      return {
+        ok: false,
+        error:
+          `Fragment "${fragments[i].name}" (${fragLen} bp) is longer than the assembled circular construct ` +
+          `(${assembledSeq.length} bp) and cannot fit without reusing product coordinates.`,
+        junctions,
+        order,
+      };
+    }
+    if (prevOverlap + nextOverlap > fragLen) {
+      return {
+        ok: false,
+        error:
+          `Fragment "${fragments[i].name}" (${fragLen} bp) has overlapping 5' (${prevOverlap} bp) and 3' (${nextOverlap} bp) ` +
+          `junction arms whose sum exceeds the fragment length.`,
+        junctions,
+        order,
+      };
+    }
+  }
+
   // Renumber from the requested base before features and warnings read
   // product coordinates, so every coordinate follows the same rotation.
   if (origin) {
@@ -869,19 +1082,6 @@ export function assembleFragments(
   for (let i = 0; i < n; i++) {
     const frag = fragments[i];
     if (frag.features && frag.features.length > 0) {
-      const unrepresentable = frag.features.find(
-        (feature) => feature.end - feature.start + 1 > assembledSeq.length,
-      );
-      if (unrepresentable) {
-        return {
-          ok: false,
-          error:
-            `Feature "${unrepresentable.name}" on fragment ${i + 1} is longer than the ` +
-            `assembled circular construct (${assembledSeq.length} bp) and cannot be remapped without reusing bases.`,
-          junctions,
-          order,
-        };
-      }
       // Features are 1-based relative to the fragment's own sequence.
       // Trailing homology-arm bases survive as the identical prefix of the
       // downstream fragment, so annotations map through the junction rather
@@ -911,7 +1111,7 @@ export function assembleFragments(
     sequence: assembledSeq,
   };
 
-  const competing = mode === "gibson" ? competingJoins(fragments, upperSeqs, kmpPrefixes, minOverlap, maxOverlap) : [];
+  const competing = mode === "gibson" ? competingJoins(fragments, upperSeqs, kmpPrefixes, minOverlap, maxOverlap, assembledSeq) : [];
   return {
     ok: true,
     plasmid: sanitizeRetainedGenBankTranslations(newPlasmid),

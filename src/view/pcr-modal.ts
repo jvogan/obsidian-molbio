@@ -2606,13 +2606,17 @@ export class PcrModal extends MolBioModal {
     }
     try {
       const template = this.currentTemplate;
-      const binding = template ? findPcrPrimerBindings(template, sequence, direction, this.maxMismatchesValue)[0] : undefined;
+      const bindings = template ? findPcrPrimerBindings(template, sequence, direction, this.maxMismatchesValue) : [];
+      const fallbackTm = this.primerAnnealingTms?.[direction];
+      const binding = (fallbackTm !== undefined
+        ? bindings.find((entry) => Math.abs(entry.tm - fallbackTm) < 1e-6)
+        : undefined) ?? bindings[0];
       const session = this.captureModalSession();
       new SaveToLibraryDialog(this.app, sequence, primerLibraryTm(sequence), primerLibraryGc(sequence), direction, onSaved, {
         suggestedName: suggestedPcrPrimerName(this.primerTargetName(), sequence, direction === "forward" ? "F" : "R"),
         receiptHost: () => this.isModalSessionCurrent(session) ? this.contentEl : null,
         onOpenLibrary: () => { if (this.isModalSessionCurrent(session)) this.closeNow(); },
-        annealingTm: this.primerAnnealingTms?.[direction],
+        annealingTm: binding ? binding.tm : fallbackTm,
         tail: binding?.tail,
         templatePath: this.availablePlasmids[this.selectedPlasmidIdx]?.path,
       }).open();

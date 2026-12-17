@@ -152,10 +152,25 @@ async function renderMsaBlockInner(source: string, el: HTMLElement, ctx: Markdow
   meta.createSpan({ text: ` | tree ${treeKind}${backend ? ` | ${backend}` : ""}` });
 
   const adjustedLines = adjustments
-    .filter((adj): adj is { name: string; orientation?: string; rotation?: number } =>
-      Boolean(adj && typeof adj.name === "string" && (adj.orientation === "reverse-complement" || (Number.isInteger(adj.rotation) && (adj.rotation as number) > 0))),
-    )
-    .map((adj) => `${adj.name}: ${adj.orientation === "reverse-complement" ? "reverse complement" : "as supplied"}${adj.rotation ? `; rotated ${adj.rotation.toLocaleString("en-US")} bp` : ""}`);
+    .filter((adj): adj is {
+      name: string;
+      orientation?: string;
+      rotation?: number;
+      orientationUndecided?: boolean;
+      placementAmbiguous?: boolean;
+      rotationAmbiguous?: boolean;
+    } => Boolean(adj && typeof adj.name === "string" && (
+      adj.orientation === "reverse-complement"
+      || (Number.isInteger(adj.rotation) && (adj.rotation as number) > 0)
+      || adj.orientationUndecided === true
+      || adj.placementAmbiguous === true
+      || adj.rotationAmbiguous === true
+    )))
+    .map((adj) => `${adj.name}: ${adj.orientation === "reverse-complement" ? "reverse complement" : "as supplied"}`
+      + (adj.orientationUndecided ? "; automatic orientation undecided" : "")
+      + (adj.placementAmbiguous ? "; multiple equivalent fragment placements" : "")
+      + (adj.rotationAmbiguous ? "; multiple equivalent circular origins" : "")
+      + (adj.rotation ? `; rotated ${adj.rotation.toLocaleString("en-US")} bp` : ""));
   if (adjustedLines.length > 0) {
     root.createDiv({
       cls: "molbio-msa-input-adjustment",

@@ -46,19 +46,22 @@ export function buildTraceReviewDocument(input: TraceReviewDocumentInput): Sange
   const calls = input.parsed.baseCalls.slice(input.range.start, input.range.end);
   const readSequence = calls.map((call) => call.base.toUpperCase()).join("");
   const template: SangerTemplate = {
+    templateSource: input.referenceSource?.kind === "binary" ? "read" : "vault",
     name: input.referenceName,
     sequence,
     topology: input.reference.topology === "circular" ? "circular" : "linear",
     features: (input.reference.features ?? []).map((feature) => ({
+      id: feature.id,
       name: feature.name,
       start: feature.start,
       end: feature.end,
-      strand: feature.strand === -1 ? -1 : 1,
+      strand: feature.strand ?? 0,
       kind: String(feature.type ?? "misc_feature"),
       notes: feature.notes,
     })),
     sourcePath: input.referencePath,
     sourceRevision: input.referenceSource,
+    signalFingerprint: input.referenceSource?.signalFingerprint,
   };
   const a = input.alignment;
   const alignedReadSequence = input.readReversed ? reverseComplement(readSequence) : readSequence;
@@ -79,6 +82,7 @@ export function buildTraceReviewDocument(input: TraceReviewDocumentInput): Sange
     sequence: readSequence,
     quality: calls.map((call) => call.quality),
     trace: input.parsed,
+    signalFingerprint: input.parsed.signalFingerprint,
     sourcePath: input.tracePath,
     sourceRevision: input.traceSource,
     strand: input.readReversed ? -1 : 1,
@@ -90,6 +94,7 @@ export function buildTraceReviewDocument(input: TraceReviewDocumentInput): Sange
   };
   const options = defaultSangerMSAOptions();
   read.alignment = applyReadCoverage(read.alignment, read, template);
+  read.strand = read.alignment.readReversed ? -1 : 1;
   // One read: its consensus repeats the read, and it is already trimmed,
   // oriented and aligned by the review.
   options.showConsensus = false;

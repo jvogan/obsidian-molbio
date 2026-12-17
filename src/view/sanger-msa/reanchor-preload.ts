@@ -29,6 +29,7 @@ export function mapDocReadsToPreload(reads: SangerRead[]): ReanchorPreloadItem[]
       type,
       sourceLabel: r.sourcePath ?? r.name,
       sourceRevision: r.sourceRevision,
+      ab1Result: r.trace ?? undefined,
       manualStrand: r.manualStrand ?? null,
       layout: {
         manualOffset: r.manualOffset ?? null,

@@ -82,7 +82,7 @@ import { buildNotebookEvidenceMatrix, evidenceGapReasons } from "../notebook-evi
 import { checkNotebookAlignments, checkNotebookDirectReviews, NotebookEvidenceModal, renderEvidenceSummary, watchEvidenceFiles, type DirectReviewCheck, type NotebookEvidenceNote } from "./notebook-evidence";
 import { redrawKeepingFocus } from "./redraw-focus";
 import { isResearchFrontmatterPrivate, isResearchNoteKind, type ResearchArtifact, type ResearchObject, type ResearchObjectLink } from "../notebook-research";
-import { setMolBioNotePrivacy, readMolBioFrontmatterRecord, readMsaVerificationSnapshot, msaReviewState, msaReviewVerdict, MSA_REVIEW_NO_VERDICT_LABEL, MSA_BUILT_NOT_REVIEWED_LABEL, type SangerReviewEvidenceHashes } from "../vault-metadata";
+import { setMolBioNotePrivacy, readMolBioFrontmatterRecord, readMsaReviewSnapshots, msaReviewState, msaReviewVerdict, MSA_REVIEW_NO_VERDICT_LABEL, MSA_BUILT_NOT_REVIEWED_LABEL, type SangerReviewEvidenceHashes } from "../vault-metadata";
 import { sangerReferenceFingerprints } from "./sanger-msa/sanger-msa-document";
 import { MolBioModal } from "./molbio-modal";
 import { attachFileRowConventions, NOTEBOOK_HOME_FILE_MENU_SOURCE, openFileFromEvent, showFileMenu } from "./file-row-conventions";
@@ -1454,7 +1454,7 @@ export class NotebookIndexModal extends MolBioModal {
     for (const file of reviewFiles) {
       const frontmatter = entryByPath.get(file.path)?.frontmatter ?? undefined;
       for (const path of savedAlignmentPaths(this.app, file, frontmatter, checks.forward.get(file.path))) checks.pending.add(path);
-      if (readMsaVerificationSnapshot(this.app, file)?.evidenceHash) checks.pending.add(file.path);
+      if (readMsaReviewSnapshots(this.app, file).some(snapshot => !!snapshot.evidenceHash)) checks.pending.add(file.path);
       const direct = frontmatter ?? this.app.metadataCache.getFileCache(file)?.frontmatter;
       if (savedDirectReview(direct)) {
         checks.directPending.add(file.path);
@@ -1704,7 +1704,7 @@ export class NotebookIndexModal extends MolBioModal {
   private prepareRows(rows: NotebookRow[]): NotebookRow[] {
     const context = notebookEntryReviewContext(rows);
     const referencedTracePaths = new Set(rows.flatMap((row) => row.file
-      ? readMsaVerificationSnapshot(this.app, row.file)?.reviewedSources?.map((source) => source.path) ?? []
+      ? readMsaReviewSnapshots(this.app, row.file).flatMap(snapshot => snapshot.reviewedSources?.map(source => source.path) ?? [])
       : []));
     const pathLookup = buildPathLookup(this.app, context.knownNotePaths);
     const lineageDepths = computeMolBioLineageDepths(rows.map((row) => ({

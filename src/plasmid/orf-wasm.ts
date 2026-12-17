@@ -18,6 +18,7 @@
  * exactly matches the TS findOrfs() output.
  */
 
+import { getGeneticCode } from "./genetic-code";
 import type { Orf } from "./bio";
 import { translate, reverseComplement } from "./bio";
 import { decodeEmbeddedWasm, type EmbeddedWasmSource } from "../util/embedded-wasm";
@@ -26,6 +27,9 @@ import { decodeEmbeddedWasm, type EmbeddedWasmSource } from "../util/embedded-wa
 
 interface OrfWasmGlue {
   initSync(opts: { module: Uint8Array }): unknown;
+  find_orfs_with_stops?(
+    sequence: string, isCircular: boolean, minLengthNt: number, altStartsJson: string, stopsJson: string,
+  ): Uint8Array;
   find_orfs_binary(
     sequence: string,
     is_circular: boolean,
@@ -128,6 +132,8 @@ export async function scanWithWasm(
   isCircular: boolean,
   minAa: number,
   altStarts: string[] = [],
+  geneticCode = 1,
+  budget?: { maxResults?: number; maxTotalProteinAa?: number },
 ): Promise<Orf[]> {
   if (!Number.isSafeInteger(minAa) || minAa < 1 || minAa > Math.floor(0xffffffff / 3)) {
     throw new Error(
@@ -147,7 +153,12 @@ export async function scanWithWasm(
   const altStartsJson = JSON.stringify(altStarts);
 
   try {
-    const buf = glue.find_orfs_binary(upper, isCircular, minLengthNt, altStartsJson);
+    const standardStops = geneticCode === 1 || geneticCode === 11;
+    if (!standardStops && !glue.find_orfs_with_stops) throw new Error("WASM ORF scanner lacks genetic code support");
+    const buf = standardStops
+      ? glue.find_orfs_binary(upper, isCircular, minLengthNt, altStartsJson)
+      : glue.find_orfs_with_stops!(upper, isCircular, minLengthNt, altStartsJson,
+        JSON.stringify(getGeneticCode(geneticCode).stopCodons));
 
     // Decode compact binary format:
     //   [0..4)    u32 LE  — N (number of ORFs)
@@ -170,6 +181,18 @@ export async function scanWithWasm(
     }
 
     if (n === 0) return [];
+    if (budget?.maxResults !== undefined && n > budget.maxResults) {
+      throw new Error(`ORF scan produced too many results (${n}; max ${budget.maxResults}).`);
+    }
+    if (budget?.maxTotalProteinAa !== undefined) {
+      let totalProteinAa = 0;
+      for (let i = 0; i < n; i++) {
+        totalProteinAa += view.getUint32(4 + i * 14 + 10, true);
+        if (totalProteinAa > budget.maxTotalProteinAa) {
+          throw new Error(`ORF scan produced too much protein sequence (max ${budget.maxTotalProteinAa} aa).`);
+        }
+      }
+    }
 
     const len = upper.length;
     const scanSeq = isCircular ? upper + upper : upper;
@@ -220,6 +243,7 @@ export async function scanWithWasm(
         isCircular,
         lengthAa,
         initiatorMet,
+        geneticCode,
       );
       if (protein.length !== lengthAa) {
         throw new Error(
@@ -227,11 +251,15 @@ export async function scanWithWasm(
         );
       }
 
-      orfs[i] = { start, end, strand, frame, lengthAa, protein };
+      orfs[i] = { start, end, strand, frame, lengthAa, protein,
+        ...(protein.includes("X") ? { hasUnresolvedCodons: true as const } : {}) };
     }
 
     return orfs;
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith("ORF scan produced")) {
+      throw err;
+    }
     // A trapped scan or malformed buffer may leave the shared WASM instance in
     // an unknown state. Reset the lazy runtime so the caller can use the TS
     // fallback now and a later request can retry initialization safely.
@@ -262,6 +290,7 @@ function computeProtein(
   isCircular: boolean,
   lengthAa: number,
   initiatorMet: boolean,
+  geneticCode: number,
 ): string {
   const applyInitiator = (protein: string): string =>
     initiatorMet && protein.length > 0 && protein.charCodeAt(0) !== 77
@@ -285,7 +314,7 @@ function computeProtein(
       const stopEnd = end + len - 1;  // position in doubled seq (0-based end of stop)
       cds = scanSeq.slice(s0, stopEnd - 2);
     }
-    let protein = translate(cds, { frame: 0 });
+    let protein = translate(cds, { frame: 0, geneticCode });
 
     // Sanity-fallback: the `start <= end` heuristic mis-classifies forward-strand
     // wrap ORFs whose coords were already normalized to [1..len] by the Rust
@@ -297,7 +326,7 @@ function computeProtein(
       const s0 = start - 1;
       const stopEnd = end + len - 1;
       const wrapCds = scanSeq.slice(s0, stopEnd - 2);
-      const wrapProtein = translate(wrapCds, { frame: 0 });
+      const wrapProtein = translate(wrapCds, { frame: 0, geneticCode });
       if (wrapProtein.length === lengthAa) {
         protein = wrapProtein;
       } else {
@@ -329,18 +358,17 @@ function computeProtein(
 
     // CDS on RC strand: from rcStart0 to (rcStopEnd1 - 3) exclusive.
     const cds = rc.slice(rcStart0, rcStopEnd1 - 3);
-    let protein = translate(cds, { frame: 0 });
+    let protein = translate(cds, { frame: 0, geneticCode });
 
-    // Sanity-fallback: mirrors the forward-strand fix above. If the
-    // start <= end heuristic mis-classified a wrap ORF (coords pre-normalized
-    // by Rust), retry via the doubled-sequence wrap path before giving up.
+    // If the linear start <= end check misses a circular wrap ORF whose
+    // coordinates were normalized modulo len, retry on the doubled RC buffer.
     if (isCircular && protein.length !== lengthAa) {
       const doubledEnd = end + len;
       const wrapRcStart0 = scanLen - doubledEnd;
       const wrapRcStopEnd1 = scanLen - start + 1;
       if (wrapRcStart0 >= 0 && wrapRcStopEnd1 - 3 <= rc.length) {
         const wrapCds = rc.slice(wrapRcStart0, wrapRcStopEnd1 - 3);
-        const wrapProtein = translate(wrapCds, { frame: 0 });
+        const wrapProtein = translate(wrapCds, { frame: 0, geneticCode });
         if (wrapProtein.length === lengthAa) {
           return applyInitiator(wrapProtein);
         }

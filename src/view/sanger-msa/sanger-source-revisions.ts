@@ -1,8 +1,6 @@
 import { TFile, type App } from "obsidian";
-import {
-  captureSangerSourceRevision,
-  type SangerSourceRevision,
-} from "../../plasmid/sanger-source-revision";
+import type { SangerSourceRevision } from "../../plasmid/sanger-source-revision";
+import { computeVaultBinaryRevision, computeVaultRevision } from "../../vault-revision";
 
 export class SangerVerificationSourcesChangedError extends Error {
   constructor(public readonly path: string) {
@@ -54,7 +52,7 @@ export async function assertSangerSourceRevisions(
     if (
       !unchangedStat()
       || app.vault.getAbstractFileByPath(snapshot.path) !== file
-      || captureSangerSourceRevision(snapshot.path, source, file.stat).revision !== snapshot.revision
+      || (typeof source === "string" ? computeVaultRevision(source) : computeVaultBinaryRevision(source)) !== snapshot.revision
     ) {
       throw new SangerVerificationSourcesChangedError(snapshot.path);
     }

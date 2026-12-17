@@ -1390,7 +1390,8 @@ export function plasmidToGenBank(
   // Restore years below 100, which the date parser otherwise maps to 19xx/20xx.
   importedDate.setFullYear(+retainedDate.slice(7));
   // NCBI §3.4.4: require a listed division and an exact calendar-date round trip.
-  const unchanged = !!plasmid.sequence && !!identity?.dnaSha256 && identity.dnaSha256 === sha256HexFromString(plasmid.sequence)
+  const sameDna = !!plasmid.sequence && !!identity?.dnaSha256 && identity.dnaSha256 === sha256HexFromString(plasmid.sequence.toUpperCase());
+  const unchanged = sameDna
     && /^(PRI|ROD|MAM|VRT|INV|PLN|BCT|VRL|PHG|SYN|UNA|EST|PAT|STS|GSS|HTG|HTC|ENV|CON|TSA)$/.test(identity.division ?? "")
     && retainedDate.length === 11 && +retainedDate.slice(7) > 0 && formatDate(importedDate) === retainedDate;
   const division = unchanged ? identity.division : "SYN";
@@ -1409,8 +1410,16 @@ export function plasmidToGenBank(
   const accessions = !options.accession && accession !== "." && plasmid.genbank?.accession
     ? plasmid.genbank.accession.trim().split(/\s+/).filter(token => !internalId.test(token)).map(token => token === "." ? token : normalizeGenBankAccession(token)).join(" ") : accession;
   lines.push(`ACCESSION   ${accessions}`);
-  const version = !options.accession && !internalId.test(plasmid.genbank?.version ?? "") && plasmid.genbank?.version;
-  if (accession !== ".") lines.push(`VERSION     ${version ? normalizeGenBankHeaderText(version, "VERSION") : `${accession}.1`}`);
+  const sameAccession = !options.accession || accession === retainedAccession;
+  const version = sameAccession && !internalId.test(plasmid.genbank?.version ?? "") && plasmid.genbank?.version;
+  // A sequence version identifies specific deposited DNA. Keep the parent
+  // accession for provenance without inventing a .1 version for an edited
+  // derivative or a reimported versionless record.
+  const changedParent = Boolean(identity?.dnaSha256 && !sameDna && sameAccession);
+  const importedWithoutVersion = Boolean(plasmid.genbank && !version && sameAccession);
+  if (accession !== "." && !changedParent && !importedWithoutVersion) {
+    lines.push(`VERSION     ${version ? normalizeGenBankHeaderText(version, "VERSION") : `${accession}.1`}`);
+  }
   if (plasmid.genbank?.source) lines.push(`SOURCE      ${normalizeGenBankHeaderText(plasmid.genbank.source, "SOURCE")}`);
   if (plasmid.genbank?.organism) {
     lines.push(`  ORGANISM  ${normalizeGenBankHeaderText(plasmid.genbank.organism, "ORGANISM")}`);
@@ -1595,14 +1604,16 @@ export function plasmidToGenBank(
       }).join(",")})`;
       if (feature.strand === -1) location = `complement(${location})`;
       lines.push(("     " + feature.key).padEnd(21) + location);
-      const malformedCds = feature.key.toLowerCase() === "cds"
-        && feature.qualifiers.some(([key]) => key.toLowerCase() === "molbio_malformed_qualifier");
+      const claimsProtein = feature.key.toLowerCase() === "cds"
+        && feature.qualifiers.some(([key]) => ["translation", "protein_id"].includes(key.toLowerCase()));
+      // Check the ordered, strand-aware join against the retained claims.
+      // Keep the import intact so the original record remains recoverable.
+      const translated = claimsProtein ? translateMultipartFeature(plasmid, feature, { bindingVerified: true }) : undefined;
+      const quarantine = translated && (!translated.ok || !translated.protein.replace(/\*$/, "")
+        || !translated.protein.endsWith("*")
+        || translated.protein.slice(0, -1).includes("*"));
       for (const [key, value, kind] of feature.qualifiers) {
-        // Match ordinary-CDS export quarantine: an unterminated qualifier
-        // leaves the protein interpretation unresolved, so do not promote a
-        // retained fragment into an active protein or identity claim for
-        // downstream GenBank readers. The private malformed marker remains.
-        if (malformedCds && ["translation", "protein_id"].includes(key.toLowerCase())) continue;
+        if (quarantine && ["translation", "protein_id"].includes(key.toLowerCase())) continue;
         lines.push(formatQualifierLine(key, value, kind));
       }
       lines.push(formatQualifierLine("molbio_id", feature.id));

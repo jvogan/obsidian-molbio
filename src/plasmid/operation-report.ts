@@ -26,6 +26,7 @@ import {
   normalizeResearchFrontmatterKey,
   RESEARCH_PRIVACY_FRONTMATTER_KEYS,
 } from "../notebook-research";
+import { alignmentPlacement, sangerPlacementLabel, type SangerPlacementAssessment } from "./sanger-alignment-policy";
 import type { AlignmentResult } from "./align";
 import { normalizeResultSourceRevision, type ResultSourceRevision } from "../result-source-revision";
 import {
@@ -35,7 +36,7 @@ import {
   verificationIdentityPercent,
   type MolBioVerificationRecord,
   type SangerDifferenceDecision,
-  type SangerReviewedSpan,
+  type SangerReviewedSpan, type SangerReviewedFeature,
 } from "./identity";
 import type {
   ProteinCdsResult,
@@ -135,6 +136,10 @@ export interface SangerVerificationReportInput {
   alignment: AlignmentResult;
   quality?: readonly number[];
   measuredTrace?: boolean;
+  untrusted?: boolean;
+  placement?: SangerPlacementAssessment;
+  rawReadLength?: number;
+  trimmedReadLength?: number;
   readLength?: number;
   referenceLength?: number;
   readOffset?: number;
@@ -157,6 +162,7 @@ export interface SangerVerificationReportInput {
   proteinConsequence?: ProteinConsequenceReport | null;
   reviewedSpan?: SangerReviewedSpan | null;
   reviewedSpanLabel?: string;
+  reviewedFeature?: SangerReviewedFeature;
   differenceDecisions?: readonly SangerDifferenceDecision[];
 }
 
@@ -209,9 +215,13 @@ export function buildSangerVerificationReport(
   input: SangerVerificationReportInput,
 ): SangerVerificationReportBuildResult {
   const proteinConsequence = normalizeProteinConsequenceReport(input.proteinConsequence);
+  const placement = alignmentPlacement(input.alignment, input.placement);
   const verification = summarizeVerification(input.alignment, {
     quality: input.quality,
-    measuredTrace: input.measuredTrace,
+    measuredTrace: input.measuredTrace && !input.untrusted,
+    placement,
+    rawReadLength: input.rawReadLength,
+    trimmedReadLength: input.trimmedReadLength,
     readReversed: input.readReversed,
     traceFile: input.traceFile,
     traceSample: input.traceSample,
@@ -227,6 +237,7 @@ export function buildSangerVerificationReport(
     proteinConsequence,
     reviewedSpan: input.reviewedSpan,
     reviewedSpanLabel: input.reviewedSpanLabel,
+    reviewedFeature: input.reviewedFeature,
     differenceDecisions: input.differenceDecisions,
   });
   if (input.readReversed && verification.reviewedScope) {
@@ -238,6 +249,7 @@ export function buildSangerVerificationReport(
     };
     verification.summary = `${verification.summary ?? ""} | Read aligned as its reverse complement`;
   }
+  const placementText = sangerPlacementLabel(placement, input.referenceTopology === "circular" ? input.referenceLength : undefined);
   const identityPercent = verificationIdentityPercent(verification);
   const mutationCount = (verification.mismatches ?? 0)
     + (verification.insertions ?? 0)
@@ -309,6 +321,7 @@ export function buildSangerVerificationReport(
     ],
     outputs: [
       { label: "Verification status", value: verification.status },
+      ...(placement ? [{ label: "Placement", value: placementText }] : []),
       ...(verification.reviewedSpan || verification.differenceDecisions
         ? [{ label: "Verdict", value: verification.verdict ?? verification.status }] : []),
       ...(verification.reviewedSpan
@@ -333,6 +346,8 @@ export function buildSangerVerificationReport(
       },
     ],
     warnings: [
+      ...(input.untrusted ? ["Damaged trace excluded from verification."] : []),
+      ...(placement?.status === "ambiguous" || placement?.status === "unknown" ? [placementText] : []),
       ...(mutationCount > 0
         ? [`Detected ${mutationCount} sequence difference${mutationCount === 1 ? "" : "s"}.`]
         : []),

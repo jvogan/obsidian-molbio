@@ -70,6 +70,7 @@ import { locatePlasmidBlock, readPlasmidSequenceContext, yamlParseSource } from 
 import { reverseComplement, translate } from "./plasmid/bio";
 import { readCloningNoteMetadata, readStoredCloningNoteMetadata, writeCloningNoteMetadata } from "./cloning-note-metadata";
 import { portableSavedDigestFragmentRecord, readSavedDigestFragment } from "./plasmid/digest-handoff";
+import { SANGER_SOURCE_FIELDS as REVIEW_SOURCE_FIELDS } from "./plasmid/sanger-source-revision";
 import type { AbifArtifactAttestation } from "./plasmid/ab1-attest";
 import { portableSourcePathReason } from "./portable-path";
 import { isAlias, isMap, isScalar, isSeq, parseDocument } from "./plasmid/yaml-browser";
@@ -3037,7 +3038,7 @@ function unsafeStructuredEvidenceError(sourcePath: string): NotebookExportPrivac
 }
 
 const REVIEW_SOURCE_PREFIXES = ["molbio-verification-", "molbio-msa-review-"] as const;
-const REVIEW_SOURCE_FIELDS = ["path", "kind", "revision", "mtime", "size"] as const;
+const REVIEW_SOURCE_KEYS: ReadonlySet<string> = new Set(REVIEW_SOURCE_FIELDS);
 
 function assertReviewedSourceEvidencePublic(
   source: string,
@@ -3046,8 +3047,35 @@ function assertReviewedSourceEvidencePublic(
   resolveLinkpath?: NotebookExportLinkpathResolver,
   captured = parseSourceFrontmatter(source),
 ): void {
-  visitNotebookExportReviewedSources(source, sourcePath,
-    path => assertReviewSourceIsIncluded(path, sourcePath, privateReferences, resolveLinkpath), captured);
+  const check = (path: string) => assertReviewSourceIsIncluded(path, sourcePath, privateReferences, resolveLinkpath);
+  const fm = captured.frontmatter;
+  if (fm) {
+    const trace = fm["molbio-verification-trace"];
+    if (trace != null && typeof trace !== "string") throw malformedReviewEvidenceError(sourcePath);
+    let hasReview = false;
+    for (const key of Object.keys(fm)) {
+      if (!key.startsWith("molbio-msa-review-")) continue;
+      hasReview = true;
+      if (/^molbio-msa-review-block-.*-(?:reference-path|reviewed-sources|source-.*)$/.test(key)
+        && !/^molbio-msa-review-block-[1-9]\d*-/.test(key)) throw malformedReviewEvidenceError(sourcePath);
+      if (/^molbio-msa-review-block-\d+-reference-path$/.test(key)) {
+        const reference = fm[key];
+        if (typeof reference !== "string" || !reference.trim()) throw malformedReviewEvidenceError(sourcePath);
+        check(reference);
+      }
+    }
+    if (hasReview) {
+      for (const key of KEYS_BY_KIND["built-against"]) {
+        const value = fm[key];
+        for (const item of Array.isArray(value) ? value : [value]) {
+          if (item == null) continue;
+          if (typeof item !== "string") throw malformedReviewEvidenceError(sourcePath);
+          check(item);
+        }
+      }
+    }
+  }
+  visitNotebookExportReviewedSources(source, sourcePath, check, captured, "public");
 }
 
 export function visitNotebookExportReviewedSources(
@@ -3055,6 +3083,7 @@ export function visitNotebookExportReviewedSources(
   sourcePath: string,
   visit: (path: string, kind: "text" | "binary", revision?: string, size?: number) => void,
   captured = parseSourceFrontmatter(source),
+  scope: "index" | "public" = "index",
 ): void {
   if (captured.present && !captured.frontmatter) {
     // The public projection reports the general frontmatter error separately.
@@ -3064,8 +3093,9 @@ export function visitNotebookExportReviewedSources(
   if (frontmatter) {
     const trace = frontmatter["molbio-verification-trace"];
     if (typeof trace === "string" && trace.trim()) visit(trace, "binary");
-    for (const prefix of REVIEW_SOURCE_PREFIXES) {
-      assertFlatOrLegacyReviewSources(frontmatter, prefix, sourcePath, visit);
+    const blockPrefixes = Object.keys(frontmatter).flatMap(key => /^molbio-msa-review-block-\d+-/.exec(key)?.[0] ?? []);
+    for (const prefix of new Set([...REVIEW_SOURCE_PREFIXES, ...blockPrefixes])) {
+      assertFlatOrLegacyReviewSources(frontmatter, prefix, sourcePath, visit, scope);
     }
     for (const key of MSA_VERIFICATION_SNAPSHOT_KEYS) {
       const snapshot = frontmatter[key];
@@ -3073,10 +3103,13 @@ export function visitNotebookExportReviewedSources(
       if (typeof snapshot === "string" && key === "molbio-msa-verification-snapshot"
         && /^\d+ reads?$/i.test(snapshot.trim())) continue;
       if (!isRecord(snapshot)) throw malformedReviewEvidenceError(sourcePath);
-      const records = snapshot["reviewed-sources"]
-        ?? snapshot.reviewedSources
-        ?? snapshot.reviewed_sources;
-      if (records !== undefined) assertReviewSourceRecords(records, sourcePath, visit);
+      // An index can use the first recognized spelling. A public copy includes every spelling.
+      const records = [snapshot["reviewed-sources"], snapshot.reviewedSources, snapshot.reviewed_sources];
+      for (const value of records) {
+        if (value == null) continue;
+        assertReviewSourceRecords(value, sourcePath, visit, scope);
+        if (scope === "index") break;
+      }
     }
   }
   assertReviewSourceBodyPublic(source, sourcePath, visit);
@@ -3087,31 +3120,32 @@ function assertFlatOrLegacyReviewSources(
   prefix: string,
   sourcePath: string,
   visit: (path: string, kind: "text" | "binary", revision?: string, size?: number) => void,
+  scope: "index" | "public",
 ): void {
   const countKey = `${prefix}reviewed-sources`;
   const raw = frontmatter[countKey];
-  const indexed = Object.keys(frontmatter).flatMap((key) => {
-    const match = key.match(new RegExp(`^${escapeRegExp(prefix)}source-(\\d+)-`));
-    return match ? [Number(match[1])] : [];
-  });
-  if (Object.keys(frontmatter).some((key) => key.startsWith(`${prefix}source-`)
-    && !new RegExp(`^${escapeRegExp(prefix)}source-\\d+-(?:${REVIEW_SOURCE_FIELDS.join("|")})$`).test(key))) {
-    throw malformedReviewEvidenceError(sourcePath);
+  const sourcePrefix = prefix + "source-";
+  const indexed = new Set<number>();
+  for (const key of Object.keys(frontmatter)) {
+    if (!key.startsWith(sourcePrefix)) continue;
+    // An alias such as source-01-path must not hide a second value behind source-1-path.
+    const match = /^(\d+)-(.+)$/.exec(key.slice(sourcePrefix.length));
+    if (!match || !REVIEW_SOURCE_KEYS.has(match[2])) throw malformedReviewEvidenceError(sourcePath);
+    if (scope === "public" && match[1].startsWith("0")) throw malformedReviewEvidenceError(sourcePath);
+    indexed.add(Number(match[1]));
   }
   if (Array.isArray(raw)) {
-    if (indexed.length > 0) throw malformedReviewEvidenceError(sourcePath);
-    assertReviewSourceRecords(raw, sourcePath, visit);
+    if (indexed.size > 0) throw malformedReviewEvidenceError(sourcePath);
+    assertReviewSourceRecords(raw, sourcePath, visit, scope);
     return;
   }
   if (raw === undefined) {
-    if (indexed.length > 0) throw malformedReviewEvidenceError(sourcePath);
+    if (indexed.size > 0) throw malformedReviewEvidenceError(sourcePath);
     return;
   }
   if (!Number.isSafeInteger(raw) || (raw as number) < 0) throw malformedReviewEvidenceError(sourcePath);
   const count = raw as number;
-  const uniqueIndexes = [...new Set(indexed)];
-  if (uniqueIndexes.length !== count
-    || uniqueIndexes.some((index) => index < 1 || index > count)) {
+  if (indexed.size !== count || [...indexed].some(index => index < 1 || index > count)) {
     throw malformedReviewEvidenceError(sourcePath);
   }
   for (let index = 1; index <= count; index++) {
@@ -3128,10 +3162,14 @@ function assertReviewSourceRecords(
   value: unknown,
   sourcePath: string,
   visit: (path: string, kind: "text" | "binary", revision?: string, size?: number) => void,
+  scope: "index" | "public",
 ): void {
   if (!Array.isArray(value)) throw malformedReviewEvidenceError(sourcePath);
   for (const raw of value) {
     if (!isReviewSourceRecord(raw)) throw malformedReviewEvidenceError(sourcePath);
+    if (scope === "public" && Object.keys(raw).some(key => !REVIEW_SOURCE_KEYS.has(key))) {
+      throw malformedReviewEvidenceError(sourcePath);
+    }
     visit(raw.path, raw.kind, raw.revision, raw.size);
   }
 }
@@ -3149,6 +3187,13 @@ function isReviewSourceRecord(value: unknown): value is ReviewedSourceFact {
   return typeof value.path === "string" && value.path.trim().length > 0
     && (value.kind === "text" || value.kind === "binary")
     && isVaultRevision(value.revision)
+    && (value.signalFingerprint === undefined || (value.kind === "binary" && isVaultRevision(value.signalFingerprint)))
+    && (value.untrusted === undefined || (value.kind === "binary" && typeof value.untrusted === "boolean"))
+    && (value.participation === undefined || (typeof value.participation === "string"
+      && /^(evidence|outside-span|weak|unaligned|ambiguous|hidden|non-evidence|duplicate)$/.test(value.participation)))
+    && (value.placementLabel === undefined || (typeof value.placementLabel === "string"
+      && /^Ambiguous placement( · competing locus \d+\.\.\d+ \((?:− reverse|\+ forward)\))?$/.test(value.placementLabel)))
+    && [value.alignedIdentity, value.coverage].every(v => v === undefined || (typeof v === "number" && v >= 0 && v <= 100))
     && typeof value.mtime === "number" && Number.isFinite(value.mtime)
     && Number.isSafeInteger(value.size) && (value.size as number) >= 0;
 }
@@ -3159,6 +3204,10 @@ function assertReviewSourceIsIncluded(
   privateReferences: readonly NotebookExportPrivateReference[],
   resolveLinkpath?: NotebookExportLinkpathResolver,
 ): void {
+  if (portableSourcePathReason(path)
+    || (path.includes("[") && extractNotebookReferenceTargets(path).some(target => portableSourcePathReason(target)))) {
+    throw malformedReviewEvidenceError(sourcePath);
+  }
   const target = privateReferenceTarget(path, privateReferences, sourcePath, resolveLinkpath, true);
   if (target) throw privateReferenceError(sourcePath, target);
 }

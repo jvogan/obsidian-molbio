@@ -1,6 +1,6 @@
 import { readFirstString, readStringList } from "./graph-frontmatter-values";
 import { noteReferencePath, type NoteReferenceLookup } from "./note-references";
-import { isVerifiedMsaReview, type SangerReviewEvidenceHashes } from "./vault-metadata";
+import { isVerifiedMsaReview, msaReviewRecords, type SangerReviewEvidenceHashes } from "./vault-metadata";
 import { readCloningNoteMetadata } from "./cloning-note-metadata";
 /**
  * connections-vault-facts.ts — Shared vault scanner that collects every input
@@ -517,15 +517,10 @@ export function findReverseVerificationLinks(
       | Record<string, unknown>
       | undefined;
     if (!fm) continue;
-    for (const key of BUILT_AGAINST_KEYS) {
-      const value = fm[key];
-      if (typeof value === "string" && value.trim() === trimmed) {
-        if (!seen.has(file.path)) {
-          seen.add(file.path);
-          out.push(file.path);
-        }
-        break;
-      }
+    if (!seen.has(file.path) && msaReviewRecords(fm).some(record =>
+      BUILT_AGAINST_KEYS.some(key => typeof record[key] === "string" && record[key].trim() === trimmed))) {
+      seen.add(file.path);
+      out.push(file.path);
     }
   }
   return out;

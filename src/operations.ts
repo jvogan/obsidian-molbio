@@ -34,7 +34,7 @@ import {
 import type { RegisterableOperation } from "./operation-registry";
 import { OperationSourceError } from "./operation-source-error";
 import "./operation-builtins";
-import { reverseComplement, translate, gcContent, extractRange } from "./plasmid/bio";
+import { reverseComplement, translate, gcContent } from "./plasmid/bio";
 import { needlemanWunschYielding, MAX_PAIRWISE_PLASMID_LENGTH, PAIRWISE_LENGTH_LIMIT_MESSAGE } from "./plasmid/align";
 import { consolidatePairwiseResult } from "./plasmid/circular-pairwise-alignment";
 import { findRestrictionSites, COMMON_ENZYMES } from "./plasmid/restrict";
@@ -373,6 +373,7 @@ import {
   buildGoldenGateSplitSet,
   designGoldenGate,
   domesticateGoldenGate,
+  extractGoldenGateSourceRange,
   goldenGateCatalog,
   normalizeGoldenGateLevel,
   planGoldenGateAssembly,
@@ -731,18 +732,19 @@ function normalizeGoldenGateSourceMetadata(
   }
   if (part.sourceRange !== undefined) {
     if (typeof part.sourceRange !== "object" || part.sourceRange === null || Array.isArray(part.sourceRange)) {
-      throw new Error(`${label} sourceRange must be an object when provided.`);
+      throw new OperationSourceError("OP_SOURCE_INVALID", `${label} sourceRange must be an object when provided.`, out.sourcePath);
     }
     const { start, end, strand } = part.sourceRange as { start?: unknown; end?: unknown; strand?: unknown };
-    if (!Number.isInteger(start) || !Number.isInteger(end) || (start as number) < 1 || (end as number) < 1) {
-      throw new Error(`${label} sourceRange start and end must be positive integers.`);
+    if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 1
+      || typeof end !== "number" || !Number.isSafeInteger(end) || end < 1) {
+      throw new OperationSourceError("OP_SOURCE_INVALID", `${label} sourceRange start and end must be positive integers.`, out.sourcePath);
     }
     if (strand !== undefined && strand !== 1 && strand !== -1) {
-      throw new Error(`${label} sourceRange strand must be 1 or -1 when provided.`);
+      throw new OperationSourceError("OP_SOURCE_INVALID", `${label} sourceRange strand must be 1 or -1 when provided.`, out.sourcePath);
     }
     out.sourceRange = {
-      start: start as number,
-      end: end as number,
+      start,
+      end,
       ...(strand === 1 || strand === -1 ? { strand } : {}),
     };
   }
@@ -3787,6 +3789,23 @@ function goldenGateAssemblyPartRecords(parts: readonly GoldenGateOperationPart[]
   });
 }
 
+/** Keep the source orientation until annotations have been clipped to the selected interval. */
+function goldenGateSourceInterval(plasmid: Plasmid, path: string, range: GoldenGateOperationPart["sourceRange"]) {
+  if (!plasmid.sequence) {
+    throw new OperationSourceError("OP_SOURCE_INVALID", `No sequence at Golden Gate source ${path}.`, path);
+  }
+  const { start, end } = range ?? { start: 1, end: plasmid.sequence.length };
+  if (start === undefined || end === undefined) {
+    throw new OperationSourceError("OP_SOURCE_INVALID", `Golden Gate sourceRange needs start and end: ${path}.`, path);
+  }
+  try {
+    return extractGoldenGateSourceRange(plasmid.sequence, start, end, plasmid.topology);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "Invalid source coordinates.";
+    throw new OperationSourceError("OP_SOURCE_INVALID", `Invalid sourceRange ${start}..${end}. ${reason} (${path})`, path);
+  }
+}
+
 /** Explicit source paths claim vault ancestry; display names do not identify files. */
 async function goldenGateSourcesPrivate(
   app: unknown,
@@ -3825,6 +3844,16 @@ async function goldenGateSourcesPrivate(
       const parsed = parsePlasmidBlock(extractPlasmidBlockBody(text));
       if (!parsed.ok) throw new OperationSourceError("OP_SOURCE_INVALID", `Cannot parse Golden Gate source: ${path}.`, path);
       assertNoMultipartTransform(parsed.plasmid);
+      for (const part of parts) {
+        if (part.sourcePath !== path) continue;
+        const { sequence: topSequence } = goldenGateSourceInterval(parsed.plasmid, path, part.sourceRange);
+        const strand = part.sourceRange?.strand ?? 1;
+        const expected = strand === -1 ? reverseComplement(topSequence) : topSequence;
+        const supplied = part.sequence ?? part.coreSequence;
+        if (supplied !== undefined && supplied.replace(/\s/g, "").toUpperCase() !== expected) {
+          throw new OperationSourceError("OP_SOURCE_INVALID", `Golden Gate supplied sequence does not match ${path} and its sourceRange. Select the exact region, or omit sourcePath for unverified supplied input.`, path);
+        }
+      }
     }
     const captured = parseSourceFrontmatter(text);
     if (captured.present && !captured.frontmatter) {
@@ -3958,7 +3987,7 @@ async function createGoldenGateConstruct(
         }
       }
     }
-    for (const [index, part] of input.parts!.entries()) {
+    for (const part of input.parts!) {
       if (!part.sourcePath) continue; // Supplied detached parts remain explicitly unverified.
       let snapshot = snapshots.find((source) => source.path === part.sourcePath);
       if (!snapshot) {
@@ -3969,27 +3998,15 @@ async function createGoldenGateConstruct(
         }
         snapshots.push(snapshot);
       }
-      parentTargets.push({ role: `part-${index + 1}`, path: snapshot.path,
-        ...(snapshot.id ? { id: snapshot.id } : {}), revision: snapshot.revision,
-        ...(part.sourceRange ? { sourceStart: part.sourceRange.start, sourceEnd: part.sourceRange.end, sourceStrand: part.sourceRange.strand ?? 1 } : {}),
-      });
     }
   }
-  input = normalizeGoldenGateAssemblyOperationInput({ ...input, parts: input.parts!.map((part) => {
+  input = normalizeGoldenGateAssemblyOperationInput({ ...input, parts: input.parts!.map((part, index) => {
     const snapshot = snapshots.find((source) => source.path === part.sourcePath);
     if (!snapshot) return part;
     const plasmid = snapshot.plasmid;
     assertNoMultipartTransform(plasmid);
-    const range = part.sourceRange ?? { start: 1, end: plasmid.length, strand: 1 as const };
-    if (typeof range.start !== "number" || typeof range.end !== "number") throw new OperationSourceError("OP_SOURCE_INVALID", `Golden Gate sourceRange needs start and end: ${snapshot.path}.`, snapshot.path);
-    const strand = range.strand ?? 1;
-    const sequence = extractRange(plasmid, range.start, range.end, strand);
-    if (!sequence) throw new OperationSourceError("OP_SOURCE_INVALID", `No sequence at Golden Gate source ${snapshot.path}.`, snapshot.path);
-    const supplied = part.sequence ?? part.coreSequence;
-    if (supplied !== undefined && supplied.replace(/\s/g, "").toUpperCase() !== sequence) {
-      throw new OperationSourceError("OP_SOURCE_INVALID", `Golden Gate supplied sequence does not match ${snapshot.path} and its sourceRange. Select the exact region, or omit sourcePath for unverified supplied input.`, snapshot.path);
-    }
-    const topSequence = extractRange(plasmid, range.start, range.end, 1)!;
+    const { start, end, sequence: topSequence } = goldenGateSourceInterval(plasmid, snapshot.path, part.sourceRange);
+    const strand = part.sourceRange?.strand ?? 1;
     // Snapshot hydration supplies ephemeral ids for legacy features. Use the
     // original parsed annotations here so repeated receipt validation hashes
     // the same biology, even when those parents have never stored feature ids.
@@ -3997,11 +4014,20 @@ async function createGoldenGateConstruct(
     if (!original.ok) throw new OperationSourceError("OP_SOURCE_INVALID", `Invalid source: ${snapshot.path}.`, snapshot.path);
     const fragment: Plasmid = { name: plasmid.name, sequence: topSequence, length: topSequence.length, topology: "linear",
       features: clipFeaturesToDigestFragment(original.plasmid.features, {
-        start: range.start, end: range.end, length: topSequence.length, topology: "linear", sequence: topSequence,
+        start, end, length: topSequence.length, topology: "linear", sequence: topSequence,
         endEnzymes: { fivePrime: null, threePrime: null }, endDetails: { fivePrime: null, threePrime: null },
       }, plasmid.length, `${snapshot.path}:${snapshot.revision}`),
     };
-    return { ...part, sequence, features: strand === -1 ? reverseComplementPlasmid(fragment).features : fragment.features };
+    const { sequence, features } = strand === -1 ? reverseComplementPlasmid(fragment) : fragment;
+    const supplied = part.sequence ?? part.coreSequence;
+    if (supplied !== undefined && supplied.replace(/\s/g, "").toUpperCase() !== sequence) {
+      throw new OperationSourceError("OP_SOURCE_INVALID", `Golden Gate supplied sequence does not match ${snapshot.path} and its sourceRange. Select the exact region, or omit sourcePath for unverified supplied input.`, snapshot.path);
+    }
+    parentTargets.push({ role: `part-${index + 1}`, path: snapshot.path,
+      ...(snapshot.id ? { id: snapshot.id } : {}), revision: snapshot.revision,
+      ...(part.sourceRange ? { sourceStart: start, sourceEnd: end, sourceStrand: strand } : {}),
+    });
+    return { ...part, sequence, features };
   }) });
   const unverifiedInput = input.parts!.some((part) => !part.sourcePath);
   const assembly = reviewedPreview?.assembly ?? assembleGoldenGate(input);
@@ -4218,7 +4244,7 @@ async function createGoldenGateConstruct(
     action: written.action,
     outputPath: written.path,
     parentTargets,
-    inputVerification: unverifiedInput ? "unverified-supplied-parts" : "source-bound",
+    inputVerification: sourceBound && !unverifiedInput ? "source-bound" : "unverified-supplied-parts",
     ...(written.action === "renamed" ? { requestedPath: written.requested } : {}),
     plasmid,
     junctions: assembly.junctions,

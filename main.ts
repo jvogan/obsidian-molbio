@@ -285,6 +285,7 @@ import {
 } from "./src/wasm/restriction-engine/restriction_engine.js";
 import {
   find_orfs_binary as findOrfsBinaryWasm,
+  find_orfs_with_stops as findOrfsWithStopsWasm,
   initSync as initOrfWasm,
 } from "./src/wasm/orf-engine/orf_engine.js";
 import {
@@ -1209,6 +1210,7 @@ export default class MolBioPlugin extends Plugin {
     setEmbeddedOrfWasm({
       initSync: initOrfWasm,
       find_orfs_binary: findOrfsBinaryWasm,
+      find_orfs_with_stops: findOrfsWithStopsWasm,
     }, orfWasmBase64, runtimePluginId);
     setEmbeddedOffTargetWasm({
       initSync: initOffTargetWasm,

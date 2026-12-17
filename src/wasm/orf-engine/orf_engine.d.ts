@@ -3,7 +3,7 @@
  * Find all ORFs in all 6 reading frames and return a compact binary buffer.
  *
  * Parameters:
- *   sequence        — DNA sequence string (case-insensitive; ambiguity codons are unknown)
+ *   sequence        — DNA sequence string (case-insensitive; IUPAC-aware)
  *   is_circular     — whether to wrap the sequence for circular topology
  *   min_length_nt   — minimum ORF length in nucleotides (coding region only,
  *                     excluding stop); use 90 for 30 aa default
@@ -21,11 +21,17 @@
  */
 export function find_orfs_binary(sequence: string, is_circular: boolean, min_length_nt: number, alt_starts_json: string): Uint8Array;
 
+/**
+ * Use the caller's genetic code registry for nonstandard stop sets.
+ */
+export function find_orfs_with_stops(sequence: string, is_circular: boolean, min_length_nt: number, alt_starts_json: string, stops_json: string): Uint8Array;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly find_orfs_binary: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly find_orfs_with_stops: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

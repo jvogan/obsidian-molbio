@@ -1,8 +1,11 @@
 // @ts-expect-error TS5097 -- native test runner needs the runtime extension.
-import { isAcceptedAlignment, sangerReferencePosition, type SangerRead, type SangerMSADocument } from "./sanger-msa.ts";
+import { isAcceptedAlignment, isUntrustedSangerRead, sangerSignalKeys, sangerReferencePosition, type SangerSourceIdentity, type SangerRead, type SangerMSADocument } from "./sanger-msa.ts";
 
 // @ts-expect-error TS5097 -- native tests need the runtime extension.
-import { sangerReviewedColumns, sangerReadErrorAllowed } from "./identity.ts";
+import { sangerReviewedColumns, sangerReadErrorAllowed, sangerEvidenceBases } from "./identity.ts";
+
+// @ts-expect-error TS5097 -- native tests import TypeScript directly.
+import { reverseComplement } from "./bio.ts";
 
 /** IUPAC ambiguity code for a sorted set of bases at a tie position. */
 const IUPAC_AMBIGUITY: Record<string, string> = {
@@ -19,7 +22,7 @@ const IUPAC_AMBIGUITY: Record<string, string> = {
   "ACGT": "N",
 };
 
-function baseSetToIupac(bases: Set<string>): string {
+export function baseSetToIupac(bases: Set<string>): string {
   const sorted = [...bases].filter(b => "ACGT".includes(b)).sort().join("");
   if (sorted.length === 0) return "N";
   if (sorted.length === 1) return sorted;
@@ -38,6 +41,54 @@ export interface ConsensusComputationOptions {
   readErrors?: readonly string[];
   /** Verification needs measured basecalls; a deletion has none. */
   baseCallsOnly?: boolean;
+}
+
+/** Visible, accepted observations, with at most one vote per source.
+ * Resolve aliases before voting so a copied row cannot cover a second
+ * interval. Sort by stable row identity to make this independent of UI sort. */
+export function independentSangerReads(reads: readonly SangerRead[]): SangerRead[] {
+  const eligible = reads.filter(read => !isUntrustedSangerRead(read) && !read.viewState.hidden && isAcceptedAlignment(read.alignment));
+  return distinctSangerSources(eligible);
+}
+
+export function distinctSangerSources<T extends SangerSourceIdentity>(eligible: readonly T[]): T[] {
+  const sorted = [...new Set(eligible)].sort((a, b) => {
+    const x = a.id ?? "", y = b.id ?? "";
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  const parent = sorted.map((_, i) => i);
+  const owner = new Map<string, number>();
+  function root(i: number): number {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  }
+  // A revision can link two otherwise disjoint path groups. Merge the
+  // entire groups before selecting one representative from each.
+  sorted.forEach((read, index) => {
+    const keys = [read.sourceRevision?.path, read.sourcePath].filter(Boolean).map(path => `path:${path}`);
+    if (read.sourceRevision?.revision) keys.push(`bytes:${read.sourceRevision.revision}`);
+    for (const signal of sangerSignalKeys(read)) keys.push(`signal:${signal}`);
+    if (!keys.length && read.id) keys.push(`inline:${read.id}`);
+    for (const key of keys) {
+      const previous = owner.get(key);
+      if (previous === undefined) owner.set(key, index);
+      else {
+        const a = root(previous), b = root(index);
+        parent[Math.max(a, b)] = Math.min(a, b);
+      }
+    }
+  });
+  const chosen = new Set(sorted.filter((_, i) => root(i) === i));
+  return [...new Set(eligible.filter(read => chosen.has(read)))];
+}
+
+export function measuredRead(read: SangerRead): SangerRead {
+  const a = read.alignment;
+  return { ...read, alignment: { ...a, alignedRead: sangerEvidenceBases(a.alignedRead,
+    read.quality, a.readStart, !!read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read), a.readReversed) } };
 }
 
 /**
@@ -83,10 +134,8 @@ export function computeConsensus(
   const spanning = new Uint32Array(templateLength);
   const insertionRuns = new Map<number, string[]>();
 
-  for (const read of reads) {
-    if (read.viewState.hidden) continue;
+  for (const read of independentSangerReads(reads)) {
     const a = read.alignment;
-    if (!isAcceptedAlignment(a)) continue;
 
     let templatePos = a.templateStart;
     // readStart is in the oriented sequence used for alignment. Older
@@ -94,6 +143,7 @@ export function computeConsensus(
     // offset as a compatibility fallback.
     let orientedReadIdx = Math.max(0, (a.readStart ?? 1) - 1);
     let previousIdx = -1;
+    let previousInformative = false;
     let inserted = "";
 
     for (let i = 0; i < a.alignedTemplate.length; i++) {
@@ -110,7 +160,8 @@ export function computeConsensus(
       }
 
       const posIdx = sangerReferencePosition(a, templatePos) - 1; // original reference, 0-based
-      if (previousIdx >= 0 && (previousIdx + 1) % templateLength === posIdx) {
+      const informative = "ACGT".includes(r) && !readErrors.has(`${posIdx + 1}:${t}>${r}`);
+      if (previousIdx >= 0 && previousInformative && informative && (previousIdx + 1) % templateLength === posIdx) {
         spanning[previousIdx]++;
         if (inserted) {
           // The decision identifies the entire inserted allele. A saved call
@@ -123,6 +174,7 @@ export function computeConsensus(
           else insertionRuns.set(previousIdx, [inserted]);
         }
       }
+      previousInformative = informative;
       previousIdx = posIdx >= 0 && posIdx < templateLength ? posIdx : -1;
       inserted = "";
       if (posIdx >= 0 && posIdx < templateLength && !readErrors.has(`${posIdx + 1}:${t}>${r}`)) {
@@ -214,7 +266,7 @@ export function computeConsensus(
       let abstain = 0;
       for (const run of runs) {
         const base = run[column];
-        if (base === ".") abstain++;
+        if (run[0] === ".") abstain++;
         else if (base) {
           present++;
           if (base !== "N") votes[base as "A" | "C" | "G" | "T"]++;
@@ -242,24 +294,60 @@ export function sangerConsensusSequence(
     sequence += bases.slice(from, insertion.after) + insertion.bases;
     from = insertion.after;
   }
-  return from === 0 ? bases : sequence + bases.slice(from);
+  return (sequence + bases.slice(from)).replace(/-/g, "").replace(/−/g, "N");
 }
 
 /** The evidence used by both review eligibility and every document consensus. */
-export function sangerReadErrorSupport(reads: readonly SangerRead[], templateLength: number, baseCallsOnly = false) {
-  const walks = reads.filter((read) => !read.viewState.hidden && isAcceptedAlignment(read.alignment))
-    .map((read) => sangerReviewedColumns(read.alignment.alignedRead,
-      read.alignment.alignedTemplate, read.alignment.templateStart, templateLength));
-  return { walks, support: walks.map((walk) => ({
-    keys: new Set(walk.keys),
-    matched: new Set(walk.matched),
-    insertionAnchors: new Set(walk.insertionAnchors),
-    covered: new Set([...walk.matched, ...walk.findings.filter((f) => !baseCallsOnly || f.kind === "substitution").map((f) => f.position)]),
-  })) };
+export function sangerReadErrorSupport(reads: readonly SangerRead[], templateLength: number, baseCallsOnly = true) {
+  const independent = independentSangerReads(reads);
+  const walk = (read: SangerRead) => sangerReviewedColumns(read.alignment.alignedRead,
+    read.alignment.alignedTemplate, read.alignment.templateStart, templateLength);
+  const observations = independent.map(walk);
+  const support = independent.map((read, index) => {
+    // Low quality never supplies a reference vote. It must not erase an
+    // observed alternate allele from the denominator either.
+    const raw = observations[index];
+    const calls = baseCallsOnly ? walk(measuredRead(read)) : raw;
+    return {
+      keys: new Set(raw.keys),
+      variantPositions: new Set(raw.findings.filter(f => f.kind === "deletion" || f.kind === "substitution").map(f => f.position)),
+      matched: new Set(calls.matched),
+      insertionAnchors: new Set(raw.insertionAnchors),
+      transitions: new Set(calls.transitions),
+      covered: new Set([...calls.matched, ...calls.findings.filter(f => f.kind === "substitution").map(f => f.position)]),
+    };
+  });
+  return { reads: independent, observations, support };
 }
 
 export type SangerConsensusDocument = Pick<SangerMSADocument, "template" | "reads" | "differenceDecisions">
   & { options?: Pick<SangerMSADocument["options"], "consensusMode" | "consensusOnly"> };
+
+/** A binary reference cannot also supply an independent observation, even under an alias. */
+export function isSangerReferenceRead(read: SangerRead, template: SangerMSADocument["template"]): boolean {
+  if (template.templateSource === "read") {
+    if (template.sourceReadIds?.some(id => id === read.id || id === read.name)
+      || template.sourcePaths?.some(path => path === read.sourcePath || path === read.sourceRevision?.path)
+      || template.sourceRevisions?.some(revision => revision === read.sourceRevision?.revision)) return true;
+    if (!template.sourceRevision && !template.sourceSignalFingerprints?.length && !template.sourceRevisions?.length) {
+      const reference = template.sequence.toUpperCase();
+      // Legacy inline anchors can be stored in either orientation without a signal identifier.
+      if ([read.sequence, read.trimSource?.sequence].some(sequence => sequence?.length === reference.length
+        && (sequence.toUpperCase() === reference || reverseComplement(sequence) === reference))) return true;
+    }
+  }
+  const referenceSignals = [...sangerSignalKeys(template), ...template.sourceSignalFingerprints ?? []];
+  if (sangerSignalKeys(read).some(key => referenceSignals.includes(key))) return true;
+  const source = template.sourceRevision;
+  if (template.templateSource !== "read" && source?.kind !== "binary" && !/\.ab[i1]$/i.test(template.sourcePath ?? "")) return false;
+  const paths = [template.sourcePath, source?.path];
+  return [read.sourcePath, read.sourceRevision?.path].some(path => !!path && paths.includes(path))
+    || (!!source?.revision && source.revision === read.sourceRevision?.revision);
+}
+
+export function sangerObservationReads(doc: SangerConsensusDocument): SangerRead[] {
+  return doc.reads.filter(read => !isSangerReferenceRead(read, doc.template) && !isUntrustedSangerRead(read));
+}
 
 /** Saved read errors the current visible reads still support. */
 export function sangerReadErrorKeys(
@@ -267,13 +355,14 @@ export function sangerReadErrorKeys(
 ): string[] {
   const keys = decisions.filter((d) => d.decision === "read-error").map((d) => d.key);
   if (!keys.length) return keys;
-  const { support } = sangerReadErrorSupport(doc.reads, doc.template.sequence.length);
+  const { support } = sangerReadErrorSupport(sangerObservationReads(doc), doc.template.sequence.length, true);
   return keys.filter((key) => sangerReadErrorAllowed(key, support, { topology: doc.template.topology, length: doc.template.sequence.length }));
 }
 
 /** All views and exports use the document's decisions and the same eligibility rule. */
 export function computeSangerDocumentConsensus(doc: SangerConsensusDocument, baseCallsOnly = false) {
-  return computeConsensus(doc.reads, doc.template.sequence.length, {
+  const reads = sangerObservationReads(doc);
+  return computeConsensus(baseCallsOnly ? reads.map(measuredRead) : reads, doc.template.sequence.length, {
     baseCallsOnly,
     mode: doc.options?.consensusMode,
     templateSequence: doc.options?.consensusOnly ? undefined : doc.template.sequence,

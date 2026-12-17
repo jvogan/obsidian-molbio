@@ -2499,6 +2499,59 @@ function assessPrimerSpecificityPrepared(
   const term0 = p.charCodeAt(prefixLength);
   const term1 = minMisEnd3 >= 2 ? p.charCodeAt(prefixLength + 1) : 0;
 
+  // Match the PCR simulator's 3'-anchored tailed-priming threshold so a primer
+  // with an additional functional 3' annealing site never reports 100/100.
+  const MIN_TAILED_ANNEALING = 15;
+  const minDefiniteSupport = Math.max(
+    minMisEnd3,
+    Math.ceil(pLen * 0.5),
+    pLen >= 15 ? Math.min(pLen - 3, 12) : 0,
+  );
+  const tailTmCache = new Map<number, number>();
+  const acceptsTailedSuffix = (suffixLen: number): boolean => {
+    if (suffixLen < MIN_TAILED_ANNEALING || suffixLen > pLen) return false;
+    let tm = tailTmCache.get(suffixLen);
+    if (tm === undefined) {
+      tm = tmNearestNeighbor(p.slice(pLen - suffixLen));
+      tailTmCache.set(suffixLen, tm);
+    }
+    return (suffixLen >= 18 && !(tm < 45)) || (suffixLen >= MIN_TAILED_ANNEALING && tm >= 55);
+  };
+
+  const hasTailedBinding = (strand: string, startIndex: number): boolean => {
+    if (pLen < MIN_TAILED_ANNEALING) return false;
+    let suffixLen = 0;
+    let constrained = 0;
+    let resolvedSuffixLen = 0;
+    let resolvedActive = true;
+    const minJ = Math.max(0, -startIndex);
+    for (let j = pLen - 1; j >= minJ; j--) {
+      const sc = strand.charCodeAt(startIndex + j);
+      const pc = p.charCodeAt(j);
+      if (sc === pc) {
+        suffixLen++;
+        constrained++;
+        if (resolvedActive) resolvedSuffixLen++;
+        continue;
+      }
+      if (!ambiguous) break;
+      const sMask = sc < 128 ? PRIMER_IUPAC_MASK[sc] : 0;
+      const pMask = pc < 128 ? PRIMER_IUPAC_MASK[pc] : 0;
+      if ((sMask & pMask) === 0) break;
+      suffixLen++;
+      if (sMask !== 0b1111) {
+        constrained++;
+        if (resolvedActive) resolvedSuffixLen++;
+      } else {
+        resolvedActive = false;
+      }
+    }
+    if (resolvedSuffixLen >= MIN_TAILED_ANNEALING && acceptsTailedSuffix(resolvedSuffixLen)) {
+      return true;
+    }
+    return constrained >= MIN_TAILED_ANNEALING && acceptsTailedSuffix(suffixLen);
+  };
+
   const scanSegment = (
     strand: string,
     startCount: number,
@@ -2515,7 +2568,10 @@ function assessPrimerSpecificityPrepared(
             if (++mm > 3) break;
           }
         }
-        if (mm > 3) continue;
+        if (mm > 3) {
+          if (hasTailedBinding(strand, s)) dangerousOffTargets++;
+          continue;
+        }
         if (mm === 0 && !intendedSkipped) {
           const i = coordOffset + s;
           if (!intended || (intended.strand === direction
@@ -2532,33 +2588,66 @@ function assessPrimerSpecificityPrepared(
     for (let s = 0; s < startCount; s++) {
       const endPos = s + prefixLength;
       let exactEnd = true;
+      let constrainedEnd = 0;
       for (let k = 0; k < minMisEnd3; k++) {
-        if (strand.charCodeAt(endPos + k) !== p.charCodeAt(prefixLength + k)) {
+        const sc = strand.charCodeAt(endPos + k);
+        const pc = p.charCodeAt(prefixLength + k);
+        if (sc === pc) {
+          constrainedEnd++;
+        } else {
           exactEnd = false;
-          break;
         }
       }
       if (!exactEnd) {
         if (!ambiguous) continue;
         let mayPair = true;
+        constrainedEnd = 0;
         for (let k = 0; k < minMisEnd3; k++) {
           const sc = strand.charCodeAt(endPos + k);
           const pc = p.charCodeAt(prefixLength + k);
-          if (sc >= 128 || pc >= 128 || (PRIMER_IUPAC_MASK[sc] & PRIMER_IUPAC_MASK[pc]) === 0) {
+          const sMask = sc < 128 ? PRIMER_IUPAC_MASK[sc] : 0;
+          const pMask = pc < 128 ? PRIMER_IUPAC_MASK[pc] : 0;
+          if ((sMask & pMask) === 0) {
             mayPair = false;
             break;
           }
+          if (sMask !== 0b1111) constrainedEnd++;
         }
         if (!mayPair) continue;
       }
       let mm = 0;
+      let exactPrefix = true;
+      let constrainedPrefix = 0;
       for (let j = 0; j < prefixLength; j++) {
-        if (p.charCodeAt(j) !== strand.charCodeAt(s + j)) {
-          if (++mm > 3) break;
+        const sc = strand.charCodeAt(s + j);
+        const pc = p.charCodeAt(j);
+        if (sc === pc) {
+          constrainedPrefix++;
+          continue;
         }
+        exactPrefix = false;
+        if (ambiguous) {
+          const sMask = sc < 128 ? PRIMER_IUPAC_MASK[sc] : 0;
+          const pMask = pc < 128 ? PRIMER_IUPAC_MASK[pc] : 0;
+          if ((sMask & pMask) !== 0) {
+            if (sMask !== 0b1111) constrainedPrefix++;
+            continue;
+          }
+        }
+        if (++mm > 3) break;
       }
-      if (mm > 3) continue;
-      if (mm === 0 && exactEnd && !intendedSkipped) {
+      if (mm > 3) {
+        if (hasTailedBinding(strand, s)) dangerousOffTargets++;
+        continue;
+      }
+      // Require enough constrained (non-N) template bases so a long unknown
+      // N gap is not misclassified as a binding site while partially resolved
+      // duplicates are still caught as possible off-targets.
+      if (constrainedEnd + constrainedPrefix < minDefiniteSupport) {
+        if (hasTailedBinding(strand, s)) dangerousOffTargets++;
+        continue;
+      }
+      if (mm === 0 && exactEnd && exactPrefix && !intendedSkipped) {
         const i = coordOffset + s;
         if (!intended || (intended.strand === direction
           && intended.start === (direction === 1 ? i + 1 : (tLen - i - pLen + tLen) % tLen + 1))) {
@@ -2570,11 +2659,20 @@ function assessPrimerSpecificityPrepared(
     }
   };
 
+  const scanLinearOverhangTails = (strand: string): void => {
+    if (circular || pLen <= MIN_TAILED_ANNEALING) return;
+    const minStart = -(pLen - MIN_TAILED_ANNEALING);
+    for (let s = minStart; s < 0; s++) {
+      if (hasTailedBinding(strand, s)) dangerousOffTargets++;
+    }
+  };
+
   const linearCount = tLen - pLen + 1;
   const wrapCount = circular && pLen > 1 ? pLen - 1 : 0;
   const seamCoordStart = tLen - pLen + 1;
 
   // Forward strand (+1)
+  scanLinearOverhangTails(prepared.fwd);
   scanSegment(prepared.fwd, linearCount, 0, 1);
   if (wrapCount > 0) {
     const seam = prepared.fwd.slice(seamCoordStart) + prepared.fwd.slice(0, pLen - 1);
@@ -2582,6 +2680,7 @@ function assessPrimerSpecificityPrepared(
   }
 
   // Reverse strand (-1)
+  scanLinearOverhangTails(prepared.rev);
   scanSegment(prepared.rev, linearCount, 0, -1);
   if (wrapCount > 0) {
     const seam = prepared.rev.slice(seamCoordStart) + prepared.rev.slice(0, pLen - 1);

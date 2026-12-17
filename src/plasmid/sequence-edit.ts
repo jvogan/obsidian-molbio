@@ -523,10 +523,8 @@ function remapFeature(
   }
 
   // Replacing a span with the same number of bases changes its sequence, not
-  // its geometry. Preserve every intersecting annotation exactly—including a
-  // feature fully enclosed by the replacement—and record the modification in
-  // notes. The previous generic deletion geometry treated the replaced bases
-  // as absent and silently removed enclosed CDS/promoter annotations.
+  // its geometry. Preserve every intersecting annotation—including a feature
+  // fully enclosed by the replacement—and record the modification in notes.
   if (
     edit.normalized.intent === "replace" &&
     edit.delta === 0 &&
@@ -716,7 +714,9 @@ function mergeSegments(segments: Segment[]): Segment[] {
   for (let i = 1; i < sorted.length; i++) {
     const current = sorted[i];
     const last = merged[merged.length - 1];
-    if (current[0] <= last[1]) {
+    // Half-open arms that merely touch still encode the start and end
+    // of a feature spanning a full turn of the circle.
+    if (current[0] < last[1]) {
       last[1] = Math.max(last[1], current[1]);
     } else {
       merged.push([...current] as Segment);

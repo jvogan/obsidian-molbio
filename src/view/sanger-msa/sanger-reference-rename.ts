@@ -4,13 +4,12 @@ import { atomicProcessVaultText, AtomicVaultTextConflictError, parseSourceFrontm
 import { isAlias, isMap, isScalar, parseDocument } from "../../plasmid/yaml-browser";
 import { notify } from "../../util/notify";
 import { parseNoteForSequences, templateReferenceFromIndexedSequence } from "../../plasmid/vault-sequence-index";
-import { computeSavedSangerReviewEvidenceHash, computeSangerReviewedReferenceFingerprint, computeSangerVerificationEvidenceHash,
+import { sangerScientificHash, computeSavedSangerReviewEvidenceHash, computeSangerReviewedReferenceFingerprint, computeSangerVerificationEvidenceHash,
   SANGER_MSA_REVIEW_EVIDENCE_VERSION } from "../../plasmid/sanger-msa";
-import { readFlatMsaSnapshot, readMolBioFrontmatterFromSource, renameDirectReviewSource } from "../../vault-metadata";
+import { msaReviewForBlock, readFlatMsaSnapshot, readMolBioFrontmatterFromSource, renameDirectReviewSource } from "../../vault-metadata";
 import { computeVaultRevision } from "../../vault-revision";
 import { captureSangerSourceRevision, type SangerSourceRevision } from "../../plasmid/sanger-source-revision";
-import { extractWorkbenchMsaBlockSlices } from "../molecular-workbench-msa-block-parser";
-import { buildSangerMSADocument } from "./sanger-msa-document";
+import { buildSangerMSADocument, sangerReviewBlocks } from "./sanger-msa-document";
 import { alignAllReadsAsync, type AlignAllReadsAsyncOptions } from "./sanger-msa-aligner";
 import { assertSangerSourceRevisions, assertSangerSourceRevisionStats } from "./sanger-source-revisions";
 import { getMolBioPlugin } from "../../plugin-id";
@@ -131,7 +130,7 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
     try {
       const source = await app.vault.read(note);
       if (hasDirtyReferenceEditor(app, note, source)) continue;
-      const blocks = extractWorkbenchMsaBlockSlices(source).filter(block => block.kind === "molbio-sanger-msa");
+      const blocks = sangerReviewBlocks(source);
       const direct = source.includes("molbio-verification-") ? readMolBioFrontmatterFromSource(source).verification : null;
       // A standalone review can name a different file as its verified reference.
       // Only follow the event for the captured identity or the exact reviewed source.
@@ -142,7 +141,6 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
       const edits: Edit[] = [];
       const dependencies: SangerSourceRevision[] = directRenames.map(change => change.revision);
       const fm = parseSourceFrontmatter(source).frontmatter;
-      const snapshot = fm ? readFlatMsaSnapshot(fm) : null;
       const frontmatter = source.match(/^\uFEFF?---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
       const fmDocument = frontmatter ? parseDocument(frontmatter[1], { uniqueKeys: true }) : null;
       // Merge-owned properties have no independent source value to patch.
@@ -203,6 +201,8 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
         // Paths and display names participate in both saved fingerprints.
         // Carry them forward only after proving the OLD full evidence still
         // matches. A rename must never certify changed DNA/reads/review state.
+        const record = fm && msaReviewForBlock(fm, block.blockId, blocks.length > 1);
+        const snapshot = record && readFlatMsaSnapshot(record);
         if (snapshot?.evidenceVersion !== SANGER_MSA_REVIEW_EVIDENCE_VERSION
           || !snapshot.evidenceHash) continue;
         const scientificHash = /^(fnv1a64:[0-9a-f]{16}):[0-9a-f]{16}$/.exec(snapshot.evidenceHash)?.[1];
@@ -210,13 +210,13 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
         const result = await buildSangerMSADocument(block.body, oldApp);
         if (!result.ok) continue;
         const doc = result.doc;
-        if (doc.template.sourcePath !== oldPath) continue;
+        if ((snapshot.blockId && snapshot.blockId !== block.blockId) || doc.template.sourcePath !== oldPath) continue;
         type AlignmentHost = { alignmentClient?: AlignAllReadsAsyncOptions["worker"] };
         const worker = getMolBioPlugin((app as App & {
           plugins?: { plugins?: Record<string, AlignmentHost> };
         }).plugins?.plugins)?.alignmentClient;
         await alignAllReadsAsync(doc, { worker });
-        if (scientificHash !== computeSangerVerificationEvidenceHash(doc)
+        if (scientificHash !== sangerScientificHash(doc, snapshot)
           || snapshot.reviewedReferenceFingerprint !== computeSangerReviewedReferenceFingerprint(doc.template)) continue;
         const entry = afterEntries.find(entry => entry.sourceLineNo === beforeEntries.find(old =>
           old.blockId === doc.template.sourceReference?.blockId && old.recordIndex === doc.template.sourceReference?.recordIndex)?.sourceLineNo
@@ -232,8 +232,12 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
             path: renames.find(rename => rename.oldPath === source.path)?.newPath ?? source.path,
           })),
         };
-        editFrontmatter(`${PREFIX}evidence-hash`, computeSangerVerificationEvidenceHash(doc, rebound));
-        editFrontmatter(`${PREFIX}reference-fingerprint`, reviewedReferenceFingerprint);
+        const idKey = record === fm ? PREFIX + "block-id" : Object.keys(fm ?? {}).find(key =>
+          /^molbio-msa-review-block-\d+-block-id$/.test(key) && fm![key] === snapshot.blockId);
+        if (!idKey) continue;
+        const prefix = idKey.slice(0, -"block-id".length);
+        editFrontmatter(prefix + "evidence-hash", computeSangerVerificationEvidenceHash(doc, rebound));
+        editFrontmatter(prefix + "reference-fingerprint", reviewedReferenceFingerprint);
       }
       for (const { oldPath, newPath, revision } of blocks.length ? renames : []) {
         for (const key of BUILT_AGAINST_KEYS) if (fm?.[key] === oldPath) {
@@ -241,13 +245,13 @@ async function followSangerReferenceRenames(app: App, changes: ReferenceRename[]
         }
         // Keep the captured reference source out of the "read changed" checks.
         for (const key of Object.keys(fm ?? {})) {
-          if (key.startsWith(`${PREFIX}source-`) && key.endsWith("-path") && fm![key] === oldPath) {
+          if (/^molbio-msa-review-(?:block-\d+-)?(?:source-\d+|reference)-path$/.test(key) && fm![key] === oldPath) {
             editFrontmatter(key, newPath); dependencies.push(revision);
           }
         }
       }
       let next = source;
-      // Identical blocks can share one verdict. Patch each metadata token once.
+      // A batch may move several paths. Patch each metadata token once.
       const unique = new Map(edits.map(edit => [edit.start, edit]));
       for (const edit of [...unique.values()].sort((a, b) => b.start - a.start)) next = next.slice(0, edit.start) + edit.value + next.slice(edit.end);
       for (const { oldPath, newPath } of directRenames) next = renameDirectReviewSource(next, "text", oldPath, newPath);

@@ -17,7 +17,7 @@ import type { OrderabilityReport } from "./orderability-report";
 import type { PlateMap } from "./plate-map";
 import type { ProtocolExportResult } from "./protocol-export";
 import type { ReviewDiffPlan } from "./review-diff";
-import type { SangerConfirmationBoard } from "./sanger-confirmation-board";
+import { sangerConfirmationBoardCsv, type SangerConfirmationBoard } from "./sanger-confirmation-board";
 import type { SbolExportResult } from "./sbol-export";
 import { generatedFolder, type VaultHost } from "./molbio-folders";
 
@@ -102,18 +102,22 @@ export function buildSangerBoardRecordPayload(
     ),
     "## Traces",
     table(
-      ["Sample", "Trace", "Reference", "Status", "Identity", "Coverage", "Mean Q", "Warnings"],
+      ["Sample", "Trace", "Reference", "Status", "Reviewed span", "Participation", "Identity", "Coverage", "Mean Q", "Warnings"],
       input.board.rows.map((row) => [
         row.sampleName,
         row.tracePath,
         row.reference,
         row.status,
+        row.reviewedSpanLabel ?? "",
+        row.participation ?? "",
         row.alignedIdentity ?? "",
         row.coverage ?? "",
         row.meanQuality ?? "",
         row.warnings.join("; "),
       ]),
     ),
+    "## CSV",
+    codeBlock("csv", sangerConfirmationBoardCsv(input.board)),
     "## Notion Mirror Rows",
     codeBlock("json", JSON.stringify(input.board.notionRows, null, 2)),
     warningSection(input.board.warnings),

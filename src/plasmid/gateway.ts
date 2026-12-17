@@ -34,6 +34,8 @@ import { MULTIPART_TRANSFORM_REFUSAL } from "./multipart-guard";
  */
 
 import type { Plasmid, Feature } from "./types";
+import { reverseComplement } from "./bio";
+import { dnaIupacBaseMask } from "./iupac-match";
 import { sanitizeRetainedGenBankTranslations } from "./genbank-qualifiers";
 import { repairDuplicateFeatureIds } from "./identity";
 import { reverseComplementPlasmid } from "./rc-whole";
@@ -176,17 +178,8 @@ export type GatewayResult =
   | { ok: false; error: string };
 
 // ────────────────────────────────────────────────────────────────────────────
-// Reverse complement helper
+// Occurrence scanning (definite exact + IUPAC-possible competing hits)
 // ────────────────────────────────────────────────────────────────────────────
-
-function reverseComplement(s: string): string {
-  const map: Record<string, string> = { A: "T", T: "A", G: "C", C: "G", N: "N" };
-  return s
-    .split("")
-    .reverse()
-    .map((c) => map[c] ?? "N")
-    .join("");
-}
 
 /**
  * Find exact occurrences without treating a circular origin as a hard
@@ -216,6 +209,36 @@ function findOccurrences(sequence: string, target: string, circular: boolean): n
       }
     }
     if (matches) starts.push(start);
+  }
+  return starts;
+}
+
+/**
+ * Find IUPAC-compatible windows that are not definite exact matches (at least
+ * one ambiguous base can resolve both to match and to disrupt the target).
+ */
+function findPossibleAmbiguousOccurrences(sequence: string, target: string, circular: boolean): number[] {
+  if (target.length === 0 || sequence.length === 0 || target.length > sequence.length) return [];
+  if (!/[^ACGT]/.test(sequence)) return [];
+  const limit = circular ? sequence.length : sequence.length - target.length + 1;
+  const targetMasks = Array.from(target, (base) => dnaIupacBaseMask(base) ?? 0);
+  const starts: number[] = [];
+  for (let start = 0; start < limit; start++) {
+    let possible = true;
+    let exact = true;
+    for (let offset = 0; offset < target.length; offset++) {
+      const ch = sequence[(start + offset) % sequence.length];
+      const baseMask = dnaIupacBaseMask(ch) ?? 0;
+      const tMask = targetMasks[offset];
+      if (baseMask === 0 || (baseMask & tMask) === 0) {
+        possible = false;
+        break;
+      }
+      if ((baseMask & ~tMask) !== 0) {
+        exact = false;
+      }
+    }
+    if (possible && !exact) starts.push(start);
   }
   return starts;
 }
@@ -264,12 +287,46 @@ function findNamedAttSitesIn(context: ScanContext, name: AttSiteName): AttSiteHi
       ...(circular && fwdPos0 + target.length > seq.length ? { wrapsOrigin: true } : {}),
     });
   }
+  hits.sort((a, b) => a.position - b.position || b.strand - a.strand);
   return hits;
 }
 
 function findNamedAttSites(plasmid: Plasmid, name: AttSiteName): AttSiteHit[] {
   const context = scanContext(plasmid);
   return context ? findNamedAttSitesIn(context, name) : [];
+}
+
+function findPossibleNamedAttSites(plasmid: Plasmid, name: AttSiteName): AttSiteHit[] {
+  const context = scanContext(plasmid);
+  if (!context) return [];
+  const { seq, revSeq, circular } = context;
+  const target = GATEWAY_ATT_SIGNATURES[name];
+  const hits: AttSiteHit[] = [];
+
+  for (const pos of findPossibleAmbiguousOccurrences(seq, target, circular)) {
+    hits.push({
+      position: pos + 1,
+      name,
+      strand: 1,
+      length: target.length,
+      ...(circular && pos + target.length > seq.length ? { wrapsOrigin: true } : {}),
+    });
+  }
+  for (const rpos of findPossibleAmbiguousOccurrences(revSeq, target, circular)) {
+    const fwdPos0 = circular
+      ? ((seq.length - rpos - target.length) % seq.length + seq.length) % seq.length
+      : seq.length - rpos - target.length;
+    if (fwdPos0 < 0) continue;
+    hits.push({
+      position: fwdPos0 + 1,
+      name,
+      strand: -1,
+      length: target.length,
+      ...(circular && fwdPos0 + target.length > seq.length ? { wrapsOrigin: true } : {}),
+    });
+  }
+  hits.sort((a, b) => a.position - b.position || b.strand - a.strand);
+  return hits;
 }
 
 /**
@@ -351,6 +408,7 @@ interface PreparedReactionPair {
   secondCrossover: number;
   readFromComplement: boolean;
   rotatedAcrossOrigin: boolean;
+  possibleCompetingWarnings: string[];
 }
 
 /** Where the crossover falls on the forward strand for one detected site. */
@@ -378,7 +436,7 @@ function prepareReactionPair(
   firstName: AttSiteName,
   secondName: AttSiteName,
   moleculeLabel: string,
-  accumulated: { readFromComplement: boolean; rotatedAcrossOrigin: boolean } = {
+  accumulated: { readFromComplement: boolean; rotatedAcrossOrigin: boolean; possibleCompetingWarnings?: string[] } = {
     readFromComplement: false,
     rotatedAcrossOrigin: false,
   },
@@ -387,6 +445,24 @@ function prepareReactionPair(
   if (pass > 3) {
     return { error: `${moleculeLabel} ${firstName}/${secondName} coordinates could not be normalized.` };
   }
+
+  // Record possible ambiguous competing sites on the original input molecule so
+  // warning positions and strands match the user's source coordinates.
+  const possibleCompetingWarnings = accumulated.possibleCompetingWarnings ?? (() => {
+    const warnings: string[] = [];
+    for (const siteName of [firstName, secondName] as const) {
+      const possible = findPossibleNamedAttSites(molecule, siteName);
+      if (possible.length > 0) {
+        const locs = possible.slice(0, 3).map((hit) => `${hit.position} (${hit.strand === 1 ? "+" : "−"})`).join(", ");
+        warnings.push(
+          `${moleculeLabel} contains ${possible.length} ambiguous IUPAC window${possible.length === 1 ? "" : "s"} `
+          + `compatible with a competing ${siteName} signature (at ${locs}${possible.length > 3 ? `, and ${possible.length - 3} more` : ""}); `
+          + "resolve ambiguous bases before relying on a unique recombination outcome.",
+        );
+      }
+    }
+    return warnings;
+  })();
 
   const firstHits = findNamedAttSites(molecule, firstName);
   const secondHits = findNamedAttSites(molecule, secondName);
@@ -428,7 +504,7 @@ function prepareReactionPair(
       firstName,
       secondName,
       moleculeLabel,
-      { ...accumulated, rotatedAcrossOrigin: true },
+      { ...accumulated, rotatedAcrossOrigin: true, possibleCompetingWarnings },
       pass + 1,
     );
   }
@@ -440,7 +516,7 @@ function prepareReactionPair(
       firstName,
       secondName,
       moleculeLabel,
-      { ...accumulated, readFromComplement: !accumulated.readFromComplement },
+      { ...accumulated, readFromComplement: !accumulated.readFromComplement, possibleCompetingWarnings },
       pass + 1,
     );
   }
@@ -468,7 +544,7 @@ function prepareReactionPair(
       firstName,
       secondName,
       moleculeLabel,
-      { ...accumulated, rotatedAcrossOrigin: true },
+      { ...accumulated, rotatedAcrossOrigin: true, possibleCompetingWarnings },
       pass + 1,
     );
   }
@@ -481,6 +557,7 @@ function prepareReactionPair(
     secondCrossover,
     readFromComplement: accumulated.readFromComplement,
     rotatedAcrossOrigin: accumulated.rotatedAcrossOrigin,
+    possibleCompetingWarnings,
   };
 }
 
@@ -789,6 +866,8 @@ export function bpReaction(donor: Plasmid, destination: Plasmid): GatewayResult 
       { label: "The donor", prepared: preparedDonor },
       { label: "the donor vector", prepared: preparedDestination },
     ]),
+    ...preparedDonor.possibleCompetingWarnings,
+    ...preparedDestination.possibleCompetingWarnings,
     SELECTION_CAVEAT,
   ];
 
@@ -844,6 +923,8 @@ export function lrReaction(entryClone: Plasmid, expressionVector: Plasmid): Gate
       { label: "The entry clone", prepared: preparedEntry },
       { label: "the destination vector", prepared: preparedExpression },
     ]),
+    ...preparedEntry.possibleCompetingWarnings,
+    ...preparedExpression.possibleCompetingWarnings,
     SELECTION_CAVEAT,
   ];
 

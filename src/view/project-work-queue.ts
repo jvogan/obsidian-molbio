@@ -6,7 +6,7 @@ import { resolveNotebookEvidenceFile } from "../notebook-evidence-matrix";
 import { parseSangerMSAYaml } from "../plasmid/sanger-msa";
 import { getMolBioPlugin } from "../plugin-id";
 import { teamInventoryAccessMode } from "../team-inventory-access";
-import { msaReviewState, readBuiltAgainst, readMolBioFrontmatterRecord, readMsaVerificationSnapshot, readVerificationsList, type SangerReviewEvidenceHashes } from "../vault-metadata";
+import { msaReviewState, readBuiltAgainstPaths, readMolBioFrontmatterRecord, msaReviewRecords, readFlatMsaSnapshot, readVerificationsList, type SangerReviewEvidenceHashes } from "../vault-metadata";
 import { getVaultNoteIndex } from "../vault-note-index";
 import { extractWorkbenchMsaBlockSlices } from "./molecular-workbench-msa-block-parser";
 import { openMolBioNote } from "./molbio-note-navigation";
@@ -18,10 +18,10 @@ import { openSangerTraceImport, SANGER_VERIFY_LABEL } from "./workbench-actions"
 export function savedAlignmentForwardLinks(app: App, scopedFiles: readonly TFile[]): Map<string, string[]> {
   const forward = new Map<string, string[]>();
   for (const file of scopedFiles) {
-    const reference = readBuiltAgainst(app, file);
-    if (!reference) continue;
-    if (!forward.has(reference)) forward.set(reference, []);
-    forward.get(reference)!.push(file.path);
+    for (const reference of readBuiltAgainstPaths(app, file)) {
+      if (!forward.has(reference)) forward.set(reference, []);
+      forward.get(reference)!.push(file.path);
+    }
   }
   return forward;
 }
@@ -96,7 +96,7 @@ export function projectWorkQueue(
         if (paths.every(inScope)) directInputs.set(file.path, { note: { path: file.path, frontmatter: fm }, paths });
       }
       const canReview = (review: TFile) => {
-        if (!inScope(review.path) || readBuiltAgainst(app, review) !== file.path) return false;
+        if (!inScope(review.path) || !readBuiltAgainstPaths(app, review).includes(file.path)) return false;
         const host = index?.get(review.path);
         if (!host || host.file !== review || host.mtime !== review.stat.mtime || host.size !== review.stat.size) return false;
         return extractWorkbenchMsaBlockSlices(host.sourceText ?? "").some((block) => {
@@ -123,10 +123,11 @@ export function projectWorkQueue(
         dependencies.add(path);
         const review = path === deletedPath ? null : app.vault.getFileByPath(path);
         if (!review || !canReview(review)) return [];
-        const snapshot = readMsaVerificationSnapshot(app, review);
-        for (const source of snapshot?.reviewedSources ?? []) dependencies.add(source.path);
-        if (snapshot?.status === "verified") {
-          reviewInputs.set(path, [...new Set([path, file.path, ...(snapshot.reviewedSources ?? []).map((source) => source.path)])].sort());
+        const snapshots = msaReviewRecords(app.metadataCache.getFileCache(review)?.frontmatter ?? {}).map(readFlatMsaSnapshot);
+        const paths = snapshots.flatMap(snapshot => snapshot?.reviewedSources?.map(source => source.path) ?? []);
+        for (const source of paths) dependencies.add(source);
+        if (snapshots.some(snapshot => snapshot?.status === "verified")) {
+          reviewInputs.set(path, [...new Set([path, file.path, ...paths])].sort());
         }
         return [review];
       });

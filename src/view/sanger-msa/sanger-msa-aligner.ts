@@ -8,29 +8,31 @@
  * Zero Obsidian imports — pure computation, unit-testable in Node.
  */
 
-import { type AlignmentResult } from "../../plasmid/align";
+import { MAX_PAIRWISE_PLASMID_LENGTH, type AlignmentResult } from "../../plasmid/align";
 import {
   type SmithWatermanWorkerLike,
 } from "../../plasmid/alignment-worker-client";
 import {
-  alignSangerOrientedPairwise,
-  alignSangerOrientedPairwiseSync,
-  countSangerSeedHits,
+  alignSangerPairwise,
+  alignSangerPairwiseSync,
   prepareSangerReference,
   type PreparedSangerReference,
 } from "../../plasmid/sanger-pairwise-alignment";
-import { reverseComplement } from "../../plasmid/bio";
+
 import { circularReferencePosition, extendCircularReference, normalizeCircularPairwiseAlignment } from "../../plasmid/sanger-circular-alignment";
-import type {
-  SangerMSADocument,
-  SangerRead,
-  SangerAlignmentResult,
-  SangerTemplate,
+import {
+  isUntrustedSangerRead,
+  type SangerMSADocument,
+  type SangerRead,
+  type SangerAlignmentResult,
+  type SangerTemplate,
 } from "../../plasmid/sanger-msa";
 
 import {
   MIN_SANGER_ALIGNED_BASES,
   MIN_SANGER_READ_COVERAGE,
+  alignmentPlacement,
+  hasSupportedPlacement,
   classifySangerAlignmentConfidence,
   projectAlignmentEvidence,
   sangerReferenceCoverableReadLength,
@@ -46,32 +48,72 @@ export {
   type SangerAlignmentConfidenceInputs,
 } from "../../plasmid/sanger-alignment-policy";
 
+function measuredQuality(read: SangerRead): number[] | undefined {
+  return read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read) ? read.quality : undefined;
+}
+
+function rawQuality(read: SangerRead): number[] | undefined {
+  return read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read) ? read.trace.baseCalls.map(call => call.quality) : undefined;
+}
+
+function rawSupportUnavailable(projected: SangerAlignmentResult, error: unknown): SangerAlignmentResult {
+  if (!(error instanceof RangeError) || error.name === "AbortError") throw error;
+  return {
+    ...projected, confidence: "weak",
+    placement: projected.placement?.status === "ambiguous" ? projected.placement
+      : { status: "unknown", reason: "raw-support-unavailable", bestScore: projected.score },
+  };
+}
+
+function needsRawSupport(read: SangerRead, projected: SangerAlignmentResult, retained: SangerAlignmentResult): boolean {
+  const length = projected.coverageReadLength ?? read.sequence.length;
+  if (isUntrustedSangerRead(read) || length > MAX_PAIRWISE_PLASMID_LENGTH || read.sequence.length >= length) return false;
+  if (projected.placement?.status === "ambiguous") return true;
+  return hasSupportedPlacement(projected) && projected.confidence !== "accepted" && retained.confidence === "accepted";
+}
+
 /** Preserve raw coverage; retained coverage needs independent untrimmed support. */
 export function applyReadCoverage(
   result: SangerAlignmentResult, read: SangerRead, template?: SangerTemplate,
   rawSupport?: SangerAlignmentResult | null,
   prepared?: PreparedSangerReference,
+  autoOrient = true,
+  reoriented?: SangerAlignmentResult,
 ): SangerAlignmentResult {
   const coverageReadLength = read.trace?.baseCalls.length
     ?? read.trimSource?.sequence.length ?? read.sequence.length;
   const leftTrim = Math.max(0, (read.traceLeftTrim ?? 0) - (read.trace ? 0 : read.trimSource?.traceLeftTrim ?? 0));
-  const offset = result.readReversed ? coverageReadLength - leftTrim - read.sequence.length : leftTrim;
+  let offset = result.readReversed ? coverageReadLength - leftTrim - read.sequence.length : leftTrim;
   const referenceLength = template?.sequence.length ?? 0;
   let projected = applyCoveragePolicy(result, read.sequence.length, coverageReadLength, offset, referenceLength, false);
   delete projected.coverageSupportedStart;
   const retained = applyCoveragePolicy(result, read.sequence.length, coverageReadLength, offset, referenceLength, true);
-  if (projected.confidence !== "accepted" && retained.confidence === "accepted"
-    && read.sequence.length < coverageReadLength && template?.sequence) {
+  if (template?.sequence && needsRawSupport(read, projected, retained)) {
     const rawSequence = read.trace?.baseCalls.map(call => call.base).join("") ?? read.trimSource?.sequence;
-    const support = rawSupport === undefined && rawSequence
-      ? alignReadOnStrandWithPrepared(rawSequence, template.sequence, result.readReversed ? -1 : 1, template.topology, prepared).result
-      : rawSupport;
-    if (support?.confidence === "accepted") {
+    let support = rawSupport;
+    if (support === undefined && rawSequence) {
+      try {
+        support = alignReadWithPrepared(rawSequence, template.sequence, true, template.topology, prepared, rawQuality(read)).result;
+      } catch (error) {
+        return rawSupportUnavailable(projected, error);
+      }
+    }
+    if (support?.confidence === "accepted" && support.placement?.status === "unique") {
+      if (read.manualStrand != null && support.readReversed !== (read.manualStrand === -1)) return projected;
+      if (support.readReversed !== result.readReversed) {
+        if (!autoOrient || read.manualStrand != null || read.manualOffset != null) return projected;
+        const candidate = reoriented ?? alignReadOnStrandWithPrepared(read.sequence, template.sequence,
+          support.readReversed ? -1 : 1, template.topology, prepared, measuredQuality(read)).result;
+        if (candidate.score !== result.score) return projected;
+        result = candidate;
+        offset = support.readReversed ? coverageReadLength - leftTrim - read.sequence.length : leftTrim;
+      }
       // Exact repeats have identical columns and scores. Prefer the copy
       // supported by these raw calls, without overriding an operator's offset.
       if (read.manualOffset == null) result = rawSupportedRepeat(result, support, offset, template.sequence);
       if (sameRawPlacement(result, support, offset)) {
-        const supported = applyCoveragePolicy(result, read.sequence.length, coverageReadLength, offset, referenceLength, true);
+        const supported = applyCoveragePolicy({ ...result,
+          placement: { status: "resolved-by-raw", reason: "raw-support", bestScore: result.score } }, read.sequence.length, coverageReadLength, offset, referenceLength, true);
         if (supported.confidence === "accepted") projected = { ...supported, coverageSupportedStart: result.templateStart };
       }
     }
@@ -87,14 +129,54 @@ export async function applyReadCoverageAsync(
 ): Promise<SangerAlignmentResult> {
   const projected = applyReadCoverage(result, read, template, null, prepared);
   const retained = applyCoveragePolicy(result, read.sequence.length, projected.coverageReadLength!, projected.coverageReadOffset!, template.sequence.length, true);
-  if (projected.confidence === "accepted" || retained.confidence !== "accepted"
-    || read.sequence.length >= projected.coverageReadLength!) return projected;
+  if (!needsRawSupport(read, projected, retained)) return projected;
   const rawSequence = read.trace?.baseCalls.map(call => call.base).join("") ?? read.trimSource?.sequence;
   if (!rawSequence) return projected;
-  const support = await alignReadOnStrandAsyncWithPrepared(rawSequence, template.sequence, result.readReversed ? -1 : 1,
-    options.worker, options.signal, template.topology, prepared);
+  let support;
+  try {
+    support = await alignReadAsyncWithPrepared(rawSequence, template.sequence, true,
+      options.worker, options.signal, template.topology, prepared, rawQuality(read));
+  } catch (error) {
+    throwIfAborted(options.signal);
+    return rawSupportUnavailable(projected, error);
+  }
   throwIfAborted(options.signal);
-  return applyReadCoverage(result, read, template, support.result, prepared);
+  const reoriented = support.result.readReversed !== result.readReversed && options.autoOrient !== false
+    && read.manualStrand == null && read.manualOffset == null && support.result.confidence === "accepted"
+    ? await alignReadOnStrandAsyncWithPrepared(read.sequence, template.sequence, support.strand,
+      options.worker, options.signal, template.topology, prepared, measuredQuality(read)) : undefined;
+  throwIfAborted(options.signal);
+  return applyReadCoverage(result, read, template, support.result, prepared, options.autoOrient, reoriented?.result);
+}
+
+/** Single-trace surfaces use exactly the same coverage and raw placement checks as a row. */
+export async function alignSangerTraceSlice(
+  trace: NonNullable<SangerRead["trace"]>, start: number, end: number, reference: string,
+  topology: SangerTemplate["topology"], options: AlignAllReadsAsyncOptions = {},
+) {
+  const calls = trace.baseCalls.slice(start, end);
+  const sequence = calls.map(call => call.base).join("");
+  const quality = calls.map(call => call.quality);
+  const hit = await alignSangerPairwise(sequence, reference, topology, {
+    worker: options.worker, signal: options.signal, quality: trace.synthesized || trace.untrusted ? undefined : quality,
+  });
+  if (sequence.length === trace.baseCalls.length) return hit;
+  const projected = projectSearch(reference, sequence, topology, hit);
+  const row: SangerRead = { id: "trace", name: trace.sampleName ?? "", trace, sequence, quality,
+    alignment: projected.result, strand: projected.strand, manualOffset: null, traceLeftTrim: start,
+    viewState: { hidden: false, showTrace: true, trim: null } };
+  const a = await applyReadCoverageAsync(projected.result, row, { sequence: reference, name: "", topology, features: [] }, options);
+  if (a.placement?.reason === "raw-support-unavailable") {
+    hit.placement = hit.alignment.placement = a.placement;
+    delete hit.alignment.ambiguousPlacement;
+  }
+  if (a.placement?.status !== "resolved-by-raw") return hit;
+  const alignment: AlignmentResult = {
+    alignedA: a.alignedRead, alignedB: a.alignedTemplate, startA: a.readStart, endA: a.readEnd,
+    startB: a.templateStart, endB: a.templateEnd, score: a.score, alignmentLength: a.alignedRead.length,
+    gaps: a.insertions + a.deletions, identity: a.pairwiseIdentity, placement: a.placement, ambiguousPlacement: false,
+  };
+  return { alignment, placement: a.placement, readReversed: a.readReversed };
 }
 
 /** Map each oriented raw call to its reference base (zero denotes insertion). */
@@ -192,8 +274,8 @@ export function alignAllReads(doc: SangerMSADocument): SangerMSADocument {
   for (const read of doc.reads) {
     const manual = read.manualOffset;
     const aligned = read.manualStrand === 1 || read.manualStrand === -1
-      ? alignReadOnStrandWithPrepared(read.sequence, doc.template.sequence, read.manualStrand, doc.template.topology, prepared)
-      : alignReadWithPrepared(read.sequence, doc.template.sequence, doc.options.autoOrient, doc.template.topology, prepared);
+      ? alignReadOnStrandWithPrepared(read.sequence, doc.template.sequence, read.manualStrand, doc.template.topology, prepared, measuredQuality(read))
+      : alignReadWithPrepared(read.sequence, doc.template.sequence, doc.options.autoOrient, doc.template.topology, prepared, measuredQuality(read));
     read.alignment = aligned.result;
     read.strand    = aligned.strand;
     // Respect a manual offset if set
@@ -207,12 +289,14 @@ export function alignAllReads(doc: SangerMSADocument): SangerMSADocument {
       );
       read.manualOffset = read.alignment.templateStart;
     }
-    read.alignment = applyReadCoverage(read.alignment, read, doc.template, undefined, prepared);
+    read.alignment = applyReadCoverage(read.alignment, read, doc.template, undefined, prepared, doc.options.autoOrient);
+    read.strand = read.alignment.readReversed ? -1 : 1;
   }
   return doc;
 }
 
 export interface AlignAllReadsAsyncOptions {
+  autoOrient?: boolean;
   worker?: SmithWatermanWorkerLike | null;
   signal?: AbortSignal;
   onProgress?: (progress: {
@@ -247,7 +331,7 @@ export async function alignAllReadsAsync(
           options.worker,
           options.signal,
           doc.template.topology,
-          prepared,
+          prepared, measuredQuality(read),
         )
       : await alignReadAsyncWithPrepared(
           read.sequence,
@@ -256,7 +340,7 @@ export async function alignAllReadsAsync(
           options.worker,
           options.signal,
           doc.template.topology,
-          prepared,
+          prepared, measuredQuality(read),
         );
     throwIfAborted(options.signal);
     read.alignment = aligned.result;
@@ -272,7 +356,8 @@ export async function alignAllReadsAsync(
       );
       read.manualOffset = read.alignment.templateStart;
     }
-    read.alignment = await applyReadCoverageAsync(read.alignment, read, doc.template, options, prepared);
+    read.alignment = await applyReadCoverageAsync(read.alignment, read, doc.template, { ...options, autoOrient: doc.options.autoOrient }, prepared);
+    read.strand = read.alignment.readReversed ? -1 : 1;
 
     completed++;
     options.onProgress?.({
@@ -294,40 +379,25 @@ export function alignRead(
   templateSeq: string,
   autoOrient:  boolean,
   topology: "linear" | "circular" = "linear",
+  quality?: readonly number[],
 ): { result: SangerAlignmentResult; strand: 1 | -1 } {
-  return alignReadWithPrepared(readSeq, templateSeq, autoOrient, topology);
+  return alignReadWithPrepared(readSeq, templateSeq, autoOrient, topology, undefined, quality);
+}
+
+function projectSearch(
+  template: string, read: string, topology: "linear" | "circular",
+  hit: ReturnType<typeof alignSangerPairwiseSync>,
+): { result: SangerAlignmentResult; strand: 1 | -1 } {
+  const result = computeAlignmentFromSmithWaterman(template, read, swapAlignmentSides(hit.alignment), topology);
+  return { result: { ...result, readReversed: hit.readReversed, placement: hit.placement }, strand: hit.readReversed ? -1 : 1 };
 }
 
 function alignReadWithPrepared(
-  readSeq: string,
-  templateSeq: string,
-  autoOrient: boolean,
-  topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
-): { result: SangerAlignmentResult; strand: 1 | -1 } {
-  const seedIndex = prepared ?? prepareSangerReference(templateSeq, topology);
-  if (!autoOrient) {
-    return { result: computeAlignmentWithPrepared(templateSeq, readSeq, topology, seedIndex), strand: 1 };
-  }
-
-  const rcSeq = reverseComplement(readSeq);
-  const reverseFirst = countSangerSeedHits(rcSeq, seedIndex) > countSangerSeedHits(readSeq, seedIndex);
-  if (reverseFirst) {
-    const revResult = computeAlignmentWithPrepared(templateSeq, rcSeq, topology, seedIndex);
-    const fwdResult = computeAlignmentWithPrepared(templateSeq, readSeq, topology, seedIndex, revResult.score - 1);
-    if (revResult.score > fwdResult.score) {
-      return { result: { ...revResult, readReversed: true }, strand: -1 };
-    }
-    return { result: fwdResult, strand: 1 };
-  }
-
-  const fwdResult = computeAlignmentWithPrepared(templateSeq, readSeq, topology, seedIndex);
-  const revResult = computeAlignmentWithPrepared(templateSeq, rcSeq, topology, seedIndex, fwdResult.score);
-
-  if (revResult.score > fwdResult.score) {
-    return { result: { ...revResult, readReversed: true }, strand: -1 };
-  }
-  return { result: fwdResult, strand: 1 };
+  read: string, template: string, autoOrient: boolean, topology: "linear" | "circular",
+  prepared?: PreparedSangerReference, quality?: readonly number[],
+) {
+  return projectSearch(template, read, topology,
+    alignSangerPairwiseSync(read, template, topology, { strand: autoOrient ? undefined : 1, prepared, quality }));
 }
 
 /**
@@ -340,22 +410,16 @@ export function alignReadOnStrand(
   templateSeq: string,
   strand: 1 | -1,
   topology: "linear" | "circular" = "linear",
+  quality?: readonly number[],
 ): { result: SangerAlignmentResult; strand: 1 | -1 } {
-  return alignReadOnStrandWithPrepared(readSeq, templateSeq, strand, topology);
+  return alignReadOnStrandWithPrepared(readSeq, templateSeq, strand, topology, undefined, quality);
 }
 
 function alignReadOnStrandWithPrepared(
-  readSeq: string,
-  templateSeq: string,
-  strand: 1 | -1,
-  topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
-): { result: SangerAlignmentResult; strand: 1 | -1 } {
-  if (strand === 1) {
-    return { result: computeAlignmentWithPrepared(templateSeq, readSeq, topology, prepared), strand };
-  }
-  const result = computeAlignmentWithPrepared(templateSeq, reverseComplement(readSeq), topology, prepared);
-  return { result: { ...result, readReversed: true }, strand };
+  read: string, template: string, strand: 1 | -1, topology: "linear" | "circular",
+  prepared?: PreparedSangerReference, quality?: readonly number[],
+) {
+  return projectSearch(template, read, topology, alignSangerPairwiseSync(read, template, topology, { strand, prepared, quality }));
 }
 
 export async function alignReadAsync(
@@ -365,8 +429,9 @@ export async function alignReadAsync(
   worker?:     SmithWatermanWorkerLike | null,
   signal?:     AbortSignal,
   topology: "linear" | "circular" = "linear",
+  quality?: readonly number[],
 ): Promise<{ result: SangerAlignmentResult; strand: 1 | -1 }> {
-  return alignReadAsyncWithPrepared(readSeq, templateSeq, autoOrient, worker, signal, topology);
+  return alignReadAsyncWithPrepared(readSeq, templateSeq, autoOrient, worker, signal, topology, undefined, quality);
 }
 
 async function alignReadAsyncWithPrepared(
@@ -376,49 +441,10 @@ async function alignReadAsyncWithPrepared(
   worker?: SmithWatermanWorkerLike | null,
   signal?: AbortSignal,
   topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
+  prepared?: PreparedSangerReference, quality?: readonly number[],
 ): Promise<{ result: SangerAlignmentResult; strand: 1 | -1 }> {
-  const seedIndex = prepared ?? prepareSangerReference(templateSeq, topology);
-  if (!autoOrient) {
-    return { result: await computeAlignmentAsync(templateSeq, readSeq, worker, signal, topology, seedIndex), strand: 1 };
-  }
-
-  const rcSeq = reverseComplement(readSeq);
-  const reverseFirst = !worker && countSangerSeedHits(rcSeq, seedIndex) > countSangerSeedHits(readSeq, seedIndex);
-  if (reverseFirst) {
-    const revResult = await computeAlignmentAsync(templateSeq, rcSeq, worker, signal, topology, seedIndex);
-    throwIfAborted(signal);
-    const fwdResult = await computeAlignmentAsync(
-      templateSeq,
-      readSeq,
-      worker,
-      signal,
-      topology,
-      seedIndex,
-      revResult.score - 1,
-    );
-    if (revResult.score > fwdResult.score) {
-      return { result: { ...revResult, readReversed: true }, strand: -1 };
-    }
-    return { result: fwdResult, strand: 1 };
-  }
-
-  const fwdResult = await computeAlignmentAsync(templateSeq, readSeq, worker, signal, topology, seedIndex);
-  throwIfAborted(signal);
-  const revResult = await computeAlignmentAsync(
-    templateSeq,
-    rcSeq,
-    worker,
-    signal,
-    topology,
-    seedIndex,
-    fwdResult.score,
-  );
-
-  if (revResult.score > fwdResult.score) {
-    return { result: { ...revResult, readReversed: true }, strand: -1 };
-  }
-  return { result: fwdResult, strand: 1 };
+  return projectSearch(templateSeq, readSeq, topology, await alignSangerPairwise(readSeq, templateSeq, topology,
+    { worker, signal, strand: autoOrient ? undefined : 1, prepared, quality }));
 }
 
 export async function alignReadOnStrandAsync(
@@ -428,8 +454,9 @@ export async function alignReadOnStrandAsync(
   worker?: SmithWatermanWorkerLike | null,
   signal?: AbortSignal,
   topology: "linear" | "circular" = "linear",
+  quality?: readonly number[],
 ): Promise<{ result: SangerAlignmentResult; strand: 1 | -1 }> {
-  return alignReadOnStrandAsyncWithPrepared(readSeq, templateSeq, strand, worker, signal, topology);
+  return alignReadOnStrandAsyncWithPrepared(readSeq, templateSeq, strand, worker, signal, topology, undefined, quality);
 }
 
 async function alignReadOnStrandAsyncWithPrepared(
@@ -439,23 +466,10 @@ async function alignReadOnStrandAsyncWithPrepared(
   worker?: SmithWatermanWorkerLike | null,
   signal?: AbortSignal,
   topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
+  prepared?: PreparedSangerReference, quality?: readonly number[],
 ): Promise<{ result: SangerAlignmentResult; strand: 1 | -1 }> {
-  if (strand === 1) {
-    return {
-      result: await computeAlignmentAsync(templateSeq, readSeq, worker, signal, topology, prepared),
-      strand,
-    };
-  }
-  const result = await computeAlignmentAsync(
-    templateSeq,
-    reverseComplement(readSeq),
-    worker,
-    signal,
-    topology,
-    prepared,
-  );
-  return { result: { ...result, readReversed: true }, strand };
+  return projectSearch(templateSeq, readSeq, topology, await alignSangerPairwise(readSeq, templateSeq, topology,
+    { worker, signal, strand, prepared, quality }));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -481,40 +495,7 @@ export function computeAlignment(
   readSeq:     string,
   topology: "linear" | "circular" = "linear",
 ): SangerAlignmentResult {
-  return computeAlignmentWithPrepared(templateSeq, readSeq, topology);
-}
-
-function computeAlignmentWithPrepared(
-  templateSeq: string,
-  readSeq: string,
-  topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
-  minScoreToBeat?: number,
-): SangerAlignmentResult {
-  if (readSeq.length === 0 || templateSeq.length === 0) return emptySangerAlignment();
-
-  const result = alignSangerOrientedPairwiseSync(readSeq, templateSeq, topology, prepared, minScoreToBeat);
-  return computeAlignmentFromSmithWaterman(templateSeq, readSeq, swapAlignmentSides(result), topology);
-}
-
-async function computeAlignmentAsync(
-  templateSeq: string,
-  readSeq:     string,
-  worker?:     SmithWatermanWorkerLike | null,
-  signal?:     AbortSignal,
-  topology: "linear" | "circular" = "linear",
-  prepared?: PreparedSangerReference,
-  minScoreToBeat?: number,
-): Promise<SangerAlignmentResult> {
-  if (readSeq.length === 0 || templateSeq.length === 0) return emptySangerAlignment();
-
-  const result = await alignSangerOrientedPairwise(readSeq, templateSeq, topology, {
-    worker,
-    signal,
-    prepared,
-    minScoreToBeat,
-  });
-  return computeAlignmentFromSmithWaterman(templateSeq, readSeq, swapAlignmentSides(result), topology);
+  return alignReadWithPrepared(readSeq, templateSeq, false, topology).result;
 }
 
 /** Shared search uses read=A; the viewer projection uses template=A. */
@@ -576,6 +557,7 @@ export function computeAlignmentFromSmithWaterman(
   return applyCoveragePolicy({
     templateStart,
     templateEnd,
+    placement: alignmentPlacement(swResult),
     alignedRead,
     alignedTemplate,
     ...(topology === "circular" ? { circularReferenceLength: templateSeq.length } : {}),
@@ -661,6 +643,10 @@ function applyManualOffset(
   );
   return applyCoveragePolicy({
     ...result,
+    placement: result.coverageSupportedStart === templateStart
+      ? { status: "resolved-by-raw", reason: "raw-support", bestScore: result.placement?.bestScore ?? result.score }
+      : templateStart !== result.templateStart && result.placement?.status !== "ambiguous"
+        ? { status: "unknown", reason: "manual-offset", bestScore: result.placement?.bestScore ?? result.score } : result.placement,
     templateStart,
     templateEnd,
     alignedTemplate: projectedTemplate,

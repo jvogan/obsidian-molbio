@@ -8,16 +8,16 @@
 
 import {
   alignmentConfidence,
+  isUntrustedSangerRead,
   computeSangerVerificationEvidenceHash,
-  isAcceptedAlignment,
   SANGER_MSA_REVIEW_EVIDENCE_VERSION,
   type SangerAlignmentConfidence,
   type SangerMSADocument,
   type SangerRead,
 } from "../../plasmid/sanger-msa";
-import type { MsaVerificationSnapshot } from "../../vault-metadata";
 import {
-  defaultSangerReviewedSpan,
+  defaultSangerReviewedSpan, defaultSangerReviewedFeature, reviewedFeature, type SangerReviewedFeature,
+  MIN_SANGER_VERIFICATION_INFORMATIVE_BASES,
   resolveSangerDifferences,
   sangerReadErrorAllowed,
   sangerReadErrorEvidence,
@@ -28,6 +28,8 @@ import {
   sangerVerdictLabel,
   sangerVerificationVerdict,
   sangerEvidenceBases,
+  sangerHasMeasuredFlank,
+  sangerHasMeasuredDeletion,
   sangerCoverageSpans,
   sangerCoverageSummary,
   sangerCoveragePercent,
@@ -37,7 +39,9 @@ import {
   type SangerDifferenceDecision,
   type SangerReviewedSpan,
 } from "../../plasmid/identity";
-import { computeSangerDocumentConsensus, sangerReadErrorSupport } from "../../plasmid/sanger-consensus";
+import { hasSupportedPlacement, sangerPlacementLabel } from "../../plasmid/sanger-alignment-policy";
+import type { SangerTraceParticipation } from "../../plasmid/sanger-source-revision";
+import { measuredRead, computeSangerDocumentConsensus, distinctSangerSources, isSangerReferenceRead, sangerObservationReads, sangerReadErrorSupport } from "../../plasmid/sanger-consensus";
 export { sangerReadErrorKeys } from "../../plasmid/sanger-consensus";
 
 import { analyzeProteinConsequences, canonicalAlignmentFromSanger } from "../../plasmid/protein-consequence";
@@ -46,7 +50,7 @@ import { analyzeProteinConsequences, canonicalAlignmentFromSanger } from "../../
 export function sangerProteinImpacts(template: SangerMSADocument["template"], alignment: SangerRead["alignment"]): Map<number, string[]> {
   const impacts = new Map<number, string[]>();
   const features = template.features.filter(feature => feature.kind.toLowerCase() === "cds");
-  if (!features.length || alignment.templateStart < 1) return impacts;
+  if (!features.length || alignment.templateStart < 1 || !hasSupportedPlacement(alignment)) return impacts;
   const report = analyzeProteinConsequences({
     reference: { ...template, length: template.sequence.length, features: features.map(feature => ({ ...feature, type: "CDS" })) },
     alignment: canonicalAlignmentFromSanger(alignment),
@@ -76,10 +80,14 @@ export function sangerProteinImpacts(template: SangerMSADocument["template"], al
 
 export const MIN_SANGER_VERIFICATION_TEMPLATE_COVERAGE = 0.8;
 export { MIN_SANGER_VERIFICATION_MEAN_QUALITY } from "../../plasmid/identity";
-export const MIN_SANGER_VERIFICATION_INFORMATIVE_BASES = 20;
+export { MIN_SANGER_VERIFICATION_INFORMATIVE_BASES };
 
 export interface SangerVerificationGate {
   allowed: boolean;
+  ambiguousPlacementReads: string[];
+  participation: Map<SangerRead, SangerTraceParticipation>;
+  readCoverage: Map<SangerRead, number>;
+  reviewedFeature?: SangerReviewedFeature;
   status: MolBioVerificationStatus;
   ambiguousCalls: number;
   /** Bounded exact findings for the saved review; total counts are never capped. */
@@ -126,11 +134,16 @@ export interface SangerVerificationGate {
 /** Low-level hash comparison for a resolved document. Saved-review surfaces
  * use msaReviewState with saved evidence, so live edits stay distinct. */
 export function isSangerVerificationEvidenceFresh(
-  snapshot: MsaVerificationSnapshot | null | undefined,
+  snapshot: SangerMSADocument["reviewSnapshot"] | null,
   doc: SangerMSADocument,
 ): boolean {
   return snapshot?.evidenceVersion === SANGER_MSA_REVIEW_EVIDENCE_VERSION
-    && snapshot.evidenceHash === computeSangerVerificationEvidenceHash(doc, snapshot);
+    && !doc.options.consensusOnly && doc.template.templateSource !== "synthesized" && !doc.missingReadNames?.length
+    && (snapshot.blockId ? snapshot.blockId === doc.blockId : !doc.multipleBlocks)
+    && snapshot.evidenceHash === computeSangerVerificationEvidenceHash(doc, snapshot)
+    && (snapshot.reviewedSources ?? []).every(source => source.kind !== "binary" ||
+      [doc.template, ...doc.reads].some(row => row.sourceRevision?.path === source.path
+        && row.sourceRevision.revision === source.revision));
 }
 
 /** A span a verdict can cover: inside the reference, crossing the origin only when it is circular. */
@@ -143,27 +156,29 @@ function validReviewedSpan(span: SangerReviewedSpan | null | undefined, doc: San
 /** Spans a scientist can review: the whole reference, or one annotated feature. */
 export function sangerReviewSpanChoices(
   doc: SangerMSADocument,
-): Array<{ label: string; span: SangerReviewedSpan | null }> {
+): Array<{ label: string; span: SangerReviewedSpan | null; feature?: SangerReviewedFeature }> {
   const length = doc.template.sequence.length;
-  const choices: Array<{ label: string; span: SangerReviewedSpan | null }> = [
+  const choices: Array<{ label: string; span: SangerReviewedSpan | null; feature?: SangerReviewedFeature }> = [
     { label: `Whole reference (1–${length})`, span: null },
   ];
   for (const feature of doc.template.features) {
     if (choices.length > 40) break;
     if (feature.kind === "source" || !validReviewedSpan(feature, doc)) continue;
     if (feature.start === 1 && feature.end === length) continue;
-    choices.push({ label: `${feature.name} (${feature.start}–${feature.end})`, span: { start: feature.start, end: feature.end } });
+    choices.push({ feature: reviewedFeature(feature), label: `${feature.name} (${feature.start}–${feature.end})`, span: { start: feature.start, end: feature.end } });
   }
   return choices;
 }
 
 /** The insert feature when there is exactly one; otherwise the whole reference. */
 export function defaultSangerReviewSpan(doc: SangerMSADocument): SangerReviewedSpan | null {
-  return defaultSangerReviewedSpan(doc.template.features, doc.template.sequence.length);
+  return defaultSangerReviewedSpan(doc.template.features, doc.template.sequence.length, doc.template.topology);
 }
 
 /** A neutral label for reads that supply no measured Q20 calls. */
-export function sangerReadNonEvidenceLabel(read: SangerRead): string {
+export function sangerReadNonEvidenceLabel(read: SangerRead, template?: SangerMSADocument["template"]): string {
+  if (template && isSangerReferenceRead(read, template)) return "Same trace as reference";
+  if (isUntrustedSangerRead(read)) return "Untrusted trace";
   const a = read.alignment;
   if (!read.trace || read.trace.synthesized) {
     return !read.trace && a.alignedRead.toUpperCase() === a.alignedTemplate.toUpperCase()
@@ -175,19 +190,40 @@ export function sangerReadNonEvidenceLabel(read: SangerRead): string {
 
 export function assessSangerVerification(
   doc: SangerMSADocument,
-  opts: { includeProtein?: boolean; decisions?: readonly SangerDifferenceDecision[]; reviewedSpan?: SangerReviewedSpan | null } = {},
+  opts: { includeProtein?: boolean; decisions?: readonly SangerDifferenceDecision[]; reviewedSpan?: SangerReviewedSpan | null; reviewedFeature?: SangerReviewedFeature | null } = {},
 ): SangerVerificationGate {
   const templateLength = doc.template.sequence.length;
   const span = validReviewedSpan(opts.reviewedSpan, doc);
   const counts = confidenceCounts(doc);
-  const acceptedReads = doc.reads.filter(
-    (read) => !read.viewState.hidden && isAcceptedAlignment(read.alignment),
-  );
+  const { reads: acceptedReads, observations: walks, support } = sangerReadErrorSupport(sangerObservationReads(doc), templateLength, true);
   const warningReasons: string[] = doc.missingReadNames?.length ? [`Read missing: ${doc.missingReadNames.join(", ")}`] : [];
+  const ambiguousPlacementReads: string[] = [];
+  const participation = new Map<SangerRead, SangerTraceParticipation>();
+  const independent = new Set(acceptedReads);
+  const visible = doc.reads.filter(read => !read.viewState.hidden);
+  const physical = distinctSangerSources(visible);
+  if (physical.length < visible.length) warningReasons.push("Duplicate trace rows share one physical source. Only one placement per trace counts.");
+  for (const read of doc.reads) {
+    const label = sangerReadNonEvidenceLabel(read, doc.template);
+    const confidence = alignmentConfidence(read.alignment);
+    const ambiguous = read.alignment.placement?.status === "ambiguous";
+    const role = read.viewState.hidden ? "hidden"
+      : isSangerReferenceRead(read, doc.template) || isUntrustedSangerRead(read) ? "non-evidence"
+      : ambiguous ? "ambiguous" : confidence !== "accepted" ? confidence
+      : !independent.has(read) ? "duplicate" : label ? "non-evidence" : "evidence";
+    participation.set(read, role);
+    if (read.viewState.hidden) continue;
+    if (ambiguous) {
+      ambiguousPlacementReads.push(read.name);
+      warningReasons.push(`${read.name}: ${sangerPlacementLabel(read.alignment.placement, read.alignment.circularReferenceLength)}. Excluded from evidence`);
+    }
+    if (isUntrustedSangerRead(read) || isSangerReferenceRead(read, doc.template)) warningReasons.push(`${read.name}: ${label}. Excluded from evidence`);
+  }
   const evidenceReads = acceptedReads.map((read) => {
     const a = read.alignment;
-    const measured = !!read.trace && !read.trace.synthesized;
-    const bases = sangerEvidenceBases(a.alignedRead, read.quality, a.readStart, measured, a.readReversed);
+    const measured = !!read.trace && !read.trace.synthesized && !isUntrustedSangerRead(read);
+    const masked = measuredRead(read);
+    const bases = masked.alignment.alignedRead;
     if (bases.includes("?")) {
       const low = bases.split("?").length - 1;
       const total = bases.replace(/-/g, "").length;
@@ -196,14 +232,12 @@ export function assessSangerVerification(
         : low === total ? "low quality: not evidence" : `${low} of ${total} calls below Q20`;
       warningReasons.push(`${read.name}: ${label}`);
     }
-    return { ...read, alignment: { ...a, alignedRead: bases } };
+    return masked;
   });
-  const { walks } = sangerReadErrorSupport(acceptedReads, templateLength);
-  const { support } = sangerReadErrorSupport(evidenceReads, templateLength, true);
   const reference = { topology: doc.template.topology, length: templateLength };
   const decisions = (opts.decisions ?? doc.differenceDecisions)?.filter((d) => d.decision !== "read-error" || sangerReadErrorAllowed(d.key, support, reference));
   // A call marked Read error gives no vote, so the consensus shows what the other reads support.
-  const consensus = computeSangerDocumentConsensus({ ...doc, reads: evidenceReads, options: { ...doc.options, consensusOnly: false }, differenceDecisions: decisions ?? [] }, true);
+  const consensus = computeSangerDocumentConsensus({ ...doc, reads: acceptedReads, options: { ...doc.options, consensusOnly: false }, differenceDecisions: decisions ?? [] }, true);
   const evidenceCount = acceptedReads.filter((read) => !sangerReadNonEvidenceLabel(read)).length;
   const informativeBases = evidenceReads.reduce(
     (sum, read) => sum + countInformativeAlignmentColumns(read.alignment), 0,
@@ -253,7 +287,10 @@ export function assessSangerVerification(
   const readErrorKeys = new Set(allResolved.decisions.filter((d) => d.decision === "read-error").map((d) => d.key));
   const variantCalls = differenceKeys.filter((key) => !readErrorKeys.has(key)).length;
   const outsideSpanDifferences = [...readsBySite.keys()].filter((key) => !sangerDifferenceInSpan(key, span) && !readErrorKeys.has(key)).length;
-  const reviewedSpanLabel = span ? sangerReviewedSpanLabel(span, doc.template.features) : undefined;
+  const selected = span && opts.reviewedFeature === undefined
+    ? defaultSangerReviewedFeature(doc.template.features, templateLength, doc.template.topology) : opts.reviewedFeature;
+  const target = span && selected?.start === span.start && selected.end === span.end ? selected : undefined;
+  const reviewedSpanLabel = span ? sangerReviewedSpanLabel(span, target ? [target] : []) : undefined;
   const { conflicts: conflictSet, evidenceGaps: evidenceGapSet, deleted } = sangerEvidenceConflicts(evidenceReads, templateLength, span,
     new Set(allResolved.decisions.filter((d) => d.decision === "accepted").map((d) => d.key)), readErrorKeys);
   // A base an accepted deletion removes is covered where Q20 calls flank the gap.
@@ -264,6 +301,22 @@ export function assessSangerVerification(
   const spanStart = span?.start ?? 1;
   // A span across the origin runs from its start to the end of the reference, then from base 1.
   const spanLength = span ? (span.end - span.start + templateLength) % templateLength + 1 : templateLength;
+  const readCoverage = new Map<SangerRead, number>();
+  for (const [index, read] of acceptedReads.entries()) {
+    const positions = new Set<number>();
+    const { alignedTemplate, alignedRead, templateStart } = evidenceReads[index].alignment;
+    let pos = templateStart - 1;
+    for (let i = 0; i < alignedTemplate.length; i++) {
+      const base = alignedTemplate[i];
+      if (base === "-") continue;
+      const at = pos++ % templateLength + 1;
+      const call = alignedRead[i];
+      if (sangerPositionInSpan(at, span) && /^[ACGT]$/i.test(call)
+        && !readErrorKeys.has([at, base + ">" + call].join(":"))) positions.add(at);
+    }
+    readCoverage.set(read, positions.size * 100 / spanLength);
+    if (!positions.size && participation.get(read) === "evidence") participation.set(read, span ? "outside-span" : "non-evidence");
+  }
   let coveredPositions = 0;
   for (let i = 0; i < spanLength; i++) if ((coverage[(spanStart - 1 + i) % templateLength] ?? 0) > 0) coveredPositions++;
   const templateCoverage = spanLength > 0 ? coveredPositions / spanLength : 0;
@@ -304,7 +357,9 @@ export function assessSangerVerification(
       ? `below ${MIN_SANGER_VERIFICATION_TEMPLATE_COVERAGE * 100}%` : "is incomplete"}`);
   }
 
-  const allowed = !doc.missingReadNames?.length && evidenceCount > 0
+  if (doc.template.templateSource === "synthesized") warningReasons.push("Reference-free synthesized consensus cannot verify its reads.");
+  const allowed = !doc.options.consensusOnly && doc.template.templateSource !== "synthesized" && !doc.missingReadNames?.length && evidenceCount > 0
+    && !visible.some(read => isSangerReferenceRead(read, doc.template))
     && informativeBases >= MIN_SANGER_VERIFICATION_INFORMATIVE_BASES;
   // Any difference opens the review, so an accepted one can be reconsidered.
   const requiresConfirmation = allowed && (warningReasons.length > 0 || differenceKeys.length > 0);
@@ -317,6 +372,8 @@ export function assessSangerVerification(
   });
   return {
     allowed,
+    participation, readCoverage, reviewedFeature: target,
+    ambiguousPlacementReads,
     status,
     ambiguousCalls,
     differences,
@@ -355,6 +412,7 @@ export function assessSangerVerification(
     warningReasons,
     summary:
       `Evidence reads: ${evidenceCount}; ${counts.weak} weak, ${counts.unaligned} unaligned; `
+      + (ambiguousPlacementReads.length ? `${ambiguousPlacementReads.length} excluded for ambiguous placement; ` : "")
       + `${informativeBases.toLocaleString()} evidence bp, ${sangerCoveragePercent(templateCoverage)} coverage${span ? ` of ${span.start}–${span.end}` : ""}; `
       + `${variantCalls} difference${variantCalls === 1 ? "" : "s"} (${resolved.accepted} accepted), ${ambiguousCalls} ambiguous`
       + (evidenceGaps.length ? `; ${evidenceGaps.length} accepted difference${evidenceGaps.length === 1 ? "" : "s"} without Q20 support` : ""),
@@ -422,11 +480,6 @@ function sangerEvidenceConflicts(
   const deleted = new Set<number>();
   for (const read of reads) {
     const r = read.alignment.alignedRead.toUpperCase(), t = read.alignment.alignedTemplate.toUpperCase();
-    // Whether the nearest call from column i, stepping over gaps, is Q20.
-    const flank = (i: number, step: number): boolean => {
-      while (r[i] === "-") i += step;
-      return isCall(r[i]);
-    };
     let position = read.alignment.templateStart - 1;
     let previous = -1;
     let run = "";
@@ -438,10 +491,10 @@ function sangerEvidenceConflicts(
       const slot = wrap(position++);
       if (/^[ACGT]+$/.test(run) && readErrors.has(`${slot}:->${run}`)) run = "";
       else run = [...run].map((base) => isCall(base) ? base : "?").join("");
-      if (previous >= 0 && (/[ACGT]/.test(run) || flank(previous, -1) && flank(i, 1))) note(slot + 0.5, read.name, run);
+      if (previous >= 0 && (/[ACGT]/.test(run) || sangerHasMeasuredFlank(r, previous, -1) && sangerHasMeasuredFlank(r, i, 1))) note(slot + 0.5, read.name, run);
       previous = i;
       run = "";
-      const call = isCall(r[i]) ? r[i] : r[i] === "-" && flank(i, -1) && flank(i, 1) ? "-" : "";
+      const call = isCall(r[i]) ? r[i] : sangerHasMeasuredDeletion(r, i) ? "-" : "";
       const at = wrap(position);
       if (!call || (call !== t[i] && readErrors.has(`${at}:${t[i]}>${call}`))) continue;
       if (call === "-" && accepted.has(`${at}:${t[i]}>-`)) deleted.add(at);

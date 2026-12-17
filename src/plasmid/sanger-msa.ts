@@ -5,6 +5,9 @@
  * bridge / MCP later. All vault lookups live in the view layer.
  */
 
+// @ts-expect-error TS5097 -- native test imports use explicit TypeScript paths.
+import { hasSupportedPlacement, type SangerPlacementAssessment } from "./sanger-alignment-policy.ts";
+export { hasSupportedPlacement, type SangerPlacementAssessment };
 import type { SangerSourceRevision } from "./sanger-source-revision";
 // Node's native TypeScript coverage test needs the runtime extension; the
 // production esbuild pipeline resolves it directly.
@@ -16,8 +19,13 @@ import { computeVaultRevision, isVaultRevision, type VaultRevision } from "../va
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface SangerMSADocument {
+  blockId?: string;
+  multipleBlocks?: boolean;
+  blockRevision?: VaultRevision;
+  reviewExportWarning?: string;
+  reviewSnapshot?: SangerMsaReviewEvidence & { evidenceHash?: string };
   /** Host note bytes that supplied this rendered alignment block. */
-  sourceRevision?: SangerSourceRevision;
+  sourceRevision?: SangerSourceRevision & { reviewBlockId?: string };
   template: SangerTemplate;
   reads: SangerRead[];
   options: SangerMSAOptions;
@@ -32,6 +40,11 @@ export interface SangerMSADocument {
 }
 
 export interface SangerTemplate {
+  templateSource?: "vault" | "inline" | "synthesized" | "read";
+  sourceReadIds?: string[];
+  sourcePaths?: string[];
+  sourceSignalFingerprints?: string[];
+  sourceRevisions?: string[];
   name: string;
   /** Forward DNA sequence, uppercase DNA IUPAC symbols. */
   sequence: string;
@@ -42,6 +55,7 @@ export interface SangerTemplate {
   /** Exact vault sequence selector, independent of its current content revision. */
   sourceReference?: SangerTemplateReference;
   sourceRevision?: SangerSourceRevision;
+  signalFingerprint?: string;
 }
 
 export type SangerTemplateSource =
@@ -58,13 +72,33 @@ export interface SangerTemplateReference {
 }
 
 export interface SangerTemplateFeature {
+  id?: string;
   name: string;
   start: number;   // 1-based, inclusive
   end: number;     // 1-based, inclusive
-  strand: 1 | -1;
+  strand: 1 | -1 | 0;
   kind: string;
   /** Imported CDS qualifiers and their bound partial-location context. */
   notes?: string;
+}
+
+export interface SangerSourceIdentity {
+  id?: string;
+  sourcePath?: string;
+  signalFingerprint?: string;
+  untrusted?: boolean;
+  sourceRevision?: Pick<NonNullable<SangerRead["sourceRevision"]>, "path" | "revision" | "signalFingerprint" | "untrusted">;
+  trace?: Pick<NonNullable<SangerRead["trace"]>, "signalFingerprint" | "untrusted" | "synthesized"> | null;
+}
+
+export function sangerSignalKeys(source: SangerSourceIdentity): string[] {
+  if (source.trace?.synthesized) return [];
+  const keys = [source.trace?.signalFingerprint, source.signalFingerprint, source.sourceRevision?.signalFingerprint];
+  return [...new Set(keys.filter((key): key is string => !!key?.trim()))];
+}
+
+export function isUntrustedSangerRead(read: Pick<SangerRead, "trace" | "sourceRevision">): boolean {
+  return !!(read.trace?.untrusted || read.sourceRevision?.untrusted);
 }
 
 export interface SangerRead {
@@ -80,6 +114,7 @@ export interface SangerRead {
   trace: import("./ab1").Ab1ParseResult | null;
   sourcePath?: string;
   sourceRevision?: SangerSourceRevision;
+  signalFingerprint?: string;
   /** 1 = forward, -1 = reverse-complemented to align. */
   strand: 1 | -1;
   /**
@@ -131,6 +166,8 @@ export interface SangerReadTrimSpec {
 export type SangerReadTrimRequest = Pick<SangerReadTrimSpec, "offset5p" | "offset3p" | "phredMin">;
 
 export interface SangerReadTrimSource {
+  /** A placement captured before an interactive trim is valid only on exact reset. */
+  originalPlacement?: { offset: number; manualStrand?: 1 | -1 | null };
   sequence: string;
   quality: number[];
   traceLeftTrim: number;
@@ -141,6 +178,7 @@ export interface SangerReadTrimSource {
 export type SangerAlignmentConfidence = "accepted" | "weak" | "unaligned";
 
 export interface SangerAlignmentResult {
+  placement?: SangerPlacementAssessment;
   /** 1-based start in template coordinates. */
   templateStart: number;
   /**
@@ -273,6 +311,7 @@ export interface CustomTranslationLane {
   sourceKind: "template" | "consensus" | "read";
   /** Index into `doc.reads` (0-based) when `sourceKind === "read"`. Ignored otherwise. */
   sourceIndex?: number;
+  sourceReadId?: string;
   /** 1-based, inclusive, template-coord start. */
   startBp: number;
   /** 1-based, inclusive, template-coord end. */
@@ -343,6 +382,7 @@ export interface RawSangerMSAYaml {
   layout: RawLayoutEntry[];
   /** How the template was sourced: "synthesized", "read:X", "external", or absent for vault lookup. */
   templateSource?: string;
+  templateOrigin?: Pick<SangerTemplate, "sourceReadIds" | "sourcePaths" | "sourceSignalFingerprints" | "sourceRevisions">;
   /** Human-readable name for the template (used with external paste). */
   templateName?: string;
   templateReference?: SangerTemplateReference;
@@ -433,7 +473,7 @@ const VALID_DNA_RE = /^[ACGTNRYSWKMBDHVacgtnryswkmbdhv]+$/;
 const KNOWN_OPTION_KEYS = new Set(["showTraces", "showFeatures", "showTranslation",
   "qualityThreshold", "autoTrim", "autoOrient", "synthesizeSequenceTraces", "consensusOnly", "translationFrame", "sortBy",
   "showAssembly", "assemblyHeight", "showConsensus", "consensusMode", "customTranslations"]);
-const KNOWN_TOP_KEYS = new Set(["buildAttemptId", "template", "reads", "options", "layout", "templateSource", "templateName", "templateReference", "referenceFingerprint"]);
+const KNOWN_TOP_KEYS = new Set(["blockId", "buildAttemptId", "template", "reads", "options", "layout", "templateSource", "templateOrigin", "templateName", "templateReference", "referenceFingerprint"]);
 const KNOWN_LAYOUT_KEYS = new Set(["id", "manualOffset", "strand", "showTrace", "collapsed", "hidden", "trim"]);
 
 /**
@@ -469,6 +509,14 @@ export function parseSangerMSAYaml(raw: unknown): SangerMSAParseResult {
   // ── templateSource / templateName (optional, preserved as-is) ──────────────
   // templateSource indicates how the template field was produced (inline DNA vs vault name).
   // When present, template may be a raw DNA sequence rather than a vault plasmid name.
+  const templateOrigin: Pick<SangerTemplate, "sourceReadIds" | "sourcePaths" | "sourceSignalFingerprints" | "sourceRevisions"> = {};
+  if (obj.templateOrigin && typeof obj.templateOrigin === "object") {
+    for (const key of ["sourceReadIds", "sourcePaths", "sourceSignalFingerprints", "sourceRevisions"] as const) {
+      const values = (obj.templateOrigin as Record<string, unknown>)[key];
+      if (Array.isArray(values) && values.every(v => typeof v === "string" && v)) templateOrigin[key] = values;
+      else if (values != null) errors.push("Invalid template origin " + key);
+    }
+  }
   const templateSource = typeof obj.templateSource === "string" && obj.templateSource.trim()
     ? obj.templateSource.trim()
     : undefined;
@@ -511,7 +559,7 @@ export function parseSangerMSAYaml(raw: unknown): SangerMSAParseResult {
 
   return {
     ok: true,
-    yaml: { template: templateRef, reads, options, layout, templateSource, templateName: templateDisplayName, templateReference, referenceFingerprint },
+    yaml: { template: templateRef, reads, options, layout, templateSource, templateOrigin, templateName: templateDisplayName, templateReference, referenceFingerprint },
     warnings,
   };
 }
@@ -819,7 +867,7 @@ function parseOptionsField(
 // ─────────────────────────────────────────────────────────────────────────────
 
 const KNOWN_CUSTOM_TRANSLATION_KEYS = new Set([
-  "id", "sourceKind", "sourceIndex", "startBp", "endBp", "frame", "label",
+  "id", "sourceKind", "sourceIndex", "sourceReadId", "startBp", "endBp", "frame", "label",
 ]);
 const VALID_SOURCE_KINDS = new Set(["template", "consensus", "read"]);
 const VALID_CUSTOM_FRAMES = new Set([1, 2, 3, -1, -2, -3]);
@@ -833,10 +881,11 @@ export function resolveCustomTranslationId(value: unknown): string | undefined {
     || typeof startBp !== "number" || !Number.isSafeInteger(startBp) || startBp < 1
     || typeof endBp !== "number" || !Number.isSafeInteger(endBp) || endBp < startBp) return undefined;
   const sourceIndex = sourceKind === "read" ? obj.sourceIndex : 0;
-  if (typeof sourceIndex !== "number" || !Number.isSafeInteger(sourceIndex) || sourceIndex < 0) return undefined;
+  const readId = sourceKind === "read" && typeof obj.sourceReadId === "string" ? obj.sourceReadId.trim() : "";
+  if (!readId && (typeof sourceIndex !== "number" || !Number.isSafeInteger(sourceIndex) || sourceIndex < 0)) return undefined;
   if (typeof obj.id === "string" && obj.id.length > 0) return obj.id;
   const frame = VALID_CUSTOM_FRAMES.has(obj.frame as number) ? obj.frame : 1;
-  return `${sourceKind}-${sourceIndex}-${startBp}-${endBp}-${frame}`;
+  return `${sourceKind}-${readId ? "id-" + encodeURIComponent(readId) : sourceIndex}-${startBp}-${endBp}-${frame}`;
 }
 
 /**
@@ -903,16 +952,20 @@ export function parseCustomTranslationsField(
       continue;
     }
 
-    // sourceIndex: required when sourceKind === "read"
+    const readId = sourceKind === "read" && typeof obj.sourceReadId === "string" ? obj.sourceReadId.trim() : "";
+    if (sourceKind === "read" && obj.sourceReadId !== undefined && !readId) {
+      warnings.push(`customTranslations[${i}]: invalid sourceReadId — skipping`);
+      continue;
+    }
     let sourceIndex: number | undefined;
     if (sourceKind === "read") {
-      if (typeof obj.sourceIndex !== "number" || !Number.isSafeInteger(obj.sourceIndex) || obj.sourceIndex < 0) {
+      if (!readId && (typeof obj.sourceIndex !== "number" || !Number.isSafeInteger(obj.sourceIndex) || obj.sourceIndex < 0)) {
         warnings.push(
           `customTranslations[${i}]: sourceKind "read" requires sourceIndex (non-negative safe integer) — skipping`,
         );
         continue;
       }
-      sourceIndex = obj.sourceIndex;
+      if (typeof obj.sourceIndex === "number" && Number.isSafeInteger(obj.sourceIndex) && obj.sourceIndex >= 0) sourceIndex = obj.sourceIndex;
     } else if (obj.sourceIndex !== undefined) {
       // Non-read source with sourceIndex: warn but accept
       warnings.push(
@@ -947,6 +1000,7 @@ export function parseCustomTranslationsField(
       startBp,
       endBp,
     };
+    if (readId) lane.sourceReadId = readId;
     if (sourceIndex !== undefined) lane.sourceIndex = sourceIndex;
     if (frame !== undefined)       lane.frame       = frame;
     if (label !== undefined)       lane.label       = label;
@@ -1094,6 +1148,7 @@ export function emptyAlignment(): SangerAlignmentResult {
 export function alignmentConfidence(
   alignment: SangerAlignmentResult,
 ): SangerAlignmentConfidence {
+  if (!hasSupportedPlacement(alignment)) return alignment.confidence === "unaligned" ? "unaligned" : "weak";
   if (
     alignment.confidence === "accepted"
     || alignment.confidence === "weak"
@@ -1114,26 +1169,18 @@ export function isAcceptedAlignment(alignment: SangerAlignmentResult): boolean {
 }
 
 /** Versioned material contract for persisted verification freshness checks. */
-// v5: insertion decisions bind the complete inserted allele (`->AA`), not one
-// repeated alignment-column key (`->A`). v6 requires exact Q20 support for an
-// accepted insertion before a review can become Verified. Older records need
-// review under the current evidence rule.
-export const SANGER_VERIFICATION_EVIDENCE_VERSION = 6;
-/** Multi-read reviews: version 6 binds the saved verdict and scope to the evidence.
- * Earlier hashes did not cover the reviewed span; those verdicts need Review again. */
-// v7 binds complete insertion alleles. v8 also requires evidence for an empty
-// insertion anchor before a read can support dismissing an insertion. v9 makes
-// the exact-Q20 insertion-support rule explicit even when source resolution is
-// temporarily unavailable, so a saved v8 pass always reads Review again.
-export const SANGER_MSA_REVIEW_EVIDENCE_VERSION = 9;
+export const SANGER_VERIFICATION_EVIDENCE_VERSION = 7;
+export const SANGER_MSA_REVIEW_EVIDENCE_VERSION = 10;
 
 /** Persisted verdict fields, independent of note timestamps and generated prose. */
 export interface SangerMsaReviewEvidence {
+  blockId?: string;
   evidenceVersion?: number;
   status?: import("./identity").MolBioVerificationStatus;
   totalReads: number;
   reviewedSpan?: { start: number; end: number };
   reviewedSpanLabel?: string;
+  reviewedFeature?: import("./identity").SangerReviewedFeature;
   reviewedReferenceLength?: number;
   reviewedReferenceFingerprint?: string;
   reviewedReferenceSpans?: Array<{ start: number; end: number }>;
@@ -1151,19 +1198,27 @@ export interface SangerMsaReviewEvidence {
  * removing a scoped span must never turn its pass into whole-reference verification. */
 export function computeSavedSangerReviewEvidenceHash(evidenceHash: string, review: SangerMsaReviewEvidence): string {
   const binding = sangerEvidenceHash(JSON.stringify([
-    evidenceHash, review.evidenceVersion ?? null, review.status ?? null, review.totalReads,
+    evidenceHash, review.blockId ?? null, review.evidenceVersion ?? null, review.status ?? null, review.totalReads,
     review.reviewedSpan ? [review.reviewedSpan.start, review.reviewedSpan.end] : null,
-    review.reviewedSpanLabel ?? null,
+    review.reviewedSpanLabel ?? null, reviewedFeatureFields(review.reviewedFeature),
     review.reviewedReferenceLength ?? null, review.reviewedReferenceFingerprint ?? null,
     review.reviewedReferenceSpans?.map(span => [span.start, span.end]) ?? null,
     review.variantCalls ?? null, review.ambiguousCalls ?? null, review.acceptedDifferences ?? null,
     review.readErrors ?? null, review.unresolvedDifferences ?? null, review.outsideSpanDifferences ?? null,
-    (review.differenceDecisions ?? []).map(d => [d.key, d.decision, d.by, d.at, d.reason ?? null]),
-    review.reviewedSources?.map(s => [s.path, s.kind, s.revision, s.mtime, s.size]) ?? null,
+    (review.differenceDecisions ?? []).map(d => [d.key, d.decision, d.by, d.at, d.reason?.trim() || null]),
+    review.reviewedSources?.map(s => [s.path, s.kind, s.revision, s.mtime, s.size, s.participation, s.alignedIdentity, s.coverage, s.placementLabel]) ?? null,
   ]));
   // Retain the scientific digest so synchronous callers can check the saved
   // claims before resolving reads. Resolved callers also compare that digest.
   return `${evidenceHash}:${binding.slice(8)}`;
+}
+
+function placementEvidence(placement?: SangerPlacementAssessment) {
+  if (!placement) return null;
+  const { status, reason, bestScore, alternative } = placement;
+  return [status, reason, bestScore, alternative ? [
+    alternative.referenceStart, alternative.referenceSpan, alternative.readStart, alternative.readEnd, alternative.strand,
+  ] : null];
 }
 
 /**
@@ -1180,8 +1235,52 @@ export function computeSangerVerificationEvidenceHash(
   doc: SangerMSADocument,
   review?: SangerMsaReviewEvidence,
 ): string {
+  const evidenceHash = sangerScientificHash(doc, review);
+  return review ? computeSavedSangerReviewEvidenceHash(evidenceHash, review) : evidenceHash;
+}
+
+function reviewedFeatureFields(feature?: import("./identity").SangerReviewedFeature) {
+  return feature && [feature.id, feature.name, feature.start, feature.end, feature.strand];
+}
+
+export function sangerReviewedFeatureMaterial(template: SangerTemplate, review?: SangerMsaReviewEvidence) {
+  const span = review?.reviewedSpan;
+  const target = review?.reviewedFeature;
+  if (target) return template.features.filter(f => target.id ? f.id === target.id : f.name === target.name)
+    .map(reviewedFeatureFields);
+  const label = review?.reviewedSpanLabel;
+  return span && label && label !== `reference ${span.start}..${span.end}` && label.endsWith(` ${span.start}..${span.end}`)
+    ? template.features.filter(f => `${f.name} ${span.start}..${span.end}` === label)
+      .map(f => [f.name, f.start, f.end]) : undefined;
+}
+
+/** Exact source revisions detect changed samples. The scientific hash tracks
+ * which observations share an acquisition, including the reference. */
+function sharedAcquisitions(doc: SangerMSADocument): string[] | undefined {
+  const groups = new Map<string, string[]>();
+  for (const signal of sangerSignalKeys(doc.template)) groups.set(signal, ["reference"]);
+  for (const read of doc.reads) {
+    for (const signal of sangerSignalKeys(read)) {
+      const group = groups.get(signal) ?? [];
+      group.push(`read:${read.id}`);
+      groups.set(signal, group);
+    }
+  }
+  const shared = [...groups.values()].filter(group => group.length > 1);
+  return shared.length ? shared.map(group => JSON.stringify(group.sort())).sort() : undefined;
+}
+
+export function sangerScientificHash(doc: SangerMSADocument, review?: SangerMsaReviewEvidence): string {
+  const named = sangerReviewedFeatureMaterial(doc.template, review);
   const material = JSON.stringify({
     version: SANGER_VERIFICATION_EVIDENCE_VERSION,
+    named,
+    origin: doc.template.templateSource === "read" || doc.template.templateSource === "synthesized"
+      ? [doc.template.templateSource, doc.template.sourceReadIds, doc.template.sourcePaths,
+        doc.template.sourceSignalFingerprints, doc.template.sourceRevisions] : undefined,
+    consensusOnly: doc.options.consensusOnly || undefined,
+    sharedAcquisitions: sharedAcquisitions(doc),
+    binaryReference: doc.template.sourceRevision?.kind === "binary" ? doc.template.sourceRevision.revision : undefined,
     template: sangerEvidenceTemplate(doc.template),
     options: {
       consensusMode: doc.options.consensusMode,
@@ -1196,13 +1295,14 @@ export function computeSangerVerificationEvidenceHash(
         sequence: read.sequence.toUpperCase(),
         quality: read.quality,
         traceLeftTrim: read.traceLeftTrim,
-        traceKind: read.trace ? (read.trace.synthesized ? "synthesized" : "measured") : "none",
+        traceKind: isUntrustedSangerRead(read) ? "untrusted" : read.trace ? (read.trace.synthesized ? "synthesized" : "measured") : "none",
         strand: read.strand,
         manualStrand: read.manualStrand ?? null,
         manualOffset: read.manualOffset,
         hidden: read.viewState.hidden,
         trim: read.viewState.trim,
         alignment: {
+          placement: placementEvidence(read.alignment.placement),
           templateStart: read.alignment.templateStart,
           templateEnd: read.alignment.templateEnd,
           // Omit on legacy/linear evidence so its existing fingerprint is stable.
@@ -1229,8 +1329,7 @@ export function computeSangerVerificationEvidenceHash(
       )),
   });
 
-  const evidenceHash = sangerEvidenceHash(material);
-  return review ? computeSavedSangerReviewEvidenceHash(evidenceHash, review) : evidenceHash;
+  return sangerEvidenceHash(material);
 }
 
 function sangerEvidenceHash(material: string): string {

@@ -29,6 +29,7 @@ export interface AddTranslationLaneSource {
   sourceKind: "template" | "consensus" | "read";
   /** Index into `doc.reads`, only when `sourceKind === "read"`. */
   sourceIndex?: number;
+  sourceReadId?: string;
   /** Human-readable source name shown in the Source selector
    *  (e.g. "Template (pUC19)", "Consensus", "Read 3: clone-4-forward"). */
   displayName: string;
@@ -81,7 +82,7 @@ export function generateLaneId(
   frame: CustomTranslationFrame,
   existingIds: ReadonlySet<string>,
 ): string {
-  const srcIdx = source.sourceIndex ?? 0;
+  const srcIdx = source.sourceReadId ? "id-" + encodeURIComponent(source.sourceReadId) : source.sourceIndex ?? 0;
   const base = `${source.sourceKind}-${srcIdx}-${startBp}-${endBp}-${frame}`;
   if (!existingIds.has(base)) return base;
   // Collision — append `-2`, `-3`, ...  until a fresh id is found.
@@ -172,7 +173,8 @@ export class AddTranslationLaneModal extends MolBioModal {
     const sourceField = sourceRow.createEl("select", { cls: "molbio-smsa-add-translation-source", attr: { id: prefix + "-source" } });
     this.sources.forEach((source, i) => {
       const option = sourceField.createEl("option", { text: source.displayName, attr: { value: String(i) } });
-      option.selected = source.sourceKind === this.source.sourceKind && source.sourceIndex === this.source.sourceIndex;
+      option.selected = source.sourceKind === this.source.sourceKind
+        && (this.source.sourceReadId ? source.sourceReadId === this.source.sourceReadId : source.sourceIndex === this.source.sourceIndex);
     });
     sourceField.onchange = () => {
       this.source = this.sources[Number(sourceField.value)];
@@ -342,6 +344,7 @@ export class AddTranslationLaneModal extends MolBioModal {
       endBp:      result.endBp,
       frame:      result.frame,
     };
+    if (this.source.sourceKind === "read" && this.source.sourceReadId) lane.sourceReadId = this.source.sourceReadId;
     if (this.source.sourceKind === "read" && this.source.sourceIndex !== undefined) {
       lane.sourceIndex = this.source.sourceIndex;
     }

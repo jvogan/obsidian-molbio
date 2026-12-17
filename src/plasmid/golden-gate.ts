@@ -9,7 +9,7 @@ import { canonicalJson, sha256HexFromString } from "../molbio-audit-ledger";
  * predicted constructs, and graph-ready metadata.
  */
 
-import { gcContent, reverseComplement } from "./bio";
+import { clipCdsReadingFrame, gcContent, reverseComplement } from "./bio";
 import { DEFAULT_SDM_GENETIC_CODE_ID, getGeneticCode, isStartCodon, translateCodon } from "./genetic-code";
 import { readCdsFrameQualifiers } from "./genbank-qualifier-notes";
 import { genBankPartialEnds, sanitizeRetainedGenBankTranslations, unsupportedGenBankCdsQualifier } from "./genbank-qualifiers";
@@ -1744,11 +1744,13 @@ export function validateGoldenBraidBackboneRetention(
       dropoutArc,
     };
   }
-  const observedFivePrimeOverhang = retainedEntry.fragment.endDetails.fivePrime?.overhangSequence;
+  const observedFivePrimeOverhang = retainedEntry.fragment.endDetails.fivePrime?.topStrandOverhang
+    ?? retainedEntry.fragment.endDetails.fivePrime?.overhangSequence;
   const outgoingOverhang = retainedEntry.fragment.endDetails.threePrime?.overhangSequence;
-  // Digest ends report the protruding strand 5′→3′. The outgoing bottom
-  // strand must be complemented back to the planner's top-strand seam.
-  const observedThreePrimeOverhang = outgoingOverhang ? reverseComplement(outgoingOverhang) : undefined;
+  // Prefer the canonical top-strand stagger directly; fall back to reversing
+  // the protruding-strand label only when legacy details omit topStrandOverhang.
+  const observedThreePrimeOverhang = retainedEntry.fragment.endDetails.threePrime?.topStrandOverhang
+    ?? (outgoingOverhang ? reverseComplement(outgoingOverhang) : undefined);
   if (!observedFivePrimeOverhang || !observedThreePrimeOverhang) {
     return {
       ...baseResult,
@@ -2465,34 +2467,44 @@ function remapGoldenGatePartFeature(
   partIdValue: string,
   partLength: number,
   offset: number,
+  partSequence?: string,
 ): Feature[] {
   assertGoldenGateFeature(feature, partLength);
+  const strand = requireGoldenGateFeatureStrand(feature);
   if (feature.start <= feature.end) {
     return [{
       ...feature,
       start: feature.start + offset,
       end: feature.end + offset,
-      strand: requireGoldenGateFeatureStrand(feature),
+      strand,
     }];
   }
 
+  const tailLength = partLength - feature.start + 1;
+  const headLength = feature.end;
+  const sourceLength = tailLength + headLength;
+  const normalizedFeature: Feature = { ...feature, strand };
+  const tailRaw: Feature = {
+    ...normalizedFeature,
+    id: wrappedFeatureSegmentId(feature, partIdValue, featureIndex, "tail"),
+    name: wrappedFeatureSegmentName(feature.name, "tail"),
+    start: feature.start + offset,
+    end: partLength + offset,
+    strand,
+  };
+  const headRaw: Feature = {
+    ...normalizedFeature,
+    id: wrappedFeatureSegmentId(feature, partIdValue, featureIndex, "head"),
+    name: wrappedFeatureSegmentName(feature.name, "head"),
+    start: offset + 1,
+    end: feature.end + offset,
+    strand,
+  };
+  const tailBases = partSequence ? partSequence.slice(feature.start - 1) : undefined;
+  const headBases = partSequence ? partSequence.slice(0, feature.end) : undefined;
   return [
-    {
-      ...feature,
-      id: wrappedFeatureSegmentId(feature, partIdValue, featureIndex, "tail"),
-      name: wrappedFeatureSegmentName(feature.name, "tail"),
-      start: feature.start + offset,
-      end: partLength + offset,
-      strand: requireGoldenGateFeatureStrand(feature),
-    },
-    {
-      ...feature,
-      id: wrappedFeatureSegmentId(feature, partIdValue, featureIndex, "head"),
-      name: wrappedFeatureSegmentName(feature.name, "head"),
-      start: offset + 1,
-      end: feature.end + offset,
-      strand: requireGoldenGateFeatureStrand(feature),
-    },
+    clipCdsReadingFrame(normalizedFeature, tailRaw, 0, sourceLength, tailLength, tailBases),
+    clipCdsReadingFrame(normalizedFeature, headRaw, tailLength, sourceLength, headLength, headBases),
   ];
 }
 
@@ -2577,7 +2589,7 @@ export function predictGoldenGateConstruct(
     const partFeatures = bindFragmentFeatureSequences(part.features ?? [], partSequence);
     for (let featureIndex = 0; featureIndex < partFeatures.length; featureIndex++) {
       const feature = partFeatures[featureIndex];
-      features.push(...remapGoldenGatePartFeature(feature, featureIndex, id, partLength, offset));
+      features.push(...remapGoldenGatePartFeature(feature, featureIndex, id, partLength, offset, partSequence));
     }
     offset += partLength;
     partSpans.push({
@@ -2877,14 +2889,22 @@ function domesticationCodingEffect(
         if (![1, 2, 3].includes(originalFrame)) throw new Error("Parent coding frame unavailable");
         labelledResidue = Math.floor((codingOffset + frame - originalFrame + sourceOffset) / 3) + 1;
       }
-      const silent = oldAminoAcid === newAminoAcid;
+      // Mutating an initiator codon (such as ATG -> ATA/ATC/ATT/GTG/TTG)
+      // alters translation initiation efficiency and is non-functional in
+      // eukaryotes; never rank it as a silent swap over internal wobble edits.
+      const altersStartCodon = initiator && oldCodon !== newCodon;
+      const silent = !altersStartCodon && oldAminoAcid === newAminoAcid;
       allSilent &&= silent;
       const oldAa = AMINO_ACID_NAMES[oldAminoAcid] ?? oldAminoAcid;
       const newAa = AMINO_ACID_NAMES[newAminoAcid] ?? newAminoAcid;
       const localPiece = !evidence && /Partial PCR-derived annotation/.test(feature.notes ?? "");
-      const label = localPiece
-        ? `${silent ? `silent, ${oldAa}` : `${oldAa}→${newAa}`} at codon ${residue} of this part's ${feature.name} piece`
-        : `${silent ? `silent, ${oldAa}${labelledResidue}` : `${oldAa}${labelledResidue}${newAa}`} in ${feature.name}`;
+      const label = altersStartCodon
+        ? (localPiece
+          ? `start-codon change at codon ${residue} of this part's ${feature.name} piece`
+          : `start-codon change at ${oldAa}${labelledResidue} in ${feature.name}`)
+        : localPiece
+          ? `${silent ? `silent, ${oldAa}` : `${oldAa}→${newAa}`} at codon ${residue} of this part's ${feature.name} piece`
+          : `${silent ? `silent, ${oldAa}${labelledResidue}` : `${oldAa}${labelledResidue}${newAa}`} in ${feature.name}`;
       effects.push(`${label} (${oldCodon}→${newCodon})`);
     } catch {
       allSilent = false;

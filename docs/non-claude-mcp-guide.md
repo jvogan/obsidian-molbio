@@ -1,7 +1,7 @@
 # Connect an MCP client to MolBio
 
 MolBio's Model Context Protocol (MCP) server lets a client such as Codex,
-Gemini, or Grok Build call tools in your
+Antigravity, Gemini CLI, Grok Build, or Muse Code call tools in your
 Obsidian vault. The server translates standard input and output requests into
 authenticated HTTP calls to the MolBio plugin.
 
@@ -107,6 +107,25 @@ MOLBIO_BRIDGE_URL = "http://127.0.0.1:7474"
 MOLBIO_BRIDGE_TOKEN_FILE = "/path/to/bridge-token-file"
 ```
 
+### Antigravity
+
+Add this to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "molbio": {
+      "command": "node",
+      "args": ["/path/to/mcp-server/molbio-mcp.js"],
+      "env": {
+        "MOLBIO_BRIDGE_URL": "http://127.0.0.1:7474",
+        "MOLBIO_BRIDGE_TOKEN_FILE": "/path/to/bridge-token-file"
+      }
+    }
+  }
+}
+```
+
 ### Gemini CLI
 
 Add this to `~/.gemini/settings.json`:
@@ -139,6 +158,28 @@ Add this to `~/.grok/config.toml`:
 command = "node"
 args = ["/path/to/mcp-server/molbio-mcp.js"]
 env = { MOLBIO_BRIDGE_URL = "http://127.0.0.1:7474", MOLBIO_BRIDGE_TOKEN_FILE = "/path/to/bridge-token-file" }
+```
+
+### Muse Code
+
+Add this to `~/.config/muse/settings.json` (or `$XDG_CONFIG_HOME/muse/settings.json`, keeping `"schema_version": 1` at the root):
+
+```json
+{
+  "schema_version": 1,
+  "mcp_servers": {
+    "molbio": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["/path/to/mcp-server/molbio-mcp.js"],
+      "env": {
+        "MOLBIO_BRIDGE_URL": "http://127.0.0.1:7474",
+        "MOLBIO_BRIDGE_TOKEN_FILE": "/path/to/bridge-token-file"
+      },
+      "enabled": true
+    }
+  }
+}
 ```
 
 ### Another client
@@ -179,7 +220,9 @@ people cannot use your account to reach your vault.
 
 - [MCP server setup and tools](../mcp-server/README.md)
 - [Codex MCP documentation](https://developers.openai.com/codex/mcp)
+- [Antigravity MCP documentation](https://antigravity.google/docs/mcp/)
 - [Gemini CLI MCP documentation](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)
 - [Grok Build MCP documentation](https://docs.grok.com/build/features/mcp-servers)
+- [Muse Code MCP documentation](https://dev.meta.ai/docs/muse-code/extending)
 - [Data handling](../PRIVACY.md)
 - [Companion plugins](companion-plugins.md)

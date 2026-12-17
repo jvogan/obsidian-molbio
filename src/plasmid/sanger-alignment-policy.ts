@@ -1,5 +1,58 @@
 /** Shared Sanger evidence policy for single-trace and MSA review. */
+import type { AlignmentResult } from "./align";
 import type { SangerAlignmentConfidence, SangerAlignmentResult } from "./sanger-msa";
+
+export interface SangerPlacement {
+  referenceStart: number;
+  referenceSpan: number;
+  /** Inclusive, one-based coordinates in the oriented query. */
+  readStart: number;
+  readEnd: number;
+  strand: 1 | -1;
+}
+
+export interface SangerPlacementAssessment {
+  status: "unique" | "ambiguous" | "unknown" | "resolved-by-raw";
+  reason: "single-optimum" | "equal-optima" | "insufficient-discriminating-quality"
+    | "missing-placement" | "no-positive-score" | "raw-support" | "raw-support-unavailable" | "manual-offset" | "opposite-strand";
+  bestScore: number;
+  /** One competing placement. */
+  alternative?: SangerPlacement;
+}
+
+/** Human-readable assessment shared by the viewer, reports and exports. */
+export function sangerPlacementLabel(placement?: SangerPlacementAssessment, circularLength?: number): string {
+  if (!placement) return "";
+  if (placement.status === "unique") return "Unique placement";
+  if (placement.status === "resolved-by-raw") return "Placement resolved by raw read";
+  if (placement.status === "unknown") return "Placement unknown";
+  const alt = placement.alternative;
+  const end = alt ? alt.referenceStart + alt.referenceSpan - 1 : 0;
+  const detail = alt ? ` · competing locus ${alt.referenceStart}..${circularLength ? (end - 1) % circularLength + 1 : end} (${alt.strand === -1 ? "− reverse" : "+ forward"})` : "";
+  return "Ambiguous placement" + detail;
+}
+
+/** Preserve a tracked kernel assessment when projecting columns directly.
+ * Only the Sanger search can certify uniqueness across windows and strands. */
+export function alignmentPlacement(result: AlignmentResult, explicit?: SangerPlacementAssessment): SangerPlacementAssessment {
+  if (result.ambiguousPlacement && result.placement?.status !== "ambiguous") {
+    return { status: "ambiguous", reason: "equal-optima", bestScore: result.score };
+  }
+  const tracked = result.placement;
+  if (tracked?.status === "ambiguous" || tracked?.status === "unknown") return tracked;
+  if (explicit) return explicit;
+  if (tracked) return tracked;
+  return result.ambiguousPlacement === false && result.score > 0
+    ? { status: "unique", reason: "single-optimum", bestScore: result.score }
+    : { status: "unknown", reason: "missing-placement", bestScore: result.score };
+}
+
+/** Legacy projected columns have no assessment. A tracked search always
+ * supplies one, including an explicit unknown for an untracked worker. */
+export function hasSupportedPlacement(alignment?: { placement?: SangerPlacementAssessment }): boolean {
+  const placement = alignment?.placement;
+  return placement?.status === "unique" || placement?.status === "resolved-by-raw";
+}
 
 /** A shorter perfect motif is not enough to confirm an otherwise longer read. */
 export const MIN_SANGER_ALIGNED_BASES = 20;
@@ -8,7 +61,7 @@ export const MIN_SANGER_ACCEPTED_IDENTITY = 0.9;
 export const MIN_SANGER_ACCEPTED_NORMALIZED_SCORE = 0.7;
 export const MIN_SANGER_WEAK_ALIGNED_BASES = 12;
 export const MIN_SANGER_WEAK_NORMALIZED_SCORE = 0.2;
-/** Unrelated real DNA reaches 45-67% identity in this local alignment: under 70% a read does not align (DECISION 44). */
+/** Unrelated real DNA reaches 45-67% identity in this local alignment: under 70% a read does not align. */
 export const MIN_SANGER_WEAK_IDENTITY = 0.7;
 
 /**
@@ -27,6 +80,7 @@ export function sangerReferenceCoverableReadLength(
 }
 
 export interface SangerAlignmentConfidenceInputs {
+  placement?: SangerPlacementAssessment;
   templateStart: number;
   templateEnd: number;
   alignedReadBases: number;
@@ -56,7 +110,8 @@ export function classifySangerAlignmentConfidence(
     return "unaligned";
   }
   if (
-    input.informativeAlignedBases >= MIN_SANGER_ALIGNED_BASES
+    hasSupportedPlacement(input)
+    && input.informativeAlignedBases >= MIN_SANGER_ALIGNED_BASES
     && input.readCoverage >= MIN_SANGER_READ_COVERAGE
     && input.pairwiseIdentity >= MIN_SANGER_ACCEPTED_IDENTITY
     && input.normalizedScore >= MIN_SANGER_ACCEPTED_NORMALIZED_SCORE
@@ -99,6 +154,13 @@ function sangerAlignmentFailures(alignment: SangerAlignmentResult, retainedLengt
     const percent = `${((alignment.normalizedScore ?? 0) * 100).toFixed(1)}%`;
     failed.push({ full: `${percent} normalized score; needs ${MIN_SANGER_ACCEPTED_NORMALIZED_SCORE * 100}%`,
       short: `${percent} score (needs ${MIN_SANGER_ACCEPTED_NORMALIZED_SCORE * 100}%)` });
+  }
+  if (!hasSupportedPlacement(alignment)) {
+    const full = alignment.placement?.reason === "opposite-strand" ? "Opposite strand scores higher"
+      : alignment.placement?.reason === "insufficient-discriminating-quality"
+      ? "Q20 calls do not distinguish the placement"
+      : alignment.placement?.status === "ambiguous" ? "Multiple equally scoring placements" : "Placement could not be established";
+    failed.push({ full, short: full });
   }
   return failed;
 }
@@ -149,8 +211,8 @@ export function projectAlignmentEvidence(
   const columns = Math.max(alignedTemplate.length, alignedRead.length);
 
   for (let i = 0; i < columns; i++) {
-    const t = (alignedTemplate[i] ?? "-").toUpperCase();
-    const r = (alignedRead[i] ?? "-").toUpperCase();
+    const t = (alignedTemplate[i] ?? "-").toUpperCase().replace("U", "T");
+    const r = (alignedRead[i] ?? "-").toUpperCase().replace("U", "T");
     if (r !== "-") alignedReadBases++;
 
     if (t === "-") {

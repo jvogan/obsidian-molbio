@@ -4,7 +4,7 @@
  * Values are relative synonymous fractions within each amino-acid family.
  */
 
-import { CODON_ORDER, STANDARD_GENETIC_CODE } from "./genetic-code";
+import { CODON_ORDER, getGeneticCode } from "./genetic-code";
 
 export type BuiltInCodonUsageTableId =
   | "ecoli-k12"
@@ -127,6 +127,11 @@ export function registerCodonUsageTable(table: CodonUsageTableRegistration): voi
   if (existing?.builtIn) {
     throw new Error(`Cannot replace built-in codon usage table: ${id}`);
   }
+  // Optimization and CAI use the standard internal codon families. Tables
+  // 1 and 11 share these assignments but have different initiators.
+  if (table.geneticCodeId !== 1 && table.geneticCodeId !== 11) {
+    throw new Error(`Unsupported geneticCodeId ${table.geneticCodeId} for codon usage table "${id}". Only tables 1 and 11 share the supported codon families.`);
+  }
   const warnings = validateCodonUsageValues(table.values);
   if (warnings.length > 0) {
     throw new Error(`Invalid codon usage table "${id}": ${warnings.slice(0, 3).join(" ")}`);
@@ -151,9 +156,10 @@ export function codonFrequency(codon: string, tableId: string): number {
 
 export function codonsForAminoAcid(aminoAcid: string, tableId: string): CodonUsageChoice[] {
   const aa = aminoAcid.toUpperCase();
-  const values = getCodonUsageTable(tableId).values;
+  const { values, geneticCodeId } = getCodonUsageTable(tableId);
+  const { codonToAa } = getGeneticCode(geneticCodeId);
   return CODON_ORDER
-    .filter((codon) => STANDARD_GENETIC_CODE[codon] === aa)
+    .filter((codon) => codonToAa[codon] === aa)
     .map((codon) => ({ codon, frequency: values[codon] ?? 0 }))
     .sort((a, b) => b.frequency - a.frequency || a.codon.localeCompare(b.codon));
 }

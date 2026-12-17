@@ -49,7 +49,7 @@ import { localDate, localDateTimeStamp } from "./util/local-date.ts";
  *   method is unavailable (older Electron).
  */
 
-import { alignSangerPairwise } from "./plasmid/sanger-pairwise-alignment";
+import { alignSangerTraceSlice } from "./view/sanger-msa/sanger-msa-aligner";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "http";
 import { createHash } from "crypto";
 import { TFile, parseYaml, type App, type EventRef } from "obsidian";
@@ -152,10 +152,10 @@ import { parseFasta, fastaRecordToPlasmid, resolveFastaImportTopology } from "./
 import { syncPlasmidMetadata } from "./view/dataview-sync";
 import { needlemanWunschYielding, smithWatermanYielding, MAX_PAIRWISE_PLASMID_LENGTH } from "./plasmid/align";
 import {
-  prepareCircularPairwiseAlignment, chooseCircularPairwiseResult, consolidatePairwiseResult, PAIRWISE_LOCAL_SCORING, type PairwiseSequenceSource,
+  prepareCircularPairwiseAlignment, applyCircularPairwiseEvidence, chooseCircularPairwiseResult, consolidatePairwiseResult, PAIRWISE_LOCAL_SCORING, type PairwiseSequenceSource,
 } from "./plasmid/circular-pairwise-alignment";
 import {
-  analyzeProteinConsequences,
+  analyzeProteinConsequences, indeterminateProteinConsequences,
   canonicalAlignmentFromPairwise,
   type ProteinConsequenceReport,
 } from "./plasmid/protein-consequence";
@@ -179,6 +179,8 @@ import { buildCloningProductNote } from "./view/native-cloning-save";
 import { simulatePcr, type PcrInput, type PcrResult } from "./plasmid/pcr";
 import {
   listCodonOptimizers,
+  codonOptimizationInput,
+  checkedOptimizedFeatureBases,
   optimizeCodonCandidates,
   optimizeCodons,
   type CodonOptimizeOptions,
@@ -215,7 +217,8 @@ import {
   trimByQuality,
   type Ab1ParseResult,
 } from "./plasmid/ab1";
-import { createMolBioId, defaultSangerReviewedSpan, parseSangerDifferenceKey, parseSangerReviewedSpan, sangerReviewedSpanLabel, hydratePlasmidId, type SangerDifferenceDecision } from "./plasmid/identity";
+import { hasSupportedPlacement, sangerPlacementLabel } from "./plasmid/sanger-alignment-policy";
+import { createMolBioId, sangerEvidenceBases, defaultSangerReviewedFeature, parseSangerDifferenceKey, parseSangerReviewedSpan, sangerReviewedSpanLabel, hydratePlasmidId, type SangerDifferenceDecision } from "./plasmid/identity";
 import { readMolBioFrontmatterFromSource } from "./vault-metadata";
 import { MOLBIO_REPORT_SOURCES, buildOperationReportNote, buildSangerVerificationReport } from "./plasmid/operation-report";
 import { assertModuleSourceRevision, moduleFastaSourceDescription, moduleResultMarkdown, parseModuleTypedResult, prepareModuleSourceInput, selectedModuleSequence, type ModuleFastaSource, type ModuleSourceRange, type ModuleTypedResult } from "./modules/module-run-results";
@@ -297,6 +300,7 @@ import {
   assertBridgeBatchDigestResultBudget,
   assertBridgeBatchRestrictionBudget,
   assertBridgeCodonOptimizeBudget,
+  MAX_BRIDGE_CODON_OPTIMIZE_BASES,
   assertBridgeDigestResultBudget,
   assertBridgeDigestSiteBudget,
   assertBridgeOrfInputBudget,
@@ -8030,14 +8034,15 @@ export class HttpBridge {
     const signal = requestDisconnectSignal(req, res);
     try {
       const align = (sequenceB: string) => mode === "local"
-        ? smithWatermanYielding(seqA, sequenceB, PAIRWISE_LOCAL_SCORING, signal)
+        ? smithWatermanYielding(seqA, sequenceB, { ...PAIRWISE_LOCAL_SCORING, trackPlacement: true }, signal)
         : needlemanWunschYielding(seqA, sequenceB, undefined, signal);
       // Whole circular notes use the dialog's origin proposal and score check.
       const prepared = prepareCircularPairwiseAlignment(sourceA, sourceB);
       const unrotated = await align(seqB);
-      const result = consolidatePairwiseResult(prepared.rotationB
+      const chosen = prepared.rotationB
         ? chooseCircularPairwiseResult(unrotated, await align(prepared.sequenceB), prepared.rotationB, seqB.length)
-        : unrotated, mode);
+        : unrotated;
+      const result = consolidatePairwiseResult(applyCircularPairwiseEvidence(chosen, prepared), mode);
       if (signal.aborted) return;
       sendJson(res, 200, result);
     } catch (err) {
@@ -9627,6 +9632,7 @@ export class HttpBridge {
     }
 
     let sequence: string;
+    let featureInput: ReturnType<typeof codonOptimizationInput> | undefined;
 
     if (hasPlasmidSource) {
       // Plasmid + feature index mode
@@ -9659,7 +9665,7 @@ export class HttpBridge {
         sendError(res, 404, "No plasmid note matched the supplied name/path/id.", "NOT_FOUND");
         return;
       }
-      const content = await this.app.vault.cachedRead(file);
+      const content = await this.app.vault.read(file);
       const block = extractFirstPlasmidBlock(content);
       if (!block) {
         sendNoPlasmidBlock(res, file.path);
@@ -9680,12 +9686,20 @@ export class HttpBridge {
         return;
       }
       const feat = plasmid.features[featureIndex];
-      const extracted = extractRange(plasmid, feat.start, feat.end, feat.strand);
-      if (extracted == null) {
-        sendError(res, 400, "Could not extract feature sequence from plasmid.", "NO_SEQUENCE");
+      // Bound the full span before extracting or translating the annotation.
+      const span = feat.end - feat.start + 1 + (feat.start > feat.end ? plasmid.length : 0);
+      if (span > MAX_BRIDGE_CODON_OPTIMIZE_BASES) {
+        sendError(res, 422, `Codon optimization failed: Codon optimization sequence is too long (${span} bp; max ${MAX_BRIDGE_CODON_OPTIMIZE_BASES} bp).`, "OPTIMIZATION_FAILED");
         return;
       }
-      sequence = extracted;
+      try {
+        featureInput = codonOptimizationInput(plasmid, feat);
+        assertBridgeCodonOptimizeBudget(featureInput.translation.sequence);
+        sequence = featureInput.coding;
+      } catch (err) {
+        sendError(res, 422, (err as Error).message, "INVALID_CDS");
+        return;
+      }
     } else if (hasRawSequence) {
       // Raw sequence mode
       if (typeof b["sequence"] !== "string" || (b["sequence"]).trim().length === 0) {
@@ -9733,7 +9747,23 @@ export class HttpBridge {
             sendError(res, 400, `"candidates[${idx}]" exceeds the input sequence size budget.`, "ANALYSIS_TOO_LARGE");
             return;
           }
-          externalCandidates.push(candidate);
+          if (featureInput) {
+            const normalized = candidate.replace(/\s+/g, "").toUpperCase();
+            const fullLen = featureInput.translation.sequence.length;
+            const prefixLen = featureInput.prefix.length;
+            const suffixLen = featureInput.suffix.length;
+            if ((prefixLen > 0 || suffixLen > 0) && normalized.length === fullLen) {
+              if (!normalized.startsWith(featureInput.prefix) || (suffixLen > 0 && !normalized.endsWith(featureInput.suffix))) {
+                sendError(res, 422, `Codon optimization failed: candidates[${idx}] changed incomplete flanking bases outside the annotated coding frame.`, "OPTIMIZATION_FAILED");
+                return;
+              }
+              externalCandidates.push(normalized.slice(prefixLen, fullLen - suffixLen));
+            } else {
+              externalCandidates.push(candidate);
+            }
+          } else {
+            externalCandidates.push(candidate);
+          }
         }
       }
       if (
@@ -9759,6 +9789,18 @@ export class HttpBridge {
           ...(externalCandidates ? { candidates: externalCandidates } : {}),
         })
         : optimizeCodons(sequence, codonOptions);
+      if (featureInput) {
+        // The bridge returns the entire feature in coding-strand order.
+        // Codon metrics describe only its complete triplets.
+        const input = featureInput;
+        result.originalSequence = input.translation.sequence;
+        result.optimizedSequence = checkedOptimizedFeatureBases(input, result.optimizedSequence);
+        for (const candidate of result.candidates ?? []) {
+          candidate.sequence = checkedOptimizedFeatureBases(input, candidate.sequence);
+        }
+        result.protein = input.translation.protein;
+        result.codonDetails.forEach((detail, index) => { detail.aminoAcid = result.protein[index]; });
+      }
       sendJson(res, 200, result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -12091,6 +12133,7 @@ export class HttpBridge {
     sendJson(res, 200, {
       ok: parsed.ok,
       sampleName: parsed.sampleName,
+      untrusted: Boolean(parsed.untrusted),
       channels: channelsObj,
       baseCalls: parsed.baseCalls,
       traceLength: parsed.traceLength,
@@ -12203,6 +12246,7 @@ export class HttpBridge {
       ok: parsed.ok,
       path: file.path,
       sampleName: parsed.sampleName,
+      untrusted: Boolean(parsed.untrusted),
       channels: channelsObj,
       baseCalls: parsed.baseCalls,
       traceLength: parsed.traceLength,
@@ -12309,6 +12353,14 @@ export class HttpBridge {
       return;
     }
 
+    if (parsed.untrusted) {
+      sendJson(res, 422, {
+        error: "Damaged AB1 trace. Reload the original trace before aligning.", code: "UNTRUSTED_TRACE",
+        proteinConsequences: indeterminateProteinConsequences("Untrusted trace. Protein consequences cannot be determined."),
+      });
+      return;
+    }
+
     // Find reference plasmid
     const refFile = await this.resolveFileByNameOrPath(
       typeof refName === "string" ? refName.trim() : "",
@@ -12378,14 +12430,16 @@ export class HttpBridge {
     const referenceSeq = refResult.plasmid.sequence;
     let reviewedSpan: { start: number; end: number } | undefined;
     if (b["reviewedSpan"] !== undefined) {
-      reviewedSpan = parseSangerReviewedSpan(b["reviewedSpan"], referenceSeq.length) ?? undefined;
+      reviewedSpan = parseSangerReviewedSpan(b["reviewedSpan"], referenceSeq.length, refResult.plasmid.topology) ?? undefined;
       if (!reviewedSpan) {
-        sendError(res, 400, `"reviewedSpan" must be reference bases such as "516..972", within 1–${referenceSeq.length}.`, "INVALID_FIELD");
+        sendError(res, 400, `"reviewedSpan" must be reference bases such as "516..972", within 1–${referenceSeq.length}. A descending span crosses the origin and requires a circular reference.`, "INVALID_FIELD");
         return;
       }
     }
     // Same default as the Sanger review: the one feature named as an insert.
-    reviewedSpan ??= defaultSangerReviewedSpan(refResult.plasmid.features ?? [], referenceSeq.length) ?? undefined;
+    const reviewedFeature = reviewedSpan ? undefined
+      : defaultSangerReviewedFeature(refResult.plasmid.features ?? [], referenceSeq.length, refResult.plasmid.topology);
+    if (reviewedFeature) reviewedSpan = { start: reviewedFeature.start, end: reviewedFeature.end };
     const differenceDecisions: SangerDifferenceDecision[] = [];
     const rawDecisions = b["decisions"] ?? [];
     const decidedAt = new Date().toISOString();
@@ -12414,17 +12468,24 @@ export class HttpBridge {
     }
     const signal = requestDisconnectSignal(req, res);
     try {
-      const { alignment: alignResult, readReversed } = await alignSangerPairwise(
-        traceSeq, referenceSeq, refResult.plasmid.topology, { signal },
+      const quality = parsed.baseCalls.slice(readOffset, readEnd).map(call => call.quality);
+      const { alignment: alignResult, readReversed, placement } = await alignSangerTraceSlice(
+        parsed, readOffset, readEnd, referenceSeq, refResult.plasmid.topology, { signal },
       );
       if (signal.aborted) return;
       let proteinConsequences: ProteinConsequenceReport;
       try {
         // Trace/read is A and the complete reference is B, so alignment
         // coordinates and consequence projection share the reference origin.
-        proteinConsequences = analyzeProteinConsequences({
+        proteinConsequences = !hasSupportedPlacement({ placement })
+          ? indeterminateProteinConsequences(sangerPlacementLabel(placement,
+            refResult.plasmid.topology === "circular" ? referenceSeq.length : undefined) || "Unsupported placement")
+          : analyzeProteinConsequences({
           reference: { ...refResult.plasmid, sequence: refResult.plasmid.sequence },
-          alignment: canonicalAlignmentFromPairwise(alignResult, {
+          alignment: canonicalAlignmentFromPairwise({
+            ...alignResult, alignedA: sangerEvidenceBases(alignResult.alignedA, quality, alignResult.startA ?? 1,
+              !parsed.synthesized && !parsed.untrusted, readReversed),
+          }, {
             referenceSide: "B",
             referenceStart: alignResult.startB,
           }),
@@ -12439,24 +12500,14 @@ export class HttpBridge {
         // is indeterminate and carries the failure reason; it is never a
         // positive protein claim.
         const detail = err instanceof Error ? err.message : String(err);
-        proteinConsequences = {
-          status: "indeterminate",
-          cds: [],
-          totals: {
-            overlappingCds: 0,
-            evaluatedCds: 0,
-            indeterminateCds: 0,
-            unchangedCds: 0,
-            calls: {},
-            events: {},
-          },
-          warnings: [`Protein consequence analysis unavailable: ${detail}`],
-        };
+        proteinConsequences = indeterminateProteinConsequences("Protein consequence analysis unavailable. " + detail);
       }
       const report = buildSangerVerificationReport({
         alignment: alignResult,
-        quality: parsed.baseCalls.slice(readOffset, readEnd).map((call) => call.quality),
-        measuredTrace: !parsed.synthesized,
+        quality, placement,
+        rawReadLength: parsed.baseCalls.length,
+        trimmedReadLength: traceSeq.length,
+        measuredTrace: !parsed.synthesized && !parsed.untrusted,
         readLength: traceSeq.length,
         referenceLength: refResult.plasmid.sequence.length,
         referenceTopology: refResult.plasmid.topology,
@@ -12475,13 +12526,21 @@ export class HttpBridge {
         region,
         proteinConsequence: proteinConsequences,
         reviewedSpan,
-        reviewedSpanLabel: reviewedSpan ? sangerReviewedSpanLabel(reviewedSpan, refResult.plasmid.features) : undefined,
+        reviewedFeature,
+        reviewedSpanLabel: reviewedSpan ? sangerReviewedSpanLabel(reviewedSpan, reviewedFeature ? [reviewedFeature] : []) : undefined,
         differenceDecisions,
       });
       const rawStartA = readReversed && alignResult.endA ? traceSeq.length - alignResult.endA + 1 : alignResult.startA;
       const rawEndA = readReversed && alignResult.startA ? traceSeq.length - alignResult.startA + 1 : alignResult.endA;
+      const alt = placement.alternative;
+      const alternative = alt && {
+        ...alt,
+        readStart: readOffset + (alt.strand === -1 ? traceSeq.length - alt.readEnd + 1 : alt.readStart),
+        readEnd: readOffset + (alt.strand === -1 ? traceSeq.length - alt.readStart + 1 : alt.readEnd),
+      };
       sendJson(res, 200, {
         ...alignResult,
+        placement: { ...placement, alternative },
         readReversed,
         // Report scope remains relative to the selected input, with its
         // offset recorded. Public alignment positions refer to the raw trace.

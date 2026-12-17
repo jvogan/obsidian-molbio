@@ -24,7 +24,7 @@ import {
 import { getMolBioPlugin } from "../plugin-id";
 import { parseTraceReferenceIdentity, type RememberedSangerReference, type SangerReferenceChoiceStamps, type TraceReferenceIdentity } from "../sanger-reference-memory";
 import {
-  analyzeProteinConsequences,
+  analyzeProteinConsequences, indeterminateProteinConsequences,
   canonicalAlignmentFromPairwise,
   type ProteinConsequenceReport,
 } from "../plasmid/protein-consequence";
@@ -32,14 +32,15 @@ import { extractFirstPlasmidBlock, getVaultDuplicatePlasmidIdPaths, invalidatePl
 import { parsePlasmidBlock } from "../plasmid/parse";
 import type { VaultPlasmid } from "../vault-utils";
 import { renderAlignment } from "../plasmid/alignment-render";
-import { alignSangerPairwise } from "../plasmid/sanger-pairwise-alignment";
+import { alignSangerTraceSlice } from "./sanger-msa/sanger-msa-aligner";
+import { hasSupportedPlacement, sangerPlacementLabel } from "../plasmid/sanger-alignment-policy";
 import { circularReferencePosition } from "../plasmid/sanger-circular-alignment";
 import { reverseComplement } from "../plasmid/bio";
 import { MAX_PAIRWISE_PLASMID_LENGTH, PAIRWISE_LENGTH_LIMIT_MESSAGE, pairwiseComparedPositions } from "../plasmid/align";
 import { notify } from "../util/notify";
 import { captureAndRestoreFocus } from "./modal-utils";
 import {
-  summarizeVerification,
+  summarizeVerification, sangerEvidenceBases, computeDirectVerificationEvidenceHash, defaultSangerReviewedFeature, sangerReviewedSpanLabel,
   sangerCoveragePercent,
   sangerVerificationScopeSummary,
   sangerReviewedReferenceRange,
@@ -298,11 +299,11 @@ export function savedVerificationText(
   const source = saved.traceFile === tracePath ? "this trace" : saved.traceSample ?? saved.traceFile ?? "another review";
   if (observed && (saved.status === "verified" || saved.status === "warning")) {
     const reviewed = saved.reviewedSources ?? [];
-    const current = !saved.needsReview && saved.evidenceVersion === SANGER_VERIFICATION_EVIDENCE_VERSION
+    const current = saved.evidenceHash === computeDirectVerificationEvidenceHash(saved) && !saved.needsReview && saved.evidenceVersion === SANGER_VERIFICATION_EVIDENCE_VERSION
       && saved.traceFile === tracePath && (!saved.referenceId || saved.referenceId === observed.referenceId)
       && reviewed.length === 2 && reviewed.some(item => item.kind === "binary" && item.path === tracePath && item.revision === observed.traceSource.revision)
       && reviewed.some(item => item.kind === "text" && item.path === observed.referenceSource.path)
-      && saved.referenceFingerprint != null && saved.referenceFingerprint === directReviewReferenceFingerprint(observed.referenceBlock);
+      && saved.referenceFingerprint != null && saved.referenceFingerprint === directReviewReferenceFingerprint(observed.referenceBlock, saved.reviewedFeature);
     if (!current) return `Reviewed earlier · saved ${saved.needsReview ? "verified" : saved.status} for ${source}${span}${date}. Saving replaces it.`;
   }
   return `Saved for ${source}: ${verificationLabel(saved)}${span}${date}. Saving replaces it.`;
@@ -568,7 +569,6 @@ export class SangerTraceView extends FileView {
       this.showError("The trace changed while loading. Reopen it to read the current file.");
       return;
     }
-    this.loadedTraceRevision = captureSangerSourceRevision(sourcePath, buffer, sourceStat);
 
     // Parse ABIF — update the placeholder so SR users hear the state change
     // and sighted users see the parsing phase distinct from the read phase.
@@ -584,6 +584,7 @@ export class SangerTraceView extends FileView {
       return;
     }
     if (!this.isCurrentLoad(file, loadToken)) return;
+    this.loadedTraceRevision = captureSangerSourceRevision(sourcePath, buffer, sourceStat, parsed);
     this.lastParsed = parsed;
 
     if (!parsed.ok) {
@@ -614,9 +615,9 @@ export class SangerTraceView extends FileView {
     // visible amber strip ABOVE the chromatogram so the user sees issues
     // that would otherwise only appear in the dev console. This must happen
     // after renderChrom(), because renderChrom() owns and clears the host.
-    if (parsed.warnings.length > 0) {
+    if (parsed.untrusted || parsed.warnings.length > 0) {
       console.warn("[SangerTraceView] parser warnings:", parsed.warnings);
-      this.renderWarningStrip(parsed.warnings);
+      this.renderWarningStrip(parsed.untrusted ? ["Damaged trace. Calls cannot be used as verification evidence.", ...parsed.warnings] : parsed.warnings);
     }
 
     if (parsed.baseCalls.length > 0) void this.alignToReference(parsed, loadToken, referencePath);
@@ -2373,7 +2374,7 @@ export class SangerTraceView extends FileView {
     }
     let result: import("../plasmid/align").AlignmentResult;
     try {
-      const searched = await alignSangerPairwise(traceSeq, refSeq, refPlasmid.plasmid.topology, {
+      const searched = await alignSangerTraceSlice(parsed, range.start, range.end, refSeq, refPlasmid.plasmid.topology, {
         worker: resolveSangerTraceAlignmentWorker(this.app), signal: alignCtrl.signal,
       });
       result = searched.alignment;
@@ -2438,9 +2439,16 @@ export class SangerTraceView extends FileView {
     let proteinConsequences: ProteinConsequenceReport | null = null;
     try {
       const reference = { ...refPlasmid.plasmid, sequence: refSeq };
-      proteinConsequences = analyzeProteinConsequences({
+      proteinConsequences = parsed.untrusted || !hasSupportedPlacement(result)
+        ? indeterminateProteinConsequences(parsed.untrusted ? "Untrusted trace. Protein consequences cannot be determined."
+          : sangerPlacementLabel(result.placement, refPlasmid.plasmid.topology === "circular" ? refSeq.length : undefined) || "Unsupported placement")
+        : analyzeProteinConsequences({
         reference,
-        alignment: canonicalAlignmentFromPairwise(result, {
+        alignment: canonicalAlignmentFromPairwise({
+          ...result,
+          alignedA: sangerEvidenceBases(result.alignedA, parsed.baseCalls.slice(range.start, range.end).map(c => c.quality),
+            result.startA ?? 1, !parsed.synthesized && !parsed.untrusted, review.readReversed),
+        }, {
           referenceSide: "B",
           referenceStart: result.startB,
         }),
@@ -2513,9 +2521,17 @@ export class SangerTraceView extends FileView {
     proteinConsequences: ProteinConsequenceReport | null,
     review: TraceVerificationReview,
   ): void {
+    const reviewedFeature = defaultSangerReviewedFeature(refPlasmid.plasmid.features ?? [], review.referenceLength, refPlasmid.plasmid.topology);
+    const reviewedSpan = reviewedFeature && { start: reviewedFeature.start, end: reviewedFeature.end };
     const summary = summarizeVerification(result, {
+      reviewedFeature,
+      placement: result.placement,
+      rawReadLength: parsed.baseCalls.length,
+      trimmedReadLength: review.readLength,
+      reviewedSpan,
+      reviewedSpanLabel: reviewedFeature ? sangerReviewedSpanLabel(reviewedFeature, [reviewedFeature]) : undefined,
       quality: parsed.baseCalls.slice(review.range.start, review.range.end).map((call) => call.quality),
-      measuredTrace: !parsed.synthesized,
+      measuredTrace: !parsed.synthesized && !parsed.untrusted,
       readReversed: review.readReversed,
       traceFile: review.traceSource.path,
       traceSample: parsed.sampleName || this.currentFile?.basename,
@@ -2549,6 +2565,15 @@ export class SangerTraceView extends FileView {
       text: ` · ${identity === null ? "Identity unavailable" : `${identity.toFixed(1)}% identity`} · ${summary.alignedLength ?? 0} bp aligned`,
     });
 
+    if (parsed.untrusted || result.placement?.status === "ambiguous" || result.placement?.status === "unknown") {
+      card.createEl("p", { cls: "molbio-sanger-placement-warning", attr: { role: "alert" },
+        text: parsed.untrusted ? "Damaged trace. Verification unavailable."
+          : sangerPlacementLabel(result.placement, review.crossesOrigin || refPlasmid.plasmid.topology === "circular" ? review.referenceLength : undefined) + ". Excluded from verification." });
+    }
+    if (summary.reviewedSpanLabel) card.createEl("p", { text: `Reviewed span: ${summary.reviewedSpanLabel}` });
+    const scope = summary.reviewedScope;
+    if (scope?.readStart) card.createEl("p", { cls: "molbio-sanger-raw-range",
+      text: `Aligned raw read bases ${scope.readOffset + scope.readStart}–${scope.readOffset + scope.readEnd}` });
     const differences = traceAlignmentDifferences(result, parsed, review.range, {
       readReversed: review.readReversed,
       circularReferenceLength: refPlasmid.plasmid.topology === "circular" ? review.referenceLength : undefined,
@@ -2566,7 +2591,7 @@ export class SangerTraceView extends FileView {
     else if (changed > 0) verdict.setText(`${changed} difference${changed === 1 ? "" : "s"}. Review the peaks before saving.`);
     else verdict.setText("No differences in aligned calls. " + (unaligned > 0
       ? `${unaligned} bases did not align.` : summary.status === "verified"
-        ? "Q20 calls cover the reference." : "Reference verification is incomplete."));
+        ? reviewedSpan ? "Q20 calls cover the reviewed span." : "Q20 calls cover the reference." : "Reference verification is incomplete."));
     if (ambiguousCalls > 0) {
       card.createEl("p", {
         cls: "molbio-sanger-ambiguous-calls",
@@ -2669,7 +2694,7 @@ export class SangerTraceView extends FileView {
       text: summary.status === "warning" ? "Save reviewed span" : "Mark verified",
       cls: summary.status === "warning" ? "" : "mod-cta",
     });
-    acceptBtn.disabled = summary.reviewedScope?.confidence !== "accepted";
+    acceptBtn.disabled = !!parsed.untrusted || summary.status === "unverified" || summary.reviewedScope?.confidence !== "accepted";
     if (acceptBtn.disabled) {
       acceptBtn.setAttribute("aria-description", "Verification requires an accepted alignment. You can save this result as a warning.");
     }
@@ -2792,7 +2817,7 @@ export class SangerTraceView extends FileView {
       assertCurrent();
       // The review records which bases and topology it was made against: saving it rewrites this note, so only that can later say whether they changed.
       const referenceFingerprint = record.status === "unverified" || !record.verifiedAt
-        ? undefined : directReviewReferenceFingerprint(review.referenceBlock);
+        ? undefined : directReviewReferenceFingerprint(review.referenceBlock, record.reviewedFeature);
       await writeVerificationRecord(
         this.app,
         file,

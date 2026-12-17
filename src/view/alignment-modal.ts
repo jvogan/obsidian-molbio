@@ -28,7 +28,7 @@ import { parsePlasmidBlock } from "../plasmid/parse";
 import { needlemanWunschYielding, smithWatermanYielding, pairwiseComparedPositions, MAX_PAIRWISE_PLASMID_LENGTH } from "../plasmid/align";
 import {
   prepareCircularPairwiseAlignment, chooseCircularPairwiseResult, circularPairwiseRotationNote,
-  consolidatePairwiseResult, PAIRWISE_LOCAL_SCORING,
+  applyCircularPairwiseEvidence, consolidatePairwiseResult, PAIRWISE_LOCAL_SCORING,
   type PairwiseSequenceSource,
 } from "../plasmid/circular-pairwise-alignment";
 import {
@@ -923,9 +923,10 @@ export class AlignmentModal extends MolBioModal {
         const unrotated = await align(sequenceB);
         if (aborter.signal.aborted) throw new DOMException("Aborted", "AbortError");
         if (!isCurrent()) return consolidatePairwiseResult(unrotated, mode);
-        return consolidatePairwiseResult(prepared.rotationB
+        const chosen = prepared.rotationB
           ? chooseCircularPairwiseResult(unrotated, await align(prepared.sequenceB), prepared.rotationB, seqBFull.length)
-          : unrotated, mode);
+          : unrotated;
+        return consolidatePairwiseResult(applyCircularPairwiseEvidence(chosen, prepared), mode);
       };
       const result = await alignPair(reverseB ? reverseComplement(seqB) : seqB);
       if (!isCurrent()) return;

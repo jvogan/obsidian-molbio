@@ -116,7 +116,7 @@ export function portableSavedDigestFragmentRecord(record: SavedDigestFragmentRec
     })) as T;
   const end = (detail: DigestEndDetail | null): DigestEndDetail | null => detail && ({
     ...pick(detail, ["enzyme", "recognition", "topCutPosition", "bottomCutPosition", "overhangStartPosition",
-      "overhangEndPosition", "overhangLength", "overhangKind", "overhangSequence", "typeIIs"]),
+      "overhangEndPosition", "overhangLength", "overhangKind", "overhangSequence", "topStrandOverhang", "typeIIs"]),
     ...(detail.coincidentDetails ? { coincidentDetails: detail.coincidentDetails.map(item => end(item)!) } : {}),
   });
   const featureEvidence = record.featureEvidence?.map(row => ({ featureRevision: row.featureRevision, evidence: {

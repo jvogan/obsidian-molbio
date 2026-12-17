@@ -13,13 +13,14 @@ import {
   type NotebookEvidenceItem,
   type NotebookEvidenceReference,
 } from "../notebook-evidence-matrix";
+import { computeDirectVerificationEvidenceHash } from "../plasmid/identity";
 import { SANGER_VERIFICATION_EVIDENCE_VERSION } from "../plasmid/sanger-msa";
 import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import { AUTHORITATIVE_ARTIFACT_READ_TIMEOUT_MS, MAX_AUTHORITATIVE_ARTIFACT_BYTES, readVaultBinaryWithTimeout } from "../notebook-artifact-inbox";
 import { computeVaultRevision } from "../vault-revision";
 import { notify } from "../util/notify";
 import { parseSourceFrontmatter } from "../util/source-frontmatter";
-import { msaReviewState, readBuiltAgainst, readFlatMsaSnapshot, readMolBioFrontmatterRecord, readVerificationsList } from "../vault-metadata";
+import { msaReviewState, msaReviewRecords, msaRecordReference, readBuiltAgainstPaths, readFlatMsaSnapshot, readMolBioFrontmatterRecord, readVerificationsList } from "../vault-metadata";
 import { openMolBioNote } from "./molbio-note-navigation";
 import { MolBioModal } from "./molbio-modal";
 import { entryScope } from "./notebook-entry-scope";
@@ -53,8 +54,9 @@ export interface NotebookEvidenceScope {
 export function notebookForwardReviews(app: App, files: readonly TFile[]): Map<string, string[]> {
   const reviews = new Map<string, string[]>();
   for (const file of files) {
-    const reference = readBuiltAgainst(app, file);
-    if (reference) reviews.set(reference, [...reviews.get(reference) ?? [], file.path]);
+    for (const reference of readBuiltAgainstPaths(app, file)) {
+      reviews.set(reference, [...reviews.get(reference) ?? [], file.path]);
+    }
   }
   return reviews;
 }
@@ -74,10 +76,10 @@ function linkedEvidenceReviews(
     ...readVerificationsList(app, file, note.frontmatter).msaPaths, ...forward.get(note.path) ?? [],
   ])].map(path => {
     const review = resolveNotebookEvidenceFile(app, path, note.path);
-    return [path, review && readBuiltAgainst(app, review) || note.path];
+    const targets = review ? readBuiltAgainstPaths(app, review) : [];
+    return [path, targets.includes(note.path) ? note.path : targets[0] ?? note.path];
   });
-  const reference = readBuiltAgainst(app, file);
-  if (reference) reviews.push([note.path, reference]);
+  for (const reference of readBuiltAgainstPaths(app, file)) reviews.push([note.path, reference]);
   return reviews.filter(([review, reference]) => !scope?.inScope || scope.inScope(review) && scope.inScope(reference));
 }
 
@@ -85,8 +87,9 @@ function linkedEvidenceReviews(
 function scopedAlignmentReviews(app: App, scope: NotebookEvidenceScope | undefined, notePath: string): Array<[string, string]> {
   return (scope?.linked ?? []).flatMap((reference): Array<[string, string]> => {
     const file = resolveNotebookEvidenceFile(app, reference.path, reference.owner ?? notePath);
-    const built = file && readBuiltAgainst(app, file);
-    return file && built && (!scope?.inScope || scope.inScope(file.path) && scope.inScope(built)) ? [[file.path, built]] : [];
+    if (!file) return [];
+    return readBuiltAgainstPaths(app, file).filter(path => !scope?.inScope || scope.inScope(file.path) && scope.inScope(path))
+      .map(path => [file.path, path]);
   });
 }
 
@@ -125,16 +128,20 @@ function evidenceReferences(
     const review = resolveNotebookEvidenceFile(app, reviewPath, path);
     const cached = review && app.metadataCache.getFileCache(review)?.frontmatter;
     const fields = cached ?? (reviewPath === path ? frontmatter : undefined);
-    const snapshot = fields && readFlatMsaSnapshot(fields);
-    const reviewed = snapshot?.status === "verified" || snapshot?.status === "warning";
-    const current = reviewed && !!snapshot?.evidenceHash && currentReview(reviewPath, referencePath, snapshot.evidenceHash);
-    const reviewId = review && snapshot?.evidenceHash ? JSON.stringify([review.path, snapshot.evidenceHash]) : undefined;
-    if (reviewPath !== path) {
-      references.push({ name: review?.name ?? reviewPath, path: reviewPath, reviewed, currentAlignmentReview: current, ...(reviewId ? { reviewIds: [reviewId] } : {}) });
-    }
-    for (const source of snapshot?.reviewedSources ?? []) {
-      if (source.path !== reviewPath && source.path !== referencePath) {
-        addReview(source.path, reviewed, source.revision, current, reviewId, reviewPath);
+    const records = fields ? msaReviewRecords(fields) : [];
+    for (const record of records.length ? records : [undefined]) {
+      if (record && records.length > 1 && msaRecordReference(app, reviewPath, record) !== referencePath) continue;
+      const snapshot = record && readFlatMsaSnapshot(record);
+      const reviewed = snapshot?.status === "verified" || snapshot?.status === "warning";
+      const current = reviewed && !!snapshot?.evidenceHash && currentReview(reviewPath, referencePath, snapshot.evidenceHash);
+      const reviewId = review && snapshot?.evidenceHash ? JSON.stringify([review.path, snapshot.evidenceHash]) : undefined;
+      if (reviewPath !== path) {
+        references.push({ name: review?.name ?? reviewPath, path: reviewPath, reviewed, currentAlignmentReview: current, ...(reviewId ? { reviewIds: [reviewId] } : {}) });
+      }
+      for (const source of snapshot?.reviewedSources ?? []) {
+        if (source.path !== reviewPath && source.path !== referencePath) {
+          addReview(source.path, reviewed, source.revision, current, reviewId, reviewPath);
+        }
       }
     }
   }
@@ -281,11 +288,12 @@ function watchDirectReviewSources(app: App) {
  * in its own construct is judged by the fingerprint of the bases and topology it recorded, and one saved without it is historical
  * (`undefined`). Older standalone reports that name an external reference retain their full-source revision check.
  */
-async function directReferenceState(app: App, note: NotebookEvidenceNote, signal?: AbortSignal, reportReadError = false): Promise<boolean | undefined> {
+async function directReferenceState(app: App, note: NotebookEvidenceNote, signal?: AbortSignal, reportReadError = false, validated?: (path: string) => void): Promise<boolean | undefined> {
   const holder = readMolBioFrontmatterRecord(note.frontmatter);
   const review = holder.verification;
   if (!review?.traceFile || !review.verifiedAt || review.evidenceVersion !== SANGER_VERIFICATION_EVIDENCE_VERSION
     || (review.status !== "verified" && review.status !== "warning")) return;
+  if (!review.evidenceHash || review.evidenceHash !== computeDirectVerificationEvidenceHash(review)) return;
   const references = review.reviewedSources?.filter(source => source.kind === "text") ?? [];
   if (references.length !== 1 || signal?.aborted) return;
   const [reference] = references;
@@ -302,6 +310,7 @@ async function directReferenceState(app: App, note: NotebookEvidenceNote, signal
     if (text == null) return;
     const actualId = readMolBioFrontmatterRecord(parseSourceFrontmatter(text).frontmatter).molbioId;
     if (review.referenceId && review.referenceId !== actualId) return false;
+    validated?.(note.path);
     return compareDirectReviewReference(review, text);
   }
   // A moved construct keeps its own identity. A second file occupying the saved path makes
@@ -312,12 +321,13 @@ async function directReferenceState(app: App, note: NotebookEvidenceNote, signal
   const construct = hasPlasmidBlock(holderText) || note.frontmatter?.["molbio-kind"] === "plasmid";
   if (construct || (review.referenceId && review.referenceId === holderId)) {
     if (!review.referenceId || !holderId || !keyed || compareDirectReviewReference(review, holderText) !== true) return false;
-    if (review.referenceId === holderId) return !recordedFile;
+    if (review.referenceId === holderId) { validated?.(note.path); return !recordedFile; }
   }
   const text = await read(recordedFile);
   if (text == null) return;
   const actualId = readMolBioFrontmatterRecord(parseSourceFrontmatter(text).frontmatter).molbioId;
   if (review.referenceId && (construct || actualId) && review.referenceId !== actualId) return false;
+  if (recordedFile) validated?.(recordedFile.path);
   return keyed ? compareDirectReviewReference(review, text) : computeVaultRevision(text) === reference.revision || undefined;
 }
 
@@ -376,23 +386,28 @@ async function readNotebookEvidence(
   const guarded = containedApp(app, scope?.inScope);
   const evidenceByPath = new Map([...new Set(reviews.map(([path]) => path))].map(path =>
     [path, boundedEvidenceCheck(signal => loadSangerReviewEvidenceHashes(guarded, [path], signal))] as const));
-  const current = new Map<string, string | undefined>();
+  const current = new Map<string, Set<string>>();
   await Promise.all(reviews.map(async ([review, reference]) => {
     const key = JSON.stringify([review, reference]);
     if (current.has(key)) return;
-    current.set(key, undefined);
+    const hashes = new Set<string>();
+    current.set(key, hashes);
     const evidence = await evidenceByPath.get(review);
     if (!evidence?.sourceEvidenceHashes?.size) return;
     const file = resolveNotebookEvidenceFile(app, reference, reference);
     const reviewFile = resolveNotebookEvidenceFile(app, review, reference);
     const fields = reviewFile && app.metadataCache.getFileCache(reviewFile)?.frontmatter;
-    const snapshot = fields && readFlatMsaSnapshot(fields);
-    if (!file || !snapshot?.evidenceHash || !snapshot.reviewedReferenceFingerprint
-      || !evidence.sourceEvidenceHashes.has(snapshot.evidenceHash)) return;
+    if (!file || !fields) return;
     const text = await readEvidenceText(app, file);
     if (text == null) return;
-    const state = msaReviewState(app, review, reference, undefined, () => sangerReferenceFingerprints(text, reference), evidence);
-    current.set(key, state === "verified" || state === "warning" ? snapshot.evidenceHash : undefined);
+    const fingerprints = sangerReferenceFingerprints(text, reference);
+    for (const record of msaReviewRecords(fields)) {
+      const snapshot = readFlatMsaSnapshot(record);
+      if (!snapshot?.evidenceHash || !snapshot.reviewedReferenceFingerprint
+        || !evidence.sourceEvidenceHashes.has(snapshot.evidenceHash)) continue;
+      const state = msaReviewState(app, review, reference, undefined, () => fingerprints, evidence, snapshot.blockId);
+      if (state === "verified" || state === "warning") hashes.add(snapshot.evidenceHash);
+    }
   }));
   const prepared = await Promise.all(inputs.map(async ({ note: snapshot, member, links }, index) => {
     const note: NotebookEvidenceNote = { ...snapshot };
@@ -408,7 +423,7 @@ async function readNotebookEvidence(
       referenceUnreadable = true;
       return undefined;
     });
-    const checked = (path: string, target: string, hash: string) => current.get(JSON.stringify([path, target])) === hash;
+    const checked = (path: string, target: string, hash: string) => current.get(JSON.stringify([path, target]))?.has(hash) ?? false;
     const references = evidenceReferences(app, note, preparedReviews[index].own, checked, directCurrent, member, !scope);
     if (referenceUnreadable) {
       for (const ref of references) if (ref.directReviewOwner) ref.directReferenceUnreadable = true;
@@ -491,8 +506,21 @@ async function readNotebookEvidence(
 export type DirectReviewCheck = "current" | "earlier" | "unreadable";
 
 export async function checkDirectReview(app: App, note: NotebookEvidenceNote, signal?: AbortSignal): Promise<DirectReviewCheck> {
-  const traceFile = readMolBioFrontmatterRecord(note.frontmatter).verification?.traceFile;
-  if (!traceFile) return "earlier";
+  return (await inspectDirectReview(app, note, signal)).state;
+}
+
+export async function inspectDirectReview(app: App, note: NotebookEvidenceNote, signal?: AbortSignal):
+Promise<{ state: DirectReviewCheck; referencePath?: string }> {
+  let referencePath: string | undefined;
+  const state = await checkDirectSources(app, note, signal, path => { referencePath = path; });
+  return state === "current" ? { state, referencePath } : { state };
+}
+
+async function checkDirectSources(app: App, note: NotebookEvidenceNote, signal: AbortSignal | undefined,
+  validated: (path: string) => void): Promise<DirectReviewCheck> {
+  const review = readMolBioFrontmatterRecord(note.frontmatter).verification;
+  const traceFile = review?.traceFile;
+  if (!traceFile || !review?.evidenceHash || review.evidenceHash !== computeDirectVerificationEvidenceHash(review)) return "earlier";
   const trace = resolveNotebookEvidenceFile(app, traceFile, note.path);
   if (!trace) return "unreadable";
   const guard = watchDirectReviewSources(app);
@@ -501,7 +529,7 @@ export async function checkDirectReview(app: App, note: NotebookEvidenceNote, si
     // Only the reviewed trace decides this, and it is always read: another attachment of the note, slow or missing, is not.
     const read = evidenceReader(app, trace, undefined, signal);
     let referenceState: boolean | undefined;
-    try { referenceState = await directReferenceState(app, note, signal, true); } catch { return "unreadable"; }
+    try { referenceState = await directReferenceState(app, note, signal, true, validated); } catch { return "unreadable"; }
     if (signal?.aborted) return "unreadable";
     const references = evidenceReferences(app, note, [], undefined, referenceState)
       .filter(reference => resolveNotebookEvidenceFile(app, reference.path, note.path) === trace);
@@ -609,9 +637,8 @@ export function watchEvidenceFiles(
   ];
   const cache = app.metadataCache;
   const metadataRef = cache.on?.("changed", file => {
-    const reference = readBuiltAgainst(app, file);
-    update(file.path, ...(reference && (notes().some(note => note.path === reference)
-      || scope?.constructs?.some(file => file.path === reference)) ? [reference] : []));
+    update(file.path, ...readBuiltAgainstPaths(app, file).filter(reference => notes().some(note => note.path === reference)
+      || scope?.constructs?.some(file => file.path === reference)));
   });
   const resolveRef = scope && cache.on?.("resolve", file => update(file.path));
   return () => {

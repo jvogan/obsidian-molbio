@@ -41,18 +41,71 @@ function flankScore(a: string, b: string): number {
   return previous[b.length];
 }
 
-/** Place a circular row using only unique, collinear words in one partner. */
-function circularOriginPlacement<T extends { sequence: string; rotation?: number }>(reference: string, row: T): { row: T; support: number } {
+/** Find all best offsets within 10% substitutions on short, equal circles.
+ * Stop evaluating an offset as soon as it cannot tie the best distance. */
+function closeCircularMatch(reference: string, sequence: string) {
+  const n = reference.length;
+  if (n < 24 || n > 256 || n !== sequence.length || /[^ACGT]/.test(reference + sequence)) return;
+  const doubled = sequence + sequence;
+  let distance = Math.floor(n / 10), offset = -1, tied = false;
+  let bestCanonical = "";
+  for (let at = 0; at < n; at++) {
+    let errors = 0;
+    for (let i = 0; i < n && errors <= distance; i++) if (reference[i] !== doubled[at + i]) errors++;
+    if (errors > distance) continue;
+    const candidateSeq = doubled.slice(at, at + n);
+    if (errors === distance && offset !== -1) {
+      tied = true;
+      // Choose the lexicographically smallest tied rotation so every input
+      // origin of the circular molecule produces the same representative.
+      if (candidateSeq < bestCanonical) {
+        offset = at;
+        bestCanonical = candidateSeq;
+      }
+    } else {
+      distance = errors;
+      offset = at;
+      bestCanonical = candidateSeq;
+      tied = false;
+    }
+  }
+  return offset === -1 ? undefined : { distance, offset, tied };
+}
+
+/** Prefer verified whole-circle matches, then unique collinear words. */
+function circularOriginPlacement<T extends { sequence: string; rotation?: number; rotationAmbiguous?: boolean }>(
+  reference: string,
+  row: T,
+): { row: T; support: number; rotationAmbiguous?: true } {
   const k = Math.min(20, Math.floor(reference.length / 4));
-  if (k < 6 || row.sequence.length < k) return { row, support: 0 };
+  const sequence = row.sequence.toUpperCase().replace(/[\s.-]/g, ""), n = sequence.length;
+  const scoringSequence = sequence.replace(/U/g, "T");
+  if (n && n === reference.length && /^[ACGT]+$/.test(scoringSequence)) {
+    const doubled = scoringSequence + scoringSequence;
+    const exact = doubled.indexOf(reference);
+    const exactTied = exact >= 0 && doubled.indexOf(reference, exact + 1) < n && doubled.indexOf(reference, exact + 1) >= 0;
+    const close = exact < 0 ? closeCircularMatch(reference, scoringSequence) : undefined;
+    const offset = close ? close.offset : exact;
+    const ambiguous = Boolean(exactTied || close?.tied);
+    if (offset >= 0) {
+      const nextRow: T = offset === 0 && !ambiguous ? row : {
+        ...(offset === 0 ? row : {
+          ...row,
+          sequence: sequence.slice(offset) + sequence.slice(0, offset),
+          rotation: ((row.rotation ?? 0) + offset) % n,
+        }),
+        ...(ambiguous ? { rotationAmbiguous: true as const } : {}),
+      };
+      return { support: n - (close?.distance ?? 0), row: nextRow, ...(ambiguous ? { rotationAmbiguous: true as const } : {}) };
+    }
+  }
+  if (k < 6 || n < k) return { row, support: 0 };
   // Each word's start in the reference, or -1 when it occurs twice.
   const words = new Map<string, number>();
   for (let at = 0; at <= reference.length - k; at++) {
     const word = reference.slice(at, at + k);
     if (/^[ACGT]+$/.test(word)) words.set(word, words.has(word) ? -1 : at);
   }
-  const sequence = row.sequence.toUpperCase().replace(/[\s.-]/g, ""), n = sequence.length;
-  const scoringSequence = sequence.replace(/U/g, "T");
   const doubled = scoringSequence + scoringSequence.slice(0, k - 1);
   const own = new Map<string, number>();
   for (let i = 0; i < n; i++) {
@@ -115,7 +168,7 @@ export function rotateCircularMsaInputs<T extends { sequence: string; circular?:
   onProgress?.(0);
   const reference = rows[0]?.sequence.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
   if (!reference) { onProgress?.(1); return [...rows]; }
-  if (Math.min(20, Math.floor(reference.length / 4)) < 6) { onProgress?.(1); return [...rows]; }
+
   const placed = new Set<number>([0]);
   const rotated = rows.map((row, index) => {
     if (index === 0 || !row.circular) { placed.add(index); return row; }
@@ -193,14 +246,21 @@ export interface MsaInputAdjustment {
   rotation: number;
   /** A circular input: its end gaps against the reference count. */
   circular?: true;
+  /** Automatic strand selection lacked a decisive comparison. */
+  orientationUndecided?: true;
+  /** The same sequence occurs at more than one circular origin. */
+  rotationAmbiguous?: true;
+  /** The aligned template span occurs at multiple positions. */
+  placementAmbiguous?: true;
 }
 
 /**
  * Require a substantial, decisive surplus of unique shared 20-mers for normal
  * sequences, with a conservative adaptive k-mer fallback for short sequences
- * (15–38 bp, e.g. primers and gRNAs) that cannot contain 20 distinct 20-mers.
+ * where the sequence length or a single substitution limits 20-mer support.
  */
-export function suggestMsaOrientation(reference: string, sequence: string): {
+export function suggestMsaOrientation(reference: string, sequence: string, circular = false): {
+  undecided?: true;
   orientation: Exclude<MsaOrientation, "auto">;
   forwardKmers: number;
   reverseKmers: number;
@@ -221,30 +281,43 @@ export function suggestMsaOrientation(reference: string, sequence: string): {
     return count;
   };
   const rcSeq = reverseComplement(cleanSeq);
-  const referenceWords20 = words(cleanRef, 20);
-  const forwardKmers = shared(referenceWords20, cleanSeq, 20);
-  const reverseKmers = shared(referenceWords20, rcSeq, 20);
-  if (reverseKmers >= 20 && reverseKmers >= 3 * forwardKmers && reverseKmers - forwardKmers >= 20) {
-    return { orientation: "reverse-complement", forwardKmers, reverseKmers };
-  }
   const minLen = Math.min(cleanRef.length, cleanSeq.length);
-  if (minLen >= 15 && cleanSeq.length < 39 && forwardKmers < 20 && reverseKmers < 20) {
-    const k = Math.max(10, Math.min(12, Math.floor(minLen * 0.55)));
-    const refShort = words(cleanRef, k);
-    const fwdShort = shared(refShort, cleanSeq, k);
-    const revShort = shared(refShort, rcSeq, k);
-    const maxPossible = Math.max(1, minLen - k + 1);
-    const minNeeded = Math.max(4, Math.ceil(maxPossible * 0.6));
-    if (revShort >= minNeeded && revShort >= 3 * fwdShort && revShort - fwdShort >= 4) {
-      return { orientation: "reverse-complement", forwardKmers: fwdShort, reverseKmers: revShort };
+  const comparableCircle = circular && minLen > 0 && cleanRef.length === cleanSeq.length;
+  const wrap = (s: string, k: number) => circular && s.length >= k ? s + s.slice(0, k - 1) : s;
+  const cyclicWords = (s: string, k: number) => words(comparableCircle ? wrap(s, k) : s, k);
+  if (comparableCircle && /^[ACGT]+$/.test(cleanRef + cleanSeq)) {
+    const exact = (cleanRef + cleanRef).slice(0, -1);
+    const forward = exact.includes(cleanSeq), reverse = exact.includes(rcSeq);
+    if (forward || reverse) {
+      const ref = cyclicWords(cleanRef, 20);
+      return { orientation: reverse && !forward ? "reverse-complement" : "forward",
+        forwardKmers: shared(ref, wrap(cleanSeq, 20), 20), reverseKmers: shared(ref, wrap(rcSeq, 20), 20),
+        ...(forward && reverse ? { undecided: true as const } : {}) };
     }
-    return { orientation: "forward", forwardKmers: fwdShort, reverseKmers: revShort };
   }
-  return {
-    orientation: "forward",
-    forwardKmers,
-    reverseKmers,
+  const referenceWords20 = cyclicWords(cleanRef, 20);
+  const forwardKmers = shared(referenceWords20, wrap(cleanSeq, 20), 20);
+  const reverseKmers = shared(referenceWords20, wrap(rcSeq, 20), 20);
+  const vote = (f: number, r: number, minimum: number, margin: number) => {
+    const decisive = Math.max(f, r) >= minimum && Math.max(f, r) >= 3 * Math.min(f, r) && Math.abs(f - r) >= margin;
+    return { orientation: decisive && r > f ? "reverse-complement" as const : "forward" as const,
+      forwardKmers: f, reverseKmers: r, ...(!decisive ? { undecided: true as const } : {}) };
   };
+  const normal = vote(forwardKmers, reverseKmers, 20, 20);
+  // Substitutions can disrupt every long word. A whole-circle comparison
+  // also detects equally close strands despite unequal word counts.
+  if (comparableCircle) {
+    const f = closeCircularMatch(cleanRef, cleanSeq)?.distance ?? Infinity;
+    const r = closeCircularMatch(cleanRef, rcSeq)?.distance ?? Infinity;
+    if (f !== r) return { orientation: r < f ? "reverse-complement" : "forward", forwardKmers, reverseKmers };
+    if (Number.isFinite(f)) return { orientation: "forward", undecided: true, forwardKmers, reverseKmers };
+  }
+  if (!normal.undecided || minLen < 15 || cleanSeq.length >= (circular ? 80 : 39)) return normal;
+  const k = Math.max(10, Math.min(12, Math.floor(minLen * 0.55)));
+  const refShort = cyclicWords(cleanRef, k);
+  const maxPossible = comparableCircle ? minLen : minLen - k + 1;
+  return vote(shared(refShort, wrap(cleanSeq, k), k), shared(refShort, wrap(rcSeq, k), k),
+    Math.max(4, Math.ceil(maxPossible * 0.6)), 4);
 }
 
 /** Put the named reference first, where preparation anchors strand and origin. */
@@ -272,14 +345,12 @@ export function prepareMsaInputs<T extends MsaSequenceInput>(
   const reference = rows[0]?.orientation === "reverse-complement" ? reverseComplementMsaSequence(rows[0].sequence) : rows[0]?.sequence ?? "";
   const adjustments: MsaInputAdjustment[] = [];
   const placed = new Set<number>([0]), pending = new Set<number>();
-  const decisive = (a: number, b: number): boolean => Math.max(a, b) >= 20
-    && Math.max(a, b) >= 3 * Math.min(a, b) && Math.abs(a - b) >= 20;
   const oriented = rows.map((row, index) => {
-    const evidence = suggestMsaOrientation(reference, row.sequence);
+    const evidence = suggestMsaOrientation(reference, row.sequence, row.circular);
     const explicit = row.orientation === "forward" || row.orientation === "reverse-complement";
     const orientation = row.orientation === "forward" || row.orientation === "reverse-complement"
       ? row.orientation : index === 0 ? "forward" : evidence.orientation;
-    if (explicit || orientation === "reverse-complement" || decisive(evidence.forwardKmers, evidence.reverseKmers)) placed.add(index);
+    if (explicit || !evidence.undecided) placed.add(index);
     else if (index > 0 && !evidence.forwardKmers && !evidence.reverseKmers) pending.add(index);
     adjustments.push({ name: row.name, orientation, rotation: 0, ...(row.circular ? { circular: true as const } : {}) });
     onProgress?.(0.4 * ((index + 1) / rows.length));
@@ -294,8 +365,8 @@ export function prepareMsaInputs<T extends MsaSequenceInput>(
     for (const partner of placed) if (!offered.has(partner)) {
       offered.add(partner);
       for (const i of pending) {
-        const evidence = suggestMsaOrientation(oriented[partner].sequence, rows[i].sequence);
-        if (!decisive(evidence.forwardKmers, evidence.reverseKmers)) continue;
+        const evidence = suggestMsaOrientation(oriented[partner].sequence, rows[i].sequence, rows[i].circular);
+        if (evidence.undecided) continue;
         const link = links.get(i) ?? { strands: new Set<Exclude<MsaOrientation, "auto">>(), support: 0 };
         link.strands.add(evidence.orientation);
         link.support = Math.max(link.support, evidence.forwardKmers, evidence.reverseKmers);
@@ -311,14 +382,30 @@ export function prepareMsaInputs<T extends MsaSequenceInput>(
     adjustments[next].orientation = orientation;
     pending.delete(next); placed.add(next);
   }
-  const sequences = rotateCircularMsaInputs(oriented, fraction => onProgress?.(0.4 + 0.6 * fraction));
-  sequences.forEach((row, index) => { adjustments[index].rotation = row.rotation ?? 0; });
+  const rotated = rotateCircularMsaInputs(oriented, fraction => onProgress?.(0.4 + 0.6 * fraction));
+  const sequences: T[] = rotated.map((row, index) => {
+    const adjustment = adjustments[index];
+    const { rotationAmbiguous, ...cleanRow } = row as T & { rotationAmbiguous?: boolean };
+    adjustment.rotation = cleanRow.rotation ?? 0;
+    if (!placed.has(index)) adjustment.orientationUndecided = true;
+    if (index && cleanRow.circular) {
+      const sequence = cleanRow.sequence.toUpperCase().replace(/[\s.-]/g, "").replace(/U/g, "T");
+      if (rotationAmbiguous
+        || (sequence && (sequence + sequence).indexOf(sequence, 1) < sequence.length)) {
+        adjustment.rotationAmbiguous = true;
+      }
+    }
+    return cleanRow as T;
+  });
   return { sequences, adjustments };
 }
 
 /** Human-readable strand/origin evidence used in results and portable reports. */
 export function msaInputAdjustmentLabel(adjustment: MsaInputAdjustment): string {
   return `${adjustment.name}: ${adjustment.orientation === "reverse-complement" ? "reverse complement" : "as supplied"}`
+    + (adjustment.orientationUndecided ? "; automatic orientation undecided" : "")
+    + (adjustment.placementAmbiguous ? "; multiple equivalent fragment placements" : "")
+    + (adjustment.rotationAmbiguous ? "; multiple equivalent circular origins" : "")
     + (adjustment.rotation ? `; rotated ${adjustment.rotation} bases after orientation` : "");
 }
 

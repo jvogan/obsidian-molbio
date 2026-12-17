@@ -26,6 +26,7 @@ function stringifyLane(lane: CustomTranslationLane, keyIndent = "  "): string {
   const lines: string[] = [];
   lines.push(`${itemIndent}- id: ${quoteScalar(lane.id)}`);
   lines.push(`${fieldIndent}sourceKind: ${lane.sourceKind}`);
+  if (lane.sourceReadId) lines.push(`${fieldIndent}sourceReadId: ${JSON.stringify(lane.sourceReadId)}`);
   if (lane.sourceIndex !== undefined) {
     lines.push(`${fieldIndent}sourceIndex: ${lane.sourceIndex}`);
   }
@@ -90,7 +91,7 @@ export function rewriteCustomTranslationsInSource(
       const merged = { ...previous.find((item: any) => resolveCustomTranslationId(item) === lane.id) };
       // These fields belong to the plugin; everything else belongs to the
       // scientist. Missing optional fields must still be removable on edit.
-      for (const key of ["id", "sourceKind", "sourceIndex", "startBp", "endBp", "frame", "label"]) delete merged[key];
+      for (const key of ["id", "sourceKind", "sourceIndex", "sourceReadId", "startBp", "endBp", "frame", "label"]) delete merged[key];
       return { ...merged, ...lane };
     });
   });

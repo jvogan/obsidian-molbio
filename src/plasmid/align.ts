@@ -19,7 +19,7 @@
  * 20 kb (~400 MB worst-case traceback).
  */
 
-import { type BlosumMatrix } from "./blosum62";
+import type { BlosumMatrix } from "./blosum62";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { msaIdentityStats, type MsaConservationAlphabet } from "./msa-conservation.ts";
 
@@ -28,6 +28,12 @@ import { msaIdentityStats, type MsaConservationAlphabet } from "./msa-conservati
 // ────────────────────────────────────────────────────────────────────────────
 
 export interface AlignmentOptions {
+  /** Track distinct positive local optima without changing the selected traceback. */
+  trackPlacement?: boolean;
+  /** Period of an extended circular B. Equivalent copies count once. */
+  placementPeriodB?: number;
+  /** Masked DNA query positions consume a base without reward or penalty. */
+  neutralQueryAmbiguity?: boolean;
   /** Identity interpretation; defaults to DNA, or protein with a substitution matrix. */
   alphabet?: MsaConservationAlphabet;
   /** Score for a matching base pair. Default: 2. */
@@ -53,7 +59,19 @@ export interface AlignmentOptions {
   freeEndGaps?: boolean;
 }
 
+export interface LocalAlignmentSpan {
+  startA: number;
+  endA: number;
+  startB: number;
+  endB: number;
+}
+
 export interface AlignmentResult {
+  /** Absent unless local tracking ran. Internal traceback ties count once. */
+  ambiguousPlacement?: boolean;
+  alternativePlacement?: LocalAlignmentSpan;
+  /** Added by Sanger search after combining windows and orientations. */
+  placement?: import("./sanger-alignment-policy").SangerPlacementAssessment;
   /** Aligned sequence A (with gap characters '-'). */
   alignedA: string;
   /** Aligned sequence B (with gap characters '-'). */
@@ -331,232 +349,115 @@ function buildMatrixSubRows(
 }
 
 /**
- * Synchronous, non-generator compact Gotoh kernel using six rolling Int32 score
- * rows plus a 1-byte-per-cell Int8Array traceback buffer (values 0..126 fit in
- * 7 bits with no sign issues).
- *
- * Bits 0–1 store M's predecessor (M/X/Y), bits 2/3 mark opening X/Y from M,
- * bits 4/5/6 mark local zero-score stops in M/X/Y. Ties match the exact
- * canonical order (M before X before Y; opening before extending).
+ * For each positive state keep the two distinct optimal starts with the
+ * smallest prior peak scores. At a new endpoint only paths that have never
+ * reached this score before are new placements. This discards zero-net tails
+ * even when they contain mismatches. Two witnesses suffice because all paths
+ * entering one state share every possible continuation, and taking a maximum
+ * with the new score preserves peak ordering. Predecessor states partition
+ * paths by their last operation. Zero states give just one local restart.
  */
+class LocalPlacements {
+  private starts: Uint32Array;
+  private peaks: Int32Array;
+  private best = 0;
+  private first?: LocalAlignmentSpan;
+  private alternative?: LocalAlignmentSpan;
+  private cols: number;
+  private period: number;
+
+  constructor(cols: number, period = cols) {
+    if (!Number.isSafeInteger(period) || period < 1) throw new RangeError("Invalid placement period.");
+    this.period = period;
+    this.cols = cols;
+    // Two rows, three states per cell and two witnesses per state.
+    this.starts = new Uint32Array(12 * cols);
+    this.peaks = new Int32Array(12 * cols);
+  }
+
+  private sameSpan(span: LocalAlignmentSpan): boolean {
+    const first = this.first!;
+    return first.startA === span.startA && first.endA === span.endA
+      && first.endB - first.startB === span.endB - span.startB
+      && (first.startB - span.startB) % this.period === 0;
+  }
+
+  witness(winner: AlignmentResult): LocalAlignmentSpan | undefined {
+    if (!this.alternative || !this.first) return undefined;
+    return this.sameSpan({ startA: winner.startA!, endA: winner.endA!, startB: winner.startB!, endB: winner.endB! })
+      ? this.alternative : this.first;
+  }
+
+  private record(start: number, i: number, j: number, score: number): void {
+    const span = { startA: Math.floor(start / this.cols), startB: start % this.cols, endA: i, endB: j };
+    if (score > this.best) {
+      this.best = score;
+      this.first = span;
+      this.alternative = undefined;
+    } else if (score === this.best && !this.alternative && !this.sameSpan(span)) {
+      this.alternative = span;
+    }
+  }
+
+  // The three source slots are contiguous pairs, in M, X, Y order.
+  private merge(dest: number, src: number, score: number, fromM: boolean, fromX: boolean, fromY: boolean,
+    i: number, j: number): void {
+    const starts = this.starts, peaks = this.peaks;
+    let one = 0, two = 0, low = Infinity, high = Infinity;
+    for (let k = 0; k < 6; k += 2) {
+      if (!(k === 0 ? fromM : k === 2 ? fromX : fromY)) continue;
+      for (let u = src + k; u < src + k + 2 && starts[u]; u++) {
+        const peak = peaks[u];
+        // All paths from one start to this cell describe the same placement.
+        // Keep the lowest prior peak for each distinct start.
+        if (starts[u] === one) {
+          low = Math.min(low, peak);
+        } else if (starts[u] === two) {
+          if (peak < low) { two = one; high = low; one = starts[u]; low = peak; }
+          else high = Math.min(high, peak);
+        } else if (peak < low) {
+          high = low; two = one; low = peak; one = starts[u];
+        } else if (peak < high) {
+          high = peak; two = starts[u];
+        }
+      }
+    }
+    if (!one) { one = i * this.cols + j; low = 0; }
+    if (score >= this.best && low < score && (score > this.best || !this.alternative)) {
+      this.record(one, i, j, score);
+      if (high < score) this.record(two, i, j, score);
+    }
+    starts[dest] = one;
+    starts[dest + 1] = two;
+    peaks[dest] = Math.max(low, score);
+    peaks[dest + 1] = Math.max(high, score);
+  }
+
+  visit(i: number, j: number, paired: number, x: number, y: number, diagonal: number,
+    pm: Int32Array, px: Int32Array, py: Int32Array, cm: Int32Array, cx: Int32Array, cy: Int32Array,
+    open: number, extend: number): void {
+    const here = ((i & 1) * this.cols + j) * 6;
+    const above = (((i - 1) & 1) * this.cols + j) * 6;
+    const left = j - 1;
+    if (paired > 0) this.merge(here, above - 6, paired,
+      pm[left] === diagonal, px[left] === diagonal, py[left] === diagonal, i, j);
+    else this.starts[here] = 0;
+    if (x > 0) this.merge(here + 2, above, x, pm[j] + open === x, px[j] + extend === x, py[j] + open === x, i, j);
+    else this.starts[here + 2] = 0;
+    if (y > 0) this.merge(here + 4, here - 6, y, cm[left] + open === y, cx[left] + open === y, cy[left] + extend === y, i, j);
+    else this.starts[here + 4] = 0;
+  }
+}
+
+/** Drain the same row generator synchronously under the caller's cell cap. */
 function runCompactAlignmentSync(
-  a: string,
-  b: string,
-  local: boolean,
-  resolved: ReturnType<typeof resolveOpts>,
-  freeEnds: boolean,
-  band: number | undefined,
-  traceBuffer?: Int8Array,
-): { result: AlignmentResult; trace: Int8Array } {
-  const { matchScore, mismatchPenalty: mis, gapOpen: go, gapExtend: ge, scoringMatrix, alphabet } = resolved;
-  const n = a.length;
-  const m = b.length;
-  const cols = m + 1;
-  const codesB = scoringMatrix === undefined ? Uint16Array.from({ length: m }, (_, j) => b.charCodeAt(j)) : null;
-  const matrixRows = scoringMatrix !== undefined ? buildMatrixSubRows(a, b, scoringMatrix, mis) : null;
-  const traceCols = band === undefined ? cols : 2 * band + 1;
-  const needed = (n + 1) * traceCols;
-  const trace = traceBuffer && traceBuffer.length >= needed ? traceBuffer : new Int8Array(needed);
-
-  let prevM = new Int32Array(cols), prevX = new Int32Array(cols), prevY = new Int32Array(cols);
-  let currM = new Int32Array(cols), currX = new Int32Array(cols), currY = new Int32Array(cols);
-
-  if (local) {
-    trace.fill(112, 0, cols);
-  } else {
-    prevM.fill(NEG_INF); prevX.fill(NEG_INF); prevY.fill(NEG_INF);
-    prevM[0] = 0;
-    const maxInitJ = band === undefined ? m : Math.min(m, band);
-    const row0Shift = band === undefined ? 0 : band;
-    for (let j = 1; j <= maxInitJ; j++) {
-      prevY[j] = freeEnds ? 0 : go + ge * j;
-      trace[row0Shift + j] = j === 1 ? 8 : 0;
-    }
-  }
-
-  let bestScore = 0, endI = 0, endJ = 0, endState = 0;
-  let columnScore = NEG_INF, columnI = 0, columnState = 0;
-  const goPlusGe = go + ge;
-
-  for (let i = 1; i <= n; i++) {
-    currM[0] = local ? 0 : NEG_INF;
-    currX[0] = local ? 0 : (band !== undefined && i > band) ? NEG_INF : freeEnds ? 0 : go + ge * i;
-    currY[0] = local ? 0 : NEG_INF;
-    const traceOffset = i * traceCols + (band === undefined ? 0 : band - i);
-    if (band === undefined || i <= band) {
-      trace[traceOffset] = local ? 112 : i === 1 ? 4 : 0;
-    }
-    const firstJ = band === undefined ? 1 : Math.max(1, i - band);
-    const lastJ = band === undefined ? m : Math.min(m, i + band);
-    if (band !== undefined) {
-      if (firstJ > 1) currM[firstJ - 1] = currX[firstJ - 1] = currY[firstJ - 1] = NEG_INF;
-      if (lastJ > Math.min(m, i - 1 + band)) prevM[lastJ] = prevX[lastJ] = prevY[lastJ] = NEG_INF;
-    }
-
-    if (codesB !== null) {
-      const codeA = a.charCodeAt(i - 1);
-      if (!local) {
-        for (let j = firstJ; j <= lastJ; j++) {
-          const jm1 = j - 1;
-          let direction = 0;
-          let diagonal = prevM[jm1];
-          const px = prevX[jm1];
-          if (px > diagonal) { diagonal = px; direction = 1; }
-          const py = prevY[jm1];
-          if (py > diagonal) { diagonal = py; direction = 2; }
-          const paired = diagonal + (codeA === codesB[jm1] ? matchScore : mis);
-          const openX = prevM[j] + goPlusGe;
-          const extendX = prevX[j] + ge;
-          let x: number;
-          if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-          const openY = currM[jm1] + goPlusGe;
-          const extendY = currY[jm1] + ge;
-          let y: number;
-          if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-          currM[j] = paired;
-          currX[j] = x;
-          currY[j] = y;
-          trace[traceOffset + j] = direction;
-        }
-      } else {
-        for (let j = firstJ; j <= lastJ; j++) {
-          const jm1 = j - 1;
-          let direction = 0;
-          let diagonal = prevM[jm1];
-          const px = prevX[jm1];
-          if (px > diagonal) { diagonal = px; direction = 1; }
-          const py = prevY[jm1];
-          if (py > diagonal) { diagonal = py; direction = 2; }
-          let paired = diagonal + (codeA === codesB[jm1] ? matchScore : mis);
-          const openX = prevM[j] + goPlusGe;
-          const extendX = prevX[j] + ge;
-          let x: number;
-          if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-          const openY = currM[jm1] + goPlusGe;
-          const extendY = currY[jm1] + ge;
-          let y: number;
-          if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-          if (paired <= 0) { paired = 0; direction |= 16; }
-          if (x <= 0) { x = 0; direction |= 32; }
-          if (y <= 0) { y = 0; direction |= 64; }
-          if (paired > bestScore) { bestScore = paired; endI = i; endJ = j; endState = 0; }
-          if (x > bestScore) { bestScore = x; endI = i; endJ = j; endState = 1; }
-          if (y > bestScore) { bestScore = y; endI = i; endJ = j; endState = 2; }
-          currM[j] = paired;
-          currX[j] = x;
-          currY[j] = y;
-          trace[traceOffset + j] = direction;
-        }
-      }
-    } else {
-      const subRow = matrixRows!.get(a[i - 1])!;
-      if (!local) {
-        for (let j = firstJ; j <= lastJ; j++) {
-          const jm1 = j - 1;
-          let direction = 0;
-          let diagonal = prevM[jm1];
-          const px = prevX[jm1];
-          if (px > diagonal) { diagonal = px; direction = 1; }
-          const py = prevY[jm1];
-          if (py > diagonal) { diagonal = py; direction = 2; }
-          const paired = diagonal + subRow[jm1];
-          const openX = prevM[j] + goPlusGe;
-          const extendX = prevX[j] + ge;
-          let x: number;
-          if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-          const openY = currM[jm1] + goPlusGe;
-          const extendY = currY[jm1] + ge;
-          let y: number;
-          if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-          currM[j] = paired;
-          currX[j] = x;
-          currY[j] = y;
-          trace[traceOffset + j] = direction;
-        }
-      } else {
-        for (let j = firstJ; j <= lastJ; j++) {
-          const jm1 = j - 1;
-          let direction = 0;
-          let diagonal = prevM[jm1];
-          const px = prevX[jm1];
-          if (px > diagonal) { diagonal = px; direction = 1; }
-          const py = prevY[jm1];
-          if (py > diagonal) { diagonal = py; direction = 2; }
-          let paired = diagonal + subRow[jm1];
-          const openX = prevM[j] + goPlusGe;
-          const extendX = prevX[j] + ge;
-          let x: number;
-          if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-          const openY = currM[jm1] + goPlusGe;
-          const extendY = currY[jm1] + ge;
-          let y: number;
-          if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-          if (paired <= 0) { paired = 0; direction |= 16; }
-          if (x <= 0) { x = 0; direction |= 32; }
-          if (y <= 0) { y = 0; direction |= 64; }
-          if (paired > bestScore) { bestScore = paired; endI = i; endJ = j; endState = 0; }
-          if (x > bestScore) { bestScore = x; endI = i; endJ = j; endState = 1; }
-          if (y > bestScore) { bestScore = y; endI = i; endJ = j; endState = 2; }
-          currM[j] = paired;
-          currX[j] = x;
-          currY[j] = y;
-          trace[traceOffset + j] = direction;
-        }
-      }
-    }
-
-    if (freeEnds && i < n && lastJ === m) {
-      if (currM[m] > columnScore) { columnScore = currM[m]; columnI = i; columnState = 0; }
-      if (currX[m] > columnScore) { columnScore = currX[m]; columnI = i; columnState = 1; }
-      if (currY[m] > columnScore) { columnScore = currY[m]; columnI = i; columnState = 2; }
-    }
-    [prevM, currM] = [currM, prevM];
-    [prevX, currX] = [currX, prevX];
-    [prevY, currY] = [currY, prevY];
-  }
-
-  if (!local) {
-    endI = n; endJ = m; bestScore = prevM[m]; endState = 0;
-    if (prevX[m] > bestScore) { bestScore = prevX[m]; endState = 1; }
-    if (prevY[m] > bestScore) { bestScore = prevY[m]; endState = 2; }
-    if (freeEnds) {
-      const minEndJ = band === undefined ? 0 : Math.max(0, n - band);
-      for (let j = minEndJ; j < m; j++) {
-        if (prevM[j] > bestScore) { bestScore = prevM[j]; endJ = j; endState = 0; }
-        if (prevX[j] > bestScore) { bestScore = prevX[j]; endJ = j; endState = 1; }
-        if (prevY[j] > bestScore) { bestScore = prevY[j]; endJ = j; endState = 2; }
-      }
-      if (columnScore > bestScore) { bestScore = columnScore; endI = columnI; endJ = m; endState = columnState; }
-    }
-  } else if (bestScore === 0) {
-    return { result: emptyResult(), trace };
-  }
-
-  const rowA: string[] = [];
-  const rowB: string[] = [];
-  if (freeEnds) {
-    for (let t = m; t > endJ; t--) { rowA.push("-"); rowB.push(b[t - 1]); }
-    for (let t = n; t > endI; t--) { rowA.push(a[t - 1]); rowB.push("-"); }
-  }
-  let i = endI, j = endJ, state = endState;
-  const bandShift = band === undefined ? 0 : band;
-  while (i > 0 || j > 0) {
-    const direction = trace[i * traceCols + (band === undefined ? j : j - i + bandShift)];
-    if (local && (direction & (16 << state))) break;
-    if (state === 1) {
-      rowA.push(a[--i]); rowB.push("-"); state = direction & 4 ? 0 : 1;
-    } else if (state === 2) {
-      rowA.push("-"); rowB.push(b[--j]); state = direction & 8 ? 0 : 2;
-    } else {
-      rowA.push(a[--i]); rowB.push(b[--j]); state = direction & 3;
-    }
-  }
-  return {
-    result: computeStats(rowA.reverse().join(""), rowB.reverse().join(""), bestScore, {
-      startA: i + 1, endA: freeEnds ? n : endI, startB: j + 1, endB: freeEnds ? m : endJ,
-    }, alphabet),
-    trace,
-  };
+  a: string, b: string, local: boolean, opts?: AlignmentOptions, band?: number,
+  workspace = new TraceWorkspace(length => new Int8Array(length)),
+): AlignmentResult {
+  const rows = compactAlignmentChunks(a, b, local, opts, undefined, band, 100_000_000, workspace);
+  let step = rows.next();
+  while (!step.done) step = rows.next();
+  return step.value;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -608,30 +509,28 @@ export function needlemanWunsch(
   }
 
   const freeEnds = opts?.freeEndGaps === true;
-  let traceBuffer: Int8Array | undefined;
+  const workspace = new TraceWorkspace(length => new Int8Array(length));
 
   if (supportsExactIterativeGlobalBand(a.length, b.length, opts)) {
     const difference = Math.abs(a.length - b.length);
     const minLen = Math.min(a.length, b.length);
     const initialBand = difference + INITIAL_BAND_EXTRA;
     if (2 * initialBand + 1 < minLen * 0.75) {
-      const probe = runCompactAlignmentSync(a, b, false, resolved, freeEnds, initialBand, traceBuffer);
-      traceBuffer = probe.trace;
-      if (probe.result.score > exactOutsideBandScoreBound(a.length, b.length, initialBand, freeEnds)) {
-        return probe.result;
+      const probe = runCompactAlignmentSync(a, b, false, opts, initialBand, workspace);
+      if (probe.score > exactOutsideBandScoreBound(a.length, b.length, initialBand, freeEnds)) {
+        return probe;
       }
-      const nextBand = computeCertifyingBand(a.length, b.length, probe.result.score, freeEnds);
+      const nextBand = computeCertifyingBand(a.length, b.length, probe.score, freeEnds);
       if (nextBand > initialBand && 2 * nextBand + 1 < minLen * 0.75) {
-        const certified = runCompactAlignmentSync(a, b, false, resolved, freeEnds, nextBand, traceBuffer);
-        traceBuffer = certified.trace;
-        if (certified.result.score > exactOutsideBandScoreBound(a.length, b.length, nextBand, freeEnds)) {
-          return certified.result;
+        const certified = runCompactAlignmentSync(a, b, false, opts, nextBand, workspace);
+        if (certified.score > exactOutsideBandScoreBound(a.length, b.length, nextBand, freeEnds)) {
+          return certified;
         }
       }
     }
   }
 
-  return runCompactAlignmentSync(a, b, false, resolved, freeEnds, undefined, traceBuffer).result;
+  return runCompactAlignmentSync(a, b, false, opts, undefined, workspace);
 }
 
 /** Whole-plasmid worker budget: at most 400,040,001 traceback bytes. */
@@ -641,18 +540,27 @@ export const PAIRWISE_LENGTH_LIMIT_MESSAGE = "Select a region of at most 20,000 
 /** One request's reusable traceback storage. Leasing keeps concurrent calls isolated.
  * Only the largest returned buffer is cached; the request owns its lifetime.
  */
-export class AlignmentTraceWorkspace {
-  private available: Uint8Array | undefined;
+class TraceWorkspace<T extends Int8Array | Uint8Array> {
+  private available: T | undefined;
+  private create: (length: number) => T;
 
-  take(bytes: number): Uint8Array {
+  constructor(create: (length: number) => T) {
+    this.create = create;
+  }
+
+  take(bytes: number): T {
     const buffer = this.available;
     this.available = undefined;
-    return buffer && buffer.length >= bytes ? buffer : new Uint8Array(bytes);
+    return buffer && buffer.length >= bytes ? buffer : this.create(bytes);
   }
 
-  release(buffer: Uint8Array): void {
+  release(buffer: T): void {
     if (!this.available || this.available.length < buffer.length) this.available = buffer;
   }
+}
+
+export class AlignmentTraceWorkspace extends TraceWorkspace<Uint8Array> {
+  constructor() { super(length => new Uint8Array(length)); }
 }
 
 /** Exact global alignment with compact traceback and cooperative cancellation. */
@@ -769,13 +677,11 @@ async function compactAlignmentYielding(
 /**
  * Full or diagonally banded Gotoh recurrence. Six rolling Int32 score
  * rows plus one traceback byte per visited cell replace three full Int32 matrices.
- * Bits 0–1 store M's predecessor (M/X/Y), bits 2/3 open X/Y from M;
- * bits 4/5/6 mark local zero-score stops in M/X/Y. Ties match traceback():
- * M before X before Y; opening before extending. This preserves aligned
- * strings and coordinates, not just the optimum score.
+ * Two bits per state (M, X, Y) encode its predecessor or local stop (3).
+ * Existing ties prefer M for opens, then extension, then switching gaps.
  */
 function* compactAlignmentChunks(
-  seqA: string, seqB: string, local: boolean, opts?: AlignmentOptions, signal?: AbortSignal, band?: number, profileCellLimit?: number, workspace = new AlignmentTraceWorkspace(),
+  seqA: string, seqB: string, local: boolean, opts?: AlignmentOptions, signal?: AbortSignal, band?: number, profileCellLimit?: number, workspace: TraceWorkspace<Uint8Array | Int8Array> = new AlignmentTraceWorkspace(),
 ): Generator<number, AlignmentResult> {
   const checkAbort = () => {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -784,17 +690,23 @@ function* compactAlignmentChunks(
   const resolved = resolveOpts(opts);
   const { matchScore, mismatchPenalty: mis, gapOpen: go, gapExtend: ge, scoringMatrix, alphabet } = resolved;
   const freeEnds = !local && opts?.freeEndGaps === true;
-  const [a, b] = normalizeAlignmentInputs(seqA, seqB);
+  // Score U as T while returning the original RNA residues in traceback.
+  const [rowSequenceA, rowSequenceB] = normalizeAlignmentInputs(seqA, seqB);
+  const a = alphabet === "dna" ? rowSequenceA.replace(/U/g, "T") : rowSequenceA;
+  const b = alphabet === "dna" ? rowSequenceB.replace(/U/g, "T") : rowSequenceB;
   validateAlignmentScoreRange(a, b, resolved, validateScoringMatrixForInputs(scoringMatrix, a, b));
   if (profileCellLimit === undefined && (a.length > MAX_PAIRWISE_PLASMID_LENGTH || b.length > MAX_PAIRWISE_PLASMID_LENGTH)) {
     throw new RangeError(PAIRWISE_LENGTH_LIMIT_MESSAGE);
   }
-  if (!a.length || !b.length) return local ? emptyResult() : needlemanWunsch(a, b, opts);
+  if (!a.length || !b.length) return local ? emptyResult() : needlemanWunsch(rowSequenceA, rowSequenceB, opts);
   const n = a.length, m = b.length, cols = m + 1;
   // The default scoring path visits every residue pair. Cache B's symbols as
   // numbers once instead of creating/indexing one-character strings per cell.
   const codesB = scoringMatrix === undefined ? Uint16Array.from({ length: m }, (_, j) => b.charCodeAt(j)) : null;
   const matrixRows = scoringMatrix !== undefined ? buildMatrixSubRows(a, b, scoringMatrix, mis) : null;
+  const ambiguousB = alphabet === "dna" && /[^ACGT]/.test(b)
+    ? Uint8Array.from(b, (base) => Number(!"ACGT".includes(base))) : undefined;
+  const placements = local && opts?.trackPlacement ? new LocalPlacements(cols, opts.placementPeriodB) : undefined;
   const traceCols = band === undefined ? cols : 2 * band + 1;
   const traceIndex = (i: number, j: number) => i * traceCols + (band === undefined ? j : j - i + band);
   // Every visited cell and traceback boundary is overwritten below, so a
@@ -804,13 +716,13 @@ function* compactAlignmentChunks(
     let prevM = new Int32Array(cols), prevX = new Int32Array(cols), prevY = new Int32Array(cols);
     let currM = new Int32Array(cols), currX = new Int32Array(cols), currY = new Int32Array(cols);
     if (local) {
-      trace.fill(112, 0, cols);
+      trace.fill(63, 0, cols);
     } else {
       prevM.fill(NEG_INF); prevX.fill(NEG_INF); prevY.fill(NEG_INF);
       prevM[0] = 0;
       for (let j = 1; j <= Math.min(m, band ?? m); j++) {
         prevY[j] = freeEnds ? 0 : go + ge * j;
-        trace[traceIndex(0, j)] = j === 1 ? 8 : 0;
+        trace[traceIndex(0, j)] = j === 1 ? 0 : 32;
       }
     }
     let bestScore = 0, endI = 0, endJ = 0, endState = 0;
@@ -825,7 +737,7 @@ function* compactAlignmentChunks(
       currM[0] = local ? 0 : NEG_INF;
       currX[0] = local ? 0 : (band !== undefined && i > band) ? NEG_INF : freeEnds ? 0 : go + ge * i;
       currY[0] = local ? 0 : NEG_INF;
-      if (band === undefined || i <= band) trace[traceIndex(i, 0)] = local ? 112 : i === 1 ? 4 : 0;
+      if (band === undefined || i <= band) trace[traceIndex(i, 0)] = local ? 63 : i === 1 ? 0 : 4;
       const firstJ = band === undefined ? 1 : Math.max(1, i - band);
       const lastJ = band === undefined ? m : Math.min(m, i + band);
       if (band !== undefined) {
@@ -834,108 +746,35 @@ function* compactAlignmentChunks(
       }
       const traceOffset = i * traceCols + (band === undefined ? 0 : band - i);
 
-      if (codesB !== null) {
-        const codeA = a.charCodeAt(i - 1);
-        if (!local) {
-          for (let j = firstJ; j <= lastJ; j++) {
-            const jm1 = j - 1;
-            let direction = 0;
-            let diagonal = prevM[jm1];
-            const px = prevX[jm1];
-            if (px > diagonal) { diagonal = px; direction = 1; }
-            const py = prevY[jm1];
-            if (py > diagonal) { diagonal = py; direction = 2; }
-            const paired = diagonal + (codeA === codesB[jm1] ? matchScore : mis);
-            const openX = prevM[j] + goPlusGe;
-            const extendX = prevX[j] + ge;
-            let x: number;
-            if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-            const openY = currM[jm1] + goPlusGe;
-            const extendY = currY[jm1] + ge;
-            let y: number;
-            if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-            currM[j] = paired; currX[j] = x; currY[j] = y;
-            trace[traceOffset + j] = direction;
-          }
-        } else {
-          for (let j = firstJ; j <= lastJ; j++) {
-            const jm1 = j - 1;
-            let direction = 0;
-            let diagonal = prevM[jm1];
-            const px = prevX[jm1];
-            if (px > diagonal) { diagonal = px; direction = 1; }
-            const py = prevY[jm1];
-            if (py > diagonal) { diagonal = py; direction = 2; }
-            let paired = diagonal + (codeA === codesB[jm1] ? matchScore : mis);
-            const openX = prevM[j] + goPlusGe;
-            const extendX = prevX[j] + ge;
-            let x: number;
-            if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-            const openY = currM[jm1] + goPlusGe;
-            const extendY = currY[jm1] + ge;
-            let y: number;
-            if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-            if (paired <= 0) { paired = 0; direction |= 16; }
-            if (x <= 0) { x = 0; direction |= 32; }
-            if (y <= 0) { y = 0; direction |= 64; }
-            if (paired > bestScore) { bestScore = paired; endI = i; endJ = j; endState = 0; }
-            if (x > bestScore) { bestScore = x; endI = i; endJ = j; endState = 1; }
-            if (y > bestScore) { bestScore = y; endI = i; endJ = j; endState = 2; }
-            currM[j] = paired; currX[j] = x; currY[j] = y;
-            trace[traceOffset + j] = direction;
-          }
+      const codeA = a.charCodeAt(i - 1);
+      const subRow = matrixRows?.get(a[i - 1]);
+      const definiteA = alphabet !== "dna" || "ACGT".includes(a[i - 1]);
+      const neutral = !definiteA && opts?.neutralQueryAmbiguity;
+      for (let j = firstJ; j <= lastJ; j++) {
+        const jm1 = j - 1;
+        let direction = 0;
+        let diagonal = prevM[jm1];
+        if (prevX[jm1] > diagonal) { diagonal = prevX[jm1]; direction = 1; }
+        if (prevY[jm1] > diagonal) { diagonal = prevY[jm1]; direction = 2; }
+        const substitution = neutral ? 0 : !definiteA || ambiguousB?.[jm1] ? Math.min(0, mis)
+          : subRow ? subRow[jm1] : codeA === codesB![jm1] ? matchScore : mis;
+        let paired = diagonal + substitution;
+        let x = prevM[j] + goPlusGe, fromX = 0;
+        if (prevX[j] + ge > x) { x = prevX[j] + ge; fromX = 1; }
+        if (prevY[j] + goPlusGe > x) { x = prevY[j] + goPlusGe; fromX = 2; }
+        let y = currM[jm1] + goPlusGe, fromY = 0;
+        if (currY[jm1] + ge > y) { y = currY[jm1] + ge; fromY = 2; }
+        if (currX[jm1] + goPlusGe > y) { y = currX[jm1] + goPlusGe; fromY = 1; }
+        if (local) {
+          if (paired <= 0) { paired = 0; direction = 3; }
+          if (x <= 0) { x = 0; fromX = 3; }
+          if (y <= 0) { y = 0; fromY = 3; }
+          // Non-positive gap costs mean only a paired column can set a record.
+          if (paired > bestScore) { bestScore = paired; endI = i; endJ = j; }
+          placements?.visit(i, j, paired, x, y, diagonal, prevM, prevX, prevY, currM, currX, currY, goPlusGe, ge);
         }
-      } else {
-        const subRow = matrixRows!.get(a[i - 1])!;
-        if (!local) {
-          for (let j = firstJ; j <= lastJ; j++) {
-            const jm1 = j - 1;
-            let direction = 0;
-            let diagonal = prevM[jm1];
-            const px = prevX[jm1];
-            if (px > diagonal) { diagonal = px; direction = 1; }
-            const py = prevY[jm1];
-            if (py > diagonal) { diagonal = py; direction = 2; }
-            const paired = diagonal + subRow[jm1];
-            const openX = prevM[j] + goPlusGe;
-            const extendX = prevX[j] + ge;
-            let x: number;
-            if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-            const openY = currM[jm1] + goPlusGe;
-            const extendY = currY[jm1] + ge;
-            let y: number;
-            if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-            currM[j] = paired; currX[j] = x; currY[j] = y;
-            trace[traceOffset + j] = direction;
-          }
-        } else {
-          for (let j = firstJ; j <= lastJ; j++) {
-            const jm1 = j - 1;
-            let direction = 0;
-            let diagonal = prevM[jm1];
-            const px = prevX[jm1];
-            if (px > diagonal) { diagonal = px; direction = 1; }
-            const py = prevY[jm1];
-            if (py > diagonal) { diagonal = py; direction = 2; }
-            let paired = diagonal + subRow[jm1];
-            const openX = prevM[j] + goPlusGe;
-            const extendX = prevX[j] + ge;
-            let x: number;
-            if (openX >= extendX) { x = openX; direction |= 4; } else { x = extendX; }
-            const openY = currM[jm1] + goPlusGe;
-            const extendY = currY[jm1] + ge;
-            let y: number;
-            if (openY >= extendY) { y = openY; direction |= 8; } else { y = extendY; }
-            if (paired <= 0) { paired = 0; direction |= 16; }
-            if (x <= 0) { x = 0; direction |= 32; }
-            if (y <= 0) { y = 0; direction |= 64; }
-            if (paired > bestScore) { bestScore = paired; endI = i; endJ = j; endState = 0; }
-            if (x > bestScore) { bestScore = x; endI = i; endJ = j; endState = 1; }
-            if (y > bestScore) { bestScore = y; endI = i; endJ = j; endState = 2; }
-            currM[j] = paired; currX[j] = x; currY[j] = y;
-            trace[traceOffset + j] = direction;
-          }
-        }
+        currM[j] = paired; currX[j] = x; currY[j] = y;
+        trace[traceOffset + j] = direction | (fromX << 2) | (fromY << 4);
       }
 
       if (freeEnds && i < n && lastJ === m) {
@@ -967,23 +806,31 @@ function* compactAlignmentChunks(
       if (columnScore > bestScore) { bestScore = columnScore; endI = columnI; endJ = m; endState = columnState; }
     } else if (bestScore === 0) return emptyResult();
     const rowA: string[] = [], rowB: string[] = [];
-    for (let t = m; freeEnds && t > endJ; t--) { rowA.push("-"); rowB.push(b[t - 1]); }
-    for (let t = n; freeEnds && t > endI; t--) { rowA.push(a[t - 1]); rowB.push("-"); }
+    for (let t = m; freeEnds && t > endJ; t--) { rowA.push("-"); rowB.push(rowSequenceB[t - 1]); }
+    for (let t = n; freeEnds && t > endI; t--) { rowA.push(rowSequenceA[t - 1]); rowB.push("-"); }
     let i = endI, j = endJ, state = endState;
     while (i > 0 || j > 0) {
       const direction = trace[traceIndex(i, j)];
-      if (local && (direction & (16 << state))) break;
+      const predecessor = (direction >> (state * 2)) & 3;
+      if (predecessor === 3) break;
       if (state === 1) {
-        rowA.push(a[--i]); rowB.push("-"); state = direction & 4 ? 0 : 1;
+        rowA.push(rowSequenceA[--i]); rowB.push("-");
       } else if (state === 2) {
-        rowA.push("-"); rowB.push(b[--j]); state = direction & 8 ? 0 : 2;
+        rowA.push("-"); rowB.push(rowSequenceB[--j]);
       } else {
-        rowA.push(a[--i]); rowB.push(b[--j]); state = direction & 3;
+        rowA.push(rowSequenceA[--i]); rowB.push(rowSequenceB[--j]);
       }
+      state = predecessor;
     }
-    return computeStats(rowA.reverse().join(""), rowB.reverse().join(""), bestScore, {
+    const result = computeStats(rowA.reverse().join(""), rowB.reverse().join(""), bestScore, {
       startA: i + 1, endA: freeEnds ? n : endI, startB: j + 1, endB: freeEnds ? m : endJ,
     }, alphabet);
+    if (placements) {
+      const alternative = placements.witness(result);
+      result.ambiguousPlacement = !!alternative;
+      if (alternative) result.alternativePlacement = alternative;
+    }
+    return result;
   } finally {
     workspace.release(trace);
   }
@@ -1018,5 +865,5 @@ export function smithWaterman(
     );
   }
 
-  return runCompactAlignmentSync(a, b, true, resolved, false, undefined).result;
+  return runCompactAlignmentSync(a, b, true, opts);
 }

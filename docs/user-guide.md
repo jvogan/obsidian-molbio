@@ -7,7 +7,7 @@ MolBio stores plasmids, sequences, and research notebook entries in your Obsidia
 MolBio runs on Obsidian desktop, version 1.12.7 or later. It does not run on Obsidian mobile. Install it in one of these ways:
 
 - **Obsidian Community plugins.** Open [MolBio in the directory](https://community.obsidian.md/plugins/molbio) and select **Add to Obsidian**, or search for **MolBio** under **Settings → Community plugins → Browse**. If **Restricted mode** is on, turn it off. Select **Install**, then **Enable**.
-- **Manual install.** Download `obsidian-molbio-0.1.4.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases), extract it, and copy its `molbio/` folder into `<vault>/.obsidian/plugins/` (if you plan to use `mcp-server/` later, keep it outside your vault). In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Click **Reload plugins** (or restart Obsidian), enable **MolBio**, and close Settings.
+- **Manual install.** Download `obsidian-molbio-0.1.5.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases), extract it, and copy its `molbio/` folder into `<vault>/.obsidian/plugins/` (if you plan to use `mcp-server/` later, keep it outside your vault). In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Click **Reload plugins** (or restart Obsidian), enable **MolBio**, and close Settings.
 - **AI agent install.** Copy the request in [Ask your AI agent](../README.md#ask-your-ai-agent) and paste it into your agent. The README gives exact steps to download `main.js`, `manifest.json`, and `styles.css` from the latest GitHub release, verify their SHA-256 hashes and byte sizes against the release checksums file, and copy them into `<vault>/.obsidian/plugins/molbio/`.
 - **BRAT.** If you use the BRAT plugin, add `https://github.com/jvogan/obsidian-molbio` as a beta plugin, and select **Latest version** when BRAT asks for a version. BRAT installs `main.js`, `manifest.json`, and `styles.css` from that release. See [Install with BRAT](../README.md#install-with-brat).
 
@@ -228,7 +228,15 @@ or drop AB1 or ABI traces, nucleotide FASTA (`.fasta`, `.fa`, `.fas`, `.fna`),
 `.seq`, or GenBank (`.gb`, `.gbk`, `.genbank`). Sequence-only files can contribute
 rows. Use AB1 or ABI files for measured chromatograms.
 
-Sanger reviews have their own verdicts. See [Trust outputs](#trust-outputs).
+**Ambiguous placement** means the trace cannot distinguish competing locations or strands. Check the competing coordinates in the read details. Flipping or dragging a read cannot establish its position. Trimming keeps the raw call count for coverage. A unique match of the untrimmed trace can support a shorter retained match.
+
+Verification requires at least 20 measured Q20 aligned bases, even for a shorter reviewed span. On circular references a span such as `32..11` continues through the origin. Each physical trace counts once. A damaged trace or a trace used as its own reference supplies no evidence. Consensus-only alignments and synthesized templates have no independent reference verdict.
+
+Each alignment block keeps its own saved review. Selecting a named feature ties the review to that feature. Moving the feature invalidates the review even if the DNA stays the same. Choose **Custom span** to review fixed coordinates independently of annotations.
+
+Separate alignment blocks can record reviews of different spans for the same trace. A read needs independent measured calls inside the reviewed span to contribute, and hidden, weak, unaligned, ambiguous, or duplicate rows cannot earn a pass for the alignment. See [Trust outputs](#trust-outputs).
+
+Markdown and PDF reports check the saved review against the current alignment and source files. If a trace has changed or disappeared, review the evidence again before relying on the result. Consensus FASTA and PDF sequences include supported insertions, omit supported deletions and use N for uncovered positions. PNG and SVG snapshots keep reference coordinates and mark insertions with a plus sign.
 
 ## Trust outputs
 

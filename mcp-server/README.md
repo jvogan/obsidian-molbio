@@ -1,6 +1,6 @@
 # MolBio MCP server
 
-An MCP (Model Context Protocol) server for the **MolBio** plugin for Obsidian. It wraps the plugin's local HTTP bridge so MCP clients such as Claude Desktop, Claude Code, Codex, Gemini, and Grok Build can read and work with the plasmids, notebook records, and inventory in your vault as tools.
+An MCP (Model Context Protocol) server for the **MolBio** plugin for Obsidian. It wraps the plugin's local HTTP bridge so MCP clients such as Claude Desktop, Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, and Muse Code can read and work with the plasmids, notebook records, and inventory in your vault as tools.
 
 ---
 
@@ -301,6 +301,26 @@ MOLBIO_BRIDGE_URL = "http://127.0.0.1:7474"
 
 Run `codex mcp list` to see the configured servers. In the `codex` terminal interface, `/mcp` shows the active ones. See the [Codex MCP documentation](https://developers.openai.com/codex/mcp).
 
+### Antigravity
+
+Add this block to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "molbio": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-server/molbio-mcp.js"],
+      "env": {
+        "MOLBIO_BRIDGE_URL": "http://127.0.0.1:7474"
+      }
+    }
+  }
+}
+```
+
+Run `agy mcp list` in the CLI, or `/mcp` in a session, to see the configured servers. See the [Antigravity MCP documentation](https://antigravity.google/docs/mcp/).
+
 ### Gemini CLI
 
 ```bash
@@ -327,7 +347,7 @@ To set a custom bridge URL, add this block to `~/.gemini/settings.json` instead:
 
 Gemini CLI does not pass inherited environment variables with `TOKEN` or `KEY` in their names to MCP servers. Set `MOLBIO_BRIDGE_TOKEN_FILE` in `env` as well if you use it.
 
-Run `gemini mcp list` to check the server. It shows a stdio server as connected only in a trusted folder; run `gemini trust` to trust the current folder. See the [Gemini CLI MCP documentation](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md).
+Run `gemini mcp list` to check the server. It shows a stdio server as connected only in a trusted folder; use `/permissions` in a session to trust the current folder. See the [Gemini CLI MCP documentation](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md).
 
 ### Grok Build
 
@@ -352,7 +372,30 @@ args = ["/absolute/path/to/mcp-server/molbio-mcp.js"]
 env = { MOLBIO_BRIDGE_URL = "http://127.0.0.1:7474" }
 ```
 
-Run `grok mcp list` to see the configured servers, and `grok mcp doctor molbio` to check the configuration and the connection. See the [Grok Build MCP documentation](https://docs.grok.com/build/features/mcp-servers).
+Run `grok mcp list` to see the configured servers, and `grok mcp doctor molbio` to check the configuration and the connection. See the [MCP server documentation](https://docs.grok.com/build/features/mcp-servers).
+
+### Muse Code
+
+Add this block to `~/.config/muse/settings.json` (or `$XDG_CONFIG_HOME/muse/settings.json`, keeping `"schema_version": 1` at the root):
+
+```json
+{
+  "schema_version": 1,
+  "mcp_servers": {
+    "molbio": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-server/molbio-mcp.js"],
+      "env": {
+        "MOLBIO_BRIDGE_URL": "http://127.0.0.1:7474"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+Run `/mcp` in a `muse` session to see the configured servers and active tools. See the [Muse Code documentation](https://dev.meta.ai/docs/muse-code/extending).
 
 ### Other clients
 
@@ -414,7 +457,7 @@ was persisted.
 | `molbio_import_fasta` | Import a FASTA-formatted sequence as a new plasmid note in the Obsidian vault. FASTA records carry sequence only (no features). An explicit topology argument wins; otherwise a [topology=circular\|linear] header tag is used, then topology defaults to linear. Returns the created note path and plasmid summary. There is no separate preview receipt; review the FASTA record and topology before calling. |
 | `molbio_import_genbank` | Import a GenBank flat-file (.gb/.gbk) as a new plasmid note in the Obsidian vault. Features and ORIGIN sequence are parsed, sequence warnings are preserved in the note, and the created note receives MolBio metadata for Bases/Dataview views. Returns the created path and import summary. There is no separate preview receipt; review the source record before calling. |
 | `molbio_snapshot` | Render and save a plasmid circular map as a PNG file in the Obsidian vault. Returns the vault-relative path of the saved PNG and its file size in bytes. There is no separate preview receipt; choose the target plasmid and output path before calling. Required: pass expectedRevision from molbio_read_plasmid for the source note. Missing revisions return REVISION_REQUIRED (HTTP 428); stale revisions return 409. |
-| `molbio_align` | Align two DNA sequences using Needleman-Wunsch (global) or Smith-Waterman (local) algorithm. seqA and seqB can be raw DNA, unique plasmid names, or exact {path,id} selectors, up to 20,000 bp each. Uses the dialog’s exact alignment kernels and circular-origin score check; disconnecting cancels the analysis. Returns alignedA, alignedB, score, identity (0–1), gaps, and alignmentLength. |
+| `molbio_align` | Align two DNA sequences using Needleman-Wunsch (global) or Smith-Waterman (local) algorithm. seqA and seqB can be raw DNA, unique plasmid names, or exact {path,id} selectors, up to 20,000 bp each. Uses the dialog’s exact alignment kernels and circular-origin score check; disconnecting cancels the analysis. Returns alignedA, alignedB, score, identity (0–1), gaps, and alignmentLength. Local searches flag ambiguousPlacement and report alternativePlacement when tied. |
 | `molbio_compare_maps` | Compare restriction maps across multiple plasmids. Returns which enzymes cut all plasmids (common), which enzymes are unique to each plasmid, and the full list of enzymes found. Pass enzymeSet="all" to use all 212 built-in enzymes instead of the 30 common ones. Partial results include complete:false, unreadablePaths and parse messages in errors; do not treat their common cutters as a complete comparison. |
 | `molbio_batch_digest` | Run a restriction digest with the same enzyme set on multiple plasmids. Returns fragment counts, cut counts, fragment sizes, and conservative methylation exclusions/warnings for each plasmid. Includes complete, unreadablePaths and errors; omitted unreadable sources carry their parse reason. |
 | `molbio_find_plasmids_with_site` | Search all plasmid notes in the vault for those containing at least one recognition site for a given restriction enzyme. Returns the list of matching plasmid names plus complete, unreadablePaths and parse messages in errors for omitted sources. |
@@ -437,9 +480,9 @@ was persisted.
 | `molbio_run_model_sequence_proposal` | Run an enabled, agent-visible local module that emits model sequence proposal JSON, then preview the proposals without mutating the vault. Use this for reviewed local adapters such as evo2-sequence-model, carbon-3b-sequence-model, esm-c-protein-model, or esm3-protein-model. The bridge requires local module execution enabled and a module contract with outputArtifactTypes including "model-sequence-proposal". |
 | `molbio_ligate` | Perform an in-silico restriction ligation of two digest fragments to create a new circular construct. Digests both plasmids with the specified enzymes, selects fragments by index (0-based, sorted by length descending — matching digest output), checks overhang compatibility at both junctions, assembles the combined sequence and remaps features. Returns the planned plasmid, junction info and exact parent targets. Both plasmids must have sequences attached. insertOrientation selects auto (default), forward, or reverse; auto tries reverse only if forward fails. The result reports the placed orientation. Each backbone/insert object requires the source note expectedRevision from molbio_read_plasmid. Default previews; write:true commits the exact reviewed product with previewReceipt. |
 | `molbio_run_external_msa` | Align DNA or protein sequences with the external aligner configured in MolBio. Returns aligned sequences, consensus, strand and origin adjustments for DNA, and row statistics against the reference or consensus. This privileged action requires bridge write access. |
-| `molbio_parse_sanger_trace` | Parse a Sanger sequencing trace from base64-encoded .ab1 binary data. Returns sample name, base calls (with quality scores and peak positions), fluorescence channel data, and trace length. |
+| `molbio_parse_sanger_trace` | Parse a Sanger sequencing trace from base64-encoded .ab1 binary data. Returns sample name, base calls (with quality scores and peak positions), fluorescence channel data, trace length and the untrusted flag for damaged traces. |
 | `molbio_list_sanger_traces` | List all Sanger trace files (.ab1 / .abi) in the vault. Returns an array of objects with name, path, and extension. |
-| `molbio_align_sanger_trace` | Align the base calls from a Sanger trace against a reference plasmid sequence using Smith-Waterman local alignment. Both the trace file and the reference plasmid must exist in the vault. Searches the whole reference, up to 20,000 bp each for the selected read and reference; larger inputs are rejected without truncation. Returns alignedA, alignedB, score, identity, gaps, alignmentLength, verification and verificationReport. |
+| `molbio_align_sanger_trace` | Align the base calls from a Sanger trace against a reference plasmid sequence using Smith-Waterman local alignment. Both the trace file and the reference plasmid must exist in the vault. Searches the whole reference, up to 20,000 bp each for the selected read and reference; larger inputs are rejected without truncation. Returns alignedA, alignedB, score, identity, gaps, alignmentLength, placement (status, reason and competing locus when available), verification and verificationReport. startA/endA and placement.alternative.readStart/readEnd are 1-based inclusive raw trace coordinates on either strand. A circular reviewedSpan can cross the origin. |
 | `molbio_list_operations` | List all registered bio operations. These are pluggable operations that can be added without modifying the core codebase. Returns operation name, description, HTTP method, path, and input schema. |
 | `molbio_run_operation` | Run a registered bio operation by name. Use molbio_list_operations first to discover available operations and their input schemas. The selected operation defines what it changes and returns; follow its previewReceipt, dryRun, write:false, and expectedRevision fields when present. This wrapper adds no separate preview receipt. |
 | `molbio_notebook_relationship_canvas` | Build an Obsidian JSON Canvas relationship map for Notebook Home rows. Returns canvas JSON, graph summary, and warnings without writing files. |
@@ -877,6 +920,7 @@ return 428; stale ones return 409. The single-primer library form
 `{name,sequence,purpose?,note?}` uses the library revision.
 
 `POST /sanger/parse` (`molbio_parse_sanger_trace`) only parses bytes.
+The parse and trace-detail responses flag damaged traces with `untrusted: true`.
 `POST /sanger/import` (`molbio_import_trace`) previews and saves the Import
 dialog's companion note and original trace bytes. Supply either a vault-relative
 `path` to an existing `.ab1`/`.abi`, or `{ab1Base64,fileName}`. Optional fields:
@@ -919,7 +963,13 @@ trim would empty, is aligned untrimmed.
 
 Sanger verdicts follow the review in the Sanger alignment view. `reviewedSpan`
 (for example `"31..487"`) limits the verdict and its coverage to those
-reference bases. Without it, the span is the one feature named as an insert,
+reference bases. On a circular reference, `"32..11"` crosses the origin.
+The `placement` field gives the status, reason and any competing locus in
+`alternative`. Both `startA`/`endA` and
+`placement.alternative.readStart`/`readEnd` use 1-based inclusive positions
+in the original trace on either strand. Ambiguous and unknown placements cannot
+verify a span.
+Without an explicit span, the span is the one feature named as an insert,
 or else the whole reference; `verification.reviewedSpan` reports the span used.
 `verification.differences` retains all observed sites, including those outside
 the span, as `231:A>T`, `231:A>-` (deletion), or a complete insertion allele

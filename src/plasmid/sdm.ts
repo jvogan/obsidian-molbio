@@ -41,8 +41,10 @@ export interface SdmPrimerResult {
   mutation: SdmMode;
   /** Human-readable mutation description, e.g. "A456G", "insert GCT at 200", "delete 150-155". */
   label: string;
-  /** Warnings: low/high Tm, low/high GC, etc. */
+  /** Warnings: low/high Tm, low/high GC, competing template sites, etc. */
   warnings: string[];
+  /** Equivalent or stronger template binding contexts outside the intended site, when present. */
+  competingBindingSpans?: Array<{ start: number; end: number; strand: 1 | -1 }>;
   /** Zero-based changed range in the forward primer, for visual highlighting. */
   changedPrimerRange?: { start: number; end: number };
 }
@@ -168,6 +170,90 @@ function computePrimerStats(
   return { tm, gc, annealingLength, mismatchBases };
 }
 
+const MAX_COMPETING_BINDING_SPANS = 64;
+
+interface CompetingSiteSpec {
+  intendedStart0: number | null;
+  spanLength: number;
+  matcher: (strandSeq: string, start0: number) => boolean;
+}
+
+function findCompetingTemplateSites(
+  seq: string,
+  circular: boolean,
+  specs: ReadonlyArray<CompetingSiteSpec>,
+): { spans: Array<{ start: number; end: number; strand: 1 | -1 }>; totalCount: number } {
+  const n = seq.length;
+  const active = specs.filter((spec) => spec.spanLength >= 1 && spec.spanLength <= n);
+  if (active.length === 0) return { spans: [], totalCount: 0 };
+  const maxSpan = Math.max(...active.map((spec) => spec.spanLength));
+  const fwdSearch = circular ? seq + seq.slice(0, maxSpan - 1) : seq;
+  const revSeq = reverseComplement(seq);
+  const revSearch = circular ? revSeq + revSeq.slice(0, maxSpan - 1) : revSeq;
+  const spans: Array<{ start: number; end: number; strand: 1 | -1 }> = [];
+  const seen = new Set<string>();
+  let totalCount = 0;
+
+  const record = (start0: number, spanLength: number, strand: 1 | -1): void => {
+    const span = templateBindingSpan(start0, spanLength, n);
+    const key = `${span.start}:${span.end}:${strand}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    totalCount++;
+    if (spans.length < MAX_COMPETING_BINDING_SPANS) {
+      spans.push({ start: span.start, end: span.end, strand });
+    }
+  };
+
+  for (const spec of active) {
+    const normIntended = spec.intendedStart0 === null ? null : ((spec.intendedStart0 % n) + n) % n;
+    const maxStart = circular ? n - 1 : n - spec.spanLength;
+    for (let s = 0; s <= maxStart; s++) {
+      if ((normIntended === null || s !== normIntended) && spec.matcher(fwdSearch, s)) {
+        record(s, spec.spanLength, 1);
+      }
+    }
+    for (let s = 0; s <= maxStart; s++) {
+      if (spec.matcher(revSearch, s)) {
+        const fwdStart0 = ((n - (s + spec.spanLength)) % n + n) % n;
+        if (normIntended !== null && fwdStart0 === normIntended) continue;
+        record(fwdStart0, spec.spanLength, -1);
+      }
+    }
+  }
+  return { spans, totalCount };
+}
+
+function competingSiteWarnings(
+  competing: ReadonlyArray<{ start: number; end: number; strand: 1 | -1 }>,
+  totalCount = competing.length,
+): string[] {
+  if (!totalCount || !competing.length) return [];
+  const formatted = competing.slice(0, 4).map((site) =>
+    `${site.start}–${site.end} (${site.strand === 1 ? "+" : "-"})`,
+  ).join(", ");
+  const extra = totalCount > 4 ? ` (+${totalCount - 4} more)` : "";
+  const noun = totalCount === 1 ? "site" : "sites";
+  return [
+    `Competing template binding ${noun} at ${formatted}${extra}: mutagenic primers match an equivalent context elsewhere on the template and do not uniquely localize this edit.`,
+  ];
+}
+
+function matchesWithinMismatches(
+  haystack: string,
+  start0: number,
+  needle: string,
+  maxMismatches: number,
+): boolean {
+  let mismatches = 0;
+  for (let i = 0; i < needle.length; i++) {
+    if (haystack.charCodeAt(start0 + i) !== needle.charCodeAt(i)) {
+      if (++mismatches > maxMismatches) return false;
+    }
+  }
+  return true;
+}
+
 function buildWarnings(
   stats: { tm: number; gc: number; annealingLength: number; mismatchBases: number; tmReason?: string },
   primerSequence: string,
@@ -291,9 +377,15 @@ function designPoint(
   const revStats = computePrimerStats(revSeq, revSeq.length, 1);
 
   const label = `${oldBase}${position}${normalizedNewBase}`;
+  const competing = findCompetingTemplateSites(seq, circular, [{
+    intendedStart0: flankStart,
+    spanLength: fwdSeq.length,
+    matcher: (strandSeq, s) => matchesWithinMismatches(strandSeq, s, fwdSeq, 1),
+  }]);
   const warnings = [
     ...buildWarnings(fwdStats, fwdSeq).map((w) => `Forward: ${w}`),
     ...buildWarnings(revStats, revSeq).map((w) => `Reverse: ${w}`),
+    ...competingSiteWarnings(competing.spans, competing.totalCount),
   ];
 
   return {
@@ -303,6 +395,7 @@ function designPoint(
     mutation: { ...mode, newBase: normalizedNewBase },
     label,
     warnings,
+    ...(competing.spans.length ? { competingBindingSpans: competing.spans } : {}),
     changedPrimerRange: { start: leftFlank.length, end: leftFlank.length + 1 },
   };
 }
@@ -326,22 +419,30 @@ function designCodonReplacement(
   const oldCodon = seq.slice(position - 1, position + 2);
   const mismatches = [...newCodon].filter((base, index) => base !== oldCodon[index]).length;
   if (!mismatches) throw new Error("Replacement codon is already present.");
-  const left = extractSeq(seq, position - 1 - DEFAULT_FLANK, position - 1, circular);
+  const leftStart = position - 1 - DEFAULT_FLANK;
+  const left = extractSeq(seq, leftStart, position - 1, circular);
   const right = extractSeq(seq, position + 2, position + 2 + DEFAULT_FLANK, circular);
   const forwardSequence = left + newCodon + right;
   const reverseSequence = reverseComplement(forwardSequence);
   const forward = computePrimerStats(forwardSequence, forwardSequence.length, mismatches);
   const reverse = computePrimerStats(reverseSequence, reverseSequence.length, mismatches);
+  const competing = findCompetingTemplateSites(seq, circular, [{
+    intendedStart0: leftStart,
+    spanLength: forwardSequence.length,
+    matcher: (strandSeq, s) => matchesWithinMismatches(strandSeq, s, forwardSequence, mismatches),
+  }]);
   return {
     forward: { sequence: forwardSequence, tm: forward.tm, gc: forward.gc, length: forwardSequence.length },
     reverse: { sequence: reverseSequence, tm: reverse.tm, gc: reverse.gc, length: reverseSequence.length },
-    templateBindingSpans: [templateBindingSpan(position - 1 - DEFAULT_FLANK, forwardSequence.length, seq.length)],
+    templateBindingSpans: [templateBindingSpan(leftStart, forwardSequence.length, seq.length)],
     mutation: { ...mode, newCodon },
     label: `${oldCodon}${position}${newCodon}`,
     warnings: [
       ...buildWarnings(forward, forwardSequence).map((warning) => `Forward: ${warning}`),
       ...buildWarnings(reverse, reverseSequence).map((warning) => `Reverse: ${warning}`),
+      ...competingSiteWarnings(competing.spans, competing.totalCount),
     ],
+    ...(competing.spans.length ? { competingBindingSpans: competing.spans } : {}),
     changedPrimerRange: { start: left.length, end: left.length + 3 },
   };
 }
@@ -405,9 +506,23 @@ function designInsert(
   const revStats = computePrimerStats(revSeq, annealingLength);
 
   const label = `insert ${upper} at ${position}`;
+  const wtContext = leftFlank + fwdSeq.slice(leftFlank.length + insLen);
+  const competing = findCompetingTemplateSites(seq, circular, [
+    {
+      intendedStart0: leftFlankStart,
+      spanLength: wtContext.length,
+      matcher: (strandSeq, s) => matchesWithinMismatches(strandSeq, s, wtContext, 0),
+    },
+    {
+      intendedStart0: null,
+      spanLength: fwdSeq.length,
+      matcher: (strandSeq, s) => matchesWithinMismatches(strandSeq, s, fwdSeq, 0),
+    },
+  ]);
   const warnings = [
     ...buildWarnings(fwdStats, fwdSeq).map((w) => `Forward: ${w}`),
     ...buildWarnings(revStats, revSeq).map((w) => `Reverse: ${w}`),
+    ...competingSiteWarnings(competing.spans, competing.totalCount),
   ];
 
   return {
@@ -417,6 +532,7 @@ function designInsert(
     mutation: { ...mode, insertion: upper },
     label,
     warnings,
+    ...(competing.spans.length ? { competingBindingSpans: competing.spans } : {}),
   };
 }
 
@@ -473,9 +589,26 @@ function designDelete(
   const revStats = computePrimerStats(revSeq);
 
   const label = `delete ${start}-${end}`;
+  const rightArm = fwdSeq.slice(leftFlank.length);
+  const fullSpanLen = leftFlank.length + delLen + rightArm.length;
+  const competing = findCompetingTemplateSites(seq, circular, [
+    {
+      intendedStart0: leftFlankStart,
+      spanLength: fullSpanLen,
+      matcher: (strandSeq, s) =>
+        matchesWithinMismatches(strandSeq, s, leftFlank, 0)
+        && matchesWithinMismatches(strandSeq, s + leftFlank.length + delLen, rightArm, 0),
+    },
+    {
+      intendedStart0: null,
+      spanLength: fwdSeq.length,
+      matcher: (strandSeq, s) => matchesWithinMismatches(strandSeq, s, fwdSeq, 0),
+    },
+  ]);
   const warnings = [
     ...buildWarnings(fwdStats, fwdSeq).map((w) => `Forward: ${w}`),
     ...buildWarnings(revStats, revSeq).map((w) => `Reverse: ${w}`),
+    ...competingSiteWarnings(competing.spans, competing.totalCount),
   ];
 
   return {
@@ -488,6 +621,7 @@ function designDelete(
     mutation: mode,
     label,
     warnings,
+    ...(competing.spans.length ? { competingBindingSpans: competing.spans } : {}),
   };
 }
 
@@ -645,8 +779,9 @@ function updateCdsQualifiers(
       if (dna.length >= 3 && /^[ACGT]+$/.test(dna)
         && (partial.partial3 || dna.length % 3 === 0)
         && (partial.partial5 || frame !== 1 || isStartCodon(dna.slice(0, 3), code.id))) {
-        const translated = translateWithGeneticCode(dna, { geneticCodeId: code.id }).replace(/\*$/, "");
-        if (translated && !translated.includes("*")) {
+        const rawTranslated = translateWithGeneticCode(dna, { geneticCodeId: code.id });
+        const translated = rawTranslated.replace(/\*$/, "");
+        if ((partial.partial3 || rawTranslated.endsWith("*")) && translated && !translated.includes("*")) {
           protein = !partial.partial5 && frame === 1
             ? `M${translated.slice(1)}` : translated;
         }

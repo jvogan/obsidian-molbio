@@ -21,7 +21,7 @@ import { translate, translateCds, translateFeatureForAction } from "./bio";
 import type { Feature, Plasmid } from "./types";
 import { getCodonUsageTable } from "./codon-usage-tables";
 import { findEnzyme, reverseComplement } from "./restrict";
-import { isStartCodon, isStopCodon, STANDARD_GENETIC_CODE, translateCdsCodon } from "./genetic-code";
+import { getGeneticCode, isStartCodon, isStopCodon, translateCdsCodon } from "./genetic-code";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -193,7 +193,8 @@ interface RegisteredCodonOptimizer extends CodonOptimizerRegistration {
 // Standard genetic code
 // ────────────────────────────────────────────────────────────────────────────
 
-const STANDARD_CODE: Record<string, string> = STANDARD_GENETIC_CODE;
+// The usage registry admits only codes with these internal assignments.
+const STANDARD_CODE = getGeneticCode(1).codonToAa;
 
 /** Map: amino acid → array of { codon, freq } sorted descending by freq. */
 type AaCodonList = Map<string, Array<{ codon: string; freq: number }>>;
@@ -584,8 +585,8 @@ export function optimizeCodons(
       "Please provide a complete coding sequence.",
     );
   }
-  // An ambiguous base (N, another IUPAC code, or U) has no unique amino acid
-  // and cannot preserve the encoded protein; reject it with a located error.
+  // Frequencies are defined for concrete DNA codons only, even when
+  // every expansion of an ambiguous triplet has the same translation.
   const ambiguousIdx = seq.search(/[^ACGT]/);
   if (ambiguousIdx !== -1) {
     throw new Error(
@@ -1452,6 +1453,7 @@ export function codonOptimizationInput(plasmid: Plasmid, feature: Feature) {
   const { sequence, appliedRules, protein } = translation;
   if (appliedRules.partial3 === null) throw new Error("The CDS boundaries are uncertain. Review the annotation before optimizing.");
   const offset = appliedRules.codonStart - 1;
+  if (sequence.length - offset < 3) throw new Error("The feature contains no complete codon in its annotated frame.");
   const end = sequence.length - (sequence.length - offset) % 3;
   const coding = sequence.slice(offset, end);
   if (appliedRules.translTable !== 1) {
@@ -1472,7 +1474,7 @@ export function checkedOptimizedFeatureBases(input: ReturnType<typeof codonOptim
   const protein = translation.mode === "cds"
     ? translateCds(bases, { codonStart: codonStart as 1 | 2 | 3, translTable, partialStart: partial5, includeTerminalStop: true })
     : translate(bases);
-  if (optimized.length !== coding.length || protein !== translation.protein) {
+  if (optimized.length !== coding.length || !/^[ACGT]+$/.test(optimized) || protein !== translation.protein) {
     throw new Error(`Optimization would change the annotated protein (${translation.rules}).`);
   }
   return bases;

@@ -927,7 +927,8 @@ export interface SangerPdfInput {
   template: { name: string; sequence: string };
   /** Per-read summary table. */
   reads: Array<{ name: string; identity: number; coverage: number; length: number;
-    status?: "accepted" | "weak" | "unaligned";
+    status?: "accepted" | "weak" | "unaligned" | "ambiguous";
+    placement?: string; exclusion?: string;
     rawLength?: number; alignedLength?: number; rawCoverage?: number }>;
   /** Consensus sequence. */
   consensus: string;
@@ -946,8 +947,12 @@ export interface SangerPdfInput {
  */
 export function buildSangerPdf(input: SangerPdfInput): Uint8Array {
   const sections: PdfSection[] = [];
-  const counts = { accepted: 0, weak: 0, unaligned: 0, unassessed: 0 };
-  for (const read of input.reads) counts[read.status ?? "unassessed"]++;
+  const counts = { accepted: 0, weak: 0, unaligned: 0, ambiguous: 0, unassessed: 0 };
+  let excluded = 0;
+  for (const read of input.reads) {
+    if (read.status === "accepted" && read.exclusion && !input.consensusOnly) excluded++;
+    else counts[read.status ?? "unassessed"]++;
+  }
   const hidden = input.hiddenReads ?? 0;
 
   sections.push({
@@ -957,8 +962,10 @@ export function buildSangerPdf(input: SangerPdfInput): Uint8Array {
       { text: input.consensusOnly ? `Alignment: ${input.template.sequence.length} columns` : `Template length: ${input.template.sequence.length} bp` },
       { text: `Reads: ${input.reads.length} visible of ${input.reads.length + hidden}` },
       { text: `Accepted: ${counts.accepted}; Weak: ${counts.weak}; Does not align: ${counts.unaligned}; Not assessed: ${counts.unassessed}; Hidden: ${hidden}` },
+      ...(excluded ? [{ text: `Other aligned rows excluded from evidence: ${excluded}` }] : []),
+      ...(counts.ambiguous ? [{ text: `Ambiguous placement: ${counts.ambiguous} excluded` }] : []),
       ...(input.reviewSummary ? [{ text: `Review: ${input.reviewSummary}` }] : []),
-      { text: "Alignment evidence alone does not verify the whole reference; use the saved review and its reference intervals." },
+      ...(input.consensusOnly ? [] : [{ text: "Alignment evidence alone does not verify the whole reference; use the saved review and its reference intervals." }]),
     ],
   });
 
@@ -976,7 +983,7 @@ export function buildSangerPdf(input: SangerPdfInput): Uint8Array {
       headers: ["Read", "Status", input.consensusOnly ? "Identity vs consensus" : "Identity", input.consensusOnly ? "Consensus span coverage" : "Reference span coverage"],
       rows: input.reads.map((r) => [
         r.name,
-        r.status === "accepted" ? "Accepted" : r.status === "weak" ? "Weak (excluded)" : r.status === "unaligned" ? "Unaligned (excluded)" : "Not assessed",
+        r.status === "ambiguous" ? "Ambiguous (excluded)" : r.exclusion || (r.status === "accepted" ? "Accepted" : r.status === "weak" ? "Weak (excluded)" : r.status === "unaligned" ? "Unaligned (excluded)" : "Not assessed"),
         `${(r.identity * 100).toFixed(1)}%`,
         `${(r.coverage * 100).toFixed(1)}%`,
       ]),
@@ -984,7 +991,7 @@ export function buildSangerPdf(input: SangerPdfInput): Uint8Array {
   });
   sections.push({
     heading: "Read calls",
-    body: input.reads.map(r => ({ text: `${r.name}: ${r.alignedLength ?? "unknown"} aligned, ${r.length} retained, ${r.rawLength ?? r.length} raw calls; ${r.rawCoverage === undefined ? "unknown" : `${(r.rawCoverage * 100).toFixed(1)}%`} raw call coverage.` })),
+    body: input.reads.map(r => ({ text: `${r.name}: ${r.placement ? r.placement + ". " : ""}${r.alignedLength ?? "unknown"} aligned, ${r.length} retained, ${r.rawLength ?? r.length} raw calls; ${r.rawCoverage === undefined ? "unknown" : `${(r.rawCoverage * 100).toFixed(1)}%`} raw call coverage.` })),
   });
 
   sections.push({

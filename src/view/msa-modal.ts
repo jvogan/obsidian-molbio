@@ -258,6 +258,9 @@ function getCharClass(consClass: string, baseClass: string): string {
 /** Compact strand/origin evidence for the dialog and saved report. */
 export function msaInputAdjustmentSummary(adjustment: MsaInputAdjustment): string {
   return `${adjustment.name}: ${adjustment.orientation === "reverse-complement" ? "reverse complement" : "as supplied"}`
+    + (adjustment.orientationUndecided ? "; automatic orientation undecided" : "")
+    + (adjustment.placementAmbiguous ? "; multiple equivalent fragment placements" : "")
+    + (adjustment.rotationAmbiguous ? "; multiple equivalent circular origins" : "")
     + (adjustment.rotation ? `; rotated ${adjustment.rotation.toLocaleString("en-US")} bp` : "");
 }
 
@@ -2929,7 +2932,13 @@ export class MsaModal extends MolBioModal {
     const agreement = msaAgreement(result, rowStats);
     summary.textContent = `${nSeqs} ${formatMsaAlphabetLabel(aligned, alphabet)} sequences aligned across ${alignLen.toLocaleString()} columns; ${agreement.text}.`;
     if (comparisonConsensus !== undefined) statsEl.createDiv({ cls: "molbio-msa-input-adjustment molbio-msa-comparison-note", text: MSA_CONSENSUS_COMPARISON_NOTE });
-    const adjusted = (result.inputAdjustments ?? []).filter((adjustment) => adjustment.orientation === "reverse-complement" || adjustment.rotation);
+    const adjusted = (result.inputAdjustments ?? []).filter((adjustment) =>
+      adjustment.orientation === "reverse-complement"
+      || Boolean(adjustment.rotation)
+      || Boolean(adjustment.orientationUndecided)
+      || Boolean(adjustment.placementAmbiguous)
+      || Boolean(adjustment.rotationAmbiguous),
+    );
     for (const adjustment of adjusted) statsEl.createDiv({ cls: "molbio-msa-input-adjustment", text: msaInputAdjustmentSummary(adjustment) });
     const anchorNote = this.noReferenceAnchorNote(result);
     if (adjusted.length && anchorNote) statsEl.createDiv({ cls: "molbio-msa-input-adjustment", text: anchorNote });
