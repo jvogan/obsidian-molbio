@@ -55,3 +55,4 @@ These rules govern how you work with a MolBio vault:
 - [docs/inventory-guide.md](docs/inventory-guide.md): inventory notes and views
 - [docs/team-inventory-workflow.md](docs/team-inventory-workflow.md): sharing one inventory across computers
 - [docs/team-memory-gbrain-notion.md](docs/team-memory-gbrain-notion.md): Team memory GBrain page export and Notion Team inventory
+- [GBrain add-on setup](addons/gbrain/README.md) covers the separate CLI, page verification and optional local keyword index.

@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 /**
- * Validate the release archive produced by npm run package:release.
+ * Validate the release archives produced by npm run package:release.
  */
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   RELEASE_PACKAGE_ENTRIES,
   exactListDiff,
   expectedZipEntries,
   formatReleaseSourceHeadDrift,
   formatReleaseWorkingTreeChanges,
+  gbrainAddonManifest,
   gitBlobInfoAtHead,
   listZipEntries,
   releaseChecksumsPath,
@@ -64,7 +67,7 @@ function run(command, args, options = {}) {
     maxBuffer: 1024 * 1024 * 50,
   });
   if (res.status !== 0 || res.error) {
-    throw new Error(res.error?.message || res.stderr?.toString().trim() || `${command} ${args.join(" ")} failed`);
+    throw new Error(res.error?.message || res.stderr?.toString().trim() || res.stdout?.toString().trim() || `${command} ${args.join(" ")} failed`);
   }
   return res.stdout;
 }
@@ -81,6 +84,25 @@ function zipEntryFingerprint(absZipPath, entry) {
   };
 }
 
+function checkGbrainArchive(addon) {
+  const path = resolve(repoRoot, addon.zipPath);
+  const regular = lstatSync(path, { throwIfNoEntry: false })?.isFile();
+  ok(regular, `GBrain archive is a regular file: ${addon.zipPath}`);
+  if (!regular) return;
+
+  const entries = listZipEntries(path);
+  const exact = isDeepStrictEqual(entries, addon.files.map(file => file.path));
+  ok(exact, "GBrain archive contains each expected path exactly once and no other entries");
+  if (!exact) return;
+
+  // Info-ZIP marks regular files with '-' and symlinks with 'l'.
+  const modes = run("unzip", ["-Z", "-l", path], { encoding: "utf8" });
+  ok((modes.match(/^-rw-r--r--\s/gm) ?? []).length === entries.length, "GBrain archive contains only regular files with mode 0644");
+  for (const file of addon.files) {
+    ok(sameFileInfo(zipEntryFingerprint(path, file.path), file), `GBrain archive matches HEAD:${file.path}`);
+  }
+}
+
 function parseChecksumLine(line) {
   const match = line.match(/^([a-f0-9]{64})\s+(\S+)\s+(\d+)$/);
   if (!match) return null;
@@ -92,13 +114,14 @@ function parseChecksumLine(line) {
 }
 
 const version = releaseVersion();
+const versionErrors = releaseVersionCompatibilityErrors(version);
+ok(versionErrors.length === 0, `release version matches package, manifest, and versions.json${versionErrors.length ? `: ${versionErrors.join("; ")}` : ""}`);
+if (versionErrors.length) process.exit(1);
+
 const zipPath = releaseZipPath(version);
 const manifestPath = releaseManifestPath(version);
 const checksumsPath = releaseChecksumsPath(version);
 const currentHead = gitText(["rev-parse", "HEAD"]);
-
-const versionErrors = releaseVersionCompatibilityErrors(version);
-ok(versionErrors.length === 0, `release version matches package, manifest, and versions.json${versionErrors.length ? `: ${versionErrors.join("; ")}` : ""}`);
 
 const workingTreeChanges = releaseWorkingTreeChanges();
 ok(workingTreeChanges.length === 0, formatReleaseWorkingTreeChanges(workingTreeChanges));
@@ -113,9 +136,13 @@ ok(existsSync(checksumsPath), `release package checksums exist: release/obsidian
 if (existsSync(zipPath)) {
   const entries = listZipEntries(zipPath);
   const diff = exactListDiff(entries, expectedZipEntries());
+  ok(entries.length === new Set(entries).size, "release zip has no duplicate entries");
   ok(diff.missing.length === 0, `release zip contains all required entries${diff.missing.length ? `: missing ${diff.missing.join(", ")}` : ""}`);
   ok(diff.extra.length === 0, `release zip contains no unexpected files${diff.extra.length ? `: extra ${diff.extra.join(", ")}` : ""}`);
 }
+
+const gbrainAddon = gbrainAddonManifest(version);
+if (gbrainAddon) checkGbrainArchive(gbrainAddon);
 
 if (existsSync(manifestPath)) {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -123,19 +150,16 @@ if (existsSync(manifestPath)) {
   ok(manifest.version === version, `release manifest version matches ${version}`);
   ok(manifest.gitHead === currentHead, `release manifest gitHead matches current HEAD ${currentHead}`);
   ok(releaseShortHeadMatches(manifest.gitHeadShort, currentHead), "release manifest short git head identifies the verified commit");
+  ok(isDeepStrictEqual(manifest.gbrainAddon, gbrainAddon), "release manifest lists the exact GBrain archive and file hashes");
   ok(Array.isArray(manifest.packageFiles), "release manifest lists package files");
   ok(Array.isArray(manifest.uploadAssetFiles), "release manifest lists upload assets");
   const packagePaths = new Set((manifest.packageFiles ?? []).map((file) => file.packagePath));
   for (const entry of RELEASE_PACKAGE_ENTRIES) {
     ok(packagePaths.has(entry.dest), `release manifest includes ${entry.dest}`);
   }
-  const uploadPaths = new Set((manifest.uploadAssetFiles ?? []).map((file) => file.path));
-  for (const asset of releasePrimaryUploadAssetPaths(version)) {
-    ok(uploadPaths.has(asset), `release manifest includes upload asset ${asset}`);
-  }
-  for (const asset of releaseUploadAssetPaths(version)) {
-    ok((manifest.uploadAssets ?? []).includes(asset), `release manifest declares release upload asset ${asset}`);
-  }
+  const uploadPaths = (manifest.uploadAssetFiles ?? []).map((file) => file.path);
+  ok(isDeepStrictEqual(uploadPaths, releasePrimaryUploadAssetPaths(version)), "release manifest hashes exactly the primary uploads");
+  ok(isDeepStrictEqual(manifest.uploadAssets, releaseUploadAssetPaths(version)), "release manifest declares exactly the release uploads");
   for (const asset of [
     `release/obsidian-molbio-${version}-manifest.json`,
     `release/obsidian-molbio-${version}-checksums.txt`,
@@ -198,7 +222,9 @@ if (existsSync(manifestPath)) {
   const manifestUploadByPath = new Map((manifest.uploadAssetFiles ?? []).map((file) => [file.path, file]));
   for (const asset of releasePrimaryUploadAssetPaths(version)) {
     const assetPath = resolve(repoRoot, asset);
-    if (!existsSync(assetPath)) continue;
+    const regular = lstatSync(assetPath, { throwIfNoEntry: false })?.isFile();
+    ok(regular, `release upload is a regular file: ${asset}`);
+    if (!regular) continue;
     const actualInfo = fileFingerprint(assetPath);
     const manifestInfo = manifestUploadByPath.get(asset);
     if (manifestInfo) {
@@ -218,21 +244,20 @@ if (existsSync(checksumsPath)) {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#"));
-  const checksumPaths = new Set(checksums.map((line) => line.split(/\s+/)[1]));
-  for (const asset of [
+  const expectedPaths = [
     ...releasePrimaryUploadAssetPaths(version),
     `release/obsidian-molbio-${version}-manifest.json`,
-  ]) {
-    ok(checksumPaths.has(asset), `checksums report includes ${asset}`);
-  }
-  ok(!checksumPaths.has(`release/obsidian-molbio-${version}-checksums.txt`), "checksums report does not self-hash");
+  ];
+  const checksumPaths = checksums.map((line) => line.split(/\s+/)[1]);
+  ok(isDeepStrictEqual(checksumPaths, expectedPaths), "checksums list every primary upload and the manifest exactly once");
   for (const line of checksums) {
     const parsed = parseChecksumLine(line);
     ok(parsed != null, `checksums line is parseable: ${line}`);
-    if (!parsed) continue;
+    if (!parsed || !expectedPaths.includes(parsed.path)) continue;
     const assetPath = resolve(repoRoot, parsed.path);
-    ok(existsSync(assetPath), `checksums path exists: ${parsed.path}`);
-    if (!existsSync(assetPath)) continue;
+    const regular = lstatSync(assetPath, { throwIfNoEntry: false })?.isFile();
+    ok(regular, `checksums path is a regular file: ${parsed.path}`);
+    if (!regular) continue;
     const actualInfo = fileFingerprint(assetPath);
     ok(
       parsed.sha256 === actualInfo.sha256 && parsed.sizeBytes === actualInfo.sizeBytes,
@@ -243,6 +268,24 @@ if (existsSync(checksumsPath)) {
 
 for (const entry of RELEASE_PACKAGE_ENTRIES) {
   ok(existsSync(resolve(repoRoot, entry.src)), `release source exists: ${entry.src}`);
+}
+
+// Install in a fresh directory so the checkout cannot supply missing modules.
+// CI has already cached the locked dependencies. Local verification stays offline.
+if (!failed && gbrainAddon && process.argv.includes("--smoke-gbrain")) {
+  const cwd = mkdtempSync(resolve(tmpdir(), "molbio-gbrain-check-"));
+  try {
+    run("unzip", ["-q", resolve(repoRoot, gbrainAddon.zipPath)], { cwd });
+    run("npm", ["ci", "--prefix", "addons/gbrain", "--ignore-scripts", "--offline"], { cwd });
+    const help = run(process.execPath, ["addons/gbrain/bin/molbio-gbrain.mjs", "--help"], { cwd, encoding: "utf8" });
+    mkdirSync(resolve(cwd, "tests"));
+    const example = "tests/gbrain-addon.test.mjs";
+    copyFileSync(resolve(repoRoot, example), resolve(cwd, example));
+    run(process.execPath, ["--test", example], { cwd, encoding: "utf8" });
+    ok(help.includes("setup-local") && help.includes("native-connect") && help.includes("native-sync"), "standalone GBrain CLI loads its native commands");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 if (failed) process.exit(1);

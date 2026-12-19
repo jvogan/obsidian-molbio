@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Package the built plugin into the release archive. Run `npm run build`
+ * Package the plugin and its companions. Run `npm run build`
  * first: this script copies main.js as built and never rebuilds it.
  */
 
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
@@ -14,6 +15,7 @@ import {
   formatReleaseChecksums,
   formatReleaseSourceHeadDrift,
   formatReleaseWorkingTreeChanges,
+  gbrainAddonManifest,
   missingSourceFiles,
   mcpFolderName,
   pluginFolderName,
@@ -31,6 +33,7 @@ import {
   releaseZipName,
   releaseZipPath,
   repoRoot,
+  sameFileInfo,
 } from "./release-package-lib.mjs";
 
 function run(command, args, options = {}) {
@@ -58,19 +61,41 @@ function gitHead() {
 function cleanReleaseOutputs() {
   mkdirSync(releaseRoot, { recursive: true });
   for (const name of readdirSync(releaseRoot)) {
-    if (name === pluginFolderName || name === mcpFolderName || /^obsidian-molbio-/.test(name)) {
+    if (name === pluginFolderName || name === mcpFolderName || /^obsidian-molbio-/.test(name) || /^molbio-gbrain-\d+\.\d+\.\d+\.zip$/.test(name)) {
       rmSync(resolve(releaseRoot, name), { recursive: true, force: true });
     }
   }
 }
 
-function copyEntry(entry, timestamp) {
+function copyEntry(entry, timestamp, root = releaseRoot) {
   const src = resolve(repoRoot, entry.src);
-  const dest = resolve(releaseRoot, entry.dest);
+  const dest = resolve(root, entry.dest);
   mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(src, dest);
   chmodSync(dest, 0o644);
   utimesSync(dest, timestamp, timestamp);
+  return dest;
+}
+
+function writeArchive(zipPath, cwd, entries) {
+  // Store only the listed files. Omit extra fields such as local user and group IDs.
+  run("zip", ["-qX", zipPath, ...entries], {
+    env: { ...process.env, TZ: "UTC", ZIPOPT: "", COPYFILE_DISABLE: "1" },
+    cwd,
+  });
+}
+
+function packageGbrain(addon, timestamp) {
+  const stage = mkdtempSync(resolve(tmpdir(), "molbio-gbrain-"));
+  try {
+    for (const file of addon.files) {
+      const dest = copyEntry({ src: file.path, dest: file.path }, timestamp, stage);
+      if (!sameFileInfo(fileInfo(dest), file)) throw new Error(`GBrain source changed while packaging: ${file.path}`);
+    }
+    writeArchive(resolve(repoRoot, addon.zipPath), stage, addon.files.map(file => file.path));
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -99,21 +124,17 @@ async function main() {
     throw new Error(formatReleaseSourceHeadDrift(postBuildHeadDrift));
   }
 
+  const gbrainAddon = gbrainAddonManifest(version);
   cleanReleaseOutputs();
 
   // Use the commit time for every entry, independent of the build machine.
   const timestamp = Number(run("git", ["show", "-s", "--format=%ct", "HEAD"]).trim());
   for (const entry of RELEASE_PACKAGE_ENTRIES) copyEntry(entry, timestamp);
 
-  const zipName = releaseZipName(version);
-  // Store only the listed files. Omit extra fields such as local user and group IDs.
-  run("zip", ["-qX", zipName, ...expectedZipEntries()], {
-    env: { ...process.env, TZ: "UTC", ZIPOPT: "", COPYFILE_DISABLE: "1" },
-    cwd: releaseRoot,
-    stdio: "pipe",
-  });
-
   const zipPath = releaseZipPath(version);
+  writeArchive(zipPath, releaseRoot, expectedZipEntries());
+  if (gbrainAddon) packageGbrain(gbrainAddon, timestamp);
+
   const uploadAssets = releaseUploadAssetPaths(version);
   const packageFiles = RELEASE_PACKAGE_ENTRIES.map((entry) => ({
     source: entry.src,
@@ -140,6 +161,7 @@ async function main() {
     releaseRoot: relative(repoRoot, releaseRoot),
     zipPath: relative(repoRoot, zipPath),
     expectedZipEntries: expectedZipEntries(),
+    gbrainAddon,
     uploadAssets,
     evidenceAssets,
     packageFiles,
@@ -158,7 +180,8 @@ async function main() {
     ], await releaseMathFilterChecksums()),
   );
 
-  console.log(`Packaged ${zipName}`);
+  console.log(`Packaged ${releaseZipName(version)}`);
+  if (gbrainAddon) console.log(`Packaged ${gbrainAddon.zipPath}`);
   console.log(`Manifest: ${relative(repoRoot, releaseManifestPath(version))}`);
   console.log(`Checksums: ${relative(repoRoot, releaseChecksumsPath(version))}`);
 }

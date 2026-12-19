@@ -4,7 +4,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -62,6 +62,67 @@ export const RELEASE_PACKAGE_ENTRIES = Object.freeze([
   ...RELEASE_MCP_ENTRIES,
 ]);
 
+// The optional companion has its own archive. Never include a checkout's
+// installed dependencies, local configuration or other unlisted files.
+export const GBRAIN_ADDON_ENTRIES = Object.freeze([
+  "LICENSE",
+  "addons/gbrain/README.md",
+  "addons/gbrain/bin/molbio-gbrain.mjs",
+  "addons/gbrain/package-lock.json",
+  "addons/gbrain/package.json",
+  "addons/gbrain/schema-pack/pack.yaml",
+  "addons/gbrain/src/artifact-url-privacy.mjs",
+  "addons/gbrain/src/fragment-evidence-privacy.mjs",
+  "addons/gbrain/src/genbank-archive-privacy.mjs",
+  "addons/gbrain/src/genbank-origin.mjs",
+  "addons/gbrain/src/html-character-references.json",
+  "addons/gbrain/src/html-entity-table.dom.mjs",
+  "addons/gbrain/src/html-entity-table.mjs",
+  "addons/gbrain/src/html-text-entities.mjs",
+  "addons/gbrain/src/markdown-plain-text.mjs",
+  "addons/gbrain/src/molbio-identity.mjs",
+  "addons/gbrain/src/local-setup.mjs",
+  "addons/gbrain/src/native-gbrain.mjs",
+  "addons/gbrain/src/note-reference-advice.mjs",
+  "addons/gbrain/src/note-reference-fields.mjs",
+  "addons/gbrain/src/notebook-privacy.mjs",
+  "addons/gbrain/src/private-prose-boilerplate.mjs",
+  "addons/gbrain/src/private-prose.mjs",
+  "addons/gbrain/src/private-sequence-evidence.mjs",
+  "addons/gbrain/src/projection-public-references.mjs",
+  "addons/gbrain/src/projection-writer.mjs",
+  "addons/gbrain/src/projection.mjs",
+  "addons/gbrain/src/public-sequence-corpus.mjs",
+  "addons/gbrain/src/public-sequence-policy.mjs",
+  "addons/gbrain/src/remote-verification.mjs",
+  "addons/gbrain/verification-contract.md",
+].sort());
+
+// Published releases through 0.1.6 have a ten-file download list.
+export function releaseIncludesGbrain(version = releaseVersion()) {
+  return !/^0\.1\.[0-6]$/.test(version);
+}
+
+export function gbrainAddonZipName(version = releaseVersion()) {
+  return `molbio-gbrain-${version}.zip`;
+}
+
+export function gbrainAddonManifest(version = releaseVersion()) {
+  if (!releaseIncludesGbrain(version)) return undefined;
+  const files = GBRAIN_ADDON_ENTRIES.map((path) => {
+    const source = resolve(repoRoot, path);
+    if (!lstatSync(source, { throwIfNoEntry: false })?.isFile() || realpathSync(source) !== source) {
+      throw new Error(`Missing or unsafe GBrain source file: ${path}`);
+    }
+    const head = gitBlobInfoAtHead(path);
+    if (!head || !sameFileInfo(fileInfo(source), head)) {
+      throw new Error(`GBrain source must match HEAD: ${path}`);
+    }
+    return { path, ...head };
+  });
+  return { zipPath: `release/${gbrainAddonZipName(version)}`, files };
+}
+
 export function readJson(relPath) {
   return JSON.parse(readFileSync(resolve(repoRoot, relPath), "utf8"));
 }
@@ -78,6 +139,7 @@ export function releasePrimaryUploadAssetPaths(version = releaseVersion()) {
   return [
     ...RELEASE_UPLOAD_ASSETS,
     `release/${releaseZipName(version)}`,
+    ...(releaseIncludesGbrain(version) ? [`release/${gbrainAddonZipName(version)}`] : []),
   ];
 }
 
@@ -320,12 +382,8 @@ export function listZipEntries(absZipPath) {
   if (res.status !== 0 || res.error) {
     throw new Error(res.error?.message || res.stderr.trim() || `Unable to inspect zip entries for ${absZipPath}`);
   }
-  return res.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((entry) => !entry.endsWith("/"))
-    .sort();
+  // Keep directories, duplicate entries and leading/trailing spaces visible.
+  return res.stdout.replace(/\r?\n$/, "").split(/\r?\n/).sort();
 }
 
 export function walkFiles(root) {

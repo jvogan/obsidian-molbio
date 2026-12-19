@@ -109,9 +109,18 @@ folder that you choose outside the vault. Both write local files and upload
 nothing.
 
 Anything that syncs or backs up your vault also copies the exports folder.
-`gbrain sync`, which you run yourself and MolBio never runs, may send page text
-to the embedding, reranking, and chat model providers that you set up in GBrain,
-and those providers may charge for it.
+The plugin never runs GBrain. The separate [GBrain add-on](addons/gbrain/README.md)
+can copy reviewed pages to a local Git snapshot and index them in a dedicated
+PGLite database. Its `native-*` commands use temporary services on `127.0.0.1`
+for access checks and keyword search, with embeddings and model calls off.
+Running GBrain separately with other settings may send page text to providers
+and incur charges.
+
+Keep the output folder, recovery copies, snapshot, database, access credentials
+and verification records private. They can contain source paths, prior versions
+and identifying metadata. Making a note private or removing a page locally
+does not withdraw an indexed copy. [Review and verify the withdrawal](addons/gbrain/README.md#withdraw-pages)
+separately. Git history, backups and other copies may still contain the data.
 
 Fragment evidence never reaches a package, Share projection, write-up, GBrain
 page or sequence-free export; the scientist's own full GenBank export keeps it

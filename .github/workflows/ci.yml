@@ -36,6 +36,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install the GBrain companion dependencies
+        run: npm ci --prefix addons/gbrain --ignore-scripts
+
       - name: Check the MCP companion lockfile
         if: ${{ matrix.node == '26' }}
         run: npm ci --prefix mcp-server --omit=dev
@@ -64,7 +67,7 @@ jobs:
 
       - name: Check release files
         if: ${{ matrix.node == '26' }}
-        run: npm run test:release-package
+        run: npm run test:release-package -- --smoke-gbrain
 
       - name: Lint
         env:

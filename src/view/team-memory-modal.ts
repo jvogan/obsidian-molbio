@@ -81,6 +81,7 @@ export type TeamMemoryDestination = "gbrain" | "markdown";
 
 /** The plugin surface the modal needs: its live settings and a save. */
 export interface TeamMemoryHost {
+  readonly manifest?: { version: string };
   settings: TeamMemorySettings & { teamMemoryDestination?: TeamMemoryDestination };
   saveSettings(): Promise<void>;
 }
@@ -2004,7 +2005,18 @@ export class TeamMemoryModal extends MolBioModal {
       if (details.open && this.contentEl.dataset.view === "options" && this.destination === "gbrain") this.refreshConnect();
     });
     details.createEl("summary", { cls: "molbio-team-memory-section-title", text: "Connect to GBrain" });
-    // Three short lines: the review step, the local-index note, and the cost and provider warning.
+    const version = this.host.manifest?.version;
+    const tag = version && /^\d+\.\d+\.\d+$/.test(version) ? version : undefined;
+    const repo = "https://github.com/jvogan/obsidian-molbio";
+    const setup = details.createEl("p");
+    setup.append("Optional local search requires GBrain and the ");
+    setup.createEl("a", { text: "MolBio add-on", attr: {
+      href: tag ? `${repo}/releases/download/${tag}/molbio-gbrain-${tag}.zip` : `${repo}/releases`, target: "_blank", rel: "noopener noreferrer",
+    } });
+    setup.append(". ");
+    setup.createEl("a", { text: "Set up local search", attr: {
+      href: `${repo}/blob/${tag ?? "main"}/addons/gbrain/README.md`, target: "_blank", rel: "noopener noreferrer",
+    } });
     const note = details.createEl("ul", { cls: "molbio-team-memory-connect-note" });
     for (const line of [
       "Review the connection file and the pages before you run these.",
@@ -2226,7 +2238,18 @@ export class TeamMemoryModal extends MolBioModal {
     head.createSpan({ cls: "molbio-team-memory-runnable-hint", text: windows ? TEAM_MEMORY_WINDOWS_HINT : runnable ? "" : TEAM_MEMORY_RUNNABLE_HINT });
     if (copyable && steps.length > 0) {
       const copyAll = head.createEl("button", { cls: "molbio-team-memory-copy-all", text: "Copy all", attr: { type: "button" } });
-      const all = [teamMemorySchemaPackCommand(runnable), ...steps.map((step) => step.shell)].join("\n");
+      // Parse the entire paste before reading the answer. A subshell keeps exit and set -e local.
+      const all = [
+        "(", "set -e",
+        "[ -t 0 ] || { echo 'Run these commands in an interactive terminal.' >&2; exit 1; }",
+        teamMemorySchemaPackCommand(runnable),
+        ...steps.flatMap((step) => step.id === "sync" ? [
+          "printf '%s' 'Review the preview above. Type SYNC to index the approved pages: '",
+          "IFS= read -r answer && [ \"$answer\" = SYNC ] || exit 1",
+          step.shell,
+        ] : [step.shell]),
+        ")",
+      ].join("\n");
       copyAll.addEventListener("click", () => void this.copy(all, "commands"));
     }
     const list = host.createEl("ol", { cls: "molbio-team-memory-steps" });

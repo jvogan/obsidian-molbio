@@ -1,0 +1,292 @@
+api_version: gbrain-schema-pack-v1
+name: molbio-team
+version: 0.1.0
+gbrain_min_version: 0.41.22.0
+extends: gbrain-base-v2
+description: "Typed institutional-memory projection for redacted Obsidian MolBio team records."
+author: MolBio contributors
+license: MIT
+
+page_types:
+  - name: molbio-construct
+    primitive: entity
+    path_prefixes: [molbio/constructs/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-inventory
+    primitive: entity
+    path_prefixes: [molbio/inventory/]
+    aliases: []
+    extractable: true
+    expert_routing: true
+  - name: molbio-material
+    primitive: entity
+    path_prefixes: [molbio/materials/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-sample
+    primitive: entity
+    path_prefixes: [molbio/samples/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-dataset
+    primitive: media
+    path_prefixes: [molbio/datasets/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-result
+    primitive: annotation
+    path_prefixes: [molbio/results/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-article
+    primitive: concept
+    path_prefixes: [molbio/articles/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-oligo
+    primitive: entity
+    path_prefixes: [molbio/oligos/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-operation
+    primitive: temporal
+    path_prefixes: [molbio/operations/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-protocol
+    primitive: concept
+    path_prefixes: [molbio/protocols/]
+    aliases: []
+    extractable: true
+    expert_routing: true
+  - name: molbio-project
+    primitive: concept
+    path_prefixes: [molbio/projects/]
+    aliases: []
+    extractable: true
+    expert_routing: true
+  - name: molbio-experiment
+    primitive: temporal
+    path_prefixes: [molbio/experiments/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-review
+    primitive: annotation
+    path_prefixes: [molbio/reviews/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-artifact
+    primitive: media
+    path_prefixes: [molbio/artifacts/]
+    aliases: []
+    extractable: false
+    expert_routing: false
+  - name: molbio-provenance
+    primitive: temporal
+    path_prefixes: [molbio/provenance/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+  - name: molbio-note
+    primitive: annotation
+    path_prefixes: [molbio/notes/]
+    aliases: []
+    extractable: true
+    expert_routing: false
+
+link_types:
+  - name: derived-from
+    inverse: derived-into
+  - name: derived-into
+    inverse: derived-from
+  - name: stock-of
+    inverse: has-stock
+  - name: has-stock
+    inverse: stock-of
+  - name: uses
+    inverse: used-by
+  - name: used-by
+    inverse: uses
+  - name: produced
+    inverse: produced-by
+  - name: produced-by
+    inverse: produced
+  - name: follows
+    inverse: followed-by
+  - name: followed-by
+    inverse: follows
+  - name: part-of
+    inverse: contains
+  - name: contains
+    inverse: part-of
+  - name: verifies
+    inverse: verified-by
+  - name: verified-by
+    inverse: verifies
+  - name: related-to
+    inverse: related-to
+
+frontmatter_links:
+  - page_type: molbio-construct
+    fields: [derived_from]
+    link_type: derived-from
+  - page_type: molbio-construct
+    fields: [has_stocks]
+    link_type: has-stock
+  - page_type: molbio-construct
+    fields: [uses_primers]
+    link_type: uses
+  - page_type: molbio-construct
+    fields: [projects]
+    link_type: part-of
+  - page_type: molbio-inventory
+    fields: [derived_from]
+    link_type: derived-from
+  - page_type: molbio-inventory
+    fields: [stock_of]
+    link_type: stock-of
+  - page_type: molbio-inventory
+    fields: [projects]
+    link_type: part-of
+  - page_type: molbio-operation
+    fields: [derived_from, uses_primers]
+    link_type: uses
+  - page_type: molbio-operation
+    fields: [artifacts]
+    link_type: produced
+  - page_type: molbio-operation
+    fields: [protocols]
+    link_type: follows
+  - page_type: molbio-operation
+    fields: [projects]
+    link_type: part-of
+  - page_type: molbio-experiment
+    fields: [derived_from, uses_primers]
+    link_type: uses
+  - page_type: molbio-experiment
+    fields: [artifacts]
+    link_type: produced
+  - page_type: molbio-experiment
+    fields: [protocols]
+    link_type: follows
+  - page_type: molbio-experiment
+    fields: [projects]
+    link_type: part-of
+  - page_type: molbio-review
+    fields: [verifies]
+    link_type: verifies
+  - page_type: molbio-review
+    fields: [projects]
+    link_type: part-of
+  - page_type: molbio-operation
+    fields: [inputs, materials, samples, datasets]
+    link_type: uses
+  - page_type: molbio-operation
+    fields: [results]
+    link_type: produced
+  - page_type: molbio-provenance
+    fields: [inputs, derived_from]
+    link_type: derived-from
+  - page_type: molbio-result
+    fields: [inputs, materials, samples, datasets]
+    link_type: uses
+  - page_type: molbio-result
+    fields: [projects, experiments]
+    link_type: part-of
+  - page_type: molbio-material
+    fields: [derived_from, projects]
+    link_type: derived-from
+  - page_type: molbio-sample
+    fields: [derived_from, projects]
+    link_type: derived-from
+  - page_type: molbio-dataset
+    fields: [derived_from, projects]
+    link_type: derived-from
+  - page_type: molbio-article
+    fields: [projects, experiments]
+    link_type: part-of
+  - page_type: molbio-construct
+    fields: [inputs, materials, samples, datasets]
+    link_type: uses
+  - page_type: molbio-project
+    fields: [experiments, results, materials, articles]
+    link_type: contains
+  - page_type: molbio-experiment
+    fields: [results, materials, samples, datasets, articles]
+    link_type: contains
+  - page_type: molbio-provenance
+    fields: [results, artifacts]
+    link_type: produced
+  - page_type: molbio-construct
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-inventory
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-material
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-sample
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-dataset
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-result
+    fields: [related, reviews, articles]
+    link_type: related-to
+  - page_type: molbio-article
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-oligo
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-operation
+    fields: [related, reviews, articles]
+    link_type: related-to
+  - page_type: molbio-protocol
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-project
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-experiment
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-review
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-artifact
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-provenance
+    fields: [related, reviews]
+    link_type: related-to
+  - page_type: molbio-note
+    fields: [related, reviews]
+    link_type: related-to
+
+takes_kinds: [fact, take, bet, hunch]
+borrow_from: []
+enrichable_types: []
+filing_rules:
+  - kind: molbio-construct
+    directory: molbio/constructs
+    examples: [plasmid, construct, protein, part]
+  - kind: molbio-inventory
+    directory: molbio/inventory
+    examples: [tube, strain, plasmid-stock, antibody, chemical]
+  - kind: molbio-experiment
+    directory: molbio/experiments
+    examples: [experiment, protocol-run]
