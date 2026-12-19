@@ -8,6 +8,7 @@ import { msaSerializedArtifacts } from "./plasmid/msa";
 import { parseNewick } from "./plasmid/phylo-render";
 /** Standalone saves and copies use Share's evidence, not just the open note's flag. */
 import type { App, TFile } from "obsidian";
+import { hasInlinePrivateTagInMarkdown } from "../addons/gbrain/src/notebook-privacy.mjs";
 import { isResearchFrontmatterPrivate } from "./notebook-research";
 import { parseSourceFrontmatter } from "./util/source-frontmatter";
 import { processEditorSafeText } from "./util/editor-safe-write";
@@ -177,6 +178,41 @@ export class StandaloneExportPrivacy {
   }
 }
 
+function hasPrivateCachedInlineTag(app: App, file: TFile): boolean {
+  const cachedTags = app.metadataCache?.getFileCache?.(file)?.tags;
+  if (!Array.isArray(cachedTags) || cachedTags.length === 0) return false;
+  const tagStrings: string[] = [];
+  for (const entry of cachedTags) {
+    const raw = typeof entry === "string"
+      ? entry
+      : entry && typeof entry === "object" && typeof (entry as { tag?: unknown }).tag === "string"
+        ? (entry as { tag: string }).tag
+        : "";
+    if (!raw) continue;
+    const clean = raw.trim().replace(/^#/, "").toLowerCase();
+    if (!clean) continue;
+    if (clean === "private" || clean.startsWith("private/")) return true;
+    tagStrings.push(raw);
+  }
+  return tagStrings.length > 0 && isResearchFrontmatterPrivate({ tags: tagStrings });
+}
+
+function isStandaloneMetadataPrivate(fm: Record<string, unknown>, source: string, app: App, file: TFile): boolean {
+  if (isResearchFrontmatterPrivate(fm) || isResearchFrontmatterPrivate(extractLightweightExportFrontmatter(source))) {
+    return true;
+  }
+  if (Object.hasOwn(fm, "tag") && isResearchFrontmatterPrivate({ tags: fm.tag })) {
+    return true;
+  }
+  for (const [key, value] of Object.entries(fm)) {
+    const lower = key.trim().toLowerCase();
+    if (lower === "visibility" || lower === "molbio_private" || lower === "molbio-private") {
+      if (isResearchFrontmatterPrivate({ privacy: value })) return true;
+    }
+  }
+  return hasInlinePrivateTagInMarkdown(source) || hasPrivateCachedInlineTag(app, file);
+}
+
 /** A fresh, authoritative vault snapshot for each user export action. */
 export async function captureStandaloneExportPrivacy(
   app: App,
@@ -203,40 +239,50 @@ export async function captureStandaloneExportPrivacy(
   const artifacts: ReturnType<typeof privateArtifactReferences> = [];
   const resolve = notebookExportLinkpathResolver(app.metadataCache);
   let sourcePrivate = knownPrivate;
-  for (const file of byPath.values()) {
-    if (isAgentLedgerPath(file.path, "ledger")) {
-      refs.push({ path: file.path, privateText: "" });
-      sourcePrivate ||= sourcePaths.includes(file.path);
-      continue;
-    }
-    // Earlier packages are not independent sequence/prose evidence. Their
-    // explicit private artifact owners still apply, including after a failed save.
-    const ownershipOnly = isManagedExportPath(file.path) && !sourcePaths.includes(file.path);
-    const source = await app.vault.read(file);
-    contents.set(file.path, source);
-    const captured = parseSourceFrontmatter(source);
-    if (captured.present && !captured.frontmatter) throw new Error(`Cannot check export privacy: open "${file.path}" and fix or delete its unreadable frontmatter, then export again.`);
-    const fm = captured.frontmatter ?? {};
-    const restricted = Object.fromEntries(["artifacts", "molbio-artifacts"].map(key => [key,
-      (Array.isArray(fm[key]) ? fm[key] : fm[key] == null ? [] : [fm[key]]).filter(entry =>
-        entry && typeof entry === "object" && isResearchFrontmatterPrivate(entry as Record<string, unknown>))]));
-    artifacts.push(...privateArtifactReferences(restricted, file.path));
-    if (ownershipOnly) {
-      if (isResearchFrontmatterPrivate(fm)) {
-        artifacts.push(...privateArtifactReferences(fm, file.path));
-        traceReferences.push({ path: file.path, privateText: source });
+  const STANDALONE_PRIVACY_READ_BATCH = 64;
+  const allFiles = Array.from(byPath.values());
+  const allVaultFiles = app.vault.getFiles?.() ?? [];
+  for (let offset = 0; offset < allFiles.length; offset += STANDALONE_PRIVACY_READ_BATCH) {
+    const batch = allFiles.slice(offset, offset + STANDALONE_PRIVACY_READ_BATCH);
+    const batchSources = await Promise.all(
+      batch.map((file) => (isAgentLedgerPath(file.path, "ledger") ? Promise.resolve<string | null>(null) : app.vault.read(file))),
+    );
+    for (let i = 0; i < batch.length; i++) {
+      const file = batch[i];
+      if (isAgentLedgerPath(file.path, "ledger")) {
+        refs.push({ path: file.path, privateText: "" });
+        sourcePrivate ||= sourcePaths.includes(file.path);
+        continue;
       }
-      continue;
+      // Earlier packages are not independent sequence/prose evidence. Their
+      // explicit private artifact owners still apply, including after a failed save.
+      const ownershipOnly = isManagedExportPath(file.path) && !sourcePaths.includes(file.path);
+      const source = batchSources[i] as string;
+      contents.set(file.path, source);
+      const captured = parseSourceFrontmatter(source);
+      if (captured.present && !captured.frontmatter) throw new Error(`Cannot check export privacy: open "${file.path}" and fix or delete its unreadable frontmatter, then export again.`);
+      const fm = captured.frontmatter ?? {};
+      const restricted = Object.fromEntries(["artifacts", "molbio-artifacts"].map(key => [key,
+        (Array.isArray(fm[key]) ? fm[key] : fm[key] == null ? [] : [fm[key]]).filter(entry =>
+          entry && typeof entry === "object" && isResearchFrontmatterPrivate(entry as Record<string, unknown>))]));
+      artifacts.push(...privateArtifactReferences(restricted, file.path));
+      if (ownershipOnly) {
+        if (isStandaloneMetadataPrivate(fm, source, app, file)) {
+          artifacts.push(...privateArtifactReferences(fm, file.path));
+          traceReferences.push({ path: file.path, privateText: source });
+        }
+        continue;
+      }
+      if (isStandaloneMetadataPrivate(fm, source, app, file)) {
+        sourcePrivate ||= sourcePaths.includes(file.path);
+        refs.push({ path: file.path, privateText: source,
+          id: readMolBioId(fm) ?? undefined,
+          title: typeof fm.title === "string" ? fm.title : typeof fm.name === "string" ? fm.name : undefined,
+          aliases: Array.isArray(fm.aliases) ? fm.aliases.filter((v): v is string => typeof v === "string")
+            : typeof fm.aliases === "string" ? fm.aliases.split(/[,;\n]+/) : undefined });
+        artifacts.push(...privateArtifactReferences(fm, file.path), ...privateEmbeddedArtifactReferences(file.path, source, resolve, allVaultFiles));
+      } else if (!sourcePaths.includes(file.path)) publicNotes.push({ path: file.path, content: source });
     }
-    if (isResearchFrontmatterPrivate(fm) || isResearchFrontmatterPrivate(extractLightweightExportFrontmatter(source))) {
-      sourcePrivate ||= sourcePaths.includes(file.path);
-      refs.push({ path: file.path, privateText: source,
-        id: readMolBioId(fm) ?? undefined,
-        title: typeof fm.title === "string" ? fm.title : typeof fm.name === "string" ? fm.name : undefined,
-        aliases: Array.isArray(fm.aliases) ? fm.aliases.filter((v): v is string => typeof v === "string")
-          : typeof fm.aliases === "string" ? fm.aliases.split(/[,;\n]+/) : undefined });
-      artifacts.push(...privateArtifactReferences(fm, file.path), ...privateEmbeddedArtifactReferences(file.path, source, resolve, app.vault.getFiles?.() ?? []));
-    } else if (!sourcePaths.includes(file.path)) publicNotes.push({ path: file.path, content: source });
   }
   const references = collectNotebookExportPrivateReferences([], [], refs, undefined, artifacts);
   sourcePrivate ||= references.some(reference => sourcePaths.includes(reference.path));
@@ -264,9 +310,15 @@ export async function captureStandaloneExportPrivacy(
     const paths = new Set(currentFiles.filter(file => !isAgentLedgerPath(file.path, "ledger")).map(file => file.path));
     for (const path of sourcePaths) if (/\.md$/i.test(path) && !isAgentLedgerPath(path, "ledger") && app.vault.getAbstractFileByPath?.(path)) paths.add(path);
     if (paths.size !== contents.size || [...paths].some(path => !contents.has(path))) changed();
-    for (const [path, content] of contents) {
-      const file = app.vault.getAbstractFileByPath?.(path) ?? byPath.get(path);
-      if (!file || await app.vault.read(file as TFile) !== content) changed();
+    const contentEntries = Array.from(contents.entries());
+    for (let offset = 0; offset < contentEntries.length; offset += STANDALONE_PRIVACY_READ_BATCH) {
+      const batch = contentEntries.slice(offset, offset + STANDALONE_PRIVACY_READ_BATCH);
+      const matches = await Promise.all(batch.map(async ([path, content]) => {
+        const file = app.vault.getAbstractFileByPath?.(path) ?? byPath.get(path);
+        if (!file) return false;
+        return await app.vault.read(file as TFile) === content;
+      }));
+      if (matches.some((ok) => !ok)) changed();
     }
     if (tainted) changed();
   };

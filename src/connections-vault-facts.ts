@@ -1,6 +1,6 @@
 import { readFirstString, readStringList } from "./graph-frontmatter-values";
 import { noteReferencePath, type NoteReferenceLookup } from "./note-references";
-import { isVerifiedMsaReview, msaReviewRecords, type SangerReviewEvidenceHashes } from "./vault-metadata";
+import { isVerifiedMsaReview, readBuiltAgainstPaths, type SangerReviewEvidenceHashes } from "./vault-metadata";
 import { readCloningNoteMetadata } from "./cloning-note-metadata";
 /**
  * connections-vault-facts.ts — Shared vault scanner that collects every input
@@ -55,7 +55,6 @@ import {
   SOURCE_KEYS,
   KIND_KEYS,
   OPERATION_KEYS,
-  BUILT_AGAINST_KEYS,
 } from "./molbio-relation-keys";
 import type { VaultFactsPerFileCache } from "./vault-facts-per-file-cache";
 import { isRepairStubFrontmatter } from "./notebook-repair-policy";
@@ -517,8 +516,7 @@ export function findReverseVerificationLinks(
       | Record<string, unknown>
       | undefined;
     if (!fm) continue;
-    if (!seen.has(file.path) && msaReviewRecords(fm).some(record =>
-      BUILT_AGAINST_KEYS.some(key => typeof record[key] === "string" && record[key].trim() === trimmed))) {
+    if (!seen.has(file.path) && readBuiltAgainstPaths(app, file).includes(trimmed)) {
       seen.add(file.path);
       out.push(file.path);
     }

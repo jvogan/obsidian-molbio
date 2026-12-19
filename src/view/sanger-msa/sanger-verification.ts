@@ -238,7 +238,7 @@ export function assessSangerVerification(
   const decisions = (opts.decisions ?? doc.differenceDecisions)?.filter((d) => d.decision !== "read-error" || sangerReadErrorAllowed(d.key, support, reference));
   // A call marked Read error gives no vote, so the consensus shows what the other reads support.
   const consensus = computeSangerDocumentConsensus({ ...doc, reads: acceptedReads, options: { ...doc.options, consensusOnly: false }, differenceDecisions: decisions ?? [] }, true);
-  const evidenceCount = acceptedReads.filter((read) => !sangerReadNonEvidenceLabel(read)).length;
+  const evidenceCount = acceptedReads.filter((read) => !sangerReadNonEvidenceLabel(read, doc.template)).length;
   const informativeBases = evidenceReads.reduce(
     (sum, read) => sum + countInformativeAlignmentColumns(read.alignment), 0,
   );

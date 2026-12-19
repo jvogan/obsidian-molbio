@@ -11,6 +11,7 @@ import { reverseComplementPlasmid } from "./rc-whole";
 import { buildWorkbenchPlasmidNote } from "./workbench-note";
 import { createMolBioId } from "./identity";
 import { sanitizeRetainedGenBankTranslations } from "./genbank-qualifiers";
+import { migrateMachineNoteProperties } from "../cloning-note-metadata";
 
 export interface DerivedNoteResult {
   plasmid: Plasmid;
@@ -218,7 +219,7 @@ export function buildProteinNote(input: ProteinNoteInput): string {
       ? `Ends at a stop codon (codon ${firstStop}); no internal stops.`
       : `${stops} stop codons; first stop at codon ${firstStop}. Review frame and feature bounds.`;
 
-  return [
+  const note = [
     frontmatter,
     "",
     `# ${input.proteinName}`,
@@ -259,6 +260,7 @@ export function buildProteinNote(input: ProteinNoteInput): string {
     "```",
     "",
   ].join("\n");
+  return migrateMachineNoteProperties(note).source;
 }
 
 function flattenRangePositions(start: number, end: number, length: number, topology: Plasmid["topology"]): number[] {

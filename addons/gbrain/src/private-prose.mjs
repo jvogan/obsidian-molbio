@@ -879,6 +879,7 @@ export const PUBLIC_SOURCE_IDENTIFIER_LABELS = [
   "molbio-event",
   "molbio-cloning",
   "molbio activity",
+  "molbio:synthetic-demonstration-trace",
   "pUC19",
   "pET28a",
   "M13_fwd",

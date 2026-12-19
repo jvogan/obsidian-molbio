@@ -20,8 +20,12 @@ import {
   buildProvenanceTimeline,
   computeEpisodeChainDepth,
   computeEpisodeChainDepthWithIndex,
+  effectiveProvenanceTimestamp,
   EPISODE_CHAIN_DEPTH_WARN,
+  formatProvenanceEventRelativeTime,
+  formatProvenanceEventTime,
   layoutDeepChainLabels,
+  provenanceEventMatchesDateRange,
   type DeepChainLabelInput,
   type ProvenanceEvent,
   type ProvenanceTimeline,
@@ -557,8 +561,8 @@ export class ProvenanceTimelineModal extends MolBioModal {
     for (const ev of filtered) {
       if (!kindLane.has(ev.kind)) kindLane.set(ev.kind, kindLane.size);
     }
-    const minTs = Math.min(...filtered.map((e) => e.timestamp));
-    const maxTs = Math.max(...filtered.map((e) => e.timestamp));
+    const minTs = Math.min(...filtered.map((e) => effectiveProvenanceTimestamp(e)));
+    const maxTs = Math.max(...filtered.map((e) => effectiveProvenanceTimestamp(e)));
     const span = Math.max(1, maxTs - minTs);
     const XSPAN = 1400;
     const YSTEP = 120;
@@ -569,7 +573,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
         ? `${ev.kind}: ${ev.summary}`
         : `${ev.kind} (${ev.notePath.split("/").pop() ?? ev.notePath})`,
       kind: ev.kind,
-      x: Math.round(((ev.timestamp - minTs) / span) * XSPAN),
+      x: Math.round(((effectiveProvenanceTimestamp(ev) - minTs) / span) * XSPAN),
       y: (kindLane.get(ev.kind) ?? 0) * YSTEP,
     }));
     const edges: { source: string; target: string; label?: string; weight?: number }[] = [];
@@ -987,8 +991,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
     const out: ProvenanceEvent[] = [];
     for (const ev of events) {
       if (!ev || typeof ev !== "object") continue;
-      if (typeof ev.timestamp !== "number" || !Number.isFinite(ev.timestamp)) continue;
-      if (ev.timestamp < cutoff) continue;
+      if (!provenanceEventMatchesDateRange(ev, cutoff)) continue;
       if (this.kindFilter.size > 0 && !this.kindFilter.has(ev.kind)) continue;
       out.push(ev);
     }
@@ -1291,7 +1294,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       // Append relative time + actor + summary to the
       // node aria-label so SR users hear "digest on pET28a 3h ago by user;
       // summary" without needing to enter the detail panel first.
-      const ariaRelative = formatRelativeTime(layoutNode.node.event.timestamp);
+      const ariaRelative = formatProvenanceEventRelativeTime(layoutNode.node.event);
       const ariaActor = layoutNode.node.event.actor
         ? ` by ${layoutNode.node.event.actor}`
         : "";
@@ -1300,8 +1303,8 @@ export class ProvenanceTimelineModal extends MolBioModal {
         : "";
       setSvgAccessibleLabel(
         g,
-        `${layoutNode.node.event.kind} on ${layoutNode.node.event.notePath} (${formatTime(
-          layoutNode.node.event.timestamp,
+        `${layoutNode.node.event.kind} on ${layoutNode.node.event.notePath} (${formatProvenanceEventTime(
+          layoutNode.node.event,
         )}${ariaRelative ? `, ${ariaRelative}` : ""})${ariaActor}${ariaSummary}${ariaSupersededSuffix}`,
         svg,
       );
@@ -1357,7 +1360,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
     height: number,
   ): SVGGElement | null {
     if (layout.nodes.length === 0) return null;
-    const tsList = layout.nodes.map((n) => n.node.event.timestamp);
+    const tsList = layout.nodes.map((n) => effectiveProvenanceTimestamp(n.node.event));
     const tsMin = Math.min(...tsList);
     const tsMax = Math.max(...tsList);
     const span = tsMax - tsMin;
@@ -1486,8 +1489,8 @@ export class ProvenanceTimelineModal extends MolBioModal {
     // relative time ("3h ago") goes in the assistive description and tooltip text,
     // so both formats are available without cluttering the row.
     const meta = content.createDiv({ cls: "molbio-prov-timeline-detail-meta" });
-    const absolute = formatTime(node.event.timestamp);
-    const relative = formatRelativeTime(node.event.timestamp);
+    const absolute = formatProvenanceEventTime(node.event);
+    const relative = formatProvenanceEventRelativeTime(node.event);
     const timeEl = meta.createSpan({
       text: absolute,
       cls: "molbio-prov-timeline-detail-time",
@@ -1703,7 +1706,7 @@ function computeLayout(timeline: ProvenanceTimeline): RenderedLayout {
   // Y axis: timestamp range → pixels. Linear interpolation between min/max
   // so dense bursts compress and quiet weeks remain visible without huge
   // gaps. Each event guarantees a minimum row height for legibility.
-  const tsList = timeline.nodes.map((n) => n.event.timestamp);
+  const tsList = timeline.nodes.map((n) => effectiveProvenanceTimestamp(n.event));
   const tsMin = Math.min(...tsList);
   const tsMax = Math.max(...tsList);
   const range = Math.max(1, tsMax - tsMin);
@@ -1721,7 +1724,7 @@ function computeLayout(timeline: ProvenanceTimeline): RenderedLayout {
   const kindColors = new Map<string, string>();
 
   const nodes: LayoutNode[] = timeline.nodes.map((node) => {
-    const t = node.event.timestamp;
+    const t = effectiveProvenanceTimestamp(node.event);
     const fraction = range > 0 ? (t - tsMin) / range : 0;
     let y = ROW_PAD_TOP + fraction * innerHeight;
     const last = lastYByLane.get(node.lane);
@@ -1811,45 +1814,7 @@ function colorForKind(kind: string, cache?: Map<string, string>): string {
 }
 
 function formatTime(timestamp: number): string {
-  try {
-    const d = new Date(timestamp);
-    if (Number.isNaN(d.getTime())) return "?";
-    return d.toLocaleString();
-  } catch {
-    return "?";
-  }
-}
-
-/**
- * Surface a relative-time label alongside the absolute
- * timestamp so users can scan recency without parsing locale-formatted
- * dates. Returns an empty string when the timestamp can't be sanely
- * compared to "now" (e.g. NaN / future-by-decades clock skew).
- */
-function formatRelativeTime(timestamp: number): string {
-  if (!Number.isFinite(timestamp)) return "";
-  const now = Date.now();
-  const diff = now - timestamp;
-  if (!Number.isFinite(diff)) return "";
-  const abs = Math.abs(diff);
-  const past = diff >= 0;
-  const SEC = 1000;
-  const MIN = 60 * SEC;
-  const HOUR = 60 * MIN;
-  const DAY = 24 * HOUR;
-  const WEEK = 7 * DAY;
-  const MONTH = 30 * DAY;
-  const YEAR = 365 * DAY;
-  let unit: string;
-  let value: number;
-  if (abs < MIN) { unit = "s"; value = Math.round(abs / SEC); }
-  else if (abs < HOUR) { unit = "m"; value = Math.round(abs / MIN); }
-  else if (abs < DAY) { unit = "h"; value = Math.round(abs / HOUR); }
-  else if (abs < WEEK) { unit = "d"; value = Math.round(abs / DAY); }
-  else if (abs < MONTH) { unit = "w"; value = Math.round(abs / WEEK); }
-  else if (abs < YEAR) { unit = "mo"; value = Math.round(abs / MONTH); }
-  else { unit = "y"; value = Math.round(abs / YEAR); }
-  return past ? `${value}${unit} ago` : `in ${value}${unit}`;
+  return formatProvenanceEventTime({ timestamp });
 }
 
 function shorten(hash: string): string {

@@ -40,7 +40,8 @@ export type InventoryOperationPhase =
 
 type InventoryOperationActivity = ActivityRecordInput & { id: string; time: string; valid_from: string };
 
-const MAX_BULK_JOURNAL_TARGETS = 5_000;
+const MAX_BULK_JOURNAL_TARGETS = 25_000;
+const MAX_BULK_JOURNAL_OVERWRITE_TARGETS = 5_000;
 const MAX_BULK_JOURNAL_PREIMAGE_BYTES = 16 * 1024 * 1024;
 const TRANSACTION_PATH_PREFIX = "Inventory/Transactions/";
 const LEGACY_TRANSACTION_FILENAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/u;
@@ -379,12 +380,15 @@ export function parseInventoryOperationJournalMarkdown(
       if (!Array.isArray(parsedTargets)) return null;
       if (parsedTargets.length > MAX_BULK_JOURNAL_TARGETS) return null;
       const targets: InventoryBulkImportJournalTarget[] = [];
+      let overwriteTargets = 0;
       let preimageBytes = 0;
       for (const target of parsedTargets) {
         if (!target || typeof target !== "object") return null;
         const value = target as Record<string, unknown>;
         if (typeof value.path !== "string" || typeof value.originalSource !== "string" && value.originalSource !== null) return null;
         if (typeof value.originalSource === "string") {
+          overwriteTargets += 1;
+          if (overwriteTargets > MAX_BULK_JOURNAL_OVERWRITE_TARGETS) return null;
           preimageBytes += new TextEncoder().encode(value.originalSource).byteLength;
           if (preimageBytes > MAX_BULK_JOURNAL_PREIMAGE_BYTES) return null;
         }
@@ -1605,7 +1609,9 @@ async function recoverRelink(
 }
 
 function yamlString(value: string): string {
-  return JSON.stringify(value);
+  return JSON.stringify(value)
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function parseScalar(value: string): string {

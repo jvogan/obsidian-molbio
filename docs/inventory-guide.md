@@ -153,6 +153,59 @@ The MCP tool `molbio_inventory_drift_report_build` reports missing plasmid
 notes, stocks without a plasmid link, and stock lists that disagree with
 the stock notes.
 
+## Customizing table columns, filters, and saved views
+
+The Inventory table stores column layouts per item kind (including **All**) so
+oligos can show sequences, antibodies can show custom host-species properties,
+and plasmid stocks can keep linked plasmids visible without crowding other kinds.
+
+### Columns, resizing, and pinning
+
+- Open **Columns…** to show or hide built-in columns, additional stock fields
+  (`vendor`, `catalog`, `lot`, `owner`, `storageTemp`, `biosafety`,
+  `receivedAt`, `openedAt`, `freezeThawCount`, `sequence`, `barcode`, and more),
+  and custom frontmatter properties discovered across your stock notes.
+- Rename column headers for display without changing underlying frontmatter
+  keys, reorder columns, resize column widths, pin up to four columns on the
+  left edge while scrolling horizontally, or select **Reset** to restore the
+  default layout for the active kind.
+- Each property in the column picker shows its completeness coverage across the
+  active scope, with one-click triage to filter directly to items missing a
+  value.
+
+### Structured filters and saved views
+
+- Combine free-text search and kind/status/location dropdowns with typed filter
+  pills (`contains`, `equals`, `is empty`, `is populated`, `>`, `<`, `before`,
+  and `after`).
+- Numeric and quantity filters understand units (such as `500 uL` compared with
+  `1 mL`, or `-80°C` temperatures), and date filters accept both strict
+  `YYYY-MM-DD` dates and relative offsets (`today`, `yesterday`, `tomorrow`,
+  `+30d`, `-2w`, `+3m`).
+- Save any filter, sort, and column configuration as a local **Saved view** to
+  reopen recurring subsets (for example, low-stock oligos or items missing lot
+  numbers) in one click. Saved views are stored locally in MolBio settings.
+- A view saved without its columns keeps its sort order. If the sort column
+  is hidden, look for **Sorted by** beside the filters. Select **×** to sort
+  by name again. Your saved view stays as it was until you save the change.
+- If another window changes the same view, **Revert** loads the latest
+  settings. To keep your edits, save a new view or choose **Save** and
+  confirm **Overwrite**. If the view changes again during confirmation,
+  review it again before saving.
+- If saving takes more than ten seconds, **Cancel** or **Escape** closes the
+  prompt. The save can still finish. Check the view list before trying again.
+
+### Custom properties and CSV export
+
+- In the **Register new item** and **Update** forms, add, edit, or remove custom
+  frontmatter properties directly alongside built-in stock fields. Reserved,
+  managed, and privacy frontmatter keys cannot be overwritten as custom
+  properties.
+- Export the current table as CSV in either **Current view** mode (matching the
+  active columns, order, and display labels, with stock IDs included) or
+  **Round-trip** mode (canonical columns plus raw custom property keys ready for
+  re-import).
+
 ## Common workflows
 
 ### Register a new tube
@@ -198,8 +251,12 @@ derivativeOf: EXAMPLE-STRAIN-A
    Review the workbook notices. Include hidden rows or columns only if they
    contain data you intend to import.
 4. Select **Preview**. Use **Adjust column mapping…** to assign headers that
-   MolBio does not recognize. Review ignored columns and fix barcode or well
-   conflicts before saving.
+   MolBio does not recognize, or map extra spreadsheet columns to custom
+   frontmatter properties with an explicit type (`text` by default to preserve
+   leading zeros and scientific-looking IDs such as `00123` or `1E4`, or
+   `number`, `boolean`, `date`, or `list`). Save recurring column layouts as
+   local **Saved import mappings** to reuse across vendor sheets. Review ignored
+   columns and fix barcode or well conflicts before saving.
 5. Select **Import *N* valid rows →**, where *N* is the number of valid rows. Check the result for saved and skipped rows.
 
 ### Supported columns
@@ -242,13 +299,29 @@ values listed in this guide. You can put the unit with the amount, such as
 `50 uL`, or use a separate `unit` column. If you fill in `expiry`, enter a
 valid date in `YYYY-MM-DD` format.
 
+Bulk import refuses rows that set a privacy column (such as `private`,
+`visibility`, `sensitivity`, or `molbio-private`) to a private or truthy value
+so private records are never silently created as public stock notes. Create or
+mark private notes directly in Obsidian instead.
+
 ### Conflicts
 
 - Review any existing-note collisions in the import preview before saving.
-- MolBio checks current barcode and well claims before saving. A stock in
-  `depleted` or `archived` status releases both claims. A `lost` stock
-  keeps them.
+- MolBio checks current barcode and well claims before saving, including
+  external edits that occur during large imports. A stock in `depleted` or
+  `archived` status releases both claims. A `lost` stock keeps them.
+- When a barcode, well, or stock ID is already claimed by a private stock note,
+  bridge and MCP conflict messages redact the private stock's ID and vault path.
 - A duplicate stock ID within the table is skipped after the first item.
+- For the fastest first import, start with an empty vault. When a vault
+  already contains notes, or when you assign barcodes or wells, MolBio
+  rereads potential owners before saving new claims. This takes longer
+  in a large vault.
+- Avoid editing stocks during import. In a large first import that assigns
+  only IDs, an unreported edit to an earlier row may be detected at the final
+  check. Review any reported conflicts before retrying. Best-effort imports
+  keep completed rows. Atomic imports attempt to roll back and leave later
+  edits intact.
 - If the edit form reports that the stock changed, reopen it and review the
   current amount before editing again.
 
@@ -272,20 +345,52 @@ offers **Finish move** or **Undo move**. Keep the whole vault in your backups, i
 
 ## MCP operations
 
-For an MCP client connected to MolBio, use the inventory tools to query the
-registry, prepare drafts, and save reviewed imports.
+For an MCP client connected to MolBio, use the inventory tools to query live
+vault stock, profile properties, manage saved views and import presets, prepare
+drafts, and save reviewed imports.
 [MCP server README](../mcp-server/README.md)
 
-- `molbio_inventory_index_build` builds the inventory index.
-- `molbio_inventory_item_lookup` filters a supplied item list.
+- `molbio_inventory_query` queries live vault inventory with optional saved-view
+  resolution, search, kind/status/location/restock filters, typed multi-pill
+  filters, custom-column sorting, pagination, and JSON or CSV output.
+- `molbio_inventory_properties_discover` profiles built-in and custom
+  frontmatter properties across the live vault, returning completeness coverage,
+  detected types, sample values, and top values for low-cardinality fields.
+- `molbio_inventory_views_list`, `molbio_inventory_view_save`, and
+  `molbio_inventory_view_delete` list, create, update, rename, and delete local
+  saved inventory views and saved bulk-import mapping presets using
+  `expectedSettingsRevision` compare-and-swap protection. Entries that
+  reference private notes are hidden from these operations. A reset removes
+  only the entries visible to the agent.
+- `molbio_inventory_index_build` builds an inventory index from supplied note
+  candidates, and `molbio_inventory_item_lookup` filters a supplied item list.
 - `molbio_inventory_item_register`, `molbio_inventory_item_update`, and
-  `molbio_inventory_transaction_build` return drafts.
-- `molbio_inventory_bulk_import` previews and saves imports. Pass
-  `dryRun: true` for preview. To commit, enable bridge writes and send the
+  `molbio_inventory_transaction_build` return drafts (including optional stock
+  fields and validated `customProperties`).
+- `molbio_inventory_bulk_import` previews and saves imports, including
+  `customColumns` and `savedMappingId` presets. Pass `dryRun: true` for preview.
+  Large previews (>500 rows) return a compact summary with the first 200 items
+  per list plus full counts and the exact `previewReceipt` so bridge responses
+  stay well within size limits. To commit, enable bridge writes and send the
   reviewed import with `dryRun: false`, its `previewReceipt`, and current
   `expectedRevisions` for any notes you overwrite.
-- `molbio_inventory_plasmid_links_build` groups stock by plasmid.
-- `molbio_inventory_drift_report_build` reports link mismatches.
+  Keep the reviewed CSV and import result for per-row history. For large imports
+  the agent ledger records periodic checkpoints and a final summary with the
+  preview fingerprint. Above 500 targets or parents, it keeps the first and last
+  50 entries of that list and a checksum of the complete list. A checkpoint
+  records progress only. It does not confirm a completed import.
+- `molbio_inventory_plasmid_links_build` groups stock by plasmid, and
+  `molbio_inventory_drift_report_build` reports link mismatches.
+
+Private and unreadable notes (for example notes marked `private: true`,
+`visibility: private`, `sensitivity: private`, `molbio-private: true`, or tagged
+`#private`) — as well as stock notes that reference a private note via
+`plasmid-path`, `derivativeOf`, link tags, or custom property links — are
+excluded before filtering, counting, or profiling in `molbio_inventory_query`
+and `molbio_inventory_properties_discover`. Saved views and import presets that
+reference private notes are also screened out of `molbio_inventory_views_list`
+and view resolution, and `includeCustomProperties` strictly controls which
+custom columns appear in both JSON and CSV output.
 
 ## Team inventory
 

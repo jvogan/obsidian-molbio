@@ -67501,7 +67501,7 @@ body.theme-light .molbio-inventory-status-pill--in-stock { color: color-mix(in s
 .molbio-inventory-row .molbio-inventory-cell-narrow-loc { display: none; }
 @container molbio-inventory-bar (max-width: 640px) {
   .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-search { flex: 1 1 160px; min-width: 160px; }
-  .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-filter-select { width: 112px; min-width: 0; }
+  .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-filter-select { width: 128px; min-width: 0; }
   .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-location-input { flex: 1 1 80px; min-width: 80px; }
   .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-reset-chip:not(.molbio-inventory-plasmid-scope):not(.molbio-inventory-map-chip) { justify-content: center; width: 30px; height: 30px; padding: 0; }
   .molbio-inventory-modal:not(.molbio-inventory-modal--picker) .molbio-inventory-filter-row > .molbio-inventory-reset-chip:not(.molbio-inventory-plasmid-scope):not(.molbio-inventory-map-chip) > span:not(.molbio-inventory-reset-icon) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -67512,11 +67512,11 @@ body.theme-light .molbio-inventory-status-pill--in-stock { color: color-mix(in s
 }
 @container molbio-inventory (max-width: 780px) {
   .molbio-inventory-table:not(.molbio-inventory-table--picker) { min-width: 0; }
-  .molbio-inventory-table:not(.molbio-inventory-table--picker) :is(th, td):is(:nth-child(1), :nth-child(3), :nth-child(4), :nth-child(7)) { display: none; }
-  .molbio-inventory-table:not(.molbio-inventory-table--picker) th:nth-child(2) { width: auto; }
-  .molbio-inventory-table:not(.molbio-inventory-table--picker) th:nth-child(5) { width: 96px; }
-  .molbio-inventory-table:not(.molbio-inventory-table--picker) th:nth-child(6) { width: 7.5em; }
-  .molbio-inventory-table:not(.molbio-inventory-table--picker) th:nth-child(8) { width: 38px; }
+  .molbio-inventory-table:not(.molbio-inventory-table--picker) :is(th, td):is(.molbio-inventory-col-icon, .molbio-inventory-col-kind, .molbio-inventory-col-location, .molbio-inventory-col-expiry) { display: none; }
+  .molbio-inventory-table:not(.molbio-inventory-table--picker) th.molbio-inventory-col-name { width: auto; }
+  .molbio-inventory-table:not(.molbio-inventory-table--picker) th.molbio-inventory-col-status { width: 96px; }
+  .molbio-inventory-table:not(.molbio-inventory-table--picker) th.molbio-inventory-col-amount { width: 7.5em; }
+  .molbio-inventory-table:not(.molbio-inventory-table--picker) th.molbio-inventory-col-actions { width: 38px; }
   .molbio-inventory-table:not(.molbio-inventory-table--picker) thead th, .molbio-inventory-table:not(.molbio-inventory-table--picker) .molbio-inventory-row td { padding-left: 6px; padding-right: 6px; }
   .molbio-inventory-table:not(.molbio-inventory-table--picker) .molbio-inventory-th-actions-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .molbio-inventory-cell-narrow-meta, .molbio-inventory-row .molbio-inventory-cell-narrow-loc { display: block; color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); font-weight: 400; }
@@ -67531,6 +67531,784 @@ body.theme-light .molbio-inventory-status-pill--in-stock { color: color-mix(in s
   .molbio-inventory-table:not(.molbio-inventory-table--picker) .molbio-inventory-cell-actions { white-space: normal; }
   .molbio-inventory-table:not(.molbio-inventory-table--picker) .molbio-inventory-cell-actions > .molbio-inventory-action-btn:not(.molbio-inventory-action-more) { display: none; }
   .molbio-inventory-table:not(.molbio-inventory-table--picker) .molbio-inventory-cell-actions > .molbio-inventory-action-more { display: inline-flex; }
+}
+
+/* Configurable per-kind inventory columns and Table Columns dialog. */
+.molbio-inventory-columns-chip.is-customized { opacity: 1; color: var(--text-normal); border-color: var(--interactive-accent); background: color-mix(in srgb, var(--interactive-accent) 10%, transparent); }
+.molbio-inventory-columns-chip:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+
+/* Semantic column sizing and expired-cell tint override positional nth-child rules cleanly. */
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker) thead th[class*="molbio-inventory-col-"] { width: auto; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-icon { width: 3%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-name { width: 25%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-kind { width: 9%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-location { width: 15%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-status { width: 10%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-amount { width: 8%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-expiry { width: 9%; }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--custom-cols) thead th.molbio-inventory-col-actions { width: 21%; }
+
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) { min-width: var(--molbio-inventory-cols-min-w, 760px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-icon { width: 32px; }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-name { width: var(--molbio-col-w, 220px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-kind { width: var(--molbio-col-w, 100px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-location { width: var(--molbio-col-w, 150px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-status { width: var(--molbio-col-w, 104px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-amount { width: var(--molbio-col-w, 92px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-expiry { width: var(--molbio-col-w, 100px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-extra { width: var(--molbio-col-w, 136px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-custom { width: var(--molbio-col-w, 140px); }
+.molbio-inventory-table.molbio-inventory-table--custom-cols:not(.molbio-inventory-table--picker) thead th.molbio-inventory-col-actions { width: 140px; }
+
+/* Sticky headers, left-pinned columns, and interactive column resizers. */
+.molbio-inventory-table-wrap,
+.molbio-inventory-table-scroll {
+  scroll-padding-top: 44px;
+  scroll-padding-left: var(--molbio-inventory-pin-pad-left, 0px);
+}
+.theme-light .molbio-inventory-reset-chip {
+  opacity: 1;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols thead th { z-index: 3; background-color: var(--background-secondary); }
+.molbio-inventory-table.molbio-inventory-table--semantic-cols td.molbio-inventory-col--pinned {
+  position: sticky;
+  left: var(--molbio-pin-left, 0px);
+  z-index: 2;
+  background-color: var(--background-primary);
+  background-clip: padding-box;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols td.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+  position: sticky;
+  left: var(--molbio-pin-left, 0px);
+  z-index: 2;
+  background-color: var(--background-primary);
+  background-clip: padding-box;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols thead th.molbio-inventory-col--pinned {
+  position: sticky;
+  top: 0;
+  left: var(--molbio-pin-left, 0px);
+  z-index: 4;
+  background-color: var(--background-secondary);
+  background-clip: padding-box;
+  overflow: hidden;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols thead th.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+  position: sticky;
+  top: 0;
+  left: var(--molbio-pin-left, 0px);
+  z-index: 4;
+  background-color: var(--background-secondary);
+  background-clip: padding-box;
+  overflow: hidden;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-row:hover td.molbio-inventory-col--pinned {
+  background-color: var(--background-primary);
+  background-image: linear-gradient(var(--background-modifier-hover), var(--background-modifier-hover));
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-row--depleted td.molbio-inventory-col--pinned {
+  background-color: var(--background-primary);
+  background-image: linear-gradient(color-mix(in srgb, var(--text-error) 5%, transparent), color-mix(in srgb, var(--text-error) 5%, transparent));
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-row--lost td.molbio-inventory-col--pinned {
+  background-color: var(--background-primary);
+  background-image: linear-gradient(color-mix(in srgb, var(--text-error) 4%, transparent), color-mix(in srgb, var(--text-error) 4%, transparent));
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-row--expired td.molbio-inventory-col-expiry.molbio-inventory-col--pinned {
+  background-color: var(--background-primary);
+  background-image: linear-gradient(color-mix(in srgb, var(--text-error) 10%, transparent), color-mix(in srgb, var(--text-error) 10%, transparent));
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-row--archived td.molbio-inventory-col--pinned {
+  opacity: 1;
+  color: var(--text-muted);
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols :is(th, td).molbio-inventory-col--pinned.is-last-pinned-left {
+  border-right: 1px solid var(--background-modifier-border-hover, var(--background-modifier-border));
+  box-shadow: 4px 0 10px -2px color-mix(in srgb, var(--background-modifier-box-shadow, var(--text-normal)) 18%, transparent);
+}
+.molbio-inventory-table.molbio-inventory-table--pin-suspended td.molbio-inventory-col--pinned,
+.molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--pin-suspended td.molbio-inventory-col--pinned,
+.molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--pin-suspended td.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+  position: static;
+  left: auto;
+  z-index: auto;
+  background-color: transparent;
+  background-image: none;
+  border-right: none;
+  box-shadow: none;
+}
+.molbio-inventory-table.molbio-inventory-table--pin-suspended thead th.molbio-inventory-col--pinned,
+.molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--pin-suspended thead th.molbio-inventory-col--pinned,
+.molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--pin-suspended thead th.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+  left: auto;
+  z-index: 3;
+  border-right: none;
+  box-shadow: none;
+}
+.molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--pin-suspended :is(th, td).molbio-inventory-col--pinned.is-last-pinned-left {
+  border-right: none;
+  box-shadow: none;
+}
+
+.molbio-inventory-table--resizing { user-select: none; cursor: col-resize; }
+.molbio-inventory-col-resizer {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  bottom: 2px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 5;
+}
+.molbio-inventory-col-resizer::after {
+  content: "";
+  width: 2px;
+  height: 55%;
+  border-radius: 1px;
+  background: var(--background-modifier-border-hover, var(--background-modifier-border));
+  opacity: 0.22;
+  transition: background var(--molbio-t-fast), opacity var(--molbio-t-fast), height var(--molbio-t-fast);
+}
+.molbio-inventory-table thead th:hover .molbio-inventory-col-resizer::after,
+.molbio-inventory-col-resizer:hover::after {
+  background: var(--background-modifier-border-hover, var(--background-modifier-border));
+  opacity: 1;
+}
+.molbio-inventory-col-resizer:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-col-resizer:focus-visible::after,
+.molbio-inventory-col-resizer.is-resizing::after {
+  background: var(--interactive-accent);
+  opacity: 1;
+  height: 75%;
+}
+
+.molbio-inventory-table--semantic-cols .molbio-inventory-row--expired:not(.molbio-inventory-row--depleted):not(.molbio-inventory-row--lost) td:nth-child(8):not(.molbio-inventory-col-expiry) { background: transparent; }
+.molbio-inventory-table--semantic-cols .molbio-inventory-row--expired.molbio-inventory-row--depleted td:nth-child(8):not(.molbio-inventory-col-expiry) { background: color-mix(in srgb, var(--text-error) 5%, transparent); }
+.molbio-inventory-table--semantic-cols .molbio-inventory-row--expired.molbio-inventory-row--lost td:nth-child(8):not(.molbio-inventory-col-expiry) { background: color-mix(in srgb, var(--text-error) 4%, transparent); }
+.molbio-inventory-table--semantic-cols .molbio-inventory-row--expired td.molbio-inventory-col-expiry { background: color-mix(in srgb, var(--text-error) 10%, transparent); }
+
+@container molbio-inventory (max-width: 780px) {
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):not(.molbio-inventory-table--has-extra-cols) { min-width: 0; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker) :is(th, td)[class*="molbio-inventory-col-"] { display: table-cell; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker) :is(th, td):is(.molbio-inventory-col-icon, .molbio-inventory-col-kind, .molbio-inventory-col-location, .molbio-inventory-col-expiry) { display: none; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):is(.molbio-inventory-table--custom-cols, :not(.molbio-inventory-table--custom-cols)) thead th.molbio-inventory-col-name { width: auto; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):is(.molbio-inventory-table--custom-cols, :not(.molbio-inventory-table--custom-cols)) thead th.molbio-inventory-col-status { width: 96px; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):is(.molbio-inventory-table--custom-cols, :not(.molbio-inventory-table--custom-cols)) thead th.molbio-inventory-col-amount { width: 7.5em; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols:not(.molbio-inventory-table--picker):is(.molbio-inventory-table--custom-cols, :not(.molbio-inventory-table--custom-cols)) thead th.molbio-inventory-col-actions { width: 38px; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--has-extra-cols:not(.molbio-inventory-table--picker) { min-width: var(--molbio-inventory-cols-min-w, 760px); }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols.molbio-inventory-table--has-extra-cols:not(.molbio-inventory-table--picker):is(.molbio-inventory-table--custom-cols, :not(.molbio-inventory-table--custom-cols)) thead th.molbio-inventory-col-name { width: 180px; }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols td.molbio-inventory-col--pinned,
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols td.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+    position: static;
+    left: auto;
+    z-index: auto;
+    background-color: transparent;
+    background-image: none;
+    border-right: none;
+    box-shadow: none;
+  }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols thead th.molbio-inventory-col--pinned,
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols thead th.molbio-inventory-col-icon.molbio-inventory-col--pinned {
+    left: auto;
+    z-index: 3;
+    border-right: none;
+    box-shadow: none;
+  }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols :is(th, td).molbio-inventory-col--pinned.is-last-pinned-left {
+    border-right: none;
+    box-shadow: none;
+  }
+  .molbio-inventory-table.molbio-inventory-table--semantic-cols .molbio-inventory-col-resizer { display: none; }
+}
+@container molbio-inventory (max-width: 560px) {
+  .molbio-inventory-kbd-hints { display: none; }
+}
+
+/* Saved views & structured property filter strip. */
+.molbio-inventory-view-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+.molbio-inventory-view-strip-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.molbio-inventory-view-trigger,
+.molbio-inventory-add-filter-btn,
+.molbio-inventory-save-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: var(--molbio-r-btn, 6px);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary-alt);
+  color: var(--text-normal);
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-view-trigger:hover,
+.molbio-inventory-add-filter-btn:hover,
+.molbio-inventory-save-view-btn:hover {
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+.molbio-inventory-view-trigger:focus-visible,
+.molbio-inventory-add-filter-btn:focus-visible,
+.molbio-inventory-save-view-btn:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-view-trigger.is-modified {
+  border-color: var(--interactive-accent);
+}
+.molbio-inventory-view-modified {
+  color: var(--text-accent);
+  font-weight: 600;
+}
+.molbio-inventory-view-caret {
+  color: var(--text-muted);
+  font-size: var(--molbio-fs-rel-xs);
+}
+.molbio-inventory-view-btn-label,
+.molbio-inventory-view-trigger-label {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: bottom;
+}
+.molbio-inventory-view-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--molbio-space-1);
+  height: 24px;
+  min-height: 24px;
+  padding: 0 var(--molbio-space-2);
+  border-radius: var(--molbio-r-pill);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary-alt);
+  color: var(--text-normal);
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-view-inline-btn:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+.molbio-inventory-view-inline-btn:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-view-inline-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.molbio-inventory-view-inline-btn.mod-cta {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}
+.molbio-inventory-view-inline-btn.mod-cta:hover:not(:disabled) {
+  background: var(--interactive-accent-hover, var(--interactive-accent));
+  border-color: var(--interactive-accent-hover, var(--interactive-accent));
+}
+.molbio-inventory-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.molbio-inventory-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary));
+  color: var(--text-normal);
+  overflow: hidden;
+}
+.molbio-inventory-filter-pill-edit {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-inventory-filter-pill-edit:hover {
+  text-decoration: underline;
+}
+.molbio-inventory-hidden-sort-label {
+  max-width: 240px;
+  padding: 0 6px 0 10px;
+  font-size: var(--molbio-fs-rel-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.molbio-inventory-hidden-sort-pill .molbio-inventory-filter-pill-remove { flex-shrink: 0; }
+.molbio-inventory-filter-pill-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--interactive-accent) 25%, transparent);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-filter-pill-remove:hover {
+  background: color-mix(in srgb, var(--text-error) 14%, transparent);
+  color: var(--text-error);
+}
+.molbio-inventory-filter-pill-edit:focus-visible,
+.molbio-inventory-filter-pill-remove:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: -2px;
+}
+.molbio-inventory-filter-pill-remove-icon {
+  display: inline-flex;
+  width: 11px;
+  height: 11px;
+}
+.molbio-inventory-filter-pill-remove-icon svg {
+  width: 11px;
+  height: 11px;
+}
+
+.molbio-inventory-view-prompt,
+.molbio-inventory-filter-popover {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--molbio-r-card, 8px);
+  background: var(--background-secondary);
+}
+.molbio-inventory-view-name-input,
+.molbio-inventory-filter-field-select,
+.molbio-inventory-filter-op-select,
+.molbio-inventory-filter-value-input {
+  height: 28px;
+  min-width: 120px;
+  padding: 3px 8px;
+  border-radius: var(--molbio-r-input, 6px);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: var(--molbio-fs-rel-xs);
+  box-sizing: border-box;
+}
+.molbio-inventory-view-name-input:focus-visible,
+.molbio-inventory-filter-field-select:focus-visible,
+.molbio-inventory-filter-op-select:focus-visible,
+.molbio-inventory-filter-value-input:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-view-include-cols {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--molbio-fs-rel-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.molbio-inventory-filter-value-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.molbio-inventory-filter-value-wrap.is-hidden {
+  display: none;
+}
+.molbio-inventory-filter-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.molbio-inventory-filter-presets.is-hidden,
+.molbio-inventory-filter-date-presets.is-hidden {
+  display: none;
+}
+.molbio-inventory-filter-preset-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  transition: background var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-filter-preset-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.molbio-inventory-view-prompt-actions,
+.molbio-inventory-filter-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.molbio-inventory-view-prompt-error,
+.molbio-inventory-filter-error {
+  flex: 1 0 100%;
+  font-size: var(--molbio-fs-rel-xs);
+  color: var(--text-error);
+}
+.molbio-inventory-view-prompt-error.is-hidden,
+.molbio-inventory-filter-error.is-hidden {
+  display: none;
+}
+.molbio-inventory-view-prompt-progress {
+  flex: 1 1 100%;
+  color: var(--text-muted);
+  font-size: var(--molbio-fs-rel-xs);
+}
+.molbio-inventory-view-prompt-progress:empty { display: none; }
+
+/* Bounded form autocomplete popover & custom property editor. */
+.molbio-inventory-form-field--autocomplete {
+  position: relative;
+}
+.molbio-inventory-autocomplete-list {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  margin: 3px 0 0;
+  padding: 4px;
+  list-style: none;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--molbio-r-card, 8px);
+  background: var(--background-primary);
+  box-shadow: var(--molbio-shadow-md, 0 6px 18px color-mix(in srgb, var(--text-normal) 18%, transparent));
+}
+.molbio-inventory-autocomplete-list.is-hidden {
+  display: none;
+}
+.molbio-inventory-autocomplete-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--molbio-r-btn, 5px);
+  cursor: pointer;
+  font-size: var(--molbio-fs-rel-sm);
+  color: var(--text-normal);
+}
+.molbio-inventory-autocomplete-item:hover,
+.molbio-inventory-autocomplete-item.is-active {
+  background: var(--background-modifier-hover);
+}
+.molbio-inventory-autocomplete-value {
+  font-family: var(--font-monospace);
+  font-size: var(--molbio-fs-rel-xs);
+  white-space: nowrap;
+}
+.molbio-inventory-autocomplete-label {
+  color: var(--text-muted);
+  font-size: var(--molbio-fs-rel-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.molbio-inventory-custom-props-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.molbio-inventory-custom-props-header {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(140px, 1.4fr) 28px;
+  gap: var(--molbio-space-2);
+  align-items: center;
+  color: var(--text-muted);
+  font-size: var(--molbio-fs-rel-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0 var(--molbio-space-1);
+}
+.molbio-inventory-custom-prop-readonly {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--molbio-space-2);
+  padding: var(--molbio-space-1) var(--molbio-space-2);
+  border: 1px dashed var(--background-modifier-border);
+  border-radius: var(--molbio-r-input);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: var(--molbio-fs-rel-xs);
+  overflow-wrap: anywhere;
+}
+.molbio-inventory-custom-props-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.molbio-inventory-custom-props-empty {
+  font-size: var(--molbio-fs-rel-xs);
+  color: var(--text-muted);
+}
+.molbio-inventory-custom-prop-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.molbio-inventory-custom-prop-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(140px, 1.4fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.molbio-inventory-custom-prop-key {
+  font-family: var(--font-monospace);
+}
+.molbio-inventory-custom-prop-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--molbio-r-btn, 6px);
+  border: 1px solid var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-custom-prop-remove:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-error) 12%, transparent);
+  color: var(--text-error);
+}
+.molbio-inventory-custom-prop-remove:focus-visible,
+.molbio-inventory-custom-prop-add:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-custom-prop-hint {
+  font-size: var(--molbio-fs-rel-xs);
+  color: var(--text-error);
+}
+.molbio-inventory-custom-prop-hint.is-hidden {
+  display: none;
+}
+.molbio-inventory-custom-props-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+.molbio-inventory-custom-prop-add {
+  padding: 4px 10px;
+  border-radius: var(--molbio-r-btn, 6px);
+  border: 1px dashed var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-accent);
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast);
+}
+.molbio-inventory-custom-prop-add:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+
+.molbio-inventory-cell-extra,
+.molbio-inventory-cell-custom { color: var(--text-normal); font-size: var(--molbio-fs-rel-md-narrow); overflow-wrap: anywhere; }
+.molbio-inventory-cell-mono,
+.molbio-inventory-cell-seq-text { font-family: var(--font-monospace); font-size: var(--molbio-fs-rel-sm-narrow); }
+.molbio-inventory-cell-seq-text { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.molbio-inventory-cell-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.35; overflow-wrap: anywhere; }
+.molbio-inventory-row .molbio-inventory-cell-link { display: inline; height: auto; min-height: 0; margin: 0; padding: 0 1px; border: 0; border-radius: 3px; background: transparent; box-shadow: none; appearance: none; -webkit-appearance: none; color: var(--text-accent); font: inherit; text-align: left; text-decoration: none; cursor: pointer; overflow-wrap: anywhere; }
+.molbio-inventory-row .molbio-inventory-cell-link:hover { text-decoration: underline; }
+.molbio-inventory-row .molbio-inventory-cell-link:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+
+/* Table Columns configuration dialog */
+.molbio-inventory-cols-modal { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.molbio-inventory-cols-root { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.molbio-inventory-cols-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.molbio-inventory-cols-scope-group { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.molbio-inventory-cols-scope-label { font-size: var(--molbio-fs-rel-sm); color: var(--text-muted); font-weight: 500; white-space: nowrap; }
+.molbio-inventory-cols-scope-select { min-width: 160px; max-width: 100%; padding: 5px 8px; border-radius: var(--molbio-r-input, 6px); border: 1px solid var(--background-modifier-border); background: var(--background-primary-alt); color: var(--text-normal); font-size: var(--molbio-fs-rel-sm); }
+.molbio-inventory-cols-scope-select:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+.molbio-inventory-cols-count-badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--background-modifier-border); background: var(--background-secondary); color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.molbio-inventory-cols-search-wrap { display: flex; min-width: 0; }
+.molbio-inventory-cols-search { width: 100%; min-width: 0; padding: 6px 10px; border-radius: var(--molbio-r-input, 6px); border: 1px solid var(--background-modifier-border); background: var(--background-primary-alt); color: var(--text-normal); font-size: var(--molbio-fs-rel-sm); box-sizing: border-box; }
+.molbio-inventory-cols-search:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+.molbio-inventory-cols-list { max-height: 55vh; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 4px; overscroll-behavior: contain; }
+.molbio-inventory-cols-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.molbio-inventory-cols-section-title { margin: 0; font-size: var(--molbio-fs-rel-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.molbio-inventory-cols-details { border-top: 1px solid var(--background-modifier-border); padding-top: 10px; }
+.molbio-inventory-cols-details-summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; padding: 4px 2px; border-radius: var(--molbio-r-btn, 6px); user-select: none; }
+.molbio-inventory-cols-details-summary::-webkit-details-marker { display: none; }
+.molbio-inventory-cols-details-summary:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+.molbio-inventory-cols-chevron { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; color: var(--text-muted); transition: transform var(--molbio-t-fast); }
+.molbio-inventory-cols-chevron svg { width: 14px; height: 14px; }
+.molbio-inventory-cols-details[open] .molbio-inventory-cols-chevron { transform: rotate(90deg); }
+.molbio-inventory-cols-rows { display: flex; flex-direction: column; gap: 4px; }
+.molbio-inventory-cols-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-btn, 6px); background: var(--background-primary); transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast); }
+.molbio-inventory-cols-row:hover { background: var(--background-modifier-hover); }
+.molbio-inventory-cols-row.is-unchecked { background: var(--background-primary-alt); }
+.molbio-inventory-cols-row--locked { background: var(--background-secondary); }
+.molbio-inventory-cols-check-label { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 auto; min-width: 0; cursor: pointer; }
+.molbio-inventory-cols-row--locked .molbio-inventory-cols-check-label { cursor: default; }
+.molbio-inventory-cols-check-label input[type="checkbox"] { margin-top: 2px; flex-shrink: 0; }
+.molbio-inventory-cols-name-wrap,
+.molbio-inventory-cols-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.molbio-inventory-cols-name-wrap { flex-direction: row; align-items: center; gap: 8px; }
+.molbio-inventory-cols-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.molbio-inventory-cols-name { color: var(--text-normal); font-size: var(--molbio-fs-rel-sm); font-weight: 500; overflow-wrap: anywhere; }
+.molbio-inventory-cols-key { font-family: var(--font-monospace); font-size: var(--molbio-fs-rel-sm-narrow); }
+.molbio-inventory-cols-locked-tag { font-size: var(--molbio-fs-rel-xs); color: var(--text-muted); }
+.molbio-inventory-cols-count-pill { display: inline-flex; align-items: center; padding: 0 6px; border-radius: 999px; border: 1px solid var(--background-modifier-border); background: var(--background-secondary); color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); font-variant-numeric: tabular-nums; line-height: 1.5; white-space: nowrap; }
+.molbio-inventory-cols-sample { color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.molbio-inventory-cols-controls { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.molbio-inventory-cols-label-input { width: 136px; min-width: 0; padding: 4px 7px; border-radius: var(--molbio-r-input, 6px); border: 1px solid var(--background-modifier-border); background: var(--background-primary); color: var(--text-normal); font-size: var(--molbio-fs-rel-xs); box-sizing: border-box; }
+.molbio-inventory-cols-label-input:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+.molbio-inventory-cols-label-input:disabled { opacity: 0.45; cursor: not-allowed; background: var(--background-secondary); }
+.molbio-inventory-cols-move-group { display: inline-flex; align-items: center; gap: 2px; }
+.molbio-inventory-cols-move-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; min-width: 24px; min-height: 24px; padding: 0; border-radius: var(--molbio-r-btn, 5px); border: 1px solid transparent; background: transparent; color: var(--text-muted); cursor: pointer; transition: background var(--molbio-t-fast), color var(--molbio-t-fast); }
+.molbio-inventory-cols-move-btn svg { width: 13px; height: 13px; }
+.molbio-inventory-cols-move-btn:hover:not(:disabled) { background: var(--background-modifier-hover); color: var(--text-normal); border-color: var(--background-modifier-border); }
+.molbio-inventory-cols-move-btn:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-tight); }
+.molbio-inventory-cols-move-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.molbio-inventory-cols-empty { margin: 4px 0; padding: 12px 10px; border: 1px dashed var(--background-modifier-border); border-radius: var(--molbio-r-btn, 6px); color: var(--text-muted); font-size: var(--molbio-fs-rel-sm); text-align: center; }
+.molbio-inventory-cols-main { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-width: 0; }
+.molbio-inventory-cols-coverage { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-left: 22px; }
+.molbio-inventory-cols-row--locked .molbio-inventory-cols-coverage { padding-left: 0; }
+.molbio-inventory-cols-coverage-bar { width: 68px; height: 5px; border-radius: 999px; background: var(--background-modifier-border); overflow: hidden; flex-shrink: 0; }
+.molbio-inventory-cols-coverage-fill { height: 100%; width: var(--molbio-cov-pct, 0%); border-radius: 999px; background: var(--interactive-accent); transition: width var(--molbio-t-fast); }
+.molbio-inventory-cols-coverage-text { font-size: var(--molbio-fs-rel-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.molbio-inventory-cols-missing-btn {
+  padding: 1px 7px;
+  height: auto;
+  min-height: 20px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--text-warning, var(--interactive-accent)) 45%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--text-warning, var(--interactive-accent)) 10%, transparent);
+  color: var(--text-normal);
+  font-size: var(--molbio-fs-rel-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast);
+}
+.molbio-inventory-cols-missing-btn:hover {
+  background: color-mix(in srgb, var(--text-warning, var(--interactive-accent)) 18%, transparent);
+  border-color: var(--interactive-accent);
+}
+.molbio-inventory-cols-missing-btn:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-cols-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--molbio-r-btn, 5px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--molbio-t-fast), color var(--molbio-t-fast), border-color var(--molbio-t-fast);
+}
+.molbio-inventory-cols-pin-btn svg { width: 13px; height: 13px; }
+.molbio-inventory-cols-pin-btn:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+  border-color: var(--background-modifier-border);
+}
+.molbio-inventory-cols-pin-btn.is-pinned {
+  color: var(--text-accent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--interactive-accent) 10%, transparent);
+}
+.molbio-inventory-cols-pin-btn:focus-visible,
+.molbio-inventory-cols-width-reset-btn:focus-visible,
+.molbio-inventory-cols-save-view-btn:focus-visible {
+  outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color);
+  outline-offset: var(--molbio-focus-ring-offset-tight);
+}
+.molbio-inventory-cols-pin-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.molbio-inventory-cols-width-reset-btn {
+  padding: 2px 6px;
+  height: 24px;
+  border-radius: var(--molbio-r-btn, 5px);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: var(--molbio-fs-rel-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--molbio-t-fast), color var(--molbio-t-fast);
+}
+.molbio-inventory-cols-width-reset-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.molbio-inventory-cols-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--background-modifier-border); }
+.molbio-inventory-cols-footer-left,
+.molbio-inventory-cols-footer-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.molbio-inventory-cols-reset-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+@media (max-width: 560px) {
+  .molbio-inventory-cols-row { flex-wrap: wrap; }
+  .molbio-inventory-cols-controls { width: 100%; justify-content: flex-end; }
+  .molbio-inventory-cols-label-input { flex: 1 1 auto; width: auto; }
 }
 
 /* Inventory day forms and table headers. */
@@ -72193,3 +72971,91 @@ button.molbio-view-workbench-owned-link:focus-visible {
   .molbio-scheme-seq-range { display: block; max-width: 100%; float: none; margin-top: 4px; }
   .molbio-scheme-seq-header { padding-inline: 9px; gap: 5px; }
 }
+
+/* Bulk import custom property mapping, saved presets, filters, and pagination. */
+.molbio-bulk-import-modal .is-hidden,
+.molbio-bulk-import-mapping-overlay .is-hidden { display: none; }
+
+.molbio-bulk-import-header-chip.is-custom { color: var(--text-normal); border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border)); background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary)); }
+.molbio-bulk-import-header-chip-target.is-custom { color: var(--text-accent, var(--interactive-accent)); font-family: var(--font-monospace); font-weight: 600; }
+
+.molbio-bulk-import-presets-bar { display: flex; flex-direction: column; gap: var(--molbio-space-2); padding: var(--molbio-space-2) var(--molbio-space-3); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: color-mix(in srgb, var(--background-secondary) 35%, transparent); }
+.molbio-bulk-import-presets-row,
+.molbio-bulk-import-presets-save-row { display: flex; align-items: center; gap: var(--molbio-space-2); flex-wrap: wrap; }
+.molbio-bulk-import-preset-select,
+.molbio-bulk-import-preset-name { flex: 1 1 180px; min-width: 0; padding: var(--molbio-space-1) var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: var(--background-primary-alt); color: var(--text-normal); font-size: var(--molbio-fs-rel-sm); }
+.molbio-bulk-import-preset-select:focus-visible,
+.molbio-bulk-import-preset-name:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-inset); }
+.molbio-bulk-import-preset-badge { display: inline-flex; align-items: center; padding: var(--molbio-space-1) var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-pill); background: var(--background-primary); color: var(--text-muted); font-size: var(--molbio-fs-rel-xs-narrow); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.molbio-bulk-import-preset-badge.is-modified { border-color: var(--interactive-accent); color: var(--text-accent, var(--interactive-accent)); font-weight: 600; }
+.molbio-bulk-import-preset-delete,
+.molbio-bulk-import-preset-save,
+.molbio-bulk-import-map-unmapped,
+.molbio-bulk-import-pagination-btn,
+.molbio-bulk-import-result-more { padding: var(--molbio-space-1) var(--molbio-space-3); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-btn); background: var(--background-primary-alt); color: var(--text-normal); cursor: pointer; font-size: var(--molbio-fs-rel-sm-narrow); transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast), color var(--molbio-t-fast); }
+.molbio-bulk-import-preset-delete:hover,
+.molbio-bulk-import-preset-save:hover,
+.molbio-bulk-import-map-unmapped:hover,
+.molbio-bulk-import-pagination-btn:hover:not(:disabled),
+.molbio-bulk-import-result-more:hover { background: var(--background-modifier-hover); border-color: var(--interactive-accent); }
+.molbio-bulk-import-preset-delete:hover { border-color: var(--text-error); color: var(--text-error); }
+.molbio-bulk-import-preset-delete:focus-visible,
+.molbio-bulk-import-preset-save:focus-visible,
+.molbio-bulk-import-map-unmapped:focus-visible,
+.molbio-bulk-import-pagination-btn:focus-visible,
+.molbio-bulk-import-result-more:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset); }
+.molbio-bulk-import-preset-status { color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); line-height: 1.4; }
+.molbio-bulk-import-preset-status.is-error { color: var(--text-error); }
+
+.molbio-bulk-import-mapping-tools { display: flex; align-items: center; justify-content: flex-end; gap: var(--molbio-space-2); flex-wrap: wrap; }
+.molbio-bulk-import-mapping-tools-status { color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); line-height: 1.4; }
+.molbio-bulk-import-mapping-grid { padding-bottom: var(--molbio-space-2); }
+.molbio-bulk-import-mapping-row:has(.molbio-bulk-import-custom-wrap:not(.is-hidden)) { grid-column: 1 / -1; }
+
+.molbio-bulk-import-custom-wrap { display: flex; flex-direction: column; gap: var(--molbio-space-1); margin-top: var(--molbio-space-1); padding: var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: color-mix(in srgb, var(--background-secondary) 45%, transparent); }
+.molbio-bulk-import-custom-controls { display: flex; align-items: center; gap: var(--molbio-space-2); flex-wrap: wrap; }
+.molbio-bulk-import-custom-key { flex: 1 1 120px; min-width: 0; padding: var(--molbio-space-1) var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: var(--background-primary); color: var(--text-normal); font-family: var(--font-monospace); font-size: var(--molbio-fs-rel-sm-narrow); }
+.molbio-bulk-import-custom-key.is-invalid { border-color: var(--text-error); background: color-mix(in srgb, var(--text-error) 8%, var(--background-primary)); }
+.molbio-bulk-import-custom-type { flex: 0 0 auto; padding: var(--molbio-space-1) var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: var(--background-primary); color: var(--text-normal); font-size: var(--molbio-fs-rel-sm-narrow); }
+.molbio-bulk-import-custom-key:focus-visible,
+.molbio-bulk-import-custom-type:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset-inset); }
+.molbio-bulk-import-custom-samples { display: flex; align-items: center; gap: var(--molbio-space-1); flex-wrap: wrap; font-size: var(--molbio-fs-rel-xs); color: var(--text-muted); }
+.molbio-bulk-import-custom-sample-label { font-weight: 600; color: var(--text-muted); }
+.molbio-bulk-import-custom-sample-empty { color: var(--text-faint); font-style: italic; }
+.molbio-bulk-import-custom-sample-val { display: inline-flex; align-items: center; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px var(--molbio-space-2); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-chip); background: var(--background-primary); color: var(--text-normal); font-family: var(--font-monospace); }
+.molbio-bulk-import-custom-sample-val.is-invalid { border-color: var(--text-error); color: var(--text-error); background: color-mix(in srgb, var(--text-error) 10%, var(--background-primary)); }
+.molbio-bulk-import-custom-error { color: var(--text-error); font-size: var(--molbio-fs-rel-xs); line-height: 1.35; }
+
+.molbio-bulk-import-filter-tabs { display: flex; align-items: center; gap: var(--molbio-space-2); flex-wrap: wrap; }
+.molbio-bulk-import-filter-tab { padding: var(--molbio-space-1) var(--molbio-space-3); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-pill); background: var(--background-primary-alt); color: var(--text-muted); cursor: pointer; font-size: var(--molbio-fs-rel-sm-narrow); font-variant-numeric: tabular-nums; transition: background var(--molbio-t-fast), border-color var(--molbio-t-fast), color var(--molbio-t-fast); }
+.molbio-bulk-import-filter-tab:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.molbio-bulk-import-filter-tab.is-active { background: var(--interactive-accent); border-color: var(--interactive-accent); color: var(--text-on-accent); font-weight: 600; }
+.molbio-bulk-import-filter-tab:focus-visible { outline: var(--molbio-focus-ring-width) solid var(--molbio-focus-ring-color); outline-offset: var(--molbio-focus-ring-offset); }
+.molbio-bulk-import-filter-scope-note { color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); line-height: 1.4; }
+
+.molbio-bulk-import-preview-scroll { scroll-padding-top: 56px; }
+@container (width > 700px) {
+  .molbio-bulk-import-preview-table.has-custom-cols :is(thead th, .molbio-bulk-import-preview-row td) { padding-inline: var(--molbio-space-1); }
+  .molbio-bulk-import-preview-table.has-custom-cols thead th { letter-spacing: 0; }
+  /* Keep the field names in view when scrolling across a wide import. */
+  .molbio-bulk-import-preview-table.has-custom-cols .molbio-bulk-import-preview-detail-wrap { position: sticky; left: 0; width: 100cqw; box-sizing: border-box; }
+}
+.molbio-bulk-import-preview-table thead th.molbio-bulk-import-preview-th-custom { color: var(--text-accent, var(--interactive-accent)); white-space: nowrap; }
+.molbio-bulk-import-preview-table.has-custom-cols :is(th:last-child, .molbio-bulk-import-preview-cell-status) { position: sticky; right: 0; background: var(--background-primary); box-shadow: -8px 0 10px -4px var(--background-primary); z-index: 2; }
+.molbio-bulk-import-preview-table.has-custom-cols thead th:last-child { background: var(--background-secondary); box-shadow: -8px 0 10px -4px var(--background-secondary); z-index: 4; }
+.molbio-bulk-import-preview-cell-custom { color: var(--text-normal); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.molbio-bulk-import-preview-custom-label { color: var(--text-muted); font-weight: 600; font-size: var(--molbio-fs-rel-sm); margin-top: var(--molbio-space-1); }
+.molbio-bulk-import-preview-custom-table { width: 100%; border-collapse: collapse; font-size: var(--molbio-fs-rel-sm-narrow); }
+.molbio-bulk-import-preview-custom-table td { padding: var(--molbio-space-1) var(--molbio-space-2); border-bottom: 1px solid var(--background-modifier-border); vertical-align: top; }
+.molbio-bulk-import-preview-custom-table td:first-child { width: 220px; max-width: 220px; }
+.molbio-bulk-import-preview-custom-table tr:last-child td { border-bottom: 0; }
+.molbio-bulk-import-preview-custom-type { color: var(--text-faint); font-family: var(--font-monospace); font-size: var(--molbio-fs-rel-xs); }
+
+.molbio-bulk-import-pagination { display: flex; align-items: center; justify-content: space-between; gap: var(--molbio-space-3); flex-wrap: wrap; padding: var(--molbio-space-2) var(--molbio-space-3); border: 1px solid var(--background-modifier-border); border-radius: var(--molbio-r-input); background: color-mix(in srgb, var(--background-secondary) 28%, transparent); }
+.molbio-bulk-import-pagination-summary,
+.molbio-bulk-import-pagination-page { color: var(--text-muted); font-size: var(--molbio-fs-rel-sm-narrow); font-variant-numeric: tabular-nums; }
+.molbio-bulk-import-pagination-controls { display: flex; align-items: center; gap: var(--molbio-space-2); }
+.molbio-bulk-import-pagination-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.molbio-bulk-import-result-more-row { display: flex; align-items: center; justify-content: space-between; gap: var(--molbio-space-2); flex-wrap: wrap; margin-top: var(--molbio-space-2); padding-top: var(--molbio-space-2); border-top: 1px solid var(--background-modifier-border); }
+.molbio-bulk-import-result-more-count { color: var(--text-muted); font-size: var(--molbio-fs-rel-xs); font-variant-numeric: tabular-nums; }

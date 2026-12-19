@@ -542,16 +542,16 @@ export const PAIRWISE_LENGTH_LIMIT_MESSAGE = "Select a region of at most 20,000 
  */
 class TraceWorkspace<T extends Int8Array | Uint8Array> {
   private available: T | undefined;
-  private create: (length: number) => T;
+  private allocate: (length: number) => T;
 
-  constructor(create: (length: number) => T) {
-    this.create = create;
+  constructor(allocate: (length: number) => T) {
+    this.allocate = allocate;
   }
 
   take(bytes: number): T {
     const buffer = this.available;
     this.available = undefined;
-    return buffer && buffer.length >= bytes ? buffer : this.create(bytes);
+    return buffer && buffer.length >= bytes ? buffer : this.allocate(bytes);
   }
 
   release(buffer: T): void {

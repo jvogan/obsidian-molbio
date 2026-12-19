@@ -34,6 +34,8 @@ export interface ProvenanceEvent {
   id: string;
   /** Milliseconds since epoch. */
   timestamp: number;
+  /** Original `YYYY-MM-DD` local calendar day when the source records a date-only value. */
+  dateOnly?: string;
   /** Operation kind: "import" | "digest" | "ligation" | "annotate" | "export" | "edit" | string. */
   kind: string;
   /** Optional actor — user, agent slug, or module name. */
@@ -178,6 +180,9 @@ export function buildProvenanceTimeline(
     cleaned.push({
       id: raw.id,
       timestamp: Math.trunc(raw.timestamp),
+      ...(typeof raw.dateOnly === "string" && parseLocalDateOnlySpan(raw.dateOnly)
+        ? { dateOnly: raw.dateOnly.trim() }
+        : {}),
       kind: typeof raw.kind === "string" && raw.kind.trim().length > 0
         ? raw.kind.trim()
         : "other",
@@ -933,4 +938,127 @@ export function layoutDeepChainLabels(
     }
   }
   return sorted;
+}
+
+/**
+ * Parse a `YYYY-MM-DD` local calendar day into `[localStartMs, localEndMs]`.
+ * Rejects rolled-over calendar dates such as `2026-02-31`.
+ */
+export function parseLocalDateOnlySpan(raw: string | undefined): [number, number] | null {
+  if (typeof raw !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const start = new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (
+    !Number.isFinite(start.getTime())
+    || start.getFullYear() !== year
+    || start.getMonth() !== month - 1
+    || start.getDate() !== day
+  ) {
+    return null;
+  }
+  const end = new Date(year, month - 1, day, 23, 59, 59, 999);
+  return [start.getTime(), end.getTime()];
+}
+
+/**
+ * Local-time coordinate for plotting an event on a timeline axis: date-only
+ * events sit on local midnight of their recorded calendar day instead of UTC midnight.
+ */
+export function effectiveProvenanceTimestamp(
+  event: Pick<ProvenanceEvent, "timestamp" | "dateOnly">,
+): number {
+  const span = parseLocalDateOnlySpan(event.dateOnly);
+  return span ? span[0] : event.timestamp;
+}
+
+/**
+ * Test whether a provenance event falls within `[fromMs, toMs]`. Date-only
+ * events match when their local calendar day overlaps the requested window.
+ */
+export function provenanceEventMatchesDateRange(
+  event: Pick<ProvenanceEvent, "timestamp" | "dateOnly">,
+  fromMs: number,
+  toMs = Number.POSITIVE_INFINITY,
+): boolean {
+  if (typeof event.timestamp !== "number" || !Number.isFinite(event.timestamp)) return false;
+  if (fromMs > toMs) return false;
+  const span = parseLocalDateOnlySpan(event.dateOnly);
+  if (span) {
+    return span[1] >= fromMs && span[0] <= toMs;
+  }
+  return event.timestamp >= fromMs && event.timestamp <= toMs;
+}
+
+/**
+ * Format an event's visible timestamp. Date-only events render as their local
+ * calendar date rather than shifting UTC midnight into the previous local day.
+ */
+export function formatProvenanceEventTime(
+  event: Pick<ProvenanceEvent, "timestamp" | "dateOnly">,
+): string {
+  try {
+    const span = parseLocalDateOnlySpan(event.dateOnly);
+    if (span) {
+      return new Date(span[0]).toLocaleDateString();
+    }
+    const d = new Date(event.timestamp);
+    if (Number.isNaN(d.getTime())) return "?";
+    return d.toLocaleString();
+  } catch {
+    return "?";
+  }
+}
+
+/**
+ * Relative-time label for a provenance event. Date-only events compare whole
+ * local calendar days so an un-timed day never renders a fabricated hour offset.
+ */
+export function formatProvenanceEventRelativeTime(
+  event: Pick<ProvenanceEvent, "timestamp" | "dateOnly">,
+  now = Date.now(),
+): string {
+  if (!Number.isFinite(event.timestamp) || !Number.isFinite(now)) return "";
+  const span = parseLocalDateOnlySpan(event.dateOnly);
+  if (span) {
+    if (now >= span[0] && now <= span[1]) return "today";
+    const today = new Date(now);
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, 0, 0, 0).getTime();
+    const diffDays = Math.round((todayStart - span[0]) / (24 * 60 * 60 * 1000));
+    if (diffDays === 0) return "today";
+    const past = diffDays > 0;
+    const absDays = Math.abs(diffDays);
+    let unit: string;
+    let value: number;
+    if (absDays < 7) { unit = "d"; value = absDays; }
+    else if (absDays < 30) { unit = "w"; value = Math.round(absDays / 7); }
+    else if (absDays < 365) { unit = "mo"; value = Math.round(absDays / 30); }
+    else { unit = "y"; value = Math.round(absDays / 365); }
+    return past ? `${value}${unit} ago` : `in ${value}${unit}`;
+  }
+  const diff = now - event.timestamp;
+  if (!Number.isFinite(diff)) return "";
+  const abs = Math.abs(diff);
+  const past = diff >= 0;
+  const SEC = 1000;
+  const MIN = 60 * SEC;
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
+  const WEEK = 7 * DAY;
+  const MONTH = 30 * DAY;
+  const YEAR = 365 * DAY;
+  let unit: string;
+  let value: number;
+  if (abs < MIN) { unit = "s"; value = Math.round(abs / SEC); }
+  else if (abs < HOUR) { unit = "m"; value = Math.round(abs / MIN); }
+  else if (abs < DAY) { unit = "h"; value = Math.round(abs / HOUR); }
+  else if (abs < WEEK) { unit = "d"; value = Math.round(abs / DAY); }
+  else if (abs < MONTH) { unit = "w"; value = Math.round(abs / WEEK); }
+  else if (abs < YEAR) { unit = "mo"; value = Math.round(abs / MONTH); }
+  else { unit = "y"; value = Math.round(abs / YEAR); }
+  return past ? `${value}${unit} ago` : `in ${value}${unit}`;
 }

@@ -17,7 +17,6 @@ import {
   msaNameEvidence,
   msaExportRows,
   formatClustalAln,
-  type MsaTreeMetadata,
   type MsaResult,
 } from "../plasmid/msa";
 import { computeLogoColumns, renderLogo } from "../plasmid/logo-render";
@@ -43,6 +42,7 @@ import { copyStandaloneExport, StandaloneExportCancelled } from "../standalone-e
 import { notify } from "../util/notify";
 import { renderAlignmentPrint } from "./alignment-print";
 import { bindMsaFindShortcut, createMsaFind, paintMsaFindHit } from "./msa-find";
+import { parseSavedTreeMetadata } from "./msa-block-review-model";
 
 interface MsaBlockYaml {
   consensusThreshold?: unknown;
@@ -105,12 +105,17 @@ async function renderMsaBlockInner(source: string, el: HTMLElement, ctx: Markdow
     return;
   }
 
+  const newick = stringValue(yaml.newick);
   let result: MsaResult;
   try {
     result = buildMsaResultFromAligned(parsedFasta.aligned, {
       consensusThreshold: savedConsensusThreshold(yaml.consensusThreshold),
-      guideTree: stringValue(yaml.newick),
-      treeMetadata: metadataValue(yaml.treeMetadata, stringValue(yaml.newick)),
+      guideTree: newick,
+      treeMetadata: parseSavedTreeMetadata(
+        yaml.treeMetadata,
+        newick,
+        parsedFasta.aligned.map((row) => row.name),
+      ),
       alphabet: alphabetValue(yaml.alphabet),
     });
     result.directComparisons = msaSavedDirectComparisons(yaml.directComparisons, result.aligned);
@@ -131,7 +136,7 @@ async function renderMsaBlockInner(source: string, el: HTMLElement, ctx: Markdow
     for (const warning of warnings) root.createDiv({ cls: "molbio-export-warning molbio-export-warning--warning", text: warning });
   }
   const meta = root.createDiv({ cls: "molbio-msa-stats molbio-msa-block-meta" });
-  const treeKind = stringValue(yaml.treeMetadata?.kind) || (result.guideTree ? "guide" : "none");
+  const treeKind = stringValue(yaml.treeMetadata?.kind) || result.treeMetadata?.source || (result.guideTree ? "guide" : "none");
   const backend = stringValue(yaml.backend);
   const alphabetLabel = formatMsaAlphabetLabel(result.aligned, result.alphabet);
   const displayNames = msaDisplayNames(result.aligned, yaml.inputAdjustments, yaml.displayNames);
@@ -565,30 +570,4 @@ function stringValue(value: unknown): string {
 function alphabetValue(value: unknown): "dna" | "protein" | undefined {
   const normalized = stringValue(value).toLowerCase();
   return normalized === "dna" || normalized === "protein" ? normalized : undefined;
-}
-
-function metadataValue(raw: MsaBlockYaml["treeMetadata"], newick: string): MsaTreeMetadata | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const source = stringValue(raw.source);
-  if (source !== "guide" && source !== "derived" && source !== "imported") return undefined;
-  const method = stringValue(raw.method);
-  const distanceMetric = stringValue(raw.distanceMetric);
-  const warnings = Array.isArray(raw.warnings)
-    ? raw.warnings.filter((value): value is string => typeof value === "string")
-    : [];
-  return {
-    source,
-    method: method === "imported" ? "imported" : "UPGMA",
-    distanceMetric: distanceMetric === "imported-newick"
-      ? "imported-newick"
-      : distanceMetric === "pairwise-alignment-identity"
-        ? "pairwise-alignment-identity"
-        : distanceMetric === "pairwise-overlap-identity"
-          ? "pairwise-overlap-identity"
-          : "aligned-column-p-distance",
-    newick,
-    labels: [],
-    leafCount: 0,
-    warnings,
-  };
 }

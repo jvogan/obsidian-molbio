@@ -42,7 +42,7 @@ import {
   logActivity,
   type ActivityEntry,
 } from "./activity-log";
-import { createMolBioId } from "../plasmid/identity";
+import { createMolBioId, sangerScopedVerdict } from "../plasmid/identity";
 import {
   analyzeNotebookSubject,
   withDirectReviewStanding,
@@ -3742,12 +3742,23 @@ export class NotebookIndexModal extends MolBioModal {
     refresh();
   }
 
-  /** The span a Verified row's reviews cover, when none covers the whole reference or a trace record verifies it. */
+  /** The span a Verified row's reviews cover, when none covers the whole reference. */
   private verifiedSpan(row: NotebookRow): string | null {
-    if ((row.verification === "verified" && !row.directReview) || !row.verifications.length) return null;
+    const directCurrent = row.verification === "verified" && !row.directReview;
+    const direct = directCurrent ? readMolBioFrontmatterRecord(row.frontmatter).verification : null;
+    const directSpan = direct?.reviewedSpan;
+    const directLabel = direct?.reviewedSpanLabel;
+    if (directCurrent && !directSpan && !directLabel) return null;
     const verdicts = row.verifications.map((path) => msaReviewVerdict(this.app, path, row.path,
       row.file ? referenceFingerprintsOf(row.file, row.content) : undefined, this.reviewEvidenceHashes));
-    return verdicts.includes("Verified") ? null : verdicts.find((verdict) => verdict?.startsWith("Verified over")) ?? null;
+    if (verdicts.includes("Verified")) return null;
+    const msaScoped = verdicts.find((verdict) => verdict?.startsWith("Verified over")) ?? null;
+    if (msaScoped) return msaScoped;
+    if (!directCurrent || (!directSpan && !directLabel)) return null;
+    const outside = direct?.outsideReviewedSpan?.length ?? 0;
+    const outsideNote = outside ? `; ${outside} difference${outside === 1 ? "" : "s"} outside the span` : "";
+    if (directLabel) return `Verified over ${directLabel}${outsideNote}`;
+    return `${sangerScopedVerdict("Verified", directSpan, direct?.reviewedScope?.referenceLength ?? row.length ?? undefined)}${outsideNote}`;
   }
 
   private rowStatusModel(row: NotebookRow): { label: string; detail: string | null; tone: "clean" | "draft" | "review" | "warning"; title: string } {

@@ -325,17 +325,21 @@ export function lostJunctionSite(
 
 function ligationEndText(detail: DigestEndDetail | null | undefined, enzyme?: string | null): string {
   if (!detail) return enzyme ?? "Unknown end";
-  const end = detail.overhangKind === "blunt" ? "Blunt" : `${detail.overhangKind === "5prime" ? "5′" : "3′"} ${detail.overhangSequence ?? `${detail.overhangLength} nt`}`;
+  const isTypeIIs = detail.typeIIs === true || findEnzyme(detail.enzyme)?.typeIIs != null;
+  const overhang = detail.topStrandOverhang ?? (isTypeIIs ? undefined : detail.overhangSequence);
+  const end = detail.overhangKind === "blunt"
+    ? "Blunt"
+    : `${detail.overhangKind === "5prime" ? "5′" : "3′"} ${overhang ?? `${detail.overhangLength} nt`}`;
   return `${detail.enzyme} · ${end}`;
 }
 
 /** Compact overhang polarity and sticky bases for enzyme picker chips. */
 function enzymeChipOverhangHint(enzyme: Enzyme): string {
-  if (enzyme.typeIIs) return `${Math.abs(enzyme.overhang) || 4} nt`;
   if (enzyme.overhang === 0) return "blunt";
   const k = Math.abs(enzyme.overhang);
-  const L = enzyme.recognition.length;
   const dir = enzyme.overhang > 0 ? "5′" : "3′";
+  if (enzyme.typeIIs) return `${dir} ${k} nt`;
+  const L = enzyme.recognition.length;
   let bases = "";
   if (enzyme.cutGeometry) {
     const lo = Math.min(enzyme.cutGeometry.topCutOffset, enzyme.cutGeometry.bottomCutOffset);
@@ -364,7 +368,10 @@ function digestDetailToDnaEnds(
   const list = detail.coincidentDetails?.length ? detail.coincidentDetails : [detail];
   return list.map((item) => {
     const isBlunt = item.overhangLength === 0 || item.overhangKind === "blunt";
-    const raw = isBlunt ? undefined : (item.topStrandOverhang ?? item.overhangSequence);
+    const isTypeIIs = item.typeIIs === true || findEnzyme(item.enzyme)?.typeIIs != null;
+    const raw = isBlunt
+      ? undefined
+      : (item.topStrandOverhang ?? (isTypeIIs ? undefined : item.overhangSequence));
     const oriented = raw && mirrored ? reverseComplement(raw) : raw;
     const resolved = oriented && /^[ACGT]+$/i.test(oriented) ? oriented.toUpperCase() : undefined;
     return {
@@ -378,12 +385,12 @@ function digestDetailToDnaEnds(
       overhangSequence: resolved,
       ...(oriented && !resolved ? { overhangPattern: oriented.toUpperCase() } : {}),
       enzymeName: item.enzyme,
-      enzymeFamily: item.typeIIs ? "Type IIS" : "Type II",
+      enzymeFamily: isTypeIIs ? "Type IIS" : "Type II",
     };
   });
 }
 
-function digestDetailsMatch(
+export function digestDetailsMatch(
   leftSide: "left" | "right",
   left: DigestEndDetail,
   rightSide: "left" | "right",
@@ -1070,6 +1077,11 @@ export class LigationModal extends MolBioModal {
         selectedBackbone = frag;
         backbonePlasmid = plasmid;
         backboneSourceBinding = preloadedSourceBinding(role, fragment);
+        insertPicker?.setTargetBackbone?.(frag, plasmid.name);
+        if (!selectedInsert && fragment.endEnzymes) {
+          const ends = [fragment.endEnzymes.fivePrime, fragment.endEnzymes.threePrime].filter((name): name is string => !!name);
+          if (ends.length > 0) insertPicker?.seedEnzymes(ends);
+        }
       } else {
         selectedInsert = frag;
         insertPlasmid = plasmid;
@@ -1105,6 +1117,9 @@ export class LigationModal extends MolBioModal {
         fragment => { selectLoaded(role, fragment); advance(role); });
       if (isInsert) {
         insertPicker = picker;
+        if (selectedBackbone && backbonePlasmid) {
+          picker.setTargetBackbone?.(selectedBackbone, backbonePlasmid.name);
+        }
         const ends = this.preloadedBackbone?.endEnzymes;
         if (ends) picker.seedEnzymes([ends.fivePrime, ends.threePrime].filter((name): name is string => !!name));
       }
@@ -2337,6 +2352,7 @@ export class LigationModal extends MolBioModal {
     return {
       seedEnzymes: (names: string[]): void => {
         if (enzymesChosenByUser || names.length === 0) return;
+        ensureChipsFor((meta) => names.includes(meta.enz.name));
         selectedEnzymes.clear();
         for (const [name, chip] of chipEls) {
           const on = names.includes(name);

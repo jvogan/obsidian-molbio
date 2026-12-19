@@ -4,7 +4,7 @@ import { isGeneratedFolderPath } from "../molbio-folders";
 import { noteDisplayName } from "../notebook-classify";
 import { isRepairStubFrontmatter } from "../notebook-repair-policy";
 import {
-  SAMPLE_CLONING_FILENAME, SAMPLE_DIGEST_FILENAME, SAMPLE_INVENTORY_FILENAME, SAMPLE_MSA_FILENAME, SAMPLE_PROJECT_FILENAME,
+  SAMPLE_CLONING_FILENAME, SAMPLE_DIGEST_FILENAME, SAMPLE_FP_MSA_FILENAME, SAMPLE_INVENTORY_FILENAME, SAMPLE_MSA_FILENAME, SAMPLE_PROJECT_FILENAME, SAMPLE_SANGER_MSA_FILENAME,
 } from "../sample-notebook-notes";
 import { matchesSampleExample } from "../sample-tour";
 import { notify } from "../util/notify";
@@ -41,6 +41,8 @@ interface ExpandedProject {
 const PROJECT_PAGE = 24;
 const SAMPLE_RESULTS = [
   [SAMPLE_MSA_FILENAME, "Origin of Replication MSA"],
+  [SAMPLE_FP_MSA_FILENAME, "Fluorescent Protein MSA"],
+  [SAMPLE_SANGER_MSA_FILENAME, "pUC19 MCS Sanger Review"],
   [SAMPLE_CLONING_FILENAME, "Cloning scheme"],
   [SAMPLE_DIGEST_FILENAME, "Digest report"],
 ] as const;
@@ -52,7 +54,7 @@ const PAGE_KEYS = new Map([
 ]);
 
 // A plain pairwise alignment can have the same Notebook kind as a saved MSA.
-const savedAlignments = new WeakMap<VaultNoteIndexEntry, boolean>();
+const savedAlignments = new WeakMap<VaultNoteIndexEntry, "msa" | "note" | undefined>();
 function resultType(note: VaultNoteIndexEntry | null): "note" | "canvas" | "msa" | undefined {
   if (!note) return;
   if (note.file.extension === "canvas") return "canvas";
@@ -61,9 +63,15 @@ function resultType(note: VaultNoteIndexEntry | null): "note" | "canvas" | "msa"
   if (note.frontmatter?.["molbio-template-label"] || isRepairStubFrontmatter(note.frontmatter)) return;
   if (kind !== "msa") return "note";
   if (!savedAlignments.has(note)) {
-    savedAlignments.set(note, extractWorkbenchMsaBlockSlices(note.sourceText ?? "").some(block => block.kind === "molbio-msa"));
+    const slices = extractWorkbenchMsaBlockSlices(note.sourceText ?? "");
+    const resolved = slices.some(block => block.kind === "molbio-msa")
+      ? "msa"
+      : slices.some(block => block.kind === "molbio-sanger-msa")
+        ? "note"
+        : undefined;
+    savedAlignments.set(note, resolved);
   }
-  if (savedAlignments.get(note)) return "msa";
+  return savedAlignments.get(note);
 }
 
 function projectResults(index: VaultNoteIndex, project: TFile, linked: ReadonlySet<string>): NamedNote[] {
@@ -85,7 +93,7 @@ function projectResults(index: VaultNoteIndex, project: TFile, linked: ReadonlyS
   if (project.name === SAMPLE_PROJECT_FILENAME && isGeneratedFolderPath(project.path, "Samples")) {
     const folder = project.path.slice(0, -project.name.length - 1);
     const source = index.get(project.path)?.sourceText ?? "";
-    const reference = /\[\[([^\]|]+)\|pUC19\]\]/.exec(source)?.[1];
+    const reference = /\[\[([^\]|\\]+)\\?\|pUC19\]\]/.exec(source)?.[1];
     if (reference && matchesSampleExample(SAMPLE_PROJECT_FILENAME, source, folder, reference)) {
       for (const [name, label] of SAMPLE_RESULTS) {
         const path = `${folder}/${name}`;

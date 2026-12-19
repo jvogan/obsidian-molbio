@@ -60,7 +60,7 @@ import { resolveSangerMsaReadIdentities } from "../../plasmid/sanger-msa-read-id
 import { captureSangerSourceRevision, type SangerSourceRevision } from "../../plasmid/sanger-source-revision";
 import type { SangerTemplateReference } from "../../plasmid/sanger-msa";
 import { computeVaultBinaryRevision, computeVaultRevision } from "../../vault-revision";
-import { readFlatMsaSnapshot, msaReviewRecords, type SangerReviewEvidenceHashes } from "../../vault-metadata";
+import { readFlatMsaSnapshot, readMsaSnapshotFromRecord, msaReviewRecords, type SangerReviewEvidenceHashes } from "../../vault-metadata";
 import { extractWorkbenchMsaBlockSlices } from "../molecular-workbench-msa-block-parser";
 import { getMolBioPlugin } from "../../plugin-id";
 
@@ -111,9 +111,28 @@ export function sangerReviewBlocks(source: string) {
   });
 }
 
-const reviewEvidenceCache = new WeakMap<TFile, {
-  key: string; hashes: ReadonlySet<string>; references: ReadonlyMap<string, string | undefined>;
-}>();
+type ReviewEvidenceCacheEntry = {
+  key: string;
+  hashes: ReadonlySet<string>;
+  references: ReadonlyMap<string, string | undefined>;
+};
+
+const MAX_REVIEW_EVIDENCE_CACHE_BLOCKS = 32;
+const reviewEvidenceCache = new WeakMap<TFile, Map<string, ReviewEvidenceCacheEntry>>();
+
+class UnsettledEvidenceError extends Error {}
+
+function selfHostedReferenceWitness(source: string, path: string): unknown[] {
+  return parseNoteForSequences(source, path).map((entry) => [
+    entry.source,
+    entry.blockId,
+    entry.recordIndex,
+    entry.name,
+    entry.topology ?? "linear",
+    computeVaultRevision(entry.sequence),
+    entry.features ?? [],
+  ]);
+}
 
 /**
  * Summaries use the same full evidence hash as the Sanger view. Only scientific
@@ -125,7 +144,8 @@ export async function loadSangerReviewEvidenceHashes(
   liveFields?: ReadonlyMap<string, Record<string, unknown>>,
 ): Promise<SangerReviewEvidenceHashes> {
   const sourceEvidenceHashes = new Set<string>();
-  const result = Object.assign(new Map<string, ReadonlySet<string>>(), { sourceEvidenceHashes });
+  const unsettledPaths = new Set<string>();
+  const result = Object.assign(new Map<string, ReadonlySet<string>>(), { sourceEvidenceHashes, unsettledPaths });
   type AlignmentHost = { alignmentClient?: AlignAllReadsAsyncOptions["worker"] };
   const worker = getMolBioPlugin((app as App & {
     plugins?: { plugins?: Record<string, AlignmentHost> };
@@ -137,19 +157,31 @@ export async function loadSangerReviewEvidenceHashes(
     const fm = liveFields?.get(path) ?? app.metadataCache.getFileCache(file)?.frontmatter;
     if (!fm) continue;
     const combined = new Set<string>();
-    for (const record of msaReviewRecords(fm)) {
-      const snapshot = readFlatMsaSnapshot(record);
+    const snapshots = msaReviewRecords(fm).flatMap(record => readFlatMsaSnapshot(record) ?? []);
+    if (!snapshots.length) {
+      const legacy = readMsaSnapshotFromRecord(fm);
+      if (legacy) snapshots.push(legacy);
+    }
+    for (const snapshot of snapshots) {
       // No recorded verdict: retain legacy wording. A hashless verdict must still
       // supply an empty evidence set, so summaries fail closed like the open view.
-      if (!snapshot?.status && !snapshot?.evidenceHash && snapshot?.evidenceVersion == null) continue;
+      if (!snapshot.status && !snapshot.evidenceHash && snapshot.evidenceVersion == null) continue;
       const hashes = new Set<string>();
       result.set(path, combined); // Missing, invalid or unreadable blocks verify nothing.
       if (!snapshot?.evidenceHash) continue;
       try {
         const before = { ...file.stat };
-        const source = await app.vault.read(file);
+        let source: string;
+        try {
+          source = await app.vault.read(file);
+        } catch (err) {
+          throw new UnsettledEvidenceError(err instanceof Error ? err.message : String(err));
+        }
         if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
-          || app.vault.getAbstractFileByPath(path) !== file) continue;
+          || app.vault.getAbstractFileByPath(path) !== file) {
+          unsettledPaths.add(path);
+          continue;
+        }
         const blocks = sangerReviewBlocks(source);
         const matching = blocks.filter(block => !snapshot.blockId || snapshot.blockId === block.blockId);
         if (matching.length !== 1) continue;
@@ -161,25 +193,34 @@ export async function loadSangerReviewEvidenceHashes(
         // Read each dependency once per lookup, including a warm cache hit. Stats
         // alone miss replacements copied with their original size and timestamp.
         const dependencyStats = dependencies();
-        const sourceContents = new Map<string, string | ArrayBuffer>();
+        const sourceContents = new Map<string, string | ArrayBuffer>([[path, source]]);
         const dependenciesByPath = new Map((snapshot.reviewedSources ?? []).filter(entry => entry.path !== path).map(entry => [entry.path, entry]));
         const currentRevisions = new Map<string, string>();
         const revisions = await Promise.all([...dependenciesByPath.values()].map(async entry => {
           const current = app.vault.getAbstractFileByPath(entry.path);
           if (!(current instanceof TFile)) return null;
           if (entry.kind === "binary" && current.stat.size > MAX_SANGER_MSA_AB1_SOURCE_BYTES) throw new Error("Trace source limit exceeded");
-          const before = fileState(current);
-          const source = entry.kind === "binary" ? await app.vault.readBinary(current) : await app.vault.read(current);
-          if (fileStateChanged(current, before, app)) throw new Error(sourceChangedMessage(entry.path));
-          sourceContents.set(entry.path, source);
-          const revision = typeof source === "string" ? computeVaultRevision(source) : computeVaultBinaryRevision(source);
+          const depBefore = fileState(current);
+          let depSource: string | ArrayBuffer;
+          try {
+            depSource = entry.kind === "binary" ? await app.vault.readBinary(current) : await app.vault.read(current);
+          } catch (err) {
+            throw new UnsettledEvidenceError(err instanceof Error ? err.message : String(err));
+          }
+          if (fileStateChanged(current, depBefore, app)) throw new UnsettledEvidenceError(sourceChangedMessage(entry.path));
+          sourceContents.set(entry.path, depSource);
+          const revision = typeof depSource === "string" ? computeVaultRevision(depSource) : computeVaultBinaryRevision(depSource);
           currentRevisions.set(entry.path, revision);
           return revision;
         }));
-        const key = JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), dependencyStats, revisions]);
+        const selfWitness = selfHostedReferenceWitness(source, path);
+        const key = JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), selfWitness, dependencyStats, revisions]);
         if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
           || app.vault.getAbstractFileByPath(path) !== file
-          || JSON.stringify(dependencyStats) !== JSON.stringify(dependencies())) continue;
+          || JSON.stringify(dependencyStats) !== JSON.stringify(dependencies())) {
+          unsettledPaths.add(path);
+          continue;
+        }
         const checkSources = (references: ReadonlyMap<string, string | undefined>): void => {
           const scientificHash = /^(fnv1a64:[0-9a-f]{16}):/.exec(snapshot.evidenceHash!)?.[1];
           if (!scientificHash || !references.has(scientificHash)) return;
@@ -190,7 +231,9 @@ export async function loadSangerReviewEvidenceHashes(
             || (entry.kind === "text" && snapshot.reviewedReferenceFingerprint && entry.path === referencePath)
             || currentRevisions.get(entry.path) === entry.revision)) sourceEvidenceHashes.add(snapshot.evidenceHash!);
         };
-        const held = reviewEvidenceCache.get(file);
+        const slotKey = snapshot.blockId ?? "__single__";
+        const fileCache = reviewEvidenceCache.get(file);
+        const held = fileCache?.get(slotKey);
         if (held?.key === key) {
           for (const hash of held.hashes) combined.add(hash);
           checkSources(held.references);
@@ -208,14 +251,23 @@ export async function loadSangerReviewEvidenceHashes(
         }
         if (signal?.aborted || file.stat.mtime !== before.mtime || file.stat.size !== before.size
           || app.vault.getAbstractFileByPath(path) !== file
-          || key !== JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), dependencies(), revisions])) hashes.clear();
-        else {
-          reviewEvidenceCache.set(file, { key, hashes, references });
+          || key !== JSON.stringify([snapshot.blockId, snapshot.reviewedSpan, snapshot.reviewedSpanLabel, snapshot.reviewedFeature, blocks.map((block) => block.body), selfWitness, dependencies(), revisions])) {
+          unsettledPaths.add(path);
+          hashes.clear();
+        } else {
+          const entries = fileCache ?? new Map<string, ReviewEvidenceCacheEntry>();
+          if (!entries.has(slotKey) && entries.size >= MAX_REVIEW_EVIDENCE_CACHE_BLOCKS) {
+            const oldest = entries.keys().next().value;
+            if (oldest !== undefined) entries.delete(oldest);
+          }
+          entries.set(slotKey, { key, hashes, references });
+          if (!fileCache) reviewEvidenceCache.set(file, entries);
           for (const hash of hashes) combined.add(hash);
           checkSources(references);
         }
-      } catch {
+      } catch (err) {
         // A summary cannot claim verification when its evidence cannot be loaded.
+        if (err instanceof UnsettledEvidenceError) unsettledPaths.add(path);
         hashes.clear();
       }
     }

@@ -29,7 +29,18 @@ export function inventoryStockBarcodeKey(item: Pick<InventoryItem, "barcode">): 
 }
 
 export class InventoryStockConflictError extends Error {
-  constructor(readonly field: "id" | "barcode" | "well", message: string, readonly owner?: { id: string; path: string }, readonly needsRepair = false) { super(message); }
+  constructor(
+    readonly field: "id" | "barcode" | "well",
+    message: string,
+    readonly owner?: { id: string; path: string },
+    readonly needsRepair = false,
+    readonly redacted = false,
+  ) { super(message); }
+}
+
+export interface InventoryStockCheckOptions {
+  /** Return true when a conflicting owner path belongs to a private stock whose identity must not be disclosed. */
+  redactPrivateOwners?: (path: string, source?: string) => boolean;
 }
 
 export function inventoryBarcodeConflictMessage(barcode: string | undefined, owner: { id: string; path: string }): string {
@@ -38,6 +49,7 @@ export function inventoryBarcodeConflictMessage(barcode: string | undefined, own
 
 /** Import presents a claimed well as a duplicate, rather than an invalid well. */
 export function inventoryImportConflictMessage(error: unknown, well?: string): string {
+  if (error instanceof InventoryStockConflictError && error.redacted) return error.message;
   return error instanceof InventoryStockConflictError && error.field === "well" && error.owner && !error.needsRepair
     ? `Already in inventory: ${error.owner.id} (${well}). Choose another well.`
     : error instanceof Error ? error.message : String(error);
@@ -88,6 +100,8 @@ async function readStockBytes(vault: StockVault, file: StockFile): Promise<strin
 /** A stock check could not fully read this note; `rawId` is its id line, if any. */
 export type UnreadableStockNote = { path: string; reason: string; rawId: string | null; locationField?: string; ordinary?: boolean; readFailure?: boolean };
 type StockEntry = { file: StockFile; stamp: string; version: number; item: InventoryItem | null; source?: string | null; claims?: StockClaims; alternateClaims?: StockClaims[]; tokens?: string[]; unreadable?: UnreadableStockNote };
+// A projected row inserted by the planner is never proof of how its source parses.
+const parsedStockEntries = new WeakSet<StockEntry>();
 /** Optional metadata supplied by callers; negative cache entries cannot prove current stock ownership. */
 export type StockMetadataCache = { getFileCache?: (file: never) => unknown };
 /** A failed read is safe to skip only when readable metadata identifies an ordinary note. */
@@ -113,32 +127,159 @@ export function inventoryNoteReadFailure(file: StockFile, metadata: StockMetadat
 
 export class InventoryStockIndex extends Map<string, StockEntry> {
   readonly identities = new Map<string, string[]>();
+  readonly byBarcode = new Map<string, Set<string>>();
+  readonly byWell = new Map<string, Set<string>>();
+  readonly ambiguousOrUnreadablePaths = new Set<string>();
+  private readonly unreadablePaths = new Set<string>();
+  private readonly entryOrder = new Map<string, number>();
+  private nextOrder = 0;
+  private trackedSize = 0;
   /**
    * An atomic batch that rewrites stocks sets what each will be when the batch ends (by exact vault path),
    * so a stock that is about to vacate a well or barcode does not block the stock moving into it.
    */
   pendingFinal?: ReadonlyMap<string, InventoryItem>;
+  /** Only the reviewed pre-image can be treated as about to vacate a claim. */
+  pendingSources?: ReadonlyMap<string, string | null>;
   constructor(readonly metadata?: StockMetadataCache) { super(); }
+  private addToSetMap(map: Map<string, Set<string>>, key: string, path: string): void {
+    let paths = map.get(key);
+    if (!paths) {
+      paths = new Set<string>();
+      map.set(key, paths);
+    }
+    paths.add(path);
+  }
+  private removeFromSetMap(map: Map<string, Set<string>>, key: string, path: string): void {
+    const paths = map.get(key);
+    if (!paths) return;
+    paths.delete(path);
+    if (paths.size === 0) map.delete(key);
+  }
+  private indexEntry(path: string, entry: StockEntry): void {
+    const claimsList = entry.alternateClaims?.length
+      ? [entry.claims, ...entry.alternateClaims]
+      : entry.claims ? [entry.claims] : [];
+    const seenIds = claimsList.length > 1 ? new Set<string>() : undefined;
+    let ambiguous = !!entry.unreadable || !!entry.tokens?.length;
+    if (entry.unreadable) this.unreadablePaths.add(path);
+    for (const claims of claimsList) {
+      if (!claims) continue;
+      if (claims.id) {
+        const idKey = normalizeInventoryIdentity(claims.id);
+        if (!seenIds || !seenIds.has(idKey)) {
+          seenIds?.add(idKey);
+          const existing = this.identities.get(idKey);
+          this.identities.set(idKey, existing ? [...existing, path] : [path]);
+        }
+        if (!idKey) ambiguous = true;
+      } else {
+        ambiguous = true;
+      }
+      if (claims.quarantined || claims.unknownBox || claims.path !== path) {
+        ambiguous = true;
+      }
+      if (inventoryStockHoldsTube(claims)) {
+        const barcode = barcodeIdentity(claims.barcode);
+        if (barcode) this.addToSetMap(this.byBarcode, barcode, path);
+        const well = inventoryStockWellKey(claims);
+        if (well) this.addToSetMap(this.byWell, well, path);
+      }
+    }
+    if (ambiguous) this.ambiguousOrUnreadablePaths.add(path);
+    this.entryOrder.set(path, ++this.nextOrder);
+  }
+  private deindexEntry(path: string, entry: StockEntry): void {
+    const claimsList = entry.alternateClaims?.length
+      ? [entry.claims, ...entry.alternateClaims]
+      : entry.claims ? [entry.claims] : [];
+    const seenIds = claimsList.length > 1 ? new Set<string>() : undefined;
+    for (const claims of claimsList) {
+      if (!claims) continue;
+      if (claims.id) {
+        const idKey = normalizeInventoryIdentity(claims.id);
+        if (!seenIds || !seenIds.has(idKey)) {
+          seenIds?.add(idKey);
+          const existing = this.identities.get(idKey);
+          if (existing) {
+            if (existing.length === 1 && existing[0] === path) {
+              this.identities.delete(idKey);
+            } else {
+              const remaining = existing.filter(candidate => candidate !== path);
+              if (remaining.length) this.identities.set(idKey, remaining);
+              else this.identities.delete(idKey);
+            }
+          }
+        }
+      }
+      if (inventoryStockHoldsTube(claims)) {
+        const barcode = barcodeIdentity(claims.barcode);
+        if (barcode) this.removeFromSetMap(this.byBarcode, barcode, path);
+        const well = inventoryStockWellKey(claims);
+        if (well) this.removeFromSetMap(this.byWell, well, path);
+      }
+    }
+    this.ambiguousOrUnreadablePaths.delete(path);
+    this.unreadablePaths.delete(path);
+    this.entryOrder.delete(path);
+  }
+  /** Rebuild auxiliary ownership maps if entries were mutated outside set/delete/clear. */
+  ensureAuxiliaryIndexesSynced(): void {
+    if (this.size === this.trackedSize) return;
+    this.identities.clear();
+    this.byBarcode.clear();
+    this.byWell.clear();
+    this.ambiguousOrUnreadablePaths.clear();
+    this.unreadablePaths.clear();
+    this.entryOrder.clear();
+    this.nextOrder = 0;
+    for (const [path, rawEntry] of super.entries()) {
+      const entry = rawEntry.claims !== undefined || !rawEntry.item
+        ? rawEntry
+        : { ...rawEntry, claims: rawEntry.item };
+      if (entry !== rawEntry) super.set(path, entry);
+      this.indexEntry(path, entry);
+    }
+    this.trackedSize = this.size;
+  }
+  orderOf(path: string): number {
+    return this.entryOrder.get(path) ?? Number.MAX_SAFE_INTEGER;
+  }
   unreadableNotes(): UnreadableStockNote[] {
-    return [...this.values()].flatMap(entry => entry.unreadable ? [entry.unreadable] : []);
+    this.ensureAuxiliaryIndexesSynced();
+    if (this.unreadablePaths.size === 0) return [];
+    const notes: UnreadableStockNote[] = [];
+    for (const path of this.unreadablePaths) {
+      const unreadable = this.get(path)?.unreadable;
+      if (unreadable) notes.push(unreadable);
+    }
+    return notes;
   }
   override set(path: string, entry: StockEntry): this {
-    this.delete(path);
+    if (this.has(path)) this.delete(path);
     entry = { ...entry, claims: entry.claims ?? entry.item ?? undefined };
     super.set(path, entry);
-    for (const key of new Set([entry.claims, ...entry.alternateClaims ?? []].flatMap(claims => claims?.id ? [normalizeInventoryIdentity(claims.id)] : []))) {
-      this.identities.set(key, [...(this.identities.get(key) ?? []), path]);
-    }
+    this.indexEntry(path, entry);
+    this.trackedSize = this.size;
     return this;
   }
   override delete(path: string): boolean {
     const entry = this.get(path);
-    for (const key of new Set([entry?.claims, ...entry?.alternateClaims ?? []].flatMap(claims => claims?.id ? [normalizeInventoryIdentity(claims.id)] : []))) {
-      const remaining = (this.identities.get(key) ?? []).filter(candidate => candidate !== path);
-      if (remaining.length) this.identities.set(key, remaining);
-      else this.identities.delete(key);
-    }
-    return super.delete(path);
+    if (entry) this.deindexEntry(path, entry);
+    const removed = super.delete(path);
+    this.trackedSize = this.size;
+    return removed;
+  }
+  override clear(): void {
+    this.identities.clear();
+    this.byBarcode.clear();
+    this.byWell.clear();
+    this.ambiguousOrUnreadablePaths.clear();
+    this.unreadablePaths.clear();
+    this.entryOrder.clear();
+    this.nextOrder = 0;
+    super.clear();
+    this.trackedSize = 0;
   }
 }
 // Protection witnesses for every stock an index or write saw intact, keyed by stock identity. A witness
@@ -472,11 +613,98 @@ function explicitlyDemotedStock(source: string, frontmatter?: Record<string, unk
 }
 
 const writeVersions = new WeakMap<object, Map<string, number>>();
+const vaultMutationGenerations = new WeakMap<object, number>();
+const vaultInvalidationObservers = new WeakMap<object, Set<(path: string) => void>>();
 // Shared entries accelerate planning only. Final ownership checks reread every candidate,
 // including ordinary notes: external writes can preserve size and mtime without emitting events.
 const verifiedNonstocks = new WeakMap<object, Map<string, StockEntry>>();
 export const stockRetry=new WeakMap<object,()=>Promise<void>>();
+const stockRetryPaths = new WeakMap<object, Set<string>>();
 const nonstockListeners = new WeakMap<object, unknown[]>();
+type BatchOwnershipSuspensionState = { depth: number; dirtyPaths: Set<string> };
+const batchOwnershipSuspensions = new WeakMap<object, BatchOwnershipSuspensionState>();
+
+async function reconcileDirtyInventoryOwnershipPaths(identity: object, dirtyPaths: readonly string[]): Promise<void> {
+  if (!dirtyPaths.length || !durableOwnershipVaults.has(identity)) return;
+  const live = identity as StockVault;
+  const retry = stockRetryPaths.get(identity);
+  try {
+    const roots = vaultExportRoots({
+      vault: {
+        getMarkdownFiles: () => [...(live.getMarkdownFiles?.() ?? [])],
+        getAbstractFileByPath: live.getAbstractFileByPath?.bind(live),
+      },
+    });
+    await withStockOwnership(identity, async (owners) => {
+      let sliceStarted = performance.now();
+      for (const path of dirtyPaths) {
+        if (performance.now() - sliceStarted >= 8) {
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+          sliceStarted = performance.now();
+        }
+        if (path === OWNERSHIP_PATH || isInventoryReservedNamespacePath(path)) continue;
+        const file = live.getAbstractFileByPath?.(path);
+        if (!file || "children" in file) continue;
+        if (ignoredTeamSnapshot(identity, path, file, owners, roots)) continue;
+        if (!STOCK_TEXT_FILE.test(path) && !lookupFor(owners).paths.has(path)) continue;
+        let source: string | undefined;
+        try { source = await readStockBytes(live, file); }
+        catch { retry?.add(path); continue; }
+        if (typeof source !== "string" || live.getAbstractFileByPath?.(path) !== file) continue;
+        if (!ID_LINE.test(rawFrontmatterBlock(source) ?? "")) continue;
+        // The next index retires the record of an explicitly demoted stock.
+        if (!explicitlyDemotedStock(source)) {
+          const witness = witnessFor(owners, source, path, file);
+          if (witness) {
+            await moveWitness(identity, owners, witness, path);
+            markStockFile(identity, file, true);
+          }
+          try {
+            const fm = parseInventoryFrontmatterMarkdown(source, path);
+            assertStrictInventoryLocation(fm, path);
+            parseInventoryItemMarkdown(source, path.toLowerCase().endsWith(".md") ? path : `${path}.md`);
+            await acceptWitness(identity, owners, source, path, false, file, readInventoryOwnershipClaims(fm, path));
+          } catch {
+            if (witness) await retainDamagedWitness(identity, owners, source, path, witness, file);
+          }
+        }
+      }
+    }, true);
+  } catch {
+    // Background indexing is best effort. Writes verify ownership again.
+  }
+}
+
+/**
+ * Suspend per-file background ownership persistence while a batch writes many
+ * stock notes, preserving immediate version invalidation and reconciling dirty
+ * paths into `_molbio/inventory-ownership.json` in a single pass on exit.
+ */
+export async function withBatchInventoryOwnershipSuspension<T>(vaultObject: object, run: () => Promise<T>): Promise<T> {
+  const identity = vaultPathLockIdentity(vaultObject);
+  let state = batchOwnershipSuspensions.get(identity);
+  if (!state) {
+    state = { depth: 0, dirtyPaths: new Set<string>() };
+    batchOwnershipSuspensions.set(identity, state);
+  }
+  state.depth++;
+  try {
+    return await run();
+  } finally {
+    state.depth--;
+    if (state.depth === 0) {
+      const dirty = [...state.dirtyPaths];
+      state.dirtyPaths.clear();
+      if (batchOwnershipSuspensions.get(identity) === state) {
+        batchOwnershipSuspensions.delete(identity);
+      }
+      if (dirty.length > 0 && durableOwnershipVaults.has(identity)) {
+        await reconcileDirtyInventoryOwnershipPaths(identity, dirty);
+      }
+    }
+  }
+}
+
 function nonstockIndex(vault: object): Map<string, StockEntry> {
   const identity = vaultPathLockIdentity(vault);
   let entries = verifiedNonstocks.get(identity);
@@ -484,6 +712,7 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
     entries = new Map();
     verifiedNonstocks.set(identity, entries);
     const retry=new Set<string>(),latest=new Map<string,object>(),live=identity as StockVault;
+    stockRetryPaths.set(identity, retry);
     stockRetry.set(identity,async()=>{for(const path of [...retry])if(retry.delete(path)){
       const file=live.getAbstractFileByPath?.(path);if(file)await changed("modify",file);
     }});
@@ -492,7 +721,10 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
       if (retry.delete(oldPath??file.path) && event === "rename") retry.add(file.path);
       invalidateInventoryStockIndex(identity, file.path);
       if (oldPath) invalidateInventoryStockIndex(identity, oldPath);
-      if (event === "delete") markStockFile(identity, file, false);
+      if (event === "delete") {
+        batchOwnershipSuspensions.get(identity)?.dirtyPaths.delete(file.path);
+        markStockFile(identity, file, false);
+      }
       if (event === "delete" && /\.md$/i.test(file.path)
         && teamInventoryAccessMode(identity) === "authority" && !isTeamInventoryKnownStockPath(identity, file.path)) {
         await withStockOwnership(identity, async owners => {
@@ -509,6 +741,10 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
       }
       // A rename moves only the path hint; bytes decide which stock a witness protects.
       if (event === "rename" && oldPath && oldPath !== OWNERSHIP_PATH && file.path !== OWNERSHIP_PATH) {
+        const suspension = batchOwnershipSuspensions.get(identity);
+        if (suspension && suspension.depth > 0 && suspension.dirtyPaths.delete(oldPath)) {
+          suspension.dirtyPaths.add(file.path);
+        }
         const from = oldPath, to = file.path;
         void withStockOwnership(identity, async (owners) => {
           for (const owner of owners.values()) for (const claims of [owner, ...owner.previous ?? []]) {
@@ -518,6 +754,11 @@ function nonstockIndex(vault: object): Map<string, StockEntry> {
       }
       if (durableOwnershipVaults.has(identity) && (event === "modify" || event === "create")
         && file.path !== OWNERSHIP_PATH && !isInventoryReservedNamespacePath(file.path) && !("children" in file)) {
+        const suspension = batchOwnershipSuspensions.get(identity);
+        if (suspension && suspension.depth > 0) {
+          suspension.dirtyPaths.add(file.path);
+          return;
+        }
         const path = file.path;
         // Only the newest read of a path may queue it again, so a late failure does not requeue a recorded stock.
         const turn = {}; latest.set(path, turn);
@@ -570,9 +811,13 @@ export function disposeInventoryStockIndex(vault: object): void {
   const identity = vaultPathLockIdentity(vault);
   for (const ref of nonstockListeners.get(identity) ?? []) (identity as StockVault).offref?.(ref);
   stockRetry.delete(identity);
+  stockRetryPaths.delete(identity);
+  batchOwnershipSuspensions.delete(identity);
   nonstockListeners.delete(identity);
   verifiedNonstocks.delete(identity);
   writeVersions.delete(identity);
+  vaultMutationGenerations.delete(identity);
+  vaultInvalidationObservers.delete(identity);
   stockFiles.delete(identity);
   verifiedStockOwners.delete(identity);
   durableOwnershipVaults.delete(identity);
@@ -590,6 +835,35 @@ export function invalidateInventoryStockIndex(vault: object, path: string): void
   versions.set(path, (versions.get(path) ?? 0) + 1);
   verifiedNonstocks.get(identity)?.delete(path);
   writeVersions.set(identity, versions);
+  vaultMutationGenerations.set(identity, (vaultMutationGenerations.get(identity) ?? 0) + 1);
+  const observers = vaultInvalidationObservers.get(identity);
+  if (observers) {
+    for (const observer of observers) observer(path);
+  }
+}
+
+/** Monotonic counter incremented whenever any path in this vault is invalidated. */
+export function inventoryStockVaultMutationGeneration(vault: object): number {
+  return vaultMutationGenerations.get(vaultPathLockIdentity(vault)) ?? 0;
+}
+
+/** Subscribe to per-path stock index invalidations (including vault create/modify/delete/rename events). */
+export function observeInventoryStockInvalidations(vault: object, listener: (path: string) => void): () => void {
+  const identity = vaultPathLockIdentity(vault);
+  // Ensure vault event listeners are attached so external edits trigger invalidations.
+  nonstockIndex(identity);
+  let observers = vaultInvalidationObservers.get(identity);
+  if (!observers) {
+    observers = new Set();
+    vaultInvalidationObservers.set(identity, observers);
+  }
+  observers.add(listener);
+  return () => {
+    observers?.delete(listener);
+    if (observers && observers.size === 0 && vaultInvalidationObservers.get(identity) === observers) {
+      vaultInvalidationObservers.delete(identity);
+    }
+  };
 }
 
 /** Content-write generation, including adapters whose file stats are unchanged by an event. */
@@ -759,91 +1033,33 @@ export async function refreshInventoryStockIndex(vaultObject: object, index?: In
           continue;
         }
         const { source, error: readError } = await read(file);
-        let item: InventoryItem | null = null;
-        let claims: StockClaims | undefined;
-        let unreadable: UnreadableStockNote | undefined;
-        let alternateClaims: StockClaims[] | undefined;
-        let demoted = false;
-        if (source === null) {
-          unreadable = inventoryNoteReadFailure(file, currentIndex.metadata, readError);
-          // Unreadable bytes cannot name their identity; the hint is the only evidence left.
-          let metadataClaims: StockClaims[] = [];
-          try {
-            const fm = (currentIndex.metadata?.getFileCache?.(file as never) as { frontmatter?: Record<string, unknown> } | undefined)?.frontmatter;
-            if (fm) metadataClaims = [readInventoryOwnershipClaims(fm, path)];
-          } catch { /* Unknown cache remains subject to the existing unreadable-note refusal. */ }
-          const hinted = recordedClaims(owners, metadataClaims, path, file) ?? lookupFor(owners).paths.get(path)?.[0];
-          if (hinted) {
-            claims = { ...hinted, quarantined: true };
-            unreadable.ordinary = false;
-          }
-        } else {
-          let declaresInventory = false;
-          let frontmatter: Record<string, unknown> | undefined;
-          const witness = witnessFor(owners, source, path, file);
-          if (witness) await moveWitness(identity, owners, witness, path);
-          // MolBio stock metadata remains identity evidence, including copied templates.
-          const adopted = !witness && hasStockMetadata(source) && !explicitlyDemotedStock(source);
-          try {
-            if (hasGitConflict(source) && (witness || adopted || rawFrontmatterDeclaresInventory(source) || rawFrontmatterBlocks(source).length > 1)
-              && (rawFrontmatterBlocks(source).length < 2 || gitConflictVariants(source).refusal)) {
-              const limit = gitConflictVariants(source).refusal;
-              throw new Error(`${path}: ${limit ? `${limit}. ` : ""}${STOCK_DETAILS_REPAIR}${limit ? "" : " Resolve the conflict before retrying."}`);
-            }
-            if (rawFrontmatterBlocks(source).length > 1) {
-              throw new Error(`${path}: ${STOCK_DETAILS_REPAIR}${hasGitConflict(source) ? " Resolve the conflict before retrying." : ""}`);
-            }
-            const parsed = parseInventoryDocument(source, path);
-            const fm = frontmatter = parsed.frontmatter;
-            const kinds = Array.isArray(fm["molbio-kind"]) ? fm["molbio-kind"] : [fm["molbio-kind"]];
-            declaresInventory = kinds.some(kind => typeof kind === "string" && kind.trim().toLowerCase() === "inventory");
-            if (declaresInventory) {
-              claims = readInventoryOwnershipClaims(fm, path);
-              // Keep the known claims even when a location field cannot be read.
-              assertStrictInventoryLocation(fm, path);
-              item = parsed.readItem();
-            } else if (rawFrontmatterDeclaresInventory(source) || witness || adopted) {
-              // The bytes name the barcode and well the stock holds now; its record may predate them.
-              assertStrictInventoryLocation(fm, path);
-              claims = witness ? damagedClaims(source, path, witness) : { ...(sourceClaims(source, path) ?? readInventoryOwnershipClaims(fm, path)), quarantined: true };
-              if (adopted && claims.id) setOwner(owners, normalizeInventoryIdentity(claims.id), { ...claims, ...(Number.isFinite(file.stat?.ctime) ? { ctime: file.stat!.ctime } : {}) });
-              alternateClaims = sourceClaimVariants(source, path).map(value => ({ ...value, quarantined: true }));
-              unreadable = { path: path, rawId: claims.id || null, reason: rawFrontmatterDeclaresInventory(source)
-                ? "Inventory kind declaration is damaged; repair molbio-kind before editing"
-                : `molbio-kind is not inventory, but this note has ${witness ? `stock ${witness.id}'s identity` : "MolBio's stock metadata"}; add molbio-kind: inventory, or set another note kind` };
-            }
-          } catch (error) {
-            // A damaged terminal record cannot establish that its tube was released.
-            if (claims) claims.quarantined = true;
-            // Unreadable notes retain any recorded identity or stock metadata they still carry.
-            const declares = declaresInventory || rawFrontmatterDeclaresInventory(source) || rawFrontmatterBlocks(source).length > 1;
-            if (declares || witness || adopted) {
-              // Keep every readable identity variant and the prior witness until repair.
-              claims ??= witness ? damagedClaims(source, path, witness) : sourceClaims(source, path) ?? undefined;
-              alternateClaims = [...sourceClaimVariants(source, path), ...witness ? [{ ...witness,
-                ...hasGitConflict(source) && !witness.location.box ? { unknownBox: true } : {} }] : []].map(value => ({ ...value, path, quarantined: true }));
-              if (claims) claims = { ...claims, quarantined: true };
-              unreadable = { path: path, reason: error instanceof Error ? error.message : String(error), rawId: sourceClaims(source, path)?.id || null, locationField: error instanceof InventoryStockLocationError ? error.field : undefined,
-                readFailure: hasGitConflict(source) && !!gitConflictVariants(source).refusal };
-            }
-          }
-          if (item) await acceptWitness(identity, owners, source, path, persistOwnership, file, claims);
-          else {
-            demoted = explicitlyDemotedStock(source, frontmatter);
-            if (witness && claims && !demoted) {
-              // A readable edit retains the current tube evidence for a later move or restore.
-              // Duplicate-key YAML never replaces a prior verified record.
-              await retainDamagedWitness(identity, owners, source, path, witness, file);
-            } else if (demoted) demotions.push({ source, path });
-          }
+        // Only the parse is reusable. A second writer may change a note without
+        // changing its stats or delivering an event. Read its bytes every time,
+        // and reconcile the witness even when the valid stock is unchanged.
+        if (verifyBytes && !persistOwnership && source !== null && cached?.source === source
+          && cached.item && cached.claims && !cached.unreadable && cached.file === file
+          && cached.version === version && cached.stamp === stamp && parsedStockEntries.has(cached)
+          && owners.get(normalizeInventoryIdentity(cached.claims.id))?.path === path) {
+          await acceptWitness(identity, owners, source, path, false, file, cached.claims);
+          markStockFile(identity, file, true);
+          continue;
         }
-        const tokens = unreadable && source ? damagedPropertyValues(source) : [];
-        const entry = { file, stamp, version, item, alternateClaims, tokens, source: claims || unreadable ? source : undefined, claims, unreadable };
-        // Outside damage keeps a verified stock file protected; only an explicit new kind releases it.
-        if (item || claims || unreadable && !unreadable.ordinary) markStockFile(identity, file, true);
-        else if (demoted) markStockFile(identity, file, false);
+        const entry = await classifyStockMarkdownEntry(
+          identity,
+          owners,
+          currentIndex,
+          file,
+          path,
+          stamp,
+          version,
+          source,
+          readError,
+          persistOwnership,
+          demotions,
+        );
         currentIndex.set(path, entry);
-        if (!item && !unreadable) nonstocks.set(path, entry);
+        if (entry.item) parsedStockEntries.add(currentIndex.get(path)!);
+        if (!entry.item && !entry.unreadable) nonstocks.set(path, entry);
         else nonstocks.delete(path);
       }
       // A note renamed, deleted or replaced while it was read leaves a stale entry: read again.
@@ -957,6 +1173,179 @@ export async function refreshInventoryStockIndex(vaultObject: object, index?: In
       return currentIndex;
     }
   }, persistOwnership);
+}
+
+async function classifyStockMarkdownEntry(
+  identity: object,
+  owners: Map<string, StockClaims>,
+  currentIndex: InventoryStockIndex,
+  file: StockFile,
+  path: string,
+  stamp: string,
+  version: number,
+  source: string | null,
+  readError: unknown,
+  persistOwnership: boolean,
+  demotions: { source: string; path: string }[],
+): Promise<StockEntry> {
+  let item: InventoryItem | null = null;
+  let claims: StockClaims | undefined;
+  let unreadable: UnreadableStockNote | undefined;
+  let alternateClaims: StockClaims[] | undefined;
+  let demoted = false;
+  if (source === null) {
+    unreadable = inventoryNoteReadFailure(file, currentIndex.metadata, readError);
+    // Unreadable bytes cannot name their identity; the hint is the only evidence left.
+    let metadataClaims: StockClaims[] = [];
+    try {
+      const fm = (currentIndex.metadata?.getFileCache?.(file as never) as { frontmatter?: Record<string, unknown> } | undefined)?.frontmatter;
+      if (fm) metadataClaims = [readInventoryOwnershipClaims(fm, path)];
+    } catch { /* Unknown cache remains subject to the existing unreadable-note refusal. */ }
+    const hinted = recordedClaims(owners, metadataClaims, path, file) ?? lookupFor(owners).paths.get(path)?.[0];
+    if (hinted) {
+      claims = { ...hinted, quarantined: true };
+      unreadable.ordinary = false;
+    }
+  } else {
+    let declaresInventory = false;
+    let frontmatter: Record<string, unknown> | undefined;
+    const witness = witnessFor(owners, source, path, file);
+    if (witness) await moveWitness(identity, owners, witness, path);
+    // MolBio stock metadata remains identity evidence, including copied templates.
+    const adopted = !witness && hasStockMetadata(source) && !explicitlyDemotedStock(source);
+    try {
+      if (hasGitConflict(source) && (witness || adopted || rawFrontmatterDeclaresInventory(source) || rawFrontmatterBlocks(source).length > 1)
+        && (rawFrontmatterBlocks(source).length < 2 || gitConflictVariants(source).refusal)) {
+        const limit = gitConflictVariants(source).refusal;
+        throw new Error(`${path}: ${limit ? `${limit}. ` : ""}${STOCK_DETAILS_REPAIR}${limit ? "" : " Resolve the conflict before retrying."}`);
+      }
+      if (rawFrontmatterBlocks(source).length > 1) {
+        throw new Error(`${path}: ${STOCK_DETAILS_REPAIR}${hasGitConflict(source) ? " Resolve the conflict before retrying." : ""}`);
+      }
+      const parsed = parseInventoryDocument(source, path);
+      const fm = frontmatter = parsed.frontmatter;
+      const kinds = Array.isArray(fm["molbio-kind"]) ? fm["molbio-kind"] : [fm["molbio-kind"]];
+      declaresInventory = kinds.some(kind => typeof kind === "string" && kind.trim().toLowerCase() === "inventory");
+      if (declaresInventory) {
+        claims = readInventoryOwnershipClaims(fm, path);
+        // Keep the known claims even when a location field cannot be read.
+        assertStrictInventoryLocation(fm, path);
+        item = parsed.readItem();
+      } else if (rawFrontmatterDeclaresInventory(source) || witness || adopted) {
+        // The bytes name the barcode and well the stock holds now; its record may predate them.
+        assertStrictInventoryLocation(fm, path);
+        claims = witness ? damagedClaims(source, path, witness) : { ...(sourceClaims(source, path) ?? readInventoryOwnershipClaims(fm, path)), quarantined: true };
+        if (adopted && claims.id) setOwner(owners, normalizeInventoryIdentity(claims.id), { ...claims, ...(Number.isFinite(file.stat?.ctime) ? { ctime: file.stat!.ctime } : {}) });
+        alternateClaims = sourceClaimVariants(source, path).map(value => ({ ...value, quarantined: true }));
+        unreadable = { path: path, rawId: claims.id || null, reason: rawFrontmatterDeclaresInventory(source)
+          ? "Inventory kind declaration is damaged; repair molbio-kind before editing"
+          : `molbio-kind is not inventory, but this note has ${witness ? `stock ${witness.id}'s identity` : "MolBio's stock metadata"}; add molbio-kind: inventory, or set another note kind` };
+      }
+    } catch (error) {
+      // A damaged terminal record cannot establish that its tube was released.
+      if (claims) claims.quarantined = true;
+      // Unreadable notes retain any recorded identity or stock metadata they still carry.
+      const declares = declaresInventory || rawFrontmatterDeclaresInventory(source) || rawFrontmatterBlocks(source).length > 1;
+      if (declares || witness || adopted) {
+        // Keep every readable identity variant and the prior witness until repair.
+        claims ??= witness ? damagedClaims(source, path, witness) : sourceClaims(source, path) ?? undefined;
+        alternateClaims = [...sourceClaimVariants(source, path), ...witness ? [{ ...witness,
+          ...hasGitConflict(source) && !witness.location.box ? { unknownBox: true } : {} }] : []].map(value => ({ ...value, path, quarantined: true }));
+        if (claims) claims = { ...claims, quarantined: true };
+        unreadable = { path: path, reason: error instanceof Error ? error.message : String(error), rawId: sourceClaims(source, path)?.id || null, locationField: error instanceof InventoryStockLocationError ? error.field : undefined,
+          readFailure: hasGitConflict(source) && !!gitConflictVariants(source).refusal };
+      }
+    }
+    if (item) await acceptWitness(identity, owners, source, path, persistOwnership, file, claims);
+    else {
+      demoted = explicitlyDemotedStock(source, frontmatter);
+      if (witness && claims && !demoted) {
+        // A readable edit retains the current tube evidence for a later move or restore.
+        // Duplicate-key YAML never replaces a prior verified record.
+        await retainDamagedWitness(identity, owners, source, path, witness, file);
+      } else if (demoted) demotions.push({ source, path });
+    }
+  }
+  const tokens = unreadable && source ? damagedPropertyValues(source) : [];
+  const entry: StockEntry = { file, stamp, version, item, alternateClaims, tokens, source: claims || unreadable ? source : undefined, claims, unreadable };
+  // Outside damage keeps a verified stock file protected; only an explicit new kind releases it.
+  if (item || claims || unreadable && !unreadable.ordinary) markStockFile(identity, file, true);
+  else if (demoted) markStockFile(identity, file, false);
+  return entry;
+}
+
+/**
+ * Incrementally refresh only the specified dirty paths in an already-verified
+ * stock index, reading fresh vault bytes for each affected note in O(|paths|).
+ */
+export async function refreshInventoryStockIndexPaths(
+  vaultObject: object,
+  index: InventoryStockIndex,
+  paths: Iterable<string>,
+): Promise<void> {
+  const uniquePaths = [...new Set(paths)].filter(path => path && path !== OWNERSHIP_PATH && !isInventoryReservedNamespacePath(path));
+  if (uniquePaths.length === 0) return;
+  // A moved stock remains protected even if its destination is no longer
+  // Markdown. Only the full scan follows ownership witnesses through backups.
+  if (uniquePaths.some(path => !/\.md$/i.test(path) && STOCK_TEXT_FILE.test(path)
+    || index.get(path)?.claims && !(vaultObject as StockVault).getAbstractFileByPath?.(path))) {
+    await refreshInventoryStockIndex(vaultObject, index, undefined, true);
+    return;
+  }
+  await ensureDeferredInventoryOwnershipVerified(vaultObject);
+  const identity = vaultPathLockIdentity(vaultObject);
+  const vault = vaultObject as StockVault;
+  const nonstocks = nonstockIndex(vaultObject);
+  await withStockOwnership(vaultObject, async (owners) => {
+    const roots = teamInventoryAccessMode(identity) === "single"
+      ? undefined
+      : vaultExportRoots({
+          vault: {
+            getMarkdownFiles: () => [...(vault.getMarkdownFiles?.() ?? [])],
+            getAbstractFileByPath: vault.getAbstractFileByPath?.bind(vault),
+          },
+        });
+    const demotions: { source: string; path: string }[] = [];
+    for (const path of uniquePaths) {
+      const file = vault.getAbstractFileByPath?.(path);
+      if (!file || "children" in file || !path.toLowerCase().endsWith(".md")) {
+        index.delete(path);
+        nonstocks.delete(path);
+        continue;
+      }
+      if (ignoredTeamSnapshot(identity, path, file, owners, roots)) {
+        index.delete(path);
+        nonstocks.delete(path);
+        continue;
+      }
+      let source: string | null = null;
+      let readError: unknown;
+      try {
+        const text = await readStockBytes(vault, file);
+        source = typeof text === "string" ? text : null;
+      } catch (error) {
+        readError = error;
+      }
+      const stamp = `${file.stat?.mtime}:${file.stat?.size}`;
+      const version = writeVersions.get(identity)?.get(path) ?? 0;
+      const entry = await classifyStockMarkdownEntry(
+        identity,
+        owners,
+        index,
+        file,
+        path,
+        stamp,
+        version,
+        source,
+        readError,
+        false,
+        demotions,
+      );
+      index.set(path, entry);
+      if (!entry.item && !entry.unreadable) nonstocks.set(path, entry);
+      else nonstocks.delete(path);
+    }
+  }, false);
 }
 
 function hasGitConflict(source: string): boolean {
@@ -1270,6 +1659,7 @@ function uniqueClaims(variants: StockClaims[]): StockClaims[] {
 }
 
 export function inventoryStockIdentityPaths(index: InventoryStockIndex): Map<string, string[]> {
+  if (index instanceof InventoryStockIndex) index.ensureAuxiliaryIndexesSynced();
   return index.identities;
 }
 
@@ -1287,6 +1677,13 @@ function claimedBarcode(item: StockClaims | null | undefined): string {
 
 function claimedWell(item: StockClaims | null | undefined): string | null {
   return item && inventoryStockHoldsTube(item) ? inventoryStockWellKey(item) : null;
+}
+
+/** A reactivated tube takes its barcode and well again even if neither cell was edited. */
+export function inventoryStockAddsClaims(desired: InventoryItem, previous?: InventoryItem | null): boolean {
+  if (!previous || normalizeInventoryIdentity(desired.id) !== normalizeInventoryIdentity(previous.id)) return true;
+  const barcode = claimedBarcode(desired), well = claimedWell(desired);
+  return (!!barcode && barcode !== claimedBarcode(previous)) || (!!well && well !== claimedWell(previous));
 }
 
 /** Missing coordinates in damaged stock details cannot establish that a proposed well is free. */
@@ -1309,27 +1706,96 @@ function reservedLocationOverlaps(existing: StockClaims, desired: InventoryItem)
  * Returns the stock notes the check had to skip because they could not be read, so the caller can name them.
  * A skipped note whose id line matches `desired` still refuses: that note may be the other copy of this stock.
  */
-export async function assertInventoryStockAvailable(vault: object, desired: InventoryItem, index?: InventoryStockIndex, previous?: InventoryItem | null): Promise<UnreadableStockNote[]> {
+export async function assertInventoryStockAvailable(
+  vault: object,
+  desired: InventoryItem,
+  index?: InventoryStockIndex,
+  previous?: InventoryItem | null,
+  options?: InventoryStockCheckOptions,
+): Promise<UnreadableStockNote[]> {
   const current = await refreshInventoryStockIndex(vault, index, desired, true);
-  return assertInventoryStockClaimsAvailable(desired, current, previous);
+  return assertInventoryStockClaimsAvailable(desired, current, previous, options);
+}
+
+type PendingFinalIndex = {
+  size: number;
+  byId: Map<string, Set<string>>;
+  byBarcode: Map<string, Set<string>>;
+  byWell: Map<string, Set<string>>;
+  ambiguousPaths: Set<string>;
+};
+const pendingFinalIndexes = new WeakMap<ReadonlyMap<string, InventoryItem>, PendingFinalIndex>();
+
+function addPendingPath(map: Map<string, Set<string>>, key: string, path: string): void {
+  let paths = map.get(key);
+  if (!paths) {
+    paths = new Set<string>();
+    map.set(key, paths);
+  }
+  paths.add(path);
+}
+
+function pendingFinalIndexFor(pendingFinal: ReadonlyMap<string, InventoryItem>): PendingFinalIndex {
+  const cached = pendingFinalIndexes.get(pendingFinal);
+  if (cached && cached.size === pendingFinal.size) return cached;
+  const built: PendingFinalIndex = {
+    size: pendingFinal.size,
+    byId: new Map(),
+    byBarcode: new Map(),
+    byWell: new Map(),
+    ambiguousPaths: new Set(),
+  };
+  for (const [path, item] of pendingFinal) {
+    const claims = item as StockClaims;
+    const idKey = claims.id ? normalizeInventoryIdentity(claims.id) : "";
+    if (idKey) addPendingPath(built.byId, idKey, path);
+    else built.ambiguousPaths.add(path);
+    if (claims.quarantined || claims.unknownBox) built.ambiguousPaths.add(path);
+    if (inventoryStockHoldsTube(claims)) {
+      const barcode = barcodeIdentity(claims.barcode);
+      if (barcode) addPendingPath(built.byBarcode, barcode, path);
+      const well = inventoryStockWellKey(claims);
+      if (well) addPendingPath(built.byWell, well, path);
+    }
+  }
+  pendingFinalIndexes.set(pendingFinal, built);
+  return built;
 }
 
 /** Preview uses the same ownership rules on its planned snapshot; only the lease check authorizes writes. */
-export function assertInventoryStockClaimsAvailable(desired: InventoryItem, current: InventoryStockIndex, previous?: InventoryItem | null): UnreadableStockNote[] {
+export function assertInventoryStockClaimsAvailable(
+  desired: InventoryItem,
+  current: InventoryStockIndex,
+  previous?: InventoryItem | null,
+  options?: InventoryStockCheckOptions,
+): UnreadableStockNote[] {
+  const isPrivateOwner = (path: string): boolean => options?.redactPrivateOwners?.(path, current.get(path)?.source ?? undefined) === true;
+  const useFastIndex = current instanceof InventoryStockIndex
+    && current.byBarcode instanceof Map
+    && current.byWell instanceof Map
+    && current.ambiguousOrUnreadablePaths instanceof Set;
+  if (useFastIndex) current.ensureAuxiliaryIndexesSynced();
   const skipped = current.unreadableNotes();
   const blocked = skipped.filter(note => note.readFailure && !note.ordinary);
-  const unreadableContext = blocked.length ? ` ${describeSkippedStockNotes(blocked)}` : "";
+  const unreadableContext = blocked.length ? ` ${describeSkippedStockNotes(blocked, options)}` : "";
   const identity = normalizeInventoryIdentity(desired.id);
   for (const note of skipped) {
     const entry = current.get(note.path);
     const ids = [entry?.claims, ...entry?.alternateClaims ?? []].map(claim => normalizeInventoryIdentity(claim?.id));
     const reviewedRepair = note.path === desired.path && previous?.repairStub === true;
     if (!reviewedRepair && (ids.includes(identity) || note.rawId && normalizeInventoryIdentity(note.rawId) === identity)) {
-      throw new InventoryStockOwnershipError(`Cannot verify inventory identity for ${note.path}: ${note.reason}${note.path !== desired.path ? `; inventory ID "${desired.id}" would be duplicated` : ""}. Open this note and repair its stock details, then retry.${unreadableContext}`, [...new Set([note.path, ...blocked.map(entry => entry.path)])]);
+      if (isPrivateOwner(note.path)) {
+        throw new InventoryStockConflictError("id", `Inventory ID "${desired.id}" is already claimed by another stock (private); choose another ID.`, undefined, true, true);
+      }
+      const visibleBlocked = blocked.map(entry => entry.path).filter(path => !isPrivateOwner(path));
+      throw new InventoryStockOwnershipError(`Cannot verify inventory identity for ${note.path}: ${note.reason}${note.path !== desired.path ? `; inventory ID "${desired.id}" would be duplicated` : ""}. Open this note and repair its stock details, then retry.${unreadableContext}`, [...new Set([note.path, ...visibleBlocked])]);
     }
   }
   const copies = current.identities.get(identity) ?? [];
   if (copies.length > 1) {
+    if (copies.some(isPrivateOwner)) {
+      throw new InventoryStockConflictError("id", `Inventory ID "${desired.id}" is already claimed by another stock (private); choose another ID.`, undefined, false, true);
+    }
     throw new InventoryStockConflictError("id", `Inventory ID "${desired.id}" is duplicated in ${copies.length} notes: ${copies.join("; ")}. Remove or merge the copy, then retry.`);
   }
   const barcode = claimedBarcode(desired);
@@ -1337,38 +1803,102 @@ export function assertInventoryStockClaimsAvailable(desired: InventoryItem, curr
   const checkId = identity !== normalizeInventoryIdentity(previous?.id);
   const checkBarcode = !!barcode && barcode !== claimedBarcode(previous);
   const checkWell = !!well && well !== claimedWell(previous);
-  for (const entry of current.values()) {
-    for (const stored of [entry.claims, ...entry.alternateClaims ?? []]) {
+  const checkEntry = (entry: StockEntry): void => {
+    const claimsList = entry.alternateClaims?.length
+      ? [entry.claims, ...entry.alternateClaims]
+      : entry.claims ? [entry.claims] : [];
+    for (const stored of claimsList) {
       if (!stored || stored.path === desired.path) continue;
-      const existing: StockClaims = current.pendingFinal?.get(stored.path) ?? stored;
+      const reviewed = !current.pendingSources || current.pendingSources.get(stored.path) === entry.source;
+      const existing: StockClaims = reviewed ? current.pendingFinal?.get(stored.path) ?? stored : stored;
       const conflictingId = normalizeInventoryIdentity(existing.id) === identity;
       const conflictingBarcode = inventoryStockHoldsTube(existing) && checkBarcode && barcodeIdentity(existing.barcode) === barcode;
       const conflictingWell = inventoryStockHoldsTube(existing) && checkWell && reservedLocationOverlaps(existing, desired);
+      const privateOwner = isPrivateOwner(existing.path);
       if (existing.quarantined && (conflictingId || conflictingBarcode || conflictingWell)) {
-        const reason = entry.unreadable?.reason ?? "stock details cannot be read cleanly";
         const field = conflictingId ? "id" : conflictingBarcode ? "barcode" : "well";
+        if (privateOwner) {
+          const subject = conflictingId ? `Inventory ID "${desired.id}"`
+            : conflictingBarcode ? `Barcode "${desired.barcode}"` : `Location ${desired.location?.well}`;
+          const choice = conflictingId ? "ID" : conflictingBarcode ? "barcode" : "well";
+          throw new InventoryStockConflictError(field, `${subject} is already claimed by another stock (private); choose another ${choice}.`, undefined, true, true);
+        }
+        const reason = entry.unreadable?.reason ?? "stock details cannot be read cleanly";
         const subject = conflictingId ? `Inventory ID "${desired.id}" would be duplicated`
           : conflictingBarcode ? `Barcode "${desired.barcode}" is already used` : `Location ${desired.location?.well} is already occupied`;
         throw new InventoryStockConflictError(field, `${subject} by ${existing.id} (${existing.path}): ${reason}. Open this note and repair its stock details, then retry.${unreadableContext}`, existing, true);
       }
       if (conflictingId) {
+        if (privateOwner) {
+          throw new InventoryStockConflictError("id", `Inventory ID "${desired.id}" is already claimed by another stock (private); choose another ID.`, undefined, false, true);
+        }
         throw new InventoryStockConflictError("id", `Inventory ID "${desired.id}" would be duplicated; it is already used by ${existing.id} (${existing.path}); choose another ID.`);
       }
       if (!inventoryStockHoldsTube(existing)) continue;
       if (checkBarcode && barcodeIdentity(existing.barcode) === barcode) {
+        if (privateOwner) {
+          throw new InventoryStockConflictError("barcode", `Barcode "${desired.barcode}" is already claimed by another stock (private); choose another barcode.`, undefined, false, true);
+        }
         throw new InventoryStockConflictError("barcode", inventoryBarcodeConflictMessage(desired.barcode, existing));
       }
       if (checkWell && inventoryStockWellKey(existing) === well) {
+        if (privateOwner) {
+          throw new InventoryStockConflictError("well", `Location ${desired.location?.well} is already claimed by another stock (private); choose another well.`, undefined, false, true);
+        }
         throw new InventoryStockConflictError("well", `Location ${desired.location?.well} is already occupied by ${existing.id} (${existing.path}); choose another well.`, existing);
       }
     }
     if (entry.file.path !== desired.path && entry.tokens?.some(token =>
       checkId && mentionsValue(normalizeInventoryIdentity(token), identity, true)
       || checkBarcode && mentionsValue(barcodeIdentity(token), barcode))) {
+      if (isPrivateOwner(entry.file.path)) {
+        const field = checkId ? "id" : "barcode";
+        const subject = checkId ? `Inventory ID "${desired.id}"` : `Barcode "${desired.barcode}"`;
+        throw new InventoryStockConflictError(field, `${subject} is already claimed by another stock (private); choose another ${field}.`, undefined, true, true);
+      }
       throw new InventoryStockOwnershipError(`Fix or fence the damaged properties in ${entry.file.path} first. ${STOCK_DETAILS_REPAIR}`, [entry.file.path]);
     }
+  };
+  if (useFastIndex) {
+    const candidates = new Set<string>();
+    const addPaths = (paths: Iterable<string> | undefined): void => {
+      if (!paths) return;
+      for (const path of paths) candidates.add(path);
+    };
+    addPaths(current.identities.get(identity));
+    if (checkBarcode) addPaths(current.byBarcode.get(barcode));
+    if (checkWell && well) addPaths(current.byWell.get(well));
+    if (current.ambiguousOrUnreadablePaths.size > 0) addPaths(current.ambiguousOrUnreadablePaths);
+    if (current.pendingFinal?.size) {
+      const pending = pendingFinalIndexFor(current.pendingFinal);
+      addPaths(pending.byId.get(identity));
+      if (checkBarcode) addPaths(pending.byBarcode.get(barcode));
+      if (checkWell && well) addPaths(pending.byWell.get(well));
+      if (pending.ambiguousPaths.size > 0) addPaths(pending.ambiguousPaths);
+    }
+    if (candidates.size === 1) {
+      for (const path of candidates) {
+        const entry = current.get(path);
+        if (entry) checkEntry(entry);
+      }
+    } else if (candidates.size > 1) {
+      const ordered = [...candidates].sort((a, b) => current.orderOf(a) - current.orderOf(b));
+      for (const path of ordered) {
+        const entry = current.get(path);
+        if (entry) checkEntry(entry);
+      }
+    }
+  } else {
+    for (const entry of current.values()) {
+      checkEntry(entry);
+    }
   }
-  if (blocked.length) throw new InventoryStockOwnershipError(`Cannot verify stock ownership. ${describeSkippedStockNotes(blocked)}`, blocked.map(note => note.path));
+  if (blocked.length) {
+    throw new InventoryStockOwnershipError(
+      `Cannot verify stock ownership. ${describeSkippedStockNotes(blocked, options)}`,
+      blocked.map(note => note.path).filter(path => !isPrivateOwner(path)),
+    );
+  }
   return skipped;
 }
 
@@ -1378,11 +1908,13 @@ function mentionsValue(text: string, value: string, id = false): boolean {
 }
 
 /** One line naming the notes a stock check skipped, or "" when it skipped none. */
-export function describeSkippedStockNotes(skipped: readonly UnreadableStockNote[]): string {
+export function describeSkippedStockNotes(skipped: readonly UnreadableStockNote[], options?: InventoryStockCheckOptions): string {
   if (!skipped.length) return "";
+  const isPrivateOwner = (path: string): boolean => options?.redactPrivateOwners?.(path) === true;
   const ordinary = skipped.filter(note => note.ordinary);
   const stocks = skipped.filter(note => !note.ordinary);
   const describe = (notes: readonly UnreadableStockNote[]) => notes.map(note => {
+    if (isPrivateOwner(note.path)) return "a private note";
     const reason = note.reason.split("\n")[0];
     return `${note.path} (${reason.includes(STOCK_DETAILS_REPAIR) ? reason : reason.slice(0, 120)})`;
   }).join("; ");

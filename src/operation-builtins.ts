@@ -57,6 +57,11 @@ const [
   OP_GOLDEN_GATE_DESIGN,
   OP_GOLDEN_GATE_DOMESTICATE,
   OP_GOLDEN_GATE_SPLITSET,
+  OP_INVENTORY_QUERY,
+  OP_INVENTORY_PROPERTIES_DISCOVER,
+  OP_INVENTORY_VIEWS_LIST,
+  OP_INVENTORY_VIEW_SAVE,
+  OP_INVENTORY_VIEW_DELETE,
 ] = NATIVE_WORKFLOW_OPERATION_NAMES;
 
 /**
@@ -75,6 +80,100 @@ const MAX_GOLDEN_GATE_OPERATION_PART_BASES = 50_000;
 const MAX_GOLDEN_GATE_OPERATION_TOTAL_BASES = 200_000;
 const MAX_GOLDEN_GATE_DOMESTICATE_ENZYMES = 16;
 const MAX_GOLDEN_GATE_OPERATION_FEATURES = 1_000;
+
+const INVENTORY_ITEM_KINDS = [
+  "tube",
+  "strain",
+  "oligo",
+  "plasmid-stock",
+  "cell-line",
+  "antibody",
+  "chemical",
+  "enzyme",
+  "kit",
+  "other",
+];
+
+const INVENTORY_SCOPE_KINDS = ["all", ...INVENTORY_ITEM_KINDS];
+
+const INVENTORY_STATUSES = [
+  "in-stock",
+  "low",
+  "depleted",
+  "archived",
+  "lost",
+  "needs-review",
+];
+
+const INVENTORY_SCOPE_STATUSES = ["all", ...INVENTORY_STATUSES];
+
+const INVENTORY_FILTER_OPERATORS = [
+  "contains",
+  "equals",
+  "is-empty",
+  "is-populated",
+  "gt",
+  "lt",
+  "before",
+  "after",
+];
+
+const INVENTORY_CUSTOM_PROPERTY_VALUE_SCHEMA = {
+  anyOf: [
+    { type: "string" },
+    { type: "number" },
+    { type: "boolean" },
+    { type: "array", items: { type: "string" } },
+  ],
+};
+
+const INVENTORY_CUSTOM_PROPERTY_PATCH_VALUE_SCHEMA = {
+  anyOf: [
+    { type: "string" },
+    { type: "number" },
+    { type: "boolean" },
+    { type: "array", items: { type: "string" } },
+    { type: "null" },
+  ],
+};
+
+const INVENTORY_CUSTOM_IMPORT_COLUMN_SCHEMA = {
+  type: "object",
+  properties: {
+    header: { type: "string", minLength: 1, description: "Spreadsheet column header name." },
+    propertyKey: { type: "string", minLength: 1, description: "Target custom frontmatter property key." },
+    type: {
+      type: "string",
+      enum: ["text", "number", "boolean", "date", "list"],
+      description: "Cell coercion type. Defaults to text.",
+    },
+  },
+  required: ["header", "propertyKey"],
+};
+
+const INVENTORY_FILTER_PILL_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string", description: "Optional filter pill identifier." },
+    field: { type: "string", minLength: 1, description: "Built-in field id (such as amount, expiry, freezer) or custom property id prop:<key>." },
+    operator: { type: "string", enum: INVENTORY_FILTER_OPERATORS, description: "Structured comparison operator." },
+    value: { type: "string", description: "Target value (omitted for is-empty and is-populated)." },
+  },
+  required: ["field", "operator"],
+};
+
+const INVENTORY_COLUMN_CONFIG_SCHEMA = {
+  type: "object",
+  properties: {
+    hiddenBuiltIns: { type: "array", items: { type: "string" } },
+    visibleOptionalBuiltIns: { type: "array", items: { type: "string" } },
+    visibleCustomKeys: { type: "array", items: { type: "string" } },
+    customLabels: { type: "object", additionalProperties: { type: "string" } },
+    columnOrder: { type: "array", items: { type: "string" } },
+    columnWidths: { type: "object", additionalProperties: { type: "number" } },
+    pinnedColumns: { type: "array", items: { type: "string" } },
+  },
+};
 
 const GOLDEN_GATE_PART_SCHEMA = {
   type: "object",
@@ -1460,6 +1559,7 @@ registerOperation({
     "plus countsByKind, countsByStatus, needsRestock (low/depleted), expired (past today), and warnings.",
   httpMethod: "POST",
   requiresWrites: false,
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1528,13 +1628,32 @@ registerOperation({
         description: "Structured location (freezer/shelf/box/well/notes).",
       },
       concentration: { type: "string", description: "e.g., \"100 ng/uL\"." },
+      sequence: { type: "string", description: "Oligo or stored material sequence." },
       barcode: { type: "string", description: "Barcode printed on this tube; checked against current stock." },
       amount: { type: "string", description: "Volume or amount remaining." },
       expiry: { type: "string", description: "Expiry date (YYYY-MM-DD)." },
+      vendor: { type: "string", description: "Supplier or vendor name." },
+      catalog: { type: "string", description: "Vendor catalog or SKU number." },
+      lot: { type: "string", description: "Manufacturer or lab lot number." },
+      owner: { type: "string", description: "Responsible person or custodian." },
+      biosafety: { type: "string", description: "Biosafety level or hazard classification." },
+      storageTemp: { type: "string", description: "Storage temperature (e.g., \"-80°C\")." },
+      receivedAt: { type: "string", description: "Date received (YYYY-MM-DD)." },
+      openedAt: { type: "string", description: "Date opened (YYYY-MM-DD)." },
+      freezeThawCount: { type: "integer", minimum: 0, description: "Recorded freeze-thaw cycle count." },
+      initialAmount: { type: "string", description: "Baseline initial amount for low-stock policy checks." },
+      reorderThresholdAmount: { type: "string", description: "Absolute amount threshold for low-stock status." },
+      reorderThresholdPercent: { type: "number", minimum: 0, maximum: 1, description: "Fraction (0..1) of initialAmount for low-stock threshold." },
+      reorderTargetAmount: { type: "string", description: "Target restock amount." },
       notes: { type: "string", description: "Free-form notes / source / lot / supplier." },
       tags: { type: "array", items: { type: "string" }, description: "Tags for search." },
       plasmidPath: { type: "string", description: "Vault path of the linked plasmid (kind plasmid-stock only)." },
       derivativeOf: { type: "string", description: "Parent item id or path." },
+      customProperties: {
+        type: "object",
+        additionalProperties: INVENTORY_CUSTOM_PROPERTY_VALUE_SCHEMA,
+        description: "Optional user-defined frontmatter properties (string, number, boolean, or string list). Reserved, managed, prototype, and privacy keys are rejected.",
+      },
       path: { type: "string", description: "Optional vault path; defaults to Inventory/{id}.md, with a stable digest suffix when the id requires filename sanitization." },
       createdAt: { type: "integer", minimum: 0, description: "Optional non-negative createdAt epoch ms; defaults to now." },
     },
@@ -1557,7 +1676,12 @@ registerOperation({
     type: "object",
     properties: {
       existing: { type: "object", description: "Existing parsed InventoryItem." },
-      patch: { type: "object", description: "Partial InventoryItem patch (any fields)." },
+      patch: { type: "object", description: "Partial InventoryItem patch (any fields, plus optional customProperties)." },
+      customProperties: {
+        type: "object",
+        additionalProperties: INVENTORY_CUSTOM_PROPERTY_PATCH_VALUE_SCHEMA,
+        description: "Optional custom frontmatter property updates (set a key to null to remove it). Reserved, managed, prototype, and privacy keys are rejected.",
+      },
       now: { type: "integer", minimum: 0, description: "Optional override epoch (ms) for updatedAt. Defaults to Date.now()." },
       source: { type: "string", description: "Required complete current markdown source; unknown frontmatter/comments/body are preserved." },
       expectedRevision: { type: "string", description: "Required strong sha256 revision for the complete source note." },
@@ -1575,6 +1699,7 @@ registerOperation({
     "Pure (no network, no vault writes). Returns the matched subset and matchCount.",
   httpMethod: "POST",
   requiresWrites: false,
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1602,6 +1727,7 @@ registerOperation({
     "linkCount and stockCount aggregates. Items without plasmidPath are skipped.",
   httpMethod: "POST",
   requiresWrites: false,
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1627,6 +1753,7 @@ registerOperation({
     "plus per-bucket counts.",
   httpMethod: "POST",
   requiresWrites: false,
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1669,6 +1796,7 @@ registerOperation({
   requiresWrites: true,
   writeIntentPolicy: "dry-run-previewable",
   outputRevisionPolicy: { mode: "output" },
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1676,7 +1804,18 @@ registerOperation({
       mapping: {
         type: "object",
         description:
-          "Optional explicit column mapping (header names) overriding auto-detection. Keys: kind, name, id, status, amount, unit, concentration, freezer, shelf, box, well, expiry, notes, tags, links, plasmidPath, derivativeOf.",
+          "Optional explicit column mapping (header names) overriding auto-detection. Keys: kind, name, id, status, amount, unit, concentration, sequence, freezer, shelf, box, well, locationNotes, expiry, notes, tags, links, vendor, catalog, lot, barcode, receivedAt, openedAt, owner, biosafety, storageTemp, freezeThawCount, plasmidPath, derivativeOf, initialAmount, reorderThresholdAmount, reorderThresholdPercent, reorderTargetAmount.",
+      },
+      customColumns: {
+        type: "array",
+        maxItems: 100,
+        items: INVENTORY_CUSTOM_IMPORT_COLUMN_SCHEMA,
+        description: "Optional spreadsheet columns mapped to custom frontmatter properties. Explicit type defaults to text. Bound to the preview receipt.",
+      },
+      savedMappingId: {
+        type: "string",
+        minLength: 1,
+        description: "Optional saved import mapping preset ID from plugin settings; applied as defaults before explicit mapping and customColumns overrides.",
       },
       dryRun: { type: "boolean", description: "Preview without writing. Defaults to false." },
       overwrite: { type: "boolean", description: "Overwrite existing notes at the target paths. Defaults to false (collisions skipped)." },
@@ -1718,6 +1857,7 @@ registerOperation({
     "inventory_bulk_import (total/created/skipped/errors/dryRun) but never touches the vault.",
   httpMethod: "POST",
   requiresWrites: false,
+  validationMaxNodes: 500_000,
   inputSchema: {
     type: "object",
     properties: {
@@ -1725,7 +1865,18 @@ registerOperation({
       mapping: {
         type: "object",
         description:
-          "Optional explicit column mapping (header names) overriding auto-detection. Keys: kind, name, id, status, amount, unit, concentration, freezer, shelf, box, well, expiry, notes, tags, links, plasmidPath, derivativeOf.",
+          "Optional explicit column mapping (header names) overriding auto-detection. Keys: kind, name, id, status, amount, unit, concentration, sequence, freezer, shelf, box, well, locationNotes, expiry, notes, tags, links, vendor, catalog, lot, barcode, receivedAt, openedAt, owner, biosafety, storageTemp, freezeThawCount, plasmidPath, derivativeOf, initialAmount, reorderThresholdAmount, reorderThresholdPercent, reorderTargetAmount.",
+      },
+      customColumns: {
+        type: "array",
+        maxItems: 100,
+        items: INVENTORY_CUSTOM_IMPORT_COLUMN_SCHEMA,
+        description: "Optional spreadsheet columns mapped to custom frontmatter properties. Explicit type defaults to text.",
+      },
+      savedMappingId: {
+        type: "string",
+        minLength: 1,
+        description: "Optional saved import mapping preset ID from plugin settings; applied as defaults before explicit mapping and customColumns overrides.",
       },
       folder: { type: "string", description: "Folder used for the preview path. Defaults to \"Inventory\"." },
       now: { type: "integer", minimum: 0, description: "Optional reference epoch (ms) for createdAt. Defaults to Date.now()." },
@@ -2265,4 +2416,164 @@ registerOperation({
   },
   execute: async (input, app, context) => (await loadImplementation(OP_CANVAS_STRATEGY_EMIT)).execute(input, app, context),
   summarize: ({ input, result }) => implementations.get(OP_CANVAS_STRATEGY_EMIT)?.summarize?.({ input, result }),
+});
+
+registerOperation({
+  name: OP_INVENTORY_QUERY,
+  description:
+    "Query live vault inventory items with optional Saved View resolution, full-text search, scoped kind/status/location/restock filters, " +
+    "typed multi-pill filters, custom-column sorting, pagination, and JSON or CSV output. Private and unreadable stock notes are excluded before filtering or counting.",
+  httpMethod: "POST",
+  requiresWrites: false,
+  inputSchema: {
+    type: "object",
+    properties: {
+      viewId: { type: "string", minLength: 1, description: "Saved inventory view ID to apply as query defaults." },
+      viewName: { type: "string", minLength: 1, description: "Saved inventory view name (case-insensitive) to apply as query defaults." },
+      search: { type: "string", description: "Free-text search across name, id, location, tags, notes, and active custom keys." },
+      kind: { type: "string", enum: INVENTORY_SCOPE_KINDS, description: "Kind scope (or 'all')." },
+      status: { type: "string", enum: INVENTORY_SCOPE_STATUSES, description: "Status filter (or 'all')." },
+      location: { type: "string", description: "Location substring filter across freezer, shelf, box, well, and location notes." },
+      restockOnly: { type: "boolean", description: "When true, restrict results to low, depleted, or lost items." },
+      filters: {
+        type: "array",
+        maxItems: 32,
+        items: INVENTORY_FILTER_PILL_SCHEMA,
+        description: "Structured filter pills combined with logical AND.",
+      },
+      sortKey: { type: "string", description: "Sort column id (such as name, amount, expiry, or prop:<key>)." },
+      sortDirection: { type: "string", enum: ["asc", "desc"], description: "Sort direction. Defaults to asc." },
+      includeCustomProperties: {
+        anyOf: [
+          { type: "boolean" },
+          { type: "array", items: { type: "string", minLength: 1 } },
+        ],
+        description: "Include readable custom frontmatter properties on each returned item (true by default, false to omit, or an explicit list of keys).",
+      },
+      includeRevision: { type: "boolean", description: "When true, include each returned item's sha256 note revision. Defaults to false." },
+      page: { type: "integer", minimum: 1, description: "1-based page number. Defaults to 1." },
+      pageSize: { type: "integer", minimum: 1, maximum: 1000, description: "Page size (1..1000). Defaults to 200." },
+      format: { type: "string", enum: ["json", "csv"], description: "Output format. Defaults to json." },
+      csvMode: { type: "string", enum: ["current-view", "round-trip"], description: "CSV column mode when format='csv'. Defaults to current-view." },
+    },
+  },
+  execute: async (input, app, context) => (await loadImplementation(OP_INVENTORY_QUERY)).execute(input, app, context),
+  summarize: ({ input, result }) => implementations.get(OP_INVENTORY_QUERY)?.summarize?.({ input, result }),
+});
+
+registerOperation({
+  name: OP_INVENTORY_PROPERTIES_DISCOVER,
+  description:
+    "Profile built-in and custom frontmatter properties across live vault inventory items, returning completeness coverage, detected types, " +
+    "sample values, and top values for low-cardinality fields. Private and unreadable stock notes are excluded before counting or profiling.",
+  httpMethod: "POST",
+  requiresWrites: false,
+  inputSchema: {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: INVENTORY_SCOPE_KINDS, description: "Optional kind scope (or 'all')." },
+      status: { type: "string", enum: INVENTORY_SCOPE_STATUSES, description: "Optional status filter (or 'all')." },
+      location: { type: "string", description: "Optional location substring filter." },
+      search: { type: "string", description: "Optional free-text search filter." },
+      filters: {
+        type: "array",
+        maxItems: 32,
+        items: INVENTORY_FILTER_PILL_SCHEMA,
+        description: "Optional structured filter pills to scope property discovery.",
+      },
+      includeBuiltIns: { type: "boolean", description: "Include built-in inventory fields in the response. Defaults to true." },
+      topValuesLimit: { type: "integer", minimum: 1, maximum: 50, description: "Maximum top distinct values per low-cardinality field (1..50). Defaults to 10." },
+    },
+  },
+  execute: async (input, app, context) => (await loadImplementation(OP_INVENTORY_PROPERTIES_DISCOVER)).execute(input, app, context),
+  summarize: ({ input, result }) => implementations.get(OP_INVENTORY_PROPERTIES_DISCOVER)?.summarize?.({ input, result }),
+});
+
+registerOperation({
+  name: OP_INVENTORY_VIEWS_LIST,
+  description:
+    "List local saved inventory views and saved bulk-import mapping presets from MolBio plugin settings, returning views, importMappings, " +
+    "and the current settingsRevision required by inventory_view_save and inventory_view_delete.",
+  httpMethod: "POST",
+  requiresWrites: false,
+  inputSchema: {
+    type: "object",
+    properties: {},
+  },
+  execute: async (input, app, context) => (await loadImplementation(OP_INVENTORY_VIEWS_LIST)).execute(input, app, context),
+  summarize: ({ input, result }) => implementations.get(OP_INVENTORY_VIEWS_LIST)?.summarize?.({ input, result }),
+});
+
+registerOperation({
+  name: OP_INVENTORY_VIEW_SAVE,
+  description:
+    "Create, update, or rename a saved inventory view (or a saved bulk-import mapping preset when target='import-mapping') in MolBio plugin settings. " +
+    "Returns the saved entry, updated collection, created flag, and new settingsRevision. There is no separate preview receipt; " +
+    "pass expectedSettingsRevision from inventory_views_list (missing returns 428, stale returns 409).",
+  httpMethod: "POST",
+  requiresWrites: true,
+  writeIntentPolicy: "always",
+  inputSchema: {
+    type: "object",
+    properties: {
+      expectedSettingsRevision: { type: "string", minLength: 1, description: "Strong sha256 settingsRevision returned by inventory_views_list." },
+      target: { type: "string", enum: ["view", "import-mapping"], description: "Collection to update: 'view' (default) or 'import-mapping'." },
+      view: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Existing view id to update or rename, or an optional custom id for a new view." },
+          name: { type: "string", minLength: 1, description: "Display name for the saved view (1..80 characters)." },
+          search: { type: "string" },
+          kind: { type: "string", enum: INVENTORY_SCOPE_KINDS },
+          status: { type: "string", enum: INVENTORY_SCOPE_STATUSES },
+          location: { type: "string" },
+          restockOnly: { type: "boolean" },
+          filters: { type: "array", maxItems: 32, items: INVENTORY_FILTER_PILL_SCHEMA },
+          sortKey: { type: "string" },
+          sortDirection: { type: "string", enum: ["asc", "desc"] },
+          columnConfig: INVENTORY_COLUMN_CONFIG_SCHEMA,
+        },
+        required: ["name"],
+        description: "Saved view definition when target is 'view' (default).",
+      },
+      renameOnly: { type: "boolean", description: "When true with target='view' and view.id, rename the view without changing its filters or columns." },
+      importMapping: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Existing mapping preset id to update, or an optional custom id for a new preset." },
+          name: { type: "string", minLength: 1, description: "Display name for the mapping preset (1..80 characters)." },
+          mapping: { type: "object", additionalProperties: { type: "string" }, description: "Built-in field-to-header mapping overrides." },
+          customColumns: { type: "array", maxItems: 100, items: INVENTORY_CUSTOM_IMPORT_COLUMN_SCHEMA },
+          unknownKindsAsOther: { type: "boolean" },
+        },
+        required: ["name"],
+        description: "Saved import mapping preset definition when target is 'import-mapping'.",
+      },
+    },
+  },
+  execute: async (input, app, context) => (await loadImplementation(OP_INVENTORY_VIEW_SAVE)).execute(input, app, context),
+  summarize: ({ input, result }) => implementations.get(OP_INVENTORY_VIEW_SAVE)?.summarize?.({ input, result }),
+});
+
+registerOperation({
+  name: OP_INVENTORY_VIEW_DELETE,
+  description:
+    "Delete a saved inventory view (or a saved bulk-import mapping preset when target='import-mapping') by id or name, or clear all visible entries with resetAll:true. " +
+    "Returns deletedId, deletedName, remainingCount, and new settingsRevision. There is no separate preview receipt; " +
+    "pass expectedSettingsRevision from inventory_views_list (missing returns 428, stale returns 409).",
+  httpMethod: "POST",
+  requiresWrites: true,
+  writeIntentPolicy: "always",
+  inputSchema: {
+    type: "object",
+    properties: {
+      expectedSettingsRevision: { type: "string", minLength: 1, description: "Strong sha256 settingsRevision returned by inventory_views_list." },
+      target: { type: "string", enum: ["view", "import-mapping"], description: "Collection to update: 'view' (default) or 'import-mapping'." },
+      id: { type: "string", minLength: 1, description: "Saved view or import mapping id to delete." },
+      name: { type: "string", minLength: 1, description: "Saved view or import mapping name (case-insensitive) to delete." },
+      resetAll: { type: "boolean", description: "When true, remove all visible entries in the selected collection." },
+    },
+  },
+  execute: async (input, app, context) => (await loadImplementation(OP_INVENTORY_VIEW_DELETE)).execute(input, app, context),
+  summarize: ({ input, result }) => implementations.get(OP_INVENTORY_VIEW_DELETE)?.summarize?.({ input, result }),
 });

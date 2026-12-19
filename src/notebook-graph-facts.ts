@@ -22,7 +22,11 @@ import { loadSangerReviewEvidenceHashes, sangerReferenceFingerprints } from "./v
 import type { App, TAbstractFile, TFile } from "obsidian";
 import type { VaultFactsPerFileCache } from "./vault-facts-per-file-cache";
 import type { NotebookGraphLink, NotebookNoteFact } from "./notebook-graph";
-import { extractLineageParentsFromBody, extractLineageParentAssertions } from "./plasmid/lineage-canvas";
+import {
+  expandResolvableLineageParentReference,
+  extractLineageParentAssertions,
+  extractLineageParentReferences,
+} from "./plasmid/lineage-canvas";
 import {
   PARENT_KEYS,
   SOURCE_KEYS,
@@ -327,7 +331,7 @@ export function collectNotebookFacts(app: App, input: CollectFactsInput, include
     // callers intentionally pass every Markdown path (for example the
     // Visualize hub), while others pre-filter candidates; neither should be
     // able to promote an incomplete repair stub into active graph facts.
-    if (isRepairStubFrontmatter(fm) || (fm?.["molbio-msa-review-evidence-hash"]
+    if (isRepairStubFrontmatter(fm) || (hasMsaReviewEvidenceHash(fm)
       && isRepairStubFrontmatter(cache?.frontmatter))) continue;
     const cacheTags = (cache?.tags as { tag: string }[] | undefined) ?? undefined;
 
@@ -355,13 +359,20 @@ export function collectNotebookFacts(app: App, input: CollectFactsInput, include
       ? frontmatterParents
       : [];
     const sourceContent = input.contentByPath?.get(path);
-    const lineageParentReferences = extractLineageParentsFromBody([], fm, sourceContent ?? "");
+    const lineageParentReferences = extractLineageParentReferences({
+      path,
+      frontmatter: fm ?? undefined,
+      content: sourceContent ?? "",
+    });
     const lineageParentResolution = resolveLineageParents(lineageParentReferences, path, lookup);
     const lineageParents = lineageParentResolution.links;
     const parentAssertions = extractLineageParentAssertions({ path, frontmatter: fm ?? undefined, content: sourceContent ?? "" });
     for (const link of lineageParents) {
       // Body-link parents have no asserting key; leave the field absent rather than undefined.
-      const frontmatterKey = parentAssertions.find((assertion) => lookup.resolvePath(assertion.reference) === link.path)?.frontmatterKey;
+      const frontmatterKey = parentAssertions.find((assertion) =>
+        expandResolvableLineageParentReference(assertion.reference, (ref) => lookup.resolvePath(ref))
+          .some((candidate) => lookup.resolvePath(candidate) === link.path),
+      )?.frontmatterKey;
       if (frontmatterKey) link.frontmatterKey = frontmatterKey;
     }
     const lineageParentPaths = new Set(lineageParents.map((parent) => parent.path));
@@ -411,7 +422,10 @@ export function collectNotebookFacts(app: App, input: CollectFactsInput, include
     };
     const verifications = uniqueGraphLinks(resolveLinks(fm, VERIFICATIONS_KEYS, lookup, "verification"))
       .filter((link) => currentReview(link.path, path));
-    const builtAgainst = uniqueGraphLinks(resolveLinks(fm, BUILT_AGAINST_KEYS, lookup, "verification"))
+    const secondaryBuiltAgainstKeys = fm
+      ? Object.keys(fm).filter((key) => /^molbio-msa-review-block-\d+-reference-path$/.test(key)).sort()
+      : [];
+    const builtAgainst = uniqueGraphLinks(resolveLinks(fm, [...BUILT_AGAINST_KEYS, ...secondaryBuiltAgainstKeys], lookup, "verification"))
       .filter((link) => currentReview(path, link.path));
     const bodyLinks = collectBodyLinks(
       app,
@@ -503,16 +517,42 @@ function collectBodyLinks(
   return out;
 }
 
+function hasMsaReviewEvidenceHash(fm: Record<string, unknown> | null | undefined): boolean {
+  if (!fm) return false;
+  const top = fm["molbio-msa-review-evidence-hash"];
+  if (typeof top === "string" ? top.trim().length > 0 : Boolean(top)) return true;
+  return Object.keys(fm).some((key) => {
+    if (!/^molbio-msa-review-block-\d+-evidence-hash$/.test(key)) return false;
+    const value = fm[key];
+    return typeof value === "string" ? value.trim().length > 0 : Boolean(value);
+  });
+}
+
 function resolveLineageParents(
   parents: readonly string[],
   fromPath: string,
   lookup: PathLookup,
 ): { links: NotebookGraphLink[]; warnings: string[] } {
   const warnings: string[] = [];
-  const links = parents.flatMap((parent) => {
+  const seenWarnings = new Set<string>();
+  const wikiProtected = new Set(
+    parents
+      .filter((parent) => parent.includes("[["))
+      .map((parent) => cleanVaultPathReference(parent).toLowerCase()),
+  );
+  const expanded = parents.flatMap((parent) =>
+    wikiProtected.has(cleanVaultPathReference(parent).toLowerCase())
+      ? [parent]
+      : expandResolvableLineageParentReference(parent, (ref) => lookup.resolvePath(ref)),
+  );
+  const links = expanded.flatMap((parent) => {
     const resolution = lookup.resolvePath(parent);
     if (resolution === "ambiguous") {
-      warnings.push(`Ambiguous lineage parent ${parent} in ${fromPath}; use a vault path.`);
+      const warning = `Ambiguous lineage parent ${parent} in ${fromPath}; use a vault path.`;
+      if (!seenWarnings.has(warning)) {
+        seenWarnings.add(warning);
+        warnings.push(warning);
+      }
       return [];
     }
     if (resolution === "unresolved") {
@@ -555,7 +595,7 @@ function resolveSourceLinks(
   const out: NotebookGraphLink[] = [];
   for (const key of keys) {
     const value = fm[key];
-    for (const candidate of toSourceCandidates(value)) {
+    for (const candidate of toSourceCandidates(value, lookup)) {
       const link = oneLinkFromCandidate(candidate, lookup);
       if (link) {
         out.push({ ...link, frontmatterKey: key });
@@ -568,13 +608,20 @@ function resolveSourceLinks(
   return out;
 }
 
-function toSourceCandidates(value: unknown): string[] {
+function toSourceCandidates(value: unknown, lookup: PathLookup): string[] {
   if (value == null) return [];
   if (typeof value === "string") {
-    return value.split(/[,;\n]+/).map((part) => part.trim()).filter(Boolean);
+    const trimmed = value.trim();
+    const isSingleLink = trimmed.includes("[[")
+      ? /^\[\[[^[\]]+\]\]$/.test(trimmed)
+      : !trimmed.includes("|") && !/#[^]*[,;\n]/.test(trimmed);
+    if (trimmed && isSingleLink && lookup.resolvePath(stripWikiBrackets(trimmed)) !== "unresolved") {
+      return [trimmed];
+    }
+    return splitLinkList(value).map((part) => part.trim()).filter(Boolean);
   }
   if (Array.isArray(value)) {
-    return value.flatMap((entry) => toSourceCandidates(entry));
+    return value.flatMap((entry) => toSourceCandidates(entry, lookup));
   }
   if (typeof value === "object") {
     const raw = value as Record<string, unknown>;
@@ -633,11 +680,57 @@ function resolveLinks(
   return out;
 }
 
+function hasMatchingWikiClose(value: string, openIndex: number): boolean {
+  const closeIndex = value.indexOf("]]", openIndex + 2);
+  if (closeIndex < 0) return false;
+  const nextOpenIndex = value.indexOf("[[", openIndex + 2);
+  return nextOpenIndex < 0 || closeIndex < nextOpenIndex;
+}
+
+function splitLinkList(value: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let inWiki = false;
+  for (let i = 0; i < value.length; i++) {
+    if (!inWiki && value[i] === "[" && value[i + 1] === "[" && hasMatchingWikiClose(value, i)) {
+      if (current.trim().endsWith("]]")) {
+        out.push(current.trim());
+        current = "";
+      }
+      inWiki = true;
+      current += "[[";
+      i++;
+      continue;
+    }
+    if (inWiki && value[i] === "]" && value[i + 1] === "]") {
+      inWiki = false;
+      current += "]]";
+      i++;
+      continue;
+    }
+    if (!inWiki && (value[i] === "," || value[i] === ";" || value[i] === "\n")) {
+      if (current.trim()) out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += value[i];
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
 function toLinks(value: unknown, lookup: PathLookup, kind?: string): NotebookGraphLink[] {
   if (value == null) return [];
   if (typeof value === "string") {
-    return value
-      .split(/[,;\n]+/)
+    const trimmed = value.trim();
+    const isSingleLink = trimmed.includes("[[")
+      ? /^\[\[[^[\]]+\]\]$/.test(trimmed)
+      : !trimmed.includes("|") && !/#[^]*[,;\n]/.test(trimmed);
+    if (trimmed && isSingleLink && lookup.resolvePath(stripWikiBrackets(trimmed)) !== "unresolved") {
+      const exact = objectishLink(trimmed, lookup, kind);
+      return exact ? [exact] : [];
+    }
+    return splitLinkList(value)
       .map((part) => objectishLink(part, lookup, kind))
       .filter((link): link is NotebookGraphLink => link !== null);
   }

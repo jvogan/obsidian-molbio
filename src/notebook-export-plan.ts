@@ -1,3 +1,4 @@
+import { hasInlinePrivateTagInMarkdown } from "../addons/gbrain/src/notebook-privacy.mjs";
 import { PrivateTraceDigests, PRIVATE_TRACE_COPY_OMISSION } from "./private-trace-digests";
 import { stripPublicFragmentEvidence } from "../addons/gbrain/src/fragment-evidence-privacy.mjs";
 /**
@@ -3056,10 +3057,6 @@ function isPrivateNoteFact(note: NotebookExportNoteFact): boolean {
  * bytes and choose the less restrictive interpretation.
  */
 function isPrivateCapturedNoteSource(note: NotebookExportNoteFact): boolean {
-  if (note.frontmatterRevision && note.frontmatterRevision === note.revision) {
-    if (!note.frontmatterPresent && !note.frontmatter) return false;
-    return !note.frontmatter || isResearchFrontmatterPrivate(note.frontmatter);
-  }
   let source: string | undefined;
   if (note.bytes != null) {
     try {
@@ -3073,6 +3070,11 @@ function isPrivateCapturedNoteSource(note: NotebookExportNoteFact): boolean {
     }
   } else if (typeof note.content === "string") {
     source = note.content;
+  }
+  if (source && hasInlinePrivateTagInMarkdown(source)) return true;
+  if (note.frontmatterRevision && note.frontmatterRevision === note.revision) {
+    if (!note.frontmatterPresent && !note.frontmatter) return false;
+    return !note.frontmatter || isResearchFrontmatterPrivate(note.frontmatter);
   }
   if (source === undefined) return false;
   const captured = parseSourceFrontmatter(source);

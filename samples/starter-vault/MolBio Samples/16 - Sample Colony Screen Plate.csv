@@ -1,0 +1,8 @@
+well,sampleId,inventoryId,constructPath,tracePath,status,barcode,notes
+A1,pUC19-wt,,pUC19.md,MolBio Samples/13 - pUC19 M13rev Forward.ab1,complete,SMP-A01,Control miniprep with synthetic MCS trace
+A2,pET28a-vec,,MolBio Samples/01 - pET28a Expression Vector.md,,complete,SMP-A02,Backbone template
+A3,pBR322-ref,,MolBio Samples/02 - pBR322.md,,loaded,SMP-A03,Reference vector
+B1,pET28a-EGFP-c1,,MolBio Samples/11 - pET28a-EGFP.md,,complete,SMP-B01,Colony 1 GFP+ candidate
+B2,pET28a-EGFP-c2,,MolBio Samples/11 - pET28a-EGFP.md,,running,SMP-B02,Colony 2 Sanger queued
+B3,pET28a-EGFP-c3,,MolBio Samples/11 - pET28a-EGFP.md,,planned,SMP-B03,Backup colony
+H12,NTC-water,,,,empty,,No-template control

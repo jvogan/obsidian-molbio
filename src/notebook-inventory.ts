@@ -25,7 +25,17 @@ import {
 import { isRepairStubFrontmatter } from "./notebook-repair-policy";
 import { isAlias, isMap, isScalar, isSeq, parseDocument } from "./plasmid/yaml-browser";
 import { sanitizeVaultSegment } from "./vault-names";
-import { applyCloningNoteMetadataUpdates, readStoredCloningNoteMetadata, readStoredInventoryTimestampDisplay, writeCloningNoteMetadata } from "./cloning-note-metadata";
+import {
+  applyCloningNoteMetadataUpdates,
+  CLONING_PROVENANCE_KEYS,
+  readStoredCloningNoteMetadata,
+  readStoredInventoryTimestampDisplay,
+  writeCloningNoteMetadata,
+} from "./cloning-note-metadata";
+import {
+  RESEARCH_PRIVACY_FRONTMATTER_KEYS,
+  normalizeResearchFrontmatterKey,
+} from "../addons/gbrain/src/notebook-privacy.mjs";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
 import { localDateTime } from "./util/local-date.ts";
 
@@ -277,75 +287,285 @@ export interface InventoryIndexResult {
 }
 
 type InventoryCandidate = InventoryIndexInput["candidates"][number];
+interface InventoryIndexAux {
+  byPath: Map<string, InventoryItem>;
+  resolutionKeyByPath: Map<string, string>;
+  byNormalizedId: Map<string, Set<string>>;
+}
 const inventoryKnownStocks = new WeakMap<InventoryIndexResult, Pick<InventoryIndexInput, "knownStock" | "member">>();
 const inventoryIndexCandidates = new WeakMap<InventoryIndexResult, Map<string, InventoryCandidate>>();
+const inventoryIndexAux = new WeakMap<InventoryIndexResult, InventoryIndexAux>();
+
+/** Return the frontmatter snapshot captured for one indexed inventory path, or null. */
+export function getInventoryIndexFrontmatter(
+  index: InventoryIndexResult,
+  path: string,
+): Readonly<Record<string, unknown>> | null {
+  const fm = inventoryIndexCandidates.get(index)?.get(path)?.frontmatter;
+  return isInventoryFrontmatter(fm) ? fm : null;
+}
+
+/** O(1) check whether a vault path is tracked in this inventory index snapshot. */
+export function hasInventoryIndexPath(
+  index: InventoryIndexResult,
+  path: string,
+): boolean {
+  const candidates = inventoryIndexCandidates.get(index);
+  if (candidates) return candidates.has(path);
+  return index.identityResolutions.some((entry) => entry.path === path);
+}
+
+function comparePathCodeUnit(a: { path: string }, b: { path: string }): number {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+function compareItemCodeUnit(a: InventoryItem, b: InventoryItem): number {
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function candidateResolutionKey(candidate: InventoryCandidate | undefined): string | null {
+  if (!candidate || typeof candidate.path !== "string") return null;
+  const path = candidate.path.trim();
+  if (!path || !isSafeInventoryNotePath(path) || isInventoryReservedNamespacePath(path)) return null;
+  const fm = isInventoryFrontmatter(candidate.frontmatter) ? candidate.frontmatter : {};
+  const parsedId = parseIdWithState(fm, path);
+  if (isRepairStubFrontmatter(fm)) return normalizedIdentity(parsedId.id);
+  return parsedId.hasStableId ? normalizedIdentity(parsedId.id) : `missing:${path}`;
+}
+
+function getInventoryIndexAux(index: InventoryIndexResult): InventoryIndexAux {
+  const cached = inventoryIndexAux.get(index);
+  if (cached) return cached;
+  const byPath = new Map<string, InventoryItem>();
+  for (let i = 0; i < index.items.length; i++) {
+    const item = index.items[i];
+    byPath.set(item.path, item);
+  }
+  const resolutionKeyByPath = new Map<string, string>();
+  const byNormalizedId = new Map<string, Set<string>>();
+  for (let i = 0; i < index.identityResolutions.length; i++) {
+    const entry = index.identityResolutions[i];
+    const key = entry.state === "missing" ? `missing:${entry.path}` : normalizedIdentity(entry.id);
+    resolutionKeyByPath.set(entry.path, key);
+    let paths = byNormalizedId.get(key);
+    if (!paths) {
+      paths = new Set<string>();
+      byNormalizedId.set(key, paths);
+    }
+    paths.add(entry.path);
+  }
+  const aux: InventoryIndexAux = { byPath, resolutionKeyByPath, byNormalizedId };
+  inventoryIndexAux.set(index, aux);
+  return aux;
+}
+
+function mergeFilteredSorted<T extends { path: string }>(
+  existing: readonly T[],
+  removedPaths: ReadonlySet<string>,
+  addedSorted: readonly T[],
+  compare: (a: T, b: T) => number,
+): T[] {
+  const out: T[] = [];
+  let i = 0;
+  let j = 0;
+  const n = existing.length;
+  const m = addedSorted.length;
+  while (i < n && j < m) {
+    const left = existing[i];
+    if (removedPaths.has(left.path)) {
+      i++;
+      continue;
+    }
+    const right = addedSorted[j];
+    if (compare(left, right) <= 0) {
+      out.push(left);
+      i++;
+    } else {
+      out.push(right);
+      j++;
+    }
+  }
+  while (i < n) {
+    const left = existing[i++];
+    if (!removedPaths.has(left.path)) out.push(left);
+  }
+  while (j < m) {
+    out.push(addedSorted[j++]);
+  }
+  return out;
+}
+
+/** Apply a batch of path additions, updates, and deletions in one index transition. */
+export function updateInventoryIndexPaths(
+  index: InventoryIndexResult,
+  updates: ReadonlyMap<string, Record<string, unknown> | null>,
+  now: Date | number = Date.now(),
+): InventoryIndexResult {
+  const previous = inventoryIndexCandidates.get(index);
+  if (!previous) throw new Error("Inventory index has no candidate snapshot");
+  if (updates.size === 0) return index;
+
+  const nowMs = now instanceof Date
+    ? (Number.isFinite(now.getTime()) ? now.getTime() : Date.now())
+    : (typeof now === "number" && Number.isFinite(now) ? now : Date.now());
+  const candidates = new Map(previous);
+  const aux = getInventoryIndexAux(index);
+  const affectedPaths = new Set<string>();
+  const affectedKeys = new Set<string>();
+
+  for (const [rawPath, frontmatter] of updates) {
+    const path = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!path) continue;
+    affectedPaths.add(path);
+    const oldKey = aux.resolutionKeyByPath.get(path) ?? candidateResolutionKey(previous.get(path));
+    if (oldKey !== null) affectedKeys.add(oldKey);
+    if (frontmatter && isSafeInventoryNotePath(path) && !isInventoryReservedNamespacePath(path)) {
+      const nextCandidate: InventoryCandidate = { path, frontmatter };
+      candidates.set(path, nextCandidate);
+      const newKey = candidateResolutionKey(nextCandidate);
+      if (newKey !== null) affectedKeys.add(newKey);
+    } else {
+      candidates.delete(path);
+    }
+  }
+
+  if (affectedPaths.size === 0) return index;
+
+  for (const key of affectedKeys) {
+    const groupPaths = aux.byNormalizedId.get(key);
+    if (groupPaths) {
+      for (const candidatePath of groupPaths) affectedPaths.add(candidatePath);
+    }
+  }
+
+  const before: InventoryCandidate[] = [];
+  const after: InventoryCandidate[] = [];
+  for (const candidatePath of affectedPaths) {
+    const prev = previous.get(candidatePath);
+    if (prev) before.push(prev);
+    const curr = candidates.get(candidatePath);
+    if (curr) after.push(curr);
+  }
+
+  const knownStock = inventoryKnownStocks.get(index);
+  const oldGroup = before.length > 0
+    ? buildInventoryIndex({ candidates: before, now: nowMs, ...knownStock })
+    : null;
+  const newGroup = after.length > 0
+    ? buildInventoryIndex({ candidates: after, now: nowMs, ...knownStock })
+    : null;
+
+  const items = mergeFilteredSorted(index.items, affectedPaths, newGroup?.items ?? [], compareItemCodeUnit);
+  const countsByKind = { ...index.countsByKind };
+  const countsByStatus = { ...index.countsByStatus };
+  for (const item of oldGroup?.items ?? []) {
+    countsByKind[item.kind]--;
+    countsByStatus[item.status]--;
+  }
+  for (const item of newGroup?.items ?? []) {
+    countsByKind[item.kind]++;
+    countsByStatus[item.status]++;
+  }
+
+  let warnings: string[];
+  if ((oldGroup?.warnings.length ?? 0) === 0 && (newGroup?.warnings.length ?? 0) === 0) {
+    warnings = index.warnings.slice();
+  } else {
+    const removeCounts = new Map<string, number>();
+    for (const warning of oldGroup?.warnings ?? []) {
+      removeCounts.set(warning, (removeCounts.get(warning) ?? 0) + 1);
+    }
+    warnings = [];
+    for (const warning of index.warnings) {
+      const remaining = removeCounts.get(warning) ?? 0;
+      if (remaining > 0) {
+        removeCounts.set(warning, remaining - 1);
+        continue;
+      }
+      warnings.push(warning);
+    }
+    for (const warning of newGroup?.warnings ?? []) warnings.push(warning);
+    warnings.sort();
+  }
+
+  const next: InventoryIndexResult = {
+    items,
+    countsByKind,
+    countsByStatus,
+    needsRestock: mergeFilteredSorted(index.needsRestock, affectedPaths, newGroup?.needsRestock ?? [], comparePathCodeUnit),
+    expired: mergeFilteredSorted(index.expired, affectedPaths, newGroup?.expired ?? [], comparePathCodeUnit),
+    identityResolutions: mergeFilteredSorted(
+      index.identityResolutions,
+      affectedPaths,
+      newGroup?.identityResolutions ?? [],
+      comparePathCodeUnit,
+    ),
+    quarantined: mergeFilteredSorted(
+      index.quarantined,
+      affectedPaths,
+      newGroup?.quarantined ?? [],
+      comparePathCodeUnit,
+    ),
+    warnings,
+  };
+
+  // Copy-on-write auxiliary maps so the previous index snapshot remains immutable.
+  const nextByPath = new Map(aux.byPath);
+  const nextResolutionKeyByPath = new Map(aux.resolutionKeyByPath);
+  const nextByNormalizedId = new Map(aux.byNormalizedId);
+  const detachedSets = new Set<string>();
+  const mutableSetFor = (key: string): Set<string> => {
+    let set = nextByNormalizedId.get(key);
+    if (!set) {
+      set = new Set<string>();
+      nextByNormalizedId.set(key, set);
+      detachedSets.add(key);
+    } else if (!detachedSets.has(key)) {
+      set = new Set(set);
+      nextByNormalizedId.set(key, set);
+      detachedSets.add(key);
+    }
+    return set;
+  };
+
+  for (const candidatePath of affectedPaths) {
+    nextByPath.delete(candidatePath);
+    const prevKey = nextResolutionKeyByPath.get(candidatePath);
+    if (prevKey !== undefined) {
+      nextResolutionKeyByPath.delete(candidatePath);
+      const set = mutableSetFor(prevKey);
+      set.delete(candidatePath);
+      if (set.size === 0) nextByNormalizedId.delete(prevKey);
+    }
+  }
+  for (const item of newGroup?.items ?? []) {
+    nextByPath.set(item.path, item);
+  }
+  for (const entry of newGroup?.identityResolutions ?? []) {
+    const key = entry.state === "missing" ? `missing:${entry.path}` : normalizedIdentity(entry.id);
+    nextResolutionKeyByPath.set(entry.path, key);
+    mutableSetFor(key).add(entry.path);
+  }
+
+  inventoryIndexCandidates.set(next, candidates);
+  inventoryIndexAux.set(next, {
+    byPath: nextByPath,
+    resolutionKeyByPath: nextResolutionKeyByPath,
+    byNormalizedId: nextByNormalizedId,
+  });
+  if (knownStock) inventoryKnownStocks.set(next, knownStock);
+  return next;
+}
 
 /** Replace one candidate without reparsing unrelated inventory notes. */
 export function updateInventoryIndexPath(
   index: InventoryIndexResult,
   path: string,
   frontmatter: Record<string, unknown> | null,
-  now = Date.now(),
+  now: number | Date = Date.now(),
 ): InventoryIndexResult {
-  const previous = inventoryIndexCandidates.get(index);
-  if (!previous) throw new Error("Inventory index has no candidate snapshot");
-  const candidates = new Map(previous);
-  const oldCandidate = candidates.get(path);
-  const identity = (candidate: InventoryCandidate | undefined): string | null => {
-    if (!candidate) return null;
-    const resolution = buildInventoryIndex({ candidates: [candidate], now }).identityResolutions[0];
-    return resolution?.state === "missing" ? `missing:${path}` : resolution ? normalizedIdentity(resolution.id) : null;
-  };
-  const oldId = identity(oldCandidate);
-  if (frontmatter && isSafeInventoryNotePath(path) && !isInventoryReservedNamespacePath(path)) {
-    candidates.set(path, { path, frontmatter });
-  } else {
-    candidates.delete(path);
-  }
-  const knownStock = inventoryKnownStocks.get(index);
-  const newId = identity(candidates.get(path));
-  const affectedIds = new Set([oldId, newId].filter((id): id is string => id !== null));
-  const affectedPaths = new Set([path]);
-  for (const resolution of index.identityResolutions) {
-    const key = resolution.state === "missing" ? `missing:${resolution.path}` : normalizedIdentity(resolution.id);
-    if (affectedIds.has(key)) affectedPaths.add(resolution.path);
-  }
-  const before = [...affectedPaths].map((candidatePath) => previous.get(candidatePath))
-    .filter((candidate): candidate is InventoryCandidate => candidate !== undefined);
-  const after = [...affectedPaths].map((candidatePath) => candidates.get(candidatePath))
-    .filter((candidate): candidate is InventoryCandidate => candidate !== undefined);
-  const oldGroup = buildInventoryIndex({ candidates: before, now, ...knownStock });
-  const newGroup = buildInventoryIndex({ candidates: after, now, ...knownStock });
-  const items = index.items.filter((item) => !affectedPaths.has(item.path)).concat(newGroup.items);
-  items.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  const countsByKind = { ...index.countsByKind };
-  const countsByStatus = { ...index.countsByStatus };
-  for (const item of oldGroup.items) {
-    countsByKind[item.kind]--;
-    countsByStatus[item.status]--;
-  }
-  for (const item of newGroup.items) {
-    countsByKind[item.kind]++;
-    countsByStatus[item.status]++;
-  }
-  const next: InventoryIndexResult = {
-    items,
-    countsByKind,
-    countsByStatus,
-    needsRestock: index.needsRestock.filter((item) => !affectedPaths.has(item.path))
-      .concat(newGroup.needsRestock).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
-    expired: index.expired.filter((item) => !affectedPaths.has(item.path))
-      .concat(newGroup.expired).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
-    identityResolutions: index.identityResolutions.filter((entry) => !affectedPaths.has(entry.path))
-      .concat(newGroup.identityResolutions).sort((a, b) => a.path.localeCompare(b.path)),
-    quarantined: index.quarantined.filter((entry) => !affectedPaths.has(entry.path))
-      .concat(newGroup.quarantined).sort((a, b) => a.path.localeCompare(b.path)),
-    warnings: index.warnings.filter((warning) => !oldGroup.warnings.includes(warning))
-      .concat(newGroup.warnings).sort(),
-  };
-  inventoryIndexCandidates.set(next, candidates);
-  if (knownStock) inventoryKnownStocks.set(next, knownStock);
-  return next;
+  return updateInventoryIndexPaths(index, new Map([[path, frontmatter]]), now);
 }
 
 export type InventoryIdentityState = "unique" | "missing" | "duplicate" | "repair-stub";
@@ -370,6 +590,10 @@ export interface InventoryQuarantinedRecord {
   reason: string;
 }
 
+export type InventoryCustomPropertyScalar = string | number | boolean;
+export type InventoryCustomPropertyValue = InventoryCustomPropertyScalar | readonly string[];
+export type InventoryCustomPropertiesPatch = Record<string, InventoryCustomPropertyValue | null>;
+
 /** A mutation patch accepts null to explicitly remove an optional field. */
 export type InventoryItemMutationPatch = {
   [K in keyof InventoryItem]?: InventoryItem[K] | null;
@@ -384,6 +608,8 @@ export interface InventoryMarkdownMutationOptions {
   preservePlasmidLink?: boolean;
   /** Replay version-1 box journals written before location edits preserved metadata. Recovery only. */
   legacyLocationMetadataMigration?: boolean;
+  /** Validated custom frontmatter properties to set or remove (`null` deletes). */
+  customProperties?: InventoryCustomPropertiesPatch;
 }
 
 export interface InventoryMarkdownMutationResult {
@@ -504,6 +730,7 @@ export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexR
   const candidates = input && isInventoryList(input.candidates) ? input.candidates : [];
   const now = typeof input?.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
   const seenPaths = new Set<string>();
+  const candidateSnapshot = new Map<string, InventoryCandidate>();
   const seenIds = new Map<string, string[]>();
 
   for (const candidate of candidates) {
@@ -530,6 +757,7 @@ export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexR
       continue;
     }
     seenPaths.add(path);
+    candidateSnapshot.set(path, candidate.path === path ? candidate : { path, frontmatter: candidate.frontmatter });
 
     const fm = isInventoryFrontmatter(candidate.frontmatter) ? candidate.frontmatter : {};
 
@@ -749,14 +977,12 @@ export function buildInventoryIndex(input: InventoryIndexInput): InventoryIndexR
     countsByStatus,
     needsRestock,
     expired,
-    identityResolutions: identityResolutions.sort((a, b) => a.path.localeCompare(b.path)),
-    quarantined: quarantined.sort((a, b) => a.path.localeCompare(b.path)),
+    identityResolutions: identityResolutions.sort(comparePathCodeUnit),
+    quarantined: quarantined.sort(comparePathCodeUnit),
     warnings: warnings.sort(),
   };
   if (typeof input.knownStock === "function") inventoryKnownStocks.set(result, { knownStock: input.knownStock, member: input.member });
-  inventoryIndexCandidates.set(result, new Map(candidates
-    .filter((candidate): candidate is InventoryCandidate => Boolean(candidate && typeof candidate.path === "string" && candidate.path.trim()))
-    .map((candidate) => [candidate.path, candidate])));
+  inventoryIndexCandidates.set(result, candidateSnapshot);
   return result;
 }
 
@@ -1110,8 +1336,8 @@ function quantityLiteral(value: unknown): string | undefined {
 }
 
 function hasFieldWithInvalidNumber(fm: Record<string, unknown>, keys: ReadonlyArray<string>): boolean {
-  for (const key of keys) {
-    if (!Object.prototype.hasOwnProperty.call(fm, key)) continue;
+  const matched = findFrontmatterKeys(fm, keys);
+  for (const key of matched) {
     const raw = fm[key];
     if (typeof raw === "number") return !Number.isFinite(raw);
     if (typeof raw === "string" && raw.trim()) return !Number.isFinite(Number(raw));
@@ -1121,8 +1347,8 @@ function hasFieldWithInvalidNumber(fm: Record<string, unknown>, keys: ReadonlyAr
 }
 
 function hasFieldWithInvalidNonNegativeInteger(fm: Record<string, unknown>, keys: ReadonlyArray<string>): boolean {
-  for (const key of keys) {
-    if (!Object.prototype.hasOwnProperty.call(fm, key)) continue;
+  const matched = findFrontmatterKeys(fm, keys);
+  for (const key of matched) {
     const raw = fm[key];
     const value = typeof raw === "number"
       ? raw
@@ -1143,7 +1369,13 @@ function hasFieldWithInvalidNonNegativeInteger(fm: Record<string, unknown>, keys
  * responsible for writing the file; this helper just produces the textual
  * payload (frontmatter + a body summary). Pure — no fs, no Obsidian.
  */
-export function buildInventoryItemMarkdown(item: InventoryItem, options: { preservePlasmidLink?: boolean } = {}): string {
+export function buildInventoryItemMarkdown(
+  item: InventoryItem,
+  options: {
+    preservePlasmidLink?: boolean;
+    customProperties?: Readonly<Record<string, InventoryCustomPropertyValue>>;
+  } = {},
+): string {
   const lines: string[] = [];
   lines.push("---");
   lines.push("molbio-kind: inventory");
@@ -1194,6 +1426,20 @@ export function buildInventoryItemMarkdown(item: InventoryItem, options: { prese
       lines.push(`  - ${yamlString(tag)}`);
     }
   }
+  const normalizedCustom = normalizeInventoryCustomPropertiesInput(options.customProperties);
+  if (normalizedCustom) {
+    for (const [key, value] of Object.entries(normalizedCustom)) {
+      if (value === null) continue;
+      if (Array.isArray(value)) {
+        lines.push(`${key}:`);
+        for (const entry of value) {
+          lines.push(`  - ${yamlString(entry)}`);
+        }
+      } else {
+        lines.push(`${key}: ${formatCustomYamlScalar(value)}`);
+      }
+    }
+  }
   // The body holds only the hidden metadata block below: the note's title and
   // item card already show the name, so no heading repeats it.
   lines.push("---");
@@ -1210,7 +1456,7 @@ export function buildInventoryItemMarkdown(item: InventoryItem, options: { prese
     timestampDisplays.updatedAt = inventoryLocalTimestamp(item.updatedAt);
   }
   const output = writeCloningNoteMetadata(markdown, machineTimestamps);
-  assertInventoryWriteReadback(output, item);
+  assertInventoryWriteReadback(output, item, normalizedCustom);
   return output;
 }
 
@@ -1263,6 +1509,7 @@ export function mutateInventoryItemMarkdown(
   if (typeof source !== "string") throw new Error("source is required");
   if (!existing || typeof existing !== "object") throw new Error("existing inventory item is required");
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("patch is required");
+  assertAllowedInventoryMutationPatch(patch);
   const beforeRevision = computeVaultRevision(source);
   const expected = options.expectedRevision === undefined
     ? undefined
@@ -1291,14 +1538,34 @@ export function mutateInventoryItemMarkdown(
     );
   }
 
+  const normalizedCustom = normalizeInventoryCustomPropertiesInput(options.customProperties);
+  const beforeFm = normalizedCustom ? parseInventoryFrontmatterMarkdown(source, existing.path) : null;
   const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
   const merged = mergeInventoryMutation(current, patch, now);
   const validation = validateInventoryItem(merged);
   if (!validation.ok) throw new Error(`Updated inventory item is invalid: ${validation.errors.join("; ")}`);
-  const markdown = editInventoryFrontmatter(source, merged, patch, now, options.preservePlasmidLink, options.legacyLocationMetadataMigration);
-  assertInventoryWriteReadback(markdown, merged);
+  const markdown = editInventoryFrontmatter(
+    source,
+    merged,
+    patch,
+    now,
+    options.preservePlasmidLink,
+    options.legacyLocationMetadataMigration,
+    normalizedCustom,
+  );
+  assertInventoryWriteReadback(markdown, merged, normalizedCustom);
   const afterRevision = computeVaultRevision(markdown);
-  const changedFields = Array.from(new Set([...Object.keys(patch), "updatedAt"]));
+  const changedCustomFields: string[] = [];
+  if (normalizedCustom && beforeFm) {
+    for (const [key, desired] of Object.entries(normalizedCustom)) {
+      const hadBefore = Object.prototype.hasOwnProperty.call(beforeFm, key);
+      const prev = hadBefore ? beforeFm[key] : undefined;
+      if (!customPropertyValuesEqual(prev, hadBefore, desired)) {
+        changedCustomFields.push(`prop:${key}`);
+      }
+    }
+  }
+  const changedFields = Array.from(new Set([...Object.keys(patch), ...changedCustomFields, "updatedAt"]));
   return { item: merged, markdown, beforeRevision, afterRevision, changedFields };
 }
 
@@ -1376,25 +1643,93 @@ export function syncInventoryStockNoteLinks(
   return mutateInventoryFrontmatterListMarkdown(source, "inventory-stock-notes", [...userValues, ...kept.values()], { preserveValues: true });
 }
 
+/** Allowed top-level keys accepted by `InventoryItemMutationPatch`. */
+export const ALLOWED_INVENTORY_MUTATION_PATCH_KEYS: ReadonlySet<string> = new Set<keyof InventoryItem>([
+  "path",
+  "id",
+  "kind",
+  "name",
+  "status",
+  "location",
+  "concentration",
+  "sequence",
+  "amount",
+  "expiry",
+  "vendor",
+  "catalog",
+  "lot",
+  "barcode",
+  "receivedAt",
+  "openedAt",
+  "owner",
+  "biosafety",
+  "storageTemp",
+  "freezeThawCount",
+  "createdAt",
+  "updatedAt",
+  "derivativeOf",
+  "plasmidPath",
+  "initialAmount",
+  "reorderThresholdAmount",
+  "reorderThresholdPercent",
+  "reorderTargetAmount",
+  "repairStub",
+  "notes",
+  "tags",
+]);
+
+const ALLOWED_INVENTORY_LOCATION_PATCH_KEYS: ReadonlySet<string> = new Set<keyof InventoryLocation>([
+  "freezer",
+  "shelf",
+  "box",
+  "well",
+  "notes",
+]);
+
+function assertAllowedInventoryMutationPatch(patch: InventoryItemMutationPatch): void {
+  for (const key of Object.keys(patch)) {
+    if (INVENTORY_PROTOTYPE_KEYS_LOWER.has(key.toLowerCase()) || !ALLOWED_INVENTORY_MUTATION_PATCH_KEYS.has(key)) {
+      throw new Error(`Unsupported inventory mutation patch field "${key}".`);
+    }
+  }
+  if (Object.hasOwn(patch, "location")) {
+    const loc = patch.location;
+    if (loc !== null && loc !== undefined && typeof loc === "object" && !Array.isArray(loc)) {
+      for (const locKey of Object.keys(loc)) {
+        if (
+          INVENTORY_PROTOTYPE_KEYS_LOWER.has(locKey.toLowerCase())
+          || !ALLOWED_INVENTORY_LOCATION_PATCH_KEYS.has(locKey)
+        ) {
+          throw new Error(`Unsupported inventory location patch field "${locKey}".`);
+        }
+      }
+    }
+  }
+}
+
 function mergeInventoryMutation(
   existing: InventoryItem,
   patch: InventoryItemMutationPatch,
   now: number,
 ): InventoryItem {
+  assertAllowedInventoryMutationPatch(patch);
   const merged = { ...existing };
   for (const key of Object.keys(patch) as Array<keyof InventoryItem>) {
+    if (!Object.hasOwn(patch, key) || !ALLOWED_INVENTORY_MUTATION_PATCH_KEYS.has(key)) continue;
+    if (key === "path" || key === "id" || key === "createdAt") continue;
     const value = patch[key];
     if (key === "location") {
       if (value === null) merged.location = {};
       else if (value && typeof value === "object" && !Array.isArray(value)) {
         const nextLocation: InventoryLocation = { ...(existing.location ?? {}) };
-        for (const key of ["freezer", "shelf", "box", "well", "notes"] as const) {
-          const next = (value as Record<string, unknown>)[key];
+        for (const locKey of ["freezer", "shelf", "box", "well", "notes"] as const) {
+          if (!Object.hasOwn(value, locKey)) continue;
+          const next = (value as Record<string, unknown>)[locKey];
           // An omitted nested field is not a deletion request. Preserve the
           // source value unless the caller explicitly supplies null/empty
           // string, which are the documented removal sentinels.
-          if (next === null || next === "") delete nextLocation[key];
-          else if (next !== undefined && typeof next === "string") nextLocation[key] = next;
+          if (next === null || next === "") delete nextLocation[locKey];
+          else if (next !== undefined && typeof next === "string") nextLocation[locKey] = next;
         }
         merged.location = nextLocation;
       }
@@ -1403,9 +1738,16 @@ function mergeInventoryMutation(
     if (value === null) {
       delete (merged as unknown as Record<string, unknown>)[key];
     } else if (value !== undefined) {
-      (merged as unknown as Record<string, unknown>)[key] = value;
+      Object.defineProperty(merged, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
+  merged.path = existing.path;
+  merged.id = existing.id;
   merged.createdAt = existing.createdAt;
   merged.updatedAt = monotonicUpdatedAt(existing.updatedAt, now);
   return merged;
@@ -1459,6 +1801,382 @@ const INVENTORY_FRONTMATTER_ALIASES: Record<string, readonly string[]> = {
   id: ["id", "molbio_id", "molbio-id", "inventoryId", "uid"],
 };
 
+/**
+ * Frontmatter keys owned or parsed by MolBio's inventory engine.
+ * `"type"` is intentionally omitted because legacy notes only use it as a
+ * fallback kind discriminator when both `kind` and `category` are absent.
+ */
+export const INVENTORY_MANAGED_FRONTMATTER_KEYS: ReadonlySet<string> = new Set<string>([
+  ...Object.values(INVENTORY_FRONTMATTER_ALIASES).flat(),
+  "molbio-kind",
+  "molbio_kind",
+  "inventory-id",
+  "inventory_id",
+  "inventory-stocks",
+  "inventoryStocks",
+  "inventory_stocks",
+  "repairstub",
+  "molbio-inventory-timestamp-displays",
+  "molbio-property-migration-conflicts",
+  "molbio-operation",
+  "molbio-inventory-operation",
+]);
+
+/** Lowercased privacy frontmatter keys excluded from custom inventory properties. */
+export const INVENTORY_PRIVACY_FRONTMATTER_KEYS: ReadonlySet<string> = new Set<string>([
+  ...Array.from(RESEARCH_PRIVACY_FRONTMATTER_KEYS, (key) => key.toLowerCase()),
+  "molbio_private",
+  "visibility",
+]);
+
+const INVENTORY_PROTOTYPE_KEYS_LOWER: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "__definegetter__",
+  "__definesetter__",
+  "__lookupgetter__",
+  "__lookupsetter__",
+]);
+
+const INVENTORY_OBSIDIAN_WRITE_KEYS_LOWER: ReadonlySet<string> = new Set([
+  "position",
+  "cssclasses",
+  "cssclass",
+  "aliases",
+  "alias",
+  "tag",
+  "tags",
+]);
+
+const INVENTORY_OBSIDIAN_READ_KEYS_LOWER: ReadonlySet<string> = new Set([
+  "position",
+  "cssclasses",
+  "cssclass",
+  "tag",
+  "tags",
+  "alias",
+  "aliases",
+]);
+
+const INVENTORY_MANAGED_KEYS_LOWER: ReadonlySet<string> = new Set(
+  Array.from(INVENTORY_MANAGED_FRONTMATTER_KEYS, (key) => key.toLowerCase()),
+);
+
+const CLONING_PROVENANCE_KEYS_LOWER: ReadonlySet<string> = new Set(
+  Array.from(CLONING_PROVENANCE_KEYS, (key) => key.toLowerCase()),
+);
+
+const INVENTORY_RESERVED_EXTRA_KEYS_LOWER: ReadonlySet<string> = new Set([
+  "type",
+  "inventory-stock-notes",
+  "inventory_stock_notes",
+  "inventorystocknotes",
+]);
+
+const YAML_KEYWORD_KEYS_LOWER: ReadonlySet<string> = new Set([
+  "true",
+  "false",
+  "null",
+  "yes",
+  "no",
+  "on",
+  "off",
+  "y",
+  "n",
+  "nan",
+  "inf",
+]);
+
+const CUSTOM_PROPERTY_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const CONTROL_OR_LINE_SEP_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+function isInventoryPrivacyKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (INVENTORY_PRIVACY_FRONTMATTER_KEYS.has(lower)) return true;
+  const normalized = normalizeResearchFrontmatterKey(key);
+  return RESEARCH_PRIVACY_FRONTMATTER_KEYS.has(normalized)
+    || INVENTORY_PRIVACY_FRONTMATTER_KEYS.has(normalized);
+}
+
+function hasMolBioPrefixLower(lower: string): boolean {
+  return lower === "molbio" || lower.startsWith("molbio-") || lower.startsWith("molbio_");
+}
+
+function hasNonEmptyFmField(fm: Readonly<Record<string, unknown>>, key: string): boolean {
+  if (!Object.prototype.hasOwnProperty.call(fm, key)) return false;
+  const val = fm[key];
+  return typeof val === "string" ? val.trim().length > 0 : val !== null && val !== undefined;
+}
+
+/** Validate a custom frontmatter property key for writing into an inventory note. */
+export function validateInventoryCustomPropertyKey(
+  raw: unknown,
+): { ok: true; key: string } | { ok: false; reason: string } {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return { ok: false, reason: "Custom property key must be a non-empty string." };
+  }
+  if (CONTROL_OR_LINE_SEP_RE.test(raw)) {
+    return { ok: false, reason: "Custom property key must not contain control characters or line breaks." };
+  }
+  if (raw.length > 64) {
+    return { ok: false, reason: "Custom property key must be at most 64 characters." };
+  }
+  if (!CUSTOM_PROPERTY_KEY_RE.test(raw)) {
+    return {
+      ok: false,
+      reason: "Custom property key must start with a letter and contain only letters, digits, hyphens, or underscores.",
+    };
+  }
+  const lower = raw.toLowerCase();
+  if (INVENTORY_PROTOTYPE_KEYS_LOWER.has(lower)) {
+    return { ok: false, reason: `Custom property key "${raw}" is reserved.` };
+  }
+  if (isInventoryPrivacyKey(raw)) {
+    return { ok: false, reason: `Custom property key "${raw}" is reserved for privacy metadata.` };
+  }
+  if (
+    INVENTORY_OBSIDIAN_WRITE_KEYS_LOWER.has(lower)
+    || hasMolBioPrefixLower(lower)
+    || INVENTORY_MANAGED_KEYS_LOWER.has(lower)
+    || CLONING_PROVENANCE_KEYS_LOWER.has(lower)
+    || INVENTORY_RESERVED_EXTRA_KEYS_LOWER.has(lower)
+    || YAML_KEYWORD_KEYS_LOWER.has(lower)
+  ) {
+    return { ok: false, reason: `Custom property key "${raw}" is reserved.` };
+  }
+  return { ok: true, key: raw };
+}
+
+/** Assert that a custom frontmatter key is safe to write and return it. */
+export function assertSafeInventoryCustomPropertyKey(key: string): string {
+  const result = validateInventoryCustomPropertyKey(key);
+  if (!result.ok) throw new Error(result.reason);
+  return result.key;
+}
+
+/** Suggest a valid, deduplicated custom property key from an arbitrary header label. */
+export function suggestInventoryCustomPropertyKey(
+  header: string,
+  takenLower?: ReadonlySet<string>,
+): string {
+  const normalized = String(header ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[µμ]/g, "u")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
+
+  let base = normalized || "custom-field";
+  if (!/^[a-z]/.test(base)) {
+    base = `prop-${base}`;
+  }
+  base = base.slice(0, 64).replace(/[-_]+$/g, "") || "custom-field";
+  if (!validateInventoryCustomPropertyKey(base).ok) {
+    base = `custom-${base}`.slice(0, 64).replace(/[-_]+$/g, "") || "custom-field";
+  }
+
+  const isAvailable = (candidate: string): boolean => {
+    if (!validateInventoryCustomPropertyKey(candidate).ok) return false;
+    return !takenLower?.has(candidate.toLowerCase());
+  };
+
+  if (isAvailable(base)) return base;
+  for (let suffix = 2; suffix < 100_000; suffix++) {
+    const tail = `-${suffix}`;
+    const stem = base.slice(0, 64 - tail.length).replace(/[-_]+$/g, "") || "custom-field";
+    const candidate = `${stem}${tail}`;
+    if (isAvailable(candidate)) return candidate;
+  }
+  return `custom-field-${Date.now().toString(36)}`.slice(0, 64);
+}
+
+/**
+ * Check whether an existing frontmatter key is readable as a user custom
+ * property. Permits legacy keys with spaces or dots while strictly blocking
+ * prototype, Obsidian internal, MolBio managed, provenance, and privacy keys.
+ */
+export function isReadableCustomInventoryPropertyKey(
+  key: string,
+  fm?: Readonly<Record<string, unknown>> | null,
+): boolean {
+  if (typeof key !== "string" || CONTROL_OR_LINE_SEP_RE.test(key)) return false;
+  const trimmed = key.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (INVENTORY_PROTOTYPE_KEYS_LOWER.has(lower)) return false;
+  if (INVENTORY_OBSIDIAN_READ_KEYS_LOWER.has(lower)) return false;
+  if (hasMolBioPrefixLower(lower)) return false;
+  if (INVENTORY_MANAGED_KEYS_LOWER.has(lower)) return false;
+  if (CLONING_PROVENANCE_KEYS_LOWER.has(lower)) return false;
+  if (isInventoryPrivacyKey(trimmed)) return false;
+  if (lower === "inventory-stock-notes" || lower === "inventory_stock_notes" || lower === "inventorystocknotes") {
+    return false;
+  }
+  if (lower === "type" && fm != null && !hasNonEmptyFmField(fm, "kind") && !hasNonEmptyFmField(fm, "category")) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Extract readable custom frontmatter properties into a fresh plain object
+ * without mutating `InventoryItem`.
+ */
+export function extractCustomInventoryProperties(
+  frontmatter: Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isInventoryFrontmatter(frontmatter)) return out;
+  for (const key of Object.keys(frontmatter)) {
+    if (!isReadableCustomInventoryPropertyKey(key, frontmatter)) continue;
+    const value = frontmatter[key];
+    if (value === undefined || value === null) continue;
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+/** Format a validated custom property scalar for safe YAML round-trip serialization. */
+export function formatCustomYamlScalar(value: InventoryCustomPropertyScalar): string {
+  if (typeof value === "string") return yamlString(value);
+  if (typeof value === "boolean") return String(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Custom inventory property number must be finite.");
+    }
+    return Object.is(value, -0) ? "0" : String(value);
+  }
+  throw new Error(`Unsupported custom inventory property scalar type: ${typeof value}`);
+}
+
+type NormalizedCustomPropertyValue = InventoryCustomPropertyScalar | string[] | null;
+
+function normalizeInventoryCustomPropertiesInput(
+  raw: Readonly<Record<string, InventoryCustomPropertyValue | null | undefined>> | undefined,
+): Record<string, NormalizedCustomPropertyValue> | undefined {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return undefined;
+  const out: Record<string, NormalizedCustomPropertyValue> = {};
+  let count = 0;
+  for (const [rawKey, rawValue] of entries) {
+    if (rawValue === undefined) continue;
+    const key = assertSafeInventoryCustomPropertyKey(rawKey);
+    let normalized: NormalizedCustomPropertyValue;
+    if (rawValue === null) {
+      normalized = null;
+    } else if (typeof rawValue === "string") {
+      normalized = rawValue.trim().length === 0 ? null : rawValue;
+    } else if (typeof rawValue === "boolean") {
+      normalized = rawValue;
+    } else if (typeof rawValue === "number") {
+      if (!Number.isFinite(rawValue)) {
+        throw new Error(`Custom inventory property "${key}" must be a finite number.`);
+      }
+      normalized = Object.is(rawValue, -0) ? 0 : rawValue;
+    } else if (Array.isArray(rawValue)) {
+      const cleaned: string[] = [];
+      for (const item of rawValue) {
+        if (typeof item !== "string") {
+          throw new Error(`Custom inventory property "${key}" list entries must be strings.`);
+        }
+        if (item.trim().length > 0) cleaned.push(item);
+      }
+      normalized = cleaned.length > 0 ? cleaned : null;
+    } else {
+      throw new Error(`Custom inventory property "${key}" has an unsupported value type.`);
+    }
+    Object.defineProperty(out, key, {
+      value: normalized,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function customPropertyValuesEqual(
+  prev: unknown,
+  hadBefore: boolean,
+  desired: NormalizedCustomPropertyValue,
+): boolean {
+  if (desired === null) return !hadBefore;
+  if (!hadBefore) return false;
+  if (Array.isArray(desired)) {
+    return Array.isArray(prev)
+      && prev.length === desired.length
+      && desired.every((entry, idx) => typeof prev[idx] === "string" && prev[idx] === entry);
+  }
+  return Object.is(prev, desired);
+}
+
+function editCustomListField(lines: string[], key: string, values: readonly string[]): void {
+  const source = lines.join("\n");
+  const document = parseDocument(source, { keepSourceTokens: true });
+  const root = document.contents;
+  if (!isMap(root) || document.errors.length) {
+    throw new InventoryWriteReadbackError(`prop:${key}`, "(inventory note)", "has unreadable YAML; repair its front matter before editing");
+  }
+  const pair = root.items.find((entry) => isScalar(entry.key) && String(entry.key.value) === key);
+  const node = pair?.value;
+  if (node) assertInventoryAnchorEditable(document, node, `prop:${key}`);
+  if (isSeq(node)) {
+    const existing: unknown = node.toJS(document);
+    if (
+      Array.isArray(existing)
+      && existing.length === values.length
+      && existing.every((entry, idx) => typeof entry === "string" && entry === values[idx])
+    ) {
+      return;
+    }
+  }
+  if (root.flow) {
+    editScalarField(lines, key, values, [key], yamlStringList(values));
+    return;
+  }
+  const blockItems = values.map((entry) => `  - ${yamlString(entry)}`).join("\n");
+  if (!pair) {
+    const prefix = source.length > 0 ? `${source}\n` : "";
+    const next = `${prefix}${key}:\n${blockItems}`;
+    lines.splice(0, lines.length, ...next.split("\n"));
+    return;
+  }
+  const keyStart = isScalar(pair.key) ? pair.key.range?.[0] : undefined;
+  if (keyStart === undefined || !(isScalar(node) || isAlias(node) || isMap(node) || isSeq(node)) || !node.range) {
+    throw new InventoryWriteReadbackError(`prop:${key}`, "(inventory note)", "has an unsupported YAML value");
+  }
+  const keyLineStart = source.lastIndexOf("\n", keyStart - 1) + 1;
+  const keyLineEndRaw = source.indexOf("\n", keyStart);
+  const keyLineEnd = keyLineEndRaw < 0 ? source.length : keyLineEndRaw;
+  const keyLine = source.slice(keyLineStart, keyLineEnd);
+  const keyEnd = isScalar(pair.key) && pair.key.range ? pair.key.range[1] : keyStart;
+  const colonIdx = source.indexOf(":", keyEnd);
+  if (colonIdx < 0 || colonIdx > keyLineEnd) {
+    throw new InventoryWriteReadbackError(`prop:${key}`, "(inventory note)", "has an unsupported YAML key");
+  }
+  const keyPrefix = source.slice(keyLineStart, colonIdx + 1);
+  const inlineComment = extractInlineComment(keyLine);
+  const headerLine = `${keyPrefix}${inlineComment ? ` ${inlineComment}` : ""}`;
+  const valueEnd = Math.max(keyLineEnd, node.range[1]);
+  const replacedSlice = source.slice(keyLineStart, valueEnd);
+  const needsTrailingNewline = replacedSlice.endsWith("\n");
+  const next = source.slice(0, keyLineStart)
+    + `${headerLine}\n${blockItems}`
+    + (needsTrailingNewline ? "\n" : "")
+    + source.slice(valueEnd);
+  lines.splice(0, lines.length, ...next.split("\n"));
+}
+
 function editInventoryFrontmatter(
   source: string,
   item: InventoryItem,
@@ -1466,38 +2184,54 @@ function editInventoryFrontmatter(
   now: number,
   preservePlasmidLink = false,
   legacyLocationMetadataMigration = false,
+  customProperties?: Readonly<Record<string, NormalizedCustomPropertyValue>>,
 ): string {
+  assertAllowedInventoryMutationPatch(patch);
   const bounds = locateInventoryFrontmatter(source);
   if (!bounds) throw new Error("Inventory note has no YAML frontmatter");
   const newline = /\r\n/.test(source) ? "\r\n" : "\n";
   const lines = bounds.frontmatter.split(/\r?\n/);
-  assertNoDuplicateManagedFrontmatterFields(lines, Object.prototype.hasOwnProperty.call(patch, "location"));
+  assertNoDuplicateManagedFrontmatterFields(lines, Object.hasOwn(patch, "location"));
+  const hasCustomProperties = customProperties !== undefined && Object.keys(customProperties).length > 0;
   // A physical move changes only location and its update clock. Do not run
   // the Properties migration: it rewrites unrelated fields and hidden data.
   const locationOnly = !legacyLocationMetadataMigration
-    && Object.keys(patch).length === 1 && Object.prototype.hasOwnProperty.call(patch, "location");
+    && !hasCustomProperties
+    && Object.keys(patch).length === 1 && Object.hasOwn(patch, "location");
   const touched = new Set(Object.keys(patch));
   touched.add("updatedAt");
   for (const field of touched) {
     if (field === "location" || field === "tags" || field === "id" || field === "path" || field === "createdAt") continue;
-    if (!(field in INVENTORY_FRONTMATTER_ALIASES)) continue;
+    if (!Object.hasOwn(INVENTORY_FRONTMATTER_ALIASES, field)) continue;
     let value = (item as unknown as Record<string, unknown>)[field];
     if (field === "plasmidPath" && typeof value === "string" && !preservePlasmidLink) value = inventoryPlasmidLink(value);
     if (field === "updatedAt" && typeof value === "number") value = locationOnly ? inventoryTimestamp(value) : inventoryLocalTimestamp(value);
-    editScalarField(lines, field, value);
+    editScalarField(lines, field, value, undefined, undefined, true);
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "location")) {
+  if (Object.hasOwn(patch, "location")) {
     editLocationField(lines, item.location ?? {});
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "tags")) {
+  if (Object.hasOwn(patch, "tags")) {
     editTagsField(lines, item.tags ?? []);
+  }
+  if (customProperties) {
+    for (const [key, value] of Object.entries(customProperties)) {
+      if (value === null) {
+        editScalarField(lines, key, null, [key]);
+      } else if (Array.isArray(value)) {
+        editCustomListField(lines, key, value);
+      } else {
+        editScalarField(lines, key, value, [key], formatCustomYamlScalar(value));
+      }
+    }
   }
   const edited = renderInventoryFrontmatter(bounds, lines, newline);
   if (locationOnly || typeof item.updatedAt !== "number") return edited;
 
   const updates: Record<string, unknown> = { updatedAt: inventoryTimestamp(item.updatedAt) };
-  const originalCreatedAt = readStoredCloningNoteMetadata(source).createdAt;
-  const generatedCreatedAtDisplay = readStoredInventoryTimestampDisplay(source, "createdAt");
+  const stored = readStoredCloningNoteMetadata(source);
+  const originalCreatedAt = stored.createdAt;
+  const generatedCreatedAtDisplay = readStoredInventoryTimestampDisplay(stored, "createdAt");
   const visibleCreatedAt = parseInventoryFrontmatterMarkdown(source, "(inventory note)").createdAt;
   if (
     typeof originalCreatedAt === "string"
@@ -1531,14 +2265,25 @@ function editInventoryFrontmatter(
 }
 
 /** Replace a YAML value by its parsed range, keeping keys, anchors and unrelated bytes. */
-function editScalarField(lines: string[], field: string, value: unknown, aliases = INVENTORY_FRONTMATTER_ALIASES[field] ?? [field], renderedValue?: string): void {
+function editScalarField(
+  lines: string[],
+  field: string,
+  value: unknown,
+  aliases = Object.hasOwn(INVENTORY_FRONTMATTER_ALIASES, field) ? INVENTORY_FRONTMATTER_ALIASES[field] : [field],
+  renderedValue?: string,
+  caseInsensitiveAliases = false,
+): void {
   const source = lines.join("\n");
   const document = parseDocument(source, { keepSourceTokens: true });
   const root = document.contents;
   if (!isMap(root) || document.errors.length) {
     throw new InventoryWriteReadbackError(field, "(inventory note)", "has unreadable YAML; repair its front matter before editing");
   }
-  const pair = root.items.find(entry => isScalar(entry.key) && aliases.includes(String(entry.key.value)));
+  let pair = root.items.find(entry => isScalar(entry.key) && aliases.includes(String(entry.key.value)));
+  if (!pair && caseInsensitiveAliases) {
+    const aliasesLower = new Set(aliases.map((alias) => alias.toLowerCase()));
+    pair = root.items.find(entry => isScalar(entry.key) && aliasesLower.has(String(entry.key.value).toLowerCase()));
+  }
   const node = pair?.value;
   const empty = value === undefined || value === null || value === "";
   if (isScalar(node) && node.value === value) return;
@@ -1807,8 +2552,9 @@ function assertNoDuplicateManagedFrontmatterFields(lines: readonly string[], edi
   const keys = isMap(document.contents) ? document.contents.items.map(pair => isScalar(pair.key) ? pair.key.value : undefined) : [];
   for (const key of keys) {
     if (typeof key !== "string") continue;
+    const lowerKey = key.toLowerCase();
     const field = Object.entries(INVENTORY_FRONTMATTER_ALIASES)
-      .find(([, aliases]) => aliases.includes(key))?.[0];
+      .find(([, aliases]) => aliases.some((alias) => alias.toLowerCase() === lowerKey))?.[0];
     if (!field || editingLocation && ["freezer", "shelf", "box", "well", "locationNotes"].includes(field)) continue;
     const keys = occurrences.get(field) ?? [];
     keys.push(key);
@@ -1950,7 +2696,7 @@ export function inventoryBarcodeYamlText(node: unknown): string | undefined {
 
 export function preserveInventoryBarcodeYamlText(frontmatter: Record<string, unknown>, document: ReturnType<typeof parseDocument>): void {
   if (!isMap(document.contents)) return;
-  for (const key of INVENTORY_FRONTMATTER_ALIASES.barcode) {
+  for (const key of findFrontmatterKeys(frontmatter, INVENTORY_FRONTMATTER_ALIASES.barcode)) {
     if (typeof frontmatter[key] !== "number") continue;
     const node: unknown = document.get(key, true);
     const barcode = inventoryBarcodeYamlText(isAlias(node) ? node.resolve(document) : node);
@@ -1974,7 +2720,7 @@ export function previewInventoryLegacyPropertiesRepair(source: string, path = "(
     const location = fm.location as Record<string, unknown>;
     const fields = Object.entries(location);
     const flatNames: Record<string, string> = { freezer: "freezer", shelf: "shelf", box: "box", well: "well", notes: "locationNotes" };
-    if (fields.some(([key, value]) => !(key in flatNames) || typeof value !== "string")) {
+    if (fields.some(([key, value]) => !Object.hasOwn(flatNames, key) || typeof value !== "string")) {
       throw new Error(`${path} has location fields that cannot be flattened safely`);
     }
     if (fields.some(([key]) => findTopLevelKeyLine(lines, [flatNames[key]]) >= 0)) {
@@ -2088,7 +2834,7 @@ function inventoryItemFromDocument(
     const epoch = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
     if (!Number.isFinite(epoch)) continue;
     const visible = INVENTORY_FRONTMATTER_ALIASES[key].map(alias => frontmatter[alias]).find(value => value != null);
-    const generatedDisplay = readStoredInventoryTimestampDisplay(source, key);
+    const generatedDisplay = readStoredInventoryTimestampDisplay(hidden, key);
     if (visible === (generatedDisplay ?? inventoryLocalTimestamp(epoch))) {
       if (key === "createdAt") item.createdAt = epoch;
       else item.updatedAt = epoch;
@@ -2105,16 +2851,23 @@ export class InventoryWriteReadbackError extends Error {
 }
 
 /** The bytes to be saved must describe the stock whose claims were checked. */
-export function assertInventoryWriteReadback(source: string, intended: InventoryItem): InventoryItem {
+export function assertInventoryWriteReadback(
+  source: string,
+  intended: InventoryItem,
+  expectedCustomProperties?: Readonly<InventoryCustomPropertiesPatch>,
+): InventoryItem {
   const fail = (field: string, detail = "does not match the intended stock"): never => {
     throw new InventoryWriteReadbackError(field, intended.path, detail);
   };
   let actual: InventoryItem;
+  let actualFm: Record<string, unknown>;
   try {
     // A pure builder may run before the stock has a path; read it back under a stand-in one.
     // Missing legacy creation clocks use a parser fallback; pin that fallback
     // to the captured stock rather than assigning a new instant on reread.
-    actual = parseInventoryItemMarkdown(source, intended.path || "Inventory/unsaved-stock.md", { allowRepairStub: intended.repairStub === true, now: intended.createdAt });
+    const document = parseInventoryDocument(source, intended.path || "Inventory/unsaved-stock.md");
+    actual = document.readItem({ allowRepairStub: intended.repairStub === true, now: intended.createdAt });
+    actualFm = document.frontmatter;
   } catch (error) {
     return fail("frontmatter", `cannot be read back (${error instanceof Error ? error.message : String(error)})`);
   }
@@ -2131,6 +2884,43 @@ export function assertInventoryWriteReadback(source: string, intended: Inventory
   if (JSON.stringify(uniqueStrings(actual.tags ?? [])) !== JSON.stringify(uniqueStrings(intended.tags ?? []))) fail("tags");
   for (const field of ["freezer", "shelf", "box", "well", "notes"] as const) {
     if (text(actual.location?.[field]) !== text(intended.location?.[field])) fail(`location.${field}`);
+  }
+  if (expectedCustomProperties) {
+    const expectedEntries = Object.entries(expectedCustomProperties);
+    if (expectedEntries.length > 0) {
+      for (const [key, expected] of expectedEntries) {
+        if (expected === undefined) continue;
+        const hasKey = Object.prototype.hasOwnProperty.call(actualFm, key) && actualFm[key] !== undefined;
+        const actualVal = hasKey ? actualFm[key] : undefined;
+        if (expected === null) {
+          if (hasKey) fail(`prop:${key}`, "was not removed");
+        } else if (typeof expected === "string") {
+          if (expected.trim().length === 0) {
+            if (hasKey) fail(`prop:${key}`, "was not removed");
+          } else if (!hasKey || typeof actualVal !== "string" || actualVal !== expected) {
+            fail(`prop:${key}`);
+          }
+        } else if (typeof expected === "boolean") {
+          if (!hasKey || actualVal !== expected) fail(`prop:${key}`);
+        } else if (typeof expected === "number") {
+          const expectedNum = Object.is(expected, -0) ? 0 : expected;
+          if (!hasKey || typeof actualVal !== "number" || !Object.is(actualVal, expectedNum)) {
+            fail(`prop:${key}`);
+          }
+        } else if (Array.isArray(expected)) {
+          const expectedList = expected.filter((entry) => entry.trim().length > 0);
+          if (expectedList.length === 0) {
+            if (hasKey) fail(`prop:${key}`, "was not removed");
+          } else if (
+            !Array.isArray(actualVal)
+            || actualVal.length !== expectedList.length
+            || !expectedList.every((entry, idx) => typeof actualVal[idx] === "string" && actualVal[idx] === entry)
+          ) {
+            fail(`prop:${key}`);
+          }
+        }
+      }
+    }
   }
   return actual;
 }
@@ -3302,9 +4092,30 @@ function parseName(fm: Record<string, unknown>, fallback: string): string {
   return raw ?? fallback;
 }
 
+function findFrontmatterKeys(fm: Record<string, unknown>, keys: ReadonlyArray<string>): string[] {
+  const matched: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (Object.hasOwn(fm, key) && !matched.includes(key)) {
+      matched.push(key);
+    }
+  }
+  const ownKeys = Object.keys(fm);
+  if (ownKeys.length === 0) return matched;
+  for (let k = 0; k < keys.length; k++) {
+    const targetLower = keys[k].toLowerCase();
+    for (let i = 0; i < ownKeys.length; i++) {
+      const ownKey = ownKeys[i];
+      if (ownKey.length === targetLower.length && ownKey.toLowerCase() === targetLower && !matched.includes(ownKey)) {
+        matched.push(ownKey);
+      }
+    }
+  }
+  return matched;
+}
+
 function parseStatusWithState(fm: Record<string, unknown>): { status: InventoryStatus; error?: string } {
-  for (const key of ["status", "state"] as const) {
-    if (!Object.prototype.hasOwnProperty.call(fm, key)) continue;
+  for (const key of findFrontmatterKeys(fm, ["status", "state"])) {
     const raw = fm[key];
     const text = typeof raw === "string" ? raw.trim() : "";
     if (text && STATUS_SET.has(text)) return { status: text as InventoryStatus };
@@ -3334,7 +4145,8 @@ export function splitInventoryLocationPath(location: InventoryLocation): Invento
 }
 
 function parseLocation(fm: Record<string, unknown>): InventoryLocation {
-  const direct = fm.location;
+  const directKey = findFrontmatterKeys(fm, ["location"])[0];
+  const direct = directKey !== undefined ? fm[directKey] : undefined;
   if (direct && typeof direct === "object" && !Array.isArray(direct)) {
     const loc = direct as Record<string, unknown>;
     const out: InventoryLocation = {};
@@ -3366,7 +4178,7 @@ function parseLocation(fm: Record<string, unknown>): InventoryLocation {
 }
 
 function parseStringField(fm: Record<string, unknown>, keys: ReadonlyArray<string>): string | undefined {
-  for (const key of keys) {
+  for (const key of findFrontmatterKeys(fm, keys)) {
     const v = fm[key];
     if (typeof v === "string") {
       const trimmed = v.trim();
@@ -3378,14 +4190,15 @@ function parseStringField(fm: Record<string, unknown>, keys: ReadonlyArray<strin
 }
 
 function parseExpiry(fm: Record<string, unknown>): string | undefined {
-  const raw = fm["expiry"] ?? fm["expires"] ?? fm["expirationDate"] ?? fm["expiration"];
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
-    return trimmed;
-  }
-  if (raw instanceof Date) {
-    return raw.toISOString().slice(0, 10);
+  for (const key of findFrontmatterKeys(fm, ["expiry", "expires", "expirationDate", "expiration"])) {
+    const raw = fm[key];
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) return trimmed;
+    }
+    if (raw instanceof Date) {
+      return raw.toISOString().slice(0, 10);
+    }
   }
   return undefined;
 }
@@ -3395,7 +4208,7 @@ function parseIsoDateField(fm: Record<string, unknown>, keys: ReadonlyArray<stri
 }
 
 function parseNumberField(fm: Record<string, unknown>, keys: ReadonlyArray<string>): number | undefined {
-  for (const key of keys) {
+  for (const key of findFrontmatterKeys(fm, keys)) {
     const v = fm[key];
     if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string" && v.trim()) {
@@ -3413,7 +4226,7 @@ function parseEpoch(
   keys: ReadonlyArray<string>,
   fallback: number | undefined,
 ): number | undefined {
-  for (const key of keys) {
+  for (const key of findFrontmatterKeys(fm, keys)) {
     const v = fm[key];
     if (typeof v === "number" && Number.isFinite(v)) return v;
     if (typeof v === "string") {
@@ -3436,24 +4249,27 @@ function parseEpoch(
 }
 
 function parseTags(fm: Record<string, unknown>): string[] | undefined {
-  const raw = fm["tags"];
-  if (Array.isArray(raw)) {
-    const out: string[] = [];
-    for (const tag of raw) {
-      if (typeof tag === "string") {
-        const trimmed = tag.trim();
-        if (trimmed) out.push(trimmed);
-      } else if (typeof tag === "number" && Number.isFinite(tag)) {
-        out.push(String(tag));
+  for (const key of findFrontmatterKeys(fm, ["tags"])) {
+    const raw = fm[key];
+    if (Array.isArray(raw)) {
+      const out: string[] = [];
+      for (const tag of raw) {
+        if (typeof tag === "string") {
+          const trimmed = tag.trim();
+          if (trimmed) out.push(trimmed);
+        } else if (typeof tag === "number" && Number.isFinite(tag)) {
+          out.push(String(tag));
+        }
       }
+      if (out.length > 0) return out;
+      continue;
     }
-    return out.length > 0 ? out : undefined;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
-    const split = trimmed.split(/[,\s]+/).map((part) => part.trim()).filter(Boolean);
-    return split.length > 0 ? split : undefined;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const split = trimmed.split(/[,\s]+/).map((part) => part.trim()).filter(Boolean);
+      if (split.length > 0) return split;
+    }
   }
   return undefined;
 }
@@ -3481,7 +4297,9 @@ function isExpired(expiry: string, nowEpoch: number): boolean {
 
 function yamlString(value: string): string {
   // Conservative double-quoted form: works across Bases / Obsidian / yaml.load.
-  return JSON.stringify(value);
+  return JSON.stringify(value)
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function yamlStringList(values: readonly string[]): string {
@@ -3515,8 +4333,16 @@ function inventoryPlasmidLink(path: string): string {
 function stripUndefined<T extends Record<string, unknown>>(input: T): T {
   const out = {} as T;
   for (const key of Object.keys(input)) {
+    if (INVENTORY_PROTOTYPE_KEYS_LOWER.has(key.toLowerCase())) continue;
     const value = (input as Record<string, unknown>)[key];
-    if (value !== undefined) (out as Record<string, unknown>)[key] = value;
+    if (value !== undefined) {
+      Object.defineProperty(out, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
   return out;
 }

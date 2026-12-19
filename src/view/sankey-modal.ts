@@ -39,12 +39,14 @@ import { App, TFile, setIcon } from "obsidian";
 import { MolBioModal } from "./molbio-modal";
 import {
   buildOperationSankey,
+  eventMatchesDateRange,
   type SankeyEvent,
   type SankeyOptions,
   type SankeyView,
   type SankeyNode,
   type SankeyLink,
 } from "../notebook-sankey";
+import { parseSourceFrontmatter } from "../util/source-frontmatter";
 import {
   layoutSankey,
   type SankeyLayout,
@@ -488,9 +490,15 @@ export async function collectOperationEventsFromRegistry(
           // for the "input" when present. Lacking either, we synthesize a
           // generic "agent" input so the operation node still has at least
           // one upstream edge — otherwise it floats columnless.
-          const inputs: string[] = obj.contextPath ? [obj.contextPath] : ["(agent)"];
+          const contextPath = typeof obj.contextPath === "string" && obj.contextPath.trim().length > 0
+            ? obj.contextPath.trim()
+            : undefined;
+          const inputs: string[] = contextPath ? [contextPath] : ["(agent)"];
           const outputs: string[] = Array.isArray(obj.artifacts)
-            ? obj.artifacts.filter((a: unknown): a is string => typeof a === "string" && a.length > 0)
+            ? obj.artifacts
+                .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+                .map((a: string) => a.trim())
+                .filter((a: string) => !contextPath || a !== contextPath)
             : [];
           if (outputs.length === 0) outputs.push(`${operationName}-result`);
           const key = `${iso}|${operationName}|${inputs.join(",")}|${outputs.join(",")}`;
@@ -502,7 +510,7 @@ export async function collectOperationEventsFromRegistry(
             kind: kindForOperation(operationName),
             inputs,
             outputs,
-            notePath: typeof obj.contextPath === "string" ? obj.contextPath : undefined,
+            notePath: contextPath,
           });
         } catch {
           // Malformed line — silently skip.
@@ -531,7 +539,24 @@ export async function collectOperationEventsFromRegistry(
         && indexEntry.size === (file.stat?.size ?? indexEntry.size)
           ? { sourceText: indexEntry.sourceText, sourceFrontmatter: indexEntry.frontmatter }
           : undefined;
-      const entries = await readActivityAsync(app, file, cacheHint);
+      const sourceText = cacheHint?.sourceText ?? (
+        typeof app.vault.cachedRead === "function"
+          ? await app.vault.cachedRead(file).catch(() => "")
+          : (typeof app.vault.read === "function" ? await app.vault.read(file).catch(() => "") : "")
+      );
+      const parsedFm = parseSourceFrontmatter(sourceText);
+      const frontmatter = parsedFm.present
+        ? parsedFm.frontmatter
+        : (cacheHint?.sourceFrontmatter ?? app.metadataCache.getFileCache(file)?.frontmatter);
+      const entries = await readActivityAsync(app, file, {
+        sourceText,
+        sourceFrontmatter: frontmatter,
+        sourceFrontmatterFromSource: parsedFm.present,
+      });
+      const fact = noteOperationFromFrontmatter(file.path, frontmatter, app);
+      const factOutputs = fact ? new Set(fact.outputs) : null;
+      let matchedCreationFact = false;
+      let matchedReportActivity = false;
       for (const entry of entries) {
         if (!entry || typeof entry !== "object") continue;
         if (typeof entry.action !== "string" || entry.action.length === 0) continue;
@@ -541,13 +566,76 @@ export async function collectOperationEventsFromRegistry(
         // Skip housekeeping events that don't add Sankey value.
         if (isHousekeepingAction(operation)) continue;
         const iso = new Date(ts).toISOString();
-        const inputs: string[] = [file.path];
-        const outputs: string[] = [];
         const md = entry.metadata;
-        if (md?.fullOutputName) outputs.push(md.fullOutputName);
-        else if (md?.outputNotePath) outputs.push(md.outputNotePath);
-        else if (md?.reportPath) outputs.push(md.reportPath);
-        if (outputs.length === 0) outputs.push(`${operation}:${file.basename}`);
+        const outputNotePath = typeof md?.outputNotePath === "string" ? md.outputNotePath.trim() : "";
+        const reportPath = typeof md?.reportPath === "string" ? md.reportPath.trim() : "";
+        const fullOutputName = typeof md?.fullOutputName === "string" ? md.fullOutputName.trim() : "";
+        const explicitOutput = outputNotePath || reportPath || fullOutputName;
+        const sameFactOperation = Boolean(
+          fact && sameSankeyFactOperation(entry.action, fact.operation),
+        );
+        const conflictingReportPath = Boolean(reportPath && reportPath !== file.path);
+        const targetsCreatedNote = !conflictingReportPath && (
+          !explicitOutput
+          || outputNotePath === file.path
+          || (!outputNotePath && fullOutputName === file.basename)
+        );
+        const matchesFactOutput = (candidate: string): boolean =>
+          candidate === file.path || Boolean(factOutputs?.has(candidate));
+        const targetsReportNote = Boolean(
+          fact?.report
+          && (!reportPath || matchesFactOutput(reportPath))
+          && (!outputNotePath || matchesFactOutput(outputNotePath))
+          && (!fullOutputName || Boolean(reportPath) || Boolean(outputNotePath)
+            || fullOutputName === file.basename
+            || fact.outputs.some((out) => {
+              const base = out.split("/").pop() ?? out;
+              return out === fullOutputName || base === fullOutputName || base.replace(/\.md$/i, "") === fullOutputName;
+            })),
+        );
+        const matchesCreationFact = Boolean(
+          fact
+          && !fact.report
+          && sameFactOperation
+          && noteOperationMatchesActivity(fact, entry.time)
+          && targetsCreatedNote,
+        );
+        const matchesReportFact = Boolean(
+          fact
+          && fact.report
+          && sameFactOperation
+          && noteOperationMatchesActivity(fact, entry.time)
+          && targetsReportNote,
+        );
+        if (matchesCreationFact) matchedCreationFact = true;
+        if (matchesReportFact) matchedReportActivity = true;
+        const matchesFact = matchesCreationFact || matchesReportFact;
+        const metadataParents = !matchesFact && !fact && Array.isArray(md?.parentPaths)
+          ? [...new Set(
+              md.parentPaths
+                .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+                .map((p) => p.trim())
+                .filter((p) => p !== file.path),
+            )]
+          : [];
+        const usesMetadataParents = metadataParents.length > 0
+          && outputNotePath === file.path
+          && !conflictingReportPath;
+        const nonSelfOutput = conflictingReportPath && (!outputNotePath || outputNotePath === file.path)
+          ? reportPath
+          : (explicitOutput && explicitOutput !== file.path ? explicitOutput : "");
+        const inputs: string[] = matchesFact && fact
+          ? (fact.inputs ?? [fact.input])
+          : usesMetadataParents
+            ? metadataParents
+            : [file.path];
+        const outputs: string[] = matchesFact && fact
+          ? fact.outputs
+          : usesMetadataParents
+            ? [file.path]
+            : nonSelfOutput
+              ? [nonSelfOutput]
+              : [`${operation}:${file.basename}`];
         const key = `${iso}|${operation}|${inputs.join(",")}|${outputs.join(",")}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -560,14 +648,13 @@ export async function collectOperationEventsFromRegistry(
           notePath: file.path,
         });
       }
-      const fact = noteOperationFromFrontmatter(file.path, app.metadataCache.getFileCache(file)?.frontmatter, app);
-      if (fact && !entries.some((entry) => entry.action === fact.operation
-        && noteOperationMatchesActivity(fact, entry.time))) {
+      if (fact && !matchedCreationFact && !matchedReportActivity) {
         events.push({
           timestamp: fact.timestamp,
+          ...(fact.dateOnly ? { dateOnly: fact.dateOnly } : {}),
           operation: normalizeOperationName(fact.operation),
           kind: kindForOperation(fact.operation),
-          inputs: [fact.input],
+          inputs: fact.inputs ?? [fact.input],
           outputs: fact.outputs,
           notePath: file.path,
           source: "from note properties",
@@ -871,14 +958,22 @@ export class SankeyModal extends MolBioModal {
     // when its displayed operation label is a public word such as "digest".
     const links = new Set(view.links.map(link => `${link.source}\0${link.target}`));
     const sources = new Set(view.nodes.filter(node => node.role !== "operation").map(node => stripArtPrefix(node.id)));
+    const inView = this.eventFilter();
+    // The same edge can also come from events outside this rendered snapshot.
+    // Its bounds are actual event timestamps, including for date-only records.
+    const first = view.range.from ? Date.parse(view.range.from) : -Infinity;
+    const last = view.range.to ? Date.parse(view.range.to) : Infinity;
+    const opNodeIds = view.nodes.filter((node) => node.role === "operation").map((node) => node.id);
     for (const event of this.events) {
-      if (this.kindFilter.size && !this.kindFilter.has((event.kind ?? "").trim())) continue;
       const timestamp = Date.parse(event.timestamp);
-      if (!Number.isFinite(timestamp) || (view.range.from && timestamp < Date.parse(view.range.from))
-        || (view.range.to && timestamp > Date.parse(view.range.to))) continue;
-      const op = `op:${event.operation.trim()}`;
-      if (event.inputs.some(path => links.has(`art:${path.trim()}\0${op}`))
-        || event.outputs.some(path => links.has(`${op}\0art:${path.trim()}`))) {
+      if (!Number.isFinite(timestamp) || timestamp < first || timestamp > last || !inView(event)) continue;
+      if (opNodeIds.some((op) =>
+        eventMatchesOpNode(view, op, event)
+        && (
+          event.inputs.some(path => links.has(`art:${path.trim()}\0${op}`))
+          || event.outputs.some(path => links.has(`${op}\0art:${path.trim()}`))
+        ),
+      )) {
         if (event.notePath) sources.add(event.notePath);
       }
     }
@@ -1570,13 +1665,13 @@ export class SankeyModal extends MolBioModal {
   private filterOptions(): SankeyOptions {
     const opts: SankeyOptions = {};
     if (this.fromDate) {
-      const ms = Date.parse(this.fromDate);
-      if (Number.isFinite(ms)) opts.fromDate = new Date(ms);
+      const from = parseLocalDateBoundary(this.fromDate, false);
+      if (from) opts.fromDate = from;
     }
     if (this.toDate) {
-      // End-of-day for inclusive "to".
-      const ms = Date.parse(this.toDate);
-      if (Number.isFinite(ms)) opts.toDate = new Date(ms + 24 * 60 * 60 * 1000 - 1);
+      // End-of-day in local time for inclusive "to".
+      const to = parseLocalDateBoundary(this.toDate, true);
+      if (to) opts.toDate = to;
     }
     if (this.kindFilter.size > 0) opts.kinds = [...this.kindFilter];
     if (this.minWeight > MIN_WEIGHT_FLOOR) opts.minWeight = this.minWeight;
@@ -2454,8 +2549,7 @@ export class SankeyModal extends MolBioModal {
         cls: "molbio-sankey-detail-block-title",
         text: `${node.events ?? 0} event${(node.events ?? 0) === 1 ? "" : "s"}`,
       });
-      const opName = stripOpPrefix(node.id);
-      const matching = this.events.filter((e) => inView(e) && normalizeOperationName(e.operation) === opName);
+      const matching = this.events.filter((e) => inView(e) && eventMatchesOpNode(this.currentView, node.id, e));
       const ul = ops.createEl("ul", { cls: "molbio-sankey-detail-events" });
       for (const ev of matching.slice(0, 25)) renderEventRow(ul, ev, (note) => this.noteOpener(note));
       if (matching.length > 25) {
@@ -2476,7 +2570,7 @@ export class SankeyModal extends MolBioModal {
         const ul = block.createEl("ul", { cls: "molbio-sankey-detail-events" });
         for (const ev of inEvents.slice(0, 10)) {
           ul.createEl("li", {
-            text: `${shortDate(ev.timestamp)} — ${ev.operation}`,
+            text: `${shortDate(ev.timestamp, ev.dateOnly)} — ${ev.operation}`,
           });
         }
       }
@@ -2485,7 +2579,7 @@ export class SankeyModal extends MolBioModal {
         const ul = block.createEl("ul", { cls: "molbio-sankey-detail-events" });
         for (const ev of outEvents.slice(0, 10)) {
           ul.createEl("li", {
-            text: `${shortDate(ev.timestamp)} — ${ev.operation}`,
+            text: `${shortDate(ev.timestamp, ev.dateOnly)} — ${ev.operation}`,
           });
         }
       }
@@ -2528,8 +2622,7 @@ export class SankeyModal extends MolBioModal {
     return (e) => {
       if (allow && !allow.has((e.kind ?? "").trim())) return false;
       if (!fromDate && !toDate) return true;
-      const t = typeof e.timestamp === "string" && e.timestamp.trim() ? Date.parse(e.timestamp.trim()) : NaN;
-      return Number.isFinite(t) && t >= from && t <= to;
+      return eventMatchesDateRange(e, from, to);
     };
   }
 
@@ -2552,10 +2645,10 @@ export class SankeyModal extends MolBioModal {
     const sourceLabel = labelForNodeId(link.source);
     const targetLabel = labelForNodeId(link.target);
     const isOpSource = link.source.startsWith("op:");
-    const opName = isOpSource ? stripOpPrefix(link.source) : stripOpPrefix(link.target);
+    const opNodeId = isOpSource ? link.source : link.target;
     const artifactId = isOpSource ? stripArtPrefix(link.target) : stripArtPrefix(link.source);
     const matching = this.events.filter((e) => {
-      if (!inView(e) || normalizeOperationName(e.operation) !== opName) return false;
+      if (!inView(e) || !eventMatchesOpNode(this.currentView, opNodeId, e)) return false;
       return listsArtifact(isOpSource ? e.outputs : e.inputs, artifactId);
     });
     const block = c.createDiv({ cls: "molbio-sankey-detail-block" });
@@ -2937,6 +3030,17 @@ function listsArtifact(list: unknown, id: string): boolean {
   return Array.isArray(list) && list.some((v) => typeof v === "string" && v.trim() === id);
 }
 
+function sameSankeyFactOperation(entryAction: string, factOperation: string): boolean {
+  const a = entryAction.toLowerCase().trim().replace(/[\s_]+/g, "-");
+  const b = factOperation.toLowerCase().trim().replace(/[\s_]+/g, "-");
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const opA = normalizeOperationName(a);
+  const opB = normalizeOperationName(b);
+  if (opA !== opB) return false;
+  return a === opA || b === opB;
+}
+
 function normalizeOperationName(action: string): string {
   const s = action.toLowerCase().trim();
   if (s.startsWith("export-")) return "export";
@@ -3039,7 +3143,7 @@ function labelForNode(node: { id: string; label?: string }): string {
 }
 
 function labelForNodeId(id: string): string {
-  return id.startsWith("op:") ? operationLabel(id.slice(3)) : shortLabel(stripIdPrefix(id));
+  return id.startsWith("op:") ? operationLabel(stripOpPrefix(id)) : shortLabel(stripIdPrefix(id));
 }
 
 /** An operation's name as the command palette words it. Only the drawing,
@@ -3061,13 +3165,73 @@ export function operationLabel(op: string): string {
 }
 
 function stripIdPrefix(id: string): string {
-  if (id.startsWith("op:")) return id.slice(3);
+  if (id.startsWith("op:")) return stripOpPrefix(id);
   if (id.startsWith("art:")) return id.slice(4);
   return id;
 }
 
 function stripOpPrefix(id: string): string {
-  return id.startsWith("op:") ? id.slice(3) : id;
+  const raw = id.startsWith("op:") ? id.slice(3) : id;
+  return raw.replace(/#\d+$/, "");
+}
+
+function eventMatchesOpNode(
+  view: SankeyView | null,
+  opNodeId: string,
+  ev: SankeyEvent,
+): boolean {
+  const baseOp = stripOpPrefix(opNodeId);
+  const evOp = ev.operation.trim();
+  if (evOp !== baseOp && normalizeOperationName(evOp) !== normalizeOperationName(baseOp)) {
+    return false;
+  }
+  if (!view) return true;
+  const siblingCount = view.nodes.filter(
+    (n) => n.role === "operation" && stripOpPrefix(n.id) === baseOp,
+  ).length;
+  if (siblingCount <= 1) return true;
+  const inArts = new Set<string>();
+  const outArts = new Set<string>();
+  for (const link of view.links) {
+    if (link.target === opNodeId && link.source.startsWith("art:")) {
+      inArts.add(stripArtPrefix(link.source));
+    } else if (link.source === opNodeId && link.target.startsWith("art:")) {
+      outArts.add(stripArtPrefix(link.target));
+    }
+  }
+  if (inArts.size === 0 && outArts.size === 0) return true;
+  const inputsMatch = inArts.size === 0 || ev.inputs.length === 0
+    || ev.inputs.some((id) => typeof id === "string" && inArts.has(id.trim()));
+  const outputsMatch = outArts.size === 0 || ev.outputs.length === 0
+    || ev.outputs.some((id) => typeof id === "string" && outArts.has(id.trim()));
+  return inputsMatch && outputsMatch;
+}
+
+function parseLocalDateBoundary(value: string, endOfDay: boolean): Date | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const local = endOfDay
+      ? new Date(year, month - 1, day, 23, 59, 59, 999)
+      : new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (
+      !Number.isFinite(local.getTime())
+      || local.getFullYear() !== year
+      || local.getMonth() !== month - 1
+      || local.getDate() !== day
+    ) {
+      return null;
+    }
+    return local;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return endOfDay ? new Date(ms + 24 * 60 * 60 * 1000 - 1) : new Date(ms);
 }
 
 function stripArtPrefix(id: string): string {
@@ -3098,13 +3262,13 @@ export function kindWord(kind: string): string {
  *  from the event, not from splitting its text, and the arrow stays with what came out. */
 export function renderEventRow(
   list: HTMLElement,
-  ev: { timestamp: string; inputs: string[]; outputs: string[] },
+  ev: { timestamp: string; dateOnly?: string; inputs: string[]; outputs: string[] },
   open?: (note: string) => (() => void) | null,
 ): HTMLElement {
   const [from, to] = eventFlowParts(ev);
   const li = list.createEl("li", { cls: "molbio-sankey-detail-event" });
   const [fromNames, toNames] = eventFlowNames(ev);
-  li.createSpan({ text: shortDate(ev.timestamp), cls: "molbio-sankey-detail-event-time" });
+  li.createSpan({ text: shortDate(ev.timestamp, ev.dateOnly), cls: "molbio-sankey-detail-event-time" });
   // A name that is a note in the vault is a link that opens it.
   const put = (el: HTMLElement, text: string): void => { el.appendChild(el.ownerDocument.createTextNode(text)); };
   const names = (parent: HTMLElement, items: Array<[string, string]>): void => items.forEach(([note, label], i) => {
@@ -3120,7 +3284,7 @@ export function renderEventRow(
   put(fromEl, " ");
   const toEl = flow.createSpan({ text: "\u2192\u00a0", cls: "molbio-sankey-detail-event-to" });
   names(toEl, toNames);
-  li.setAttribute("aria-label", `${shortDate(ev.timestamp)}: ${from} \u2192 ${to}`);
+  li.setAttribute("aria-label", `${shortDate(ev.timestamp, ev.dateOnly)}: ${from} \u2192 ${to}`);
   return li;
 }
 
@@ -3165,8 +3329,26 @@ export function eventFlowNames(ev: { inputs: string[]; outputs: string[] }): [Ar
   return [ev.inputs.map(label), ev.outputs.map(label)];
 }
 
-function shortDate(iso: string): string {
+function shortDate(iso: string, dateOnly?: string): string {
   try {
+    const rawDay = dateOnly?.trim() || (/^\d{4}-\d{2}-\d{2}$/.test(iso.trim()) ? iso.trim() : "");
+    if (rawDay) {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDay);
+      if (match) {
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const local = new Date(year, month - 1, day);
+        if (
+          !Number.isNaN(local.getTime())
+          && local.getFullYear() === year
+          && local.getMonth() === month - 1
+          && local.getDate() === day
+        ) {
+          return local.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+        }
+      }
+    }
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });

@@ -1,5 +1,6 @@
+import { hasInlinePrivateTagInMarkdown } from "../addons/gbrain/src/notebook-privacy.mjs";
 import { PrivateTraceDigests, PRIVATE_TRACE_COPY_OMISSION } from "./private-trace-digests";
-import { captureStandaloneExportPrivacy } from "./standalone-export-privacy";
+import { captureStandaloneExportPrivacy, StandaloneExportPrivacy } from "./standalone-export-privacy";
 import { isRepairStubFrontmatter } from "./notebook-repair-policy";
 import { assertNonInventoryOutputTarget, assertInventoryStockAvailable, describeSkippedStockNotes, InventoryStockIndex, withInventoryStockWrite } from "./inventory-stock-constraints";
 import { assertNoMultipartTransform } from "./plasmid/multipart-guard";
@@ -250,8 +251,12 @@ function resolveAuditVault(app: unknown): MolBioAuditVault | undefined {
 // lives in connections-vault-facts.ts so the modal AND the four
 // vault-backed MCP tools call one code path, which avoids drift between them.
 import {
+  ALLOWED_INVENTORY_MUTATION_PATCH_KEYS,
   buildInventoryIndex,
   buildInventoryItemMarkdown,
+  extractCustomInventoryProperties,
+  getInventoryIndexFrontmatter,
+  isReadableCustomInventoryPropertyKey,
   mutateInventoryItemMarkdown,
   InventoryRevisionConflictError,
   parseInventoryFrontmatterMarkdown,
@@ -259,9 +264,13 @@ import {
   buildInventoryTransaction,
   findInventoryItems,
   isInventoryReservedNamespacePath,
+  updateInventoryIndexPaths,
+  validateInventoryCustomPropertyKey,
   validateInventoryItem,
   inventoryAmountUnitError,
   inventoryWellError,
+  type InventoryCustomPropertiesPatch,
+  type InventoryCustomPropertyValue,
   type InventoryIndexInput,
   type InventoryIndexResult,
   type InventoryItem,
@@ -272,6 +281,37 @@ import {
   type InventoryTransaction,
   type InventoryTransactionKind,
 } from "./notebook-inventory";
+import { captureStockListingHeader, collectInventoryIndexAsync, getInventoryIndexUnverifiedPaths } from "./inventory-index-collector";
+import {
+  discoverInventorySchemaAndCoverage,
+  isValidInventoryFilterFieldId,
+  type InventorySchemaFieldSummary,
+} from "./inventory-property-store";
+import {
+  executeInventoryQuery,
+  INVENTORY_FILTER_OPERATORS,
+  sanitizeInventoryFilters,
+  validateInventoryFilterValue,
+  type InventoryFilterOperator,
+  type InventoryFilterPill,
+  type InventoryQueryInput,
+} from "./inventory-filters";
+import {
+  deleteSavedInventoryView,
+  renameSavedInventoryView,
+  sanitizeSavedInventoryViews,
+  upsertSavedInventoryView,
+  type SavedInventoryView,
+} from "./inventory-views";
+import {
+  buildInventoryCsvExport,
+  DEFAULT_TOGGLEABLE_COLUMNS,
+  OPTIONAL_BUILTIN_COLUMNS,
+  type InventoryColumnScopeKey,
+  type InventoryKindColumnConfig,
+  type InventoryTableSortKey,
+} from "./view/inventory-columns";
+import { getMolBioPlugin } from "./plugin-id";
 import {
   MOLBIO_SCHEMA_REGISTRY_VERSION,
   buildMolBioSchemaProjection,
@@ -320,6 +360,7 @@ import {
   type PlasmidStockLink,
 } from "./plasmid-inventory-link";
 import {
+  applySavedImportMapping,
   bulkImport as bulkImportInventory,
   collectInventoryItemRevisions,
   scanImportPlasmids,
@@ -327,9 +368,16 @@ import {
   detectColumnMapping,
   mergeImportColumnMapping,
   normalizeInventoryFolder,
+  sanitizeSavedInventoryImportMappings,
+  MAX_CUSTOM_COLUMNS_PER_IMPORT,
+  MAX_IMPORT_MAPPING_NAME_LENGTH,
+  MAX_SAVED_IMPORT_MAPPINGS,
   type BulkImportOptions,
   type BulkImportReport,
+  type CustomImportColumnSpec,
+  type CustomImportValueType,
   type ImportColumnMapping,
+  type SavedInventoryImportMapping,
 } from "./notebook-inventory-import";
 import {
   plasmidToExcalidraw,
@@ -464,6 +512,11 @@ const [
   OP_GOLDEN_GATE_DESIGN,
   OP_GOLDEN_GATE_DOMESTICATE,
   OP_GOLDEN_GATE_SPLITSET,
+  OP_INVENTORY_QUERY,
+  OP_INVENTORY_PROPERTIES_DISCOVER,
+  OP_INVENTORY_VIEWS_LIST,
+  OP_INVENTORY_VIEW_SAVE,
+  OP_INVENTORY_VIEW_DELETE,
 ] = NATIVE_WORKFLOW_OPERATION_NAMES;
 const MAX_GRAPH_OPERATION_NODES = 5_000;
 const MAX_GRAPH_OPERATION_SEQUENCES = 1_000;
@@ -474,11 +527,11 @@ const MAX_RESTRICTION_HEATMAP_ENZYMES = 100;
 const MAX_PROVENANCE_TIMELINE_EVENTS = 10_000;
 const MAX_FEATURE_INVENTORY_PLASMIDS = 5_000;
 const MAX_NOTEBOOK_CONNECTIONS_NODES = 5_000;
-const MAX_INVENTORY_CANDIDATES = 10_000;
-const MAX_INVENTORY_LOOKUP_ITEMS = 10_000;
-const MAX_INVENTORY_LINK_ITEMS = 10_000;
-const MAX_INVENTORY_LINK_PLASMID_NOTES = 5_000;
-const MAX_INVENTORY_BULK_IMPORT_BYTES = 4_000_000;
+const MAX_INVENTORY_CANDIDATES = 50_000;
+const MAX_INVENTORY_LOOKUP_ITEMS = 50_000;
+const MAX_INVENTORY_LINK_ITEMS = 50_000;
+const MAX_INVENTORY_LINK_PLASMID_NOTES = 25_000;
+const MAX_INVENTORY_BULK_IMPORT_BYTES = 16_000_000;
 const MAX_EXCALIDRAW_GRAPH_NODES = 2_000;
 const MAX_EXCALIDRAW_GRAPH_EDGES = 4_000;
 const MAX_EXCALIDRAW_PLASMID_FEATURES = 2_000;
@@ -863,9 +916,898 @@ function normalizeGoldenGateAssemblyOperationInput<T extends GoldenGateAssemblyI
   };
 }
 
+const CUSTOM_IMPORT_VALUE_TYPE_SET: ReadonlySet<string> = new Set([
+  "text",
+  "number",
+  "boolean",
+  "date",
+  "list",
+]);
+
+const INVENTORY_FILTER_OPERATOR_SET: ReadonlySet<string> = new Set(INVENTORY_FILTER_OPERATORS);
+const INVENTORY_BUILTIN_SORT_KEYS: ReadonlySet<string> = new Set<string>([
+  "name",
+  ...DEFAULT_TOGGLEABLE_COLUMNS.map((col) => col.key),
+  ...OPTIONAL_BUILTIN_COLUMNS.map((col) => col.key),
+]);
+const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+type InventorySettingsPluginHost = {
+  settings?: {
+    savedInventoryViews?: SavedInventoryView[];
+    savedInventoryImportMappings?: SavedInventoryImportMapping[];
+  };
+  updateSettingsCollections?: (changes: {
+    savedInventoryViews?: SavedInventoryView[];
+    savedInventoryImportMappings?: SavedInventoryImportMapping[];
+  }) => Promise<void>;
+  saveSettings?: () => Promise<void>;
+};
+
+function readInventorySettingsPlugin(app: unknown): InventorySettingsPluginHost | undefined {
+  const registry = (app as { plugins?: { plugins?: Record<string, InventorySettingsPluginHost> } } | undefined)
+    ?.plugins?.plugins;
+  return getMolBioPlugin(registry);
+}
+
+function computeInventoryViewsSettingsRevision(
+  views: readonly SavedInventoryView[],
+  importMappings: readonly SavedInventoryImportMapping[],
+): VaultRevision {
+  return computeVaultRevision(JSON.stringify({
+    savedInventoryViews: views,
+    savedInventoryImportMappings: importMappings,
+  }));
+}
+
+function assertInventoryViewsSettingsRevision(
+  expectedRaw: unknown,
+  currentRevision: VaultRevision,
+): VaultRevision {
+  const expected = normalizeVaultRevision(expectedRaw);
+  if (!expected) {
+    throw new OperationRevisionRequiredError({ path: "MolBio settings (inventory views)" });
+  }
+  if (expected !== currentRevision) {
+    throw new OperationRevisionConflictError(
+      { path: "MolBio settings (inventory views)" },
+      expected,
+      currentRevision,
+    );
+  }
+  return expected;
+}
+
+const inventorySettingsPersistQueues = new WeakMap<object, Promise<void>>();
+
+async function persistInventorySettingsCollection(
+  app: unknown,
+  plugin: InventorySettingsPluginHost,
+  changes: {
+    savedInventoryViews?: SavedInventoryView[];
+    savedInventoryImportMappings?: SavedInventoryImportMapping[];
+  },
+  expectedRevision: VaultRevision,
+): Promise<VaultRevision> {
+  const queueKey = plugin as object;
+  const prior = inventorySettingsPersistQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = prior.catch(() => undefined).then(() => gate);
+  inventorySettingsPersistQueues.set(queueKey, tail);
+  await prior.catch(() => undefined);
+  try {
+    const latestViewsBefore = sanitizeSavedInventoryViews(plugin.settings?.savedInventoryViews);
+    const latestMappingsBefore = sanitizeSavedInventoryImportMappings(plugin.settings?.savedInventoryImportMappings);
+    const latestRevisionBefore = computeInventoryViewsSettingsRevision(latestViewsBefore, latestMappingsBefore);
+    if (latestRevisionBefore !== expectedRevision) {
+      throw new OperationRevisionConflictError(
+        { path: "MolBio settings (inventory views)" },
+        expectedRevision,
+        latestRevisionBefore,
+      );
+    }
+
+    if (typeof plugin.updateSettingsCollections === "function") {
+      try {
+        await plugin.updateSettingsCollections(changes);
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === "REVISION_CONFLICT") {
+          const latestViews = sanitizeSavedInventoryViews(plugin.settings?.savedInventoryViews);
+          const latestMappings = sanitizeSavedInventoryImportMappings(plugin.settings?.savedInventoryImportMappings);
+          throw new OperationRevisionConflictError(
+            { path: "MolBio settings (inventory views)" },
+            expectedRevision,
+            computeInventoryViewsSettingsRevision(latestViews, latestMappings),
+          );
+        }
+        throw error;
+      }
+    } else if (plugin.settings && typeof plugin.saveSettings === "function") {
+      const before = { ...plugin.settings };
+      Object.assign(plugin.settings, changes);
+      try {
+        await plugin.saveSettings();
+      } catch (error) {
+        for (const key of Object.keys(changes) as Array<keyof typeof changes>) {
+          if (Object.prototype.hasOwnProperty.call(before, key)) {
+            plugin.settings[key] = before[key] as never;
+          } else {
+            delete plugin.settings[key];
+          }
+        }
+        throw error;
+      }
+    } else {
+      throw new OperationRefusalError(503, "SETTINGS_UNAVAILABLE", "MolBio settings persistence is not available.");
+    }
+
+    const committedViews = sanitizeSavedInventoryViews(
+      plugin.settings?.savedInventoryViews ?? changes.savedInventoryViews ?? latestViewsBefore,
+    );
+    const committedMappings = sanitizeSavedInventoryImportMappings(
+      plugin.settings?.savedInventoryImportMappings ?? changes.savedInventoryImportMappings ?? latestMappingsBefore,
+    );
+    (app as { workspace?: { trigger?: (...args: unknown[]) => void } } | undefined)
+      ?.workspace?.trigger?.("molbio:inventory-views-changed");
+    return computeInventoryViewsSettingsRevision(committedViews, committedMappings);
+  } finally {
+    release();
+    if (inventorySettingsPersistQueues.get(queueKey) === tail) {
+      inventorySettingsPersistQueues.delete(queueKey);
+    }
+  }
+}
+
+function isInventoryPrivacyValuePrivate(value: unknown): boolean {
+  if (value === true) return true;
+  if (value === false || value == null) return false;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const clean = value.trim().toLowerCase();
+    return Boolean(clean) && !["false", "0", "no", "none", "off", "public", "open", "unrestricted", "team", "shared"].includes(clean);
+  }
+  if (Array.isArray(value)) return value.some(isInventoryPrivacyValuePrivate);
+  return true;
+}
+
+function isPrivateTagString(raw: string): boolean {
+  return isResearchFrontmatterPrivate({ tags: [raw] });
+}
+
+function frontmatterTagsContainPrivate(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some((entry) => typeof entry === "string" && isPrivateTagString(entry));
+  }
+  if (typeof value === "string") {
+    return value.split(/[,\s]+/).some((entry) => isPrivateTagString(entry));
+  }
+  return false;
+}
+
+/**
+ * Determine whether an inventory note's frontmatter marks it private or
+ * unreadable. Fails closed when frontmatter is absent so agent discovery and
+ * query endpoints never count or return private stock records.
+ */
+function isInventoryNotePrivateFrontmatter(
+  fm: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  if (!fm || typeof fm !== "object" || Array.isArray(fm)) return true;
+  if (isResearchFrontmatterPrivate(fm)) return true;
+  for (const [rawKey, value] of Object.entries(fm)) {
+    const lower = rawKey.trim().toLowerCase();
+    if (lower === "visibility" || lower === "molbio_private" || lower === "molbio-private" || lower === "molbioprivate") {
+      if (isInventoryPrivacyValuePrivate(value)) return true;
+    } else if (lower === "tag" || lower === "tags") {
+      if (frontmatterTagsContainPrivate(value)) return true;
+    }
+  }
+  return false;
+}
+
+function hasPrivateCachedInlineTags(app: App | undefined, file: TFile | null | undefined): boolean {
+  if (!app || !file) return false;
+  const cachedTags = app.metadataCache?.getFileCache?.(file)?.tags;
+  if (!Array.isArray(cachedTags) || cachedTags.length === 0) return false;
+  for (const entry of cachedTags) {
+    const raw = typeof entry === "string"
+      ? entry
+      : entry && typeof entry === "object" && typeof (entry as { tag?: unknown }).tag === "string"
+        ? (entry as { tag: string }).tag
+        : "";
+    if (raw && isPrivateTagString(raw)) return true;
+  }
+  return false;
+}
+
+function isStockPathPrivateInIndex(
+  app: App | undefined,
+  stockIndex: InventoryStockIndex | undefined,
+  path: string,
+  currentSource?: string,
+  protectUnverified = true,
+): boolean {
+  const entry = stockIndex?.get(path);
+  const source = currentSource ?? entry?.source;
+  if (typeof source === "string") {
+    const captured = parseSourceFrontmatter(source);
+    if (captured.present && !captured.frontmatter) return true;
+    if (captured.frontmatter && isInventoryNotePrivateFrontmatter(captured.frontmatter)) return true;
+    if (hasInlinePrivateTagInMarkdown(source)) return true;
+  } else if (protectUnverified && entry?.unreadable) {
+    return true;
+  }
+  const file = app?.vault?.getAbstractFileByPath?.(path);
+  if (!file) return false;
+  try {
+    const cachedFm = app?.metadataCache?.getFileCache?.(file as TFile)?.frontmatter;
+    if (cachedFm && isInventoryNotePrivateFrontmatter(cachedFm)) return true;
+    return hasPrivateCachedInlineTags(app, file as TFile);
+  } catch {
+    // Local repair diagnostics can name an unreadable note. Remote callers
+    // cannot establish its disclosure status when the host cache also fails.
+    return protectUnverified;
+  }
+}
+
+interface InventoryPrivacyContext {
+  sourceByPath: Map<string, string>;
+  privatePaths: Set<string>;
+  unreadablePaths: Set<string>;
+  privacy: StandaloneExportPrivacy;
+  hasPrivateMaterial: boolean;
+  matchesPrivateLinkTarget: (rawTarget: string, sourcePath?: string) => boolean;
+  matchesPrivateText: (value: string, sourcePath?: string) => boolean;
+  matchesPrivateQueryTerm: (value: string) => boolean;
+}
+
+function normalizeLinkTargetCandidate(raw: string): string {
+  let target = raw.trim();
+  if (!target) return "";
+  if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1).trim();
+  target = target.replace(/\s+(?:"[^"]*"|'[^']*')$/, "").trim();
+  try { target = decodeURIComponent(target); } catch { /* keep raw text */ }
+  target = target.split("|")[0].split("#")[0].trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  return target.toLowerCase();
+}
+
+function extractLinkTargetsFromText(text: string): string[] {
+  const targets: string[] = [];
+  if (text.includes("[[")) {
+    for (const match of text.matchAll(/\[\[([^\]]+)\]\]/g)) {
+      if (match[1]) targets.push(match[1]);
+    }
+  }
+  if (text.includes("](")) {
+    for (const match of text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+      if (match[1]) targets.push(match[1]);
+    }
+  }
+  return targets;
+}
+
+function collectFrontmatterStrings(value: unknown, sink: string[], depth = 0): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (value.trim()) sink.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) collectFrontmatterStrings(value[i], sink, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key.trim()) sink.push(key);
+      collectFrontmatterStrings(entry, sink, depth + 1);
+    }
+  }
+}
+
+async function captureInventoryPrivacyContext(app: App, prepareListing = false): Promise<InventoryPrivacyContext> {
+  const files = (app.vault?.getMarkdownFiles?.() ?? []).filter((file) => /\.md$/i.test(file.path));
+  const sourceByPath = new Map<string, string>();
+  const privatePaths = new Set<string>();
+  const unreadablePaths = new Set<string>();
+  const privatePathsLower = new Set<string>();
+  const privateBasenamesLower = new Set<string>();
+  const privateIdsLower = new Set<string>();
+
+  const registerPrivateIdentity = (path: string, fm?: Record<string, unknown> | null): void => {
+    const clean = path.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    const lower = clean.toLowerCase();
+    privatePaths.add(path);
+    privatePathsLower.add(lower);
+    if (lower.endsWith(".md")) privatePathsLower.add(lower.slice(0, -3));
+    const base = lower.slice(lower.lastIndexOf("/") + 1).replace(/\.md$/, "");
+    if (base) privateBasenamesLower.add(base);
+    if (fm) {
+      for (const idKey of ["id", "molbio_id", "molbio-id", "inventoryId", "uid"]) {
+        const rawId = fm[idKey];
+        if (typeof rawId === "string" && rawId.trim()) {
+          privateIdsLower.add(rawId.trim().toLowerCase());
+        } else if (typeof rawId === "number" && Number.isFinite(rawId)) {
+          privateIdsLower.add(String(rawId).toLowerCase());
+        }
+      }
+      const molbioId = readMolBioId(fm);
+      if (molbioId?.trim()) privateIdsLower.add(molbioId.trim().toLowerCase());
+    }
+  };
+
+  const canRead = typeof app.vault?.read === "function";
+  const READ_CONCURRENCY = 64;
+  for (let offset = 0; offset < files.length; offset += READ_CONCURRENCY) {
+    const batch = files.slice(offset, offset + READ_CONCURRENCY);
+    const readResults = await Promise.all(batch.map(async (file) => {
+      if (isAgentLedgerPath(file.path, "ledger")) return { file, ledger: true as const, source: null as string | null };
+      if (!canRead) return { file, ledger: false as const, source: null as string | null, failed: true as const };
+      try {
+        const text = await app.vault.read(file);
+        if (typeof text !== "string") return { file, ledger: false as const, source: null as string | null, failed: true as const };
+        return { file, ledger: false as const, source: text, failed: false as const };
+      } catch {
+        return { file, ledger: false as const, source: null as string | null, failed: true as const };
+      }
+    }));
+
+    for (const entry of readResults) {
+      const { file } = entry;
+      if (entry.ledger) {
+        registerPrivateIdentity(file.path);
+        continue;
+      }
+      if (entry.failed || entry.source === null) {
+        unreadablePaths.add(file.path);
+        registerPrivateIdentity(file.path);
+        continue;
+      }
+      sourceByPath.set(file.path, entry.source);
+      const stockHeader = prepareListing ? captureStockListingHeader(app, entry.source, file.path) : null;
+      const captured = stockHeader ? { present: true, frontmatter: stockHeader } : parseSourceFrontmatter(entry.source);
+      if (captured.present && !captured.frontmatter) {
+        unreadablePaths.add(file.path);
+        registerPrivateIdentity(file.path);
+        continue;
+      }
+      const fm = captured.frontmatter;
+      const cachedFm = app.metadataCache?.getFileCache?.(file)?.frontmatter as Record<string, unknown> | undefined;
+      const isPrivate = (fm ? isInventoryNotePrivateFrontmatter(fm) : false)
+        || (cachedFm && cachedFm !== fm ? isInventoryNotePrivateFrontmatter(cachedFm) : false)
+        || hasPrivateCachedInlineTags(app, file)
+        || hasInlinePrivateTagInMarkdown(entry.source);
+      if (isPrivate) {
+        registerPrivateIdentity(file.path, fm ?? cachedFm);
+      }
+    }
+  }
+
+  let privacy: StandaloneExportPrivacy;
+  const hasPrivateMaterial = privatePaths.size > 0 || unreadablePaths.size > 0;
+  if (hasPrivateMaterial) {
+    const virtualVault = {
+      ...app.vault,
+      getMarkdownFiles: () => files,
+      getFiles: () => app.vault.getFiles?.() ?? files,
+      getAbstractFileByPath: (p: string) => app.vault.getAbstractFileByPath?.(p) ?? null,
+      read: async (file: TFile) => {
+        if (unreadablePaths.has(file.path)) return "---\nprivate: true\n---\n";
+        const cached = sourceByPath.get(file.path);
+        if (cached !== undefined) return cached;
+        return "---\nprivate: true\n---\n";
+      },
+      readBinary: app.vault.readBinary?.bind(app.vault),
+    };
+    const virtualApp = {
+      ...app,
+      vault: virtualVault,
+    } as App;
+    privacy = await captureStandaloneExportPrivacy(virtualApp);
+    for (const ref of privacy.references) {
+      if (ref.path) registerPrivateIdentity(ref.path);
+      if (ref.id?.trim()) privateIdsLower.add(ref.id.trim().toLowerCase());
+    }
+  } else {
+    privacy = new StandaloneExportPrivacy([]);
+  }
+
+  const matchesPrivateLinkTarget = (rawTarget: string, sourcePath = ""): boolean => {
+    if (!hasPrivateMaterial) return false;
+    const normalized = normalizeLinkTargetCandidate(rawTarget);
+    if (!normalized) return false;
+    if (privatePathsLower.has(normalized) || privateIdsLower.has(normalized)) return true;
+    if (!normalized.includes("/") && privateBasenamesLower.has(normalized.replace(/\.md$/, ""))) return true;
+    try {
+      const dest = app.metadataCache?.getFirstLinkpathDest?.(rawTarget.split("|")[0].split("#")[0].trim(), sourcePath);
+      if (dest && privatePathsLower.has(dest.path.trim().replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase())) {
+        return true;
+      }
+    } catch {
+      /* ignore metadata resolver errors */
+    }
+    return false;
+  };
+
+  const matchesPrivateText = (value: string, sourcePath = ""): boolean => {
+    if (!hasPrivateMaterial || !value) return false;
+    if (privacy.matches(value)) return true;
+    for (const target of extractLinkTargetsFromText(value)) {
+      if (matchesPrivateLinkTarget(target, sourcePath)) return true;
+    }
+    return false;
+  };
+
+  const matchesPrivateQueryTerm = (value: string): boolean => {
+    if (!hasPrivateMaterial || !value.trim()) return false;
+    if (matchesPrivateText(value)) return true;
+    const normalized = normalizeLinkTargetCandidate(value);
+    if (normalized && (privatePathsLower.has(normalized) || privateIdsLower.has(normalized))) return true;
+    const lower = value.toLowerCase();
+    for (const privatePath of privatePathsLower) {
+      if (privatePath.length >= 4 && lower.includes(privatePath)) return true;
+    }
+    for (const privateId of privateIdsLower) {
+      if (privateId.length >= 3 && lower.includes(privateId)) return true;
+    }
+    return false;
+  };
+
+  return {
+    sourceByPath,
+    privatePaths,
+    unreadablePaths,
+    privacy,
+    hasPrivateMaterial,
+    matchesPrivateLinkTarget,
+    matchesPrivateText,
+    matchesPrivateQueryTerm,
+  };
+}
+
+function savedInventoryViewReferencesPrivate(
+  view: SavedInventoryView,
+  ctx: InventoryPrivacyContext,
+): boolean {
+  if (!ctx.hasPrivateMaterial) return false;
+  const candidates: string[] = [view.id, view.name, view.search, view.location, view.sortKey];
+  for (const pill of view.filters ?? []) {
+    if (pill.field) candidates.push(pill.field);
+    if (typeof pill.value === "string") candidates.push(pill.value);
+  }
+  if (view.columnConfig?.visibleCustomKeys) {
+    candidates.push(...view.columnConfig.visibleCustomKeys);
+  }
+  if (view.columnConfig) {
+    candidates.push(...(view.columnConfig.columnOrder ?? []), ...(view.columnConfig.pinnedColumns ?? []));
+    candidates.push(...Object.keys(view.columnConfig.columnWidths ?? {}));
+  }
+  if (view.columnConfig?.customLabels) {
+    for (const [k, label] of Object.entries(view.columnConfig.customLabels)) {
+      candidates.push(k, label);
+    }
+  }
+  return candidates.some((entry) => typeof entry === "string" && entry.trim().length > 0 && ctx.matchesPrivateQueryTerm(entry));
+}
+
+function savedImportMappingReferencesPrivate(
+  preset: SavedInventoryImportMapping,
+  ctx: InventoryPrivacyContext,
+): boolean {
+  if (!ctx.hasPrivateMaterial) return false;
+  const candidates: string[] = [preset.id, preset.name];
+  for (const val of Object.values(preset.mapping ?? {})) {
+    if (typeof val === "string") candidates.push(val);
+  }
+  for (const spec of preset.customColumns ?? []) {
+    candidates.push(spec.header, spec.propertyKey);
+  }
+  return candidates.some((entry) => typeof entry === "string" && entry.trim().length > 0 && ctx.matchesPrivateQueryTerm(entry));
+}
+
+async function inventorySettingsPrivacy(app: unknown) {
+  const host = app as App | undefined;
+  if (!host?.vault?.getMarkdownFiles) {
+    throw new OperationRefusalError(503, "SETTINGS_UNAVAILABLE", "Unable to check saved inventory entries against this vault.");
+  }
+  const ctx = await captureInventoryPrivacyContext(host);
+  return {
+    visibleView: (view: SavedInventoryView) => !savedInventoryViewReferencesPrivate(view, ctx),
+    visibleMapping: (mapping: SavedInventoryImportMapping) => !savedImportMappingReferencesPrivate(mapping, ctx),
+  };
+}
+
+async function collectPublicInventoryIndexAsync(app: App): Promise<{
+  index: InventoryIndexResult;
+  sourceByPath: Map<string, string>;
+  privacyContext: InventoryPrivacyContext;
+}> {
+  const privacyContext = await captureInventoryPrivacyContext(app, true);
+  let index = await collectInventoryIndexAsync(app, privacyContext.sourceByPath, { failClosedOnReadError: true });
+  const unverifiedPaths = getInventoryIndexUnverifiedPaths(index);
+  const removals = new Map<string, null>();
+
+  for (let i = 0; i < index.items.length; i++) {
+    const item = index.items[i];
+    if (
+      unverifiedPaths.has(item.path)
+      || privacyContext.unreadablePaths.has(item.path)
+      || privacyContext.privatePaths.has(item.path)
+      || !privacyContext.sourceByPath.has(item.path)
+    ) {
+      removals.set(item.path, null);
+      continue;
+    }
+    const fm = getInventoryIndexFrontmatter(index, item.path);
+    if (isInventoryNotePrivateFrontmatter(fm)) {
+      removals.set(item.path, null);
+      continue;
+    }
+    if (privacyContext.hasPrivateMaterial) {
+      let referencesPrivate = false;
+      if (item.plasmidPath && (privacyContext.matchesPrivateLinkTarget(item.plasmidPath, item.path) || privacyContext.matchesPrivateText(item.plasmidPath, item.path))) {
+        referencesPrivate = true;
+      }
+      if (!referencesPrivate && item.derivativeOf && (privacyContext.matchesPrivateLinkTarget(item.derivativeOf, item.path) || privacyContext.matchesPrivateText(item.derivativeOf, item.path))) {
+        referencesPrivate = true;
+      }
+      if (!referencesPrivate && item.tags?.length) {
+        for (const tag of item.tags) {
+          if (isPrivateTagString(tag)) {
+            referencesPrivate = true;
+            break;
+          }
+          if (tag.startsWith("link:")) {
+            const linkTarget = tag.slice(5);
+            if (privacyContext.matchesPrivateLinkTarget(linkTarget, item.path) || privacyContext.matchesPrivateText(linkTarget, item.path)) {
+              referencesPrivate = true;
+              break;
+            }
+          } else if (privacyContext.matchesPrivateText(tag, item.path)) {
+            referencesPrivate = true;
+            break;
+          }
+        }
+      }
+      if (!referencesPrivate) {
+        const evidenceStrings: string[] = [];
+        collectFrontmatterStrings(fm, evidenceStrings);
+        for (const str of evidenceStrings) {
+          if (privacyContext.matchesPrivateText(str, item.path)) {
+            referencesPrivate = true;
+            break;
+          }
+        }
+        if (!referencesPrivate && privacyContext.privacy.records([item], () => evidenceStrings.join("\n")).length === 0) {
+          referencesPrivate = true;
+        }
+      }
+      if (referencesPrivate) {
+        removals.set(item.path, null);
+      }
+    }
+  }
+  for (const record of index.quarantined) {
+    if (
+      unverifiedPaths.has(record.path)
+      || privacyContext.unreadablePaths.has(record.path)
+      || privacyContext.privatePaths.has(record.path)
+    ) {
+      removals.set(record.path, null);
+    }
+  }
+  if (removals.size > 0) {
+    index = updateInventoryIndexPaths(index, removals);
+  }
+  return { index, sourceByPath: privacyContext.sourceByPath, privacyContext };
+}
+
+function validateOperationCustomProperties(
+  raw: unknown,
+  allowNull: true,
+): InventoryCustomPropertiesPatch | undefined;
+function validateOperationCustomProperties(
+  raw: unknown,
+  allowNull: false,
+): Record<string, InventoryCustomPropertyValue> | undefined;
+function validateOperationCustomProperties(
+  raw: unknown,
+  allowNull: boolean,
+): Record<string, InventoryCustomPropertyValue | null> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "customProperties must be an object.");
+  }
+  const source = raw as Record<string, unknown>;
+  const out: Record<string, InventoryCustomPropertyValue | null> = {};
+  let count = 0;
+  for (const rawKey of Object.keys(source)) {
+    const value = source[rawKey];
+    if (value === undefined) continue;
+    const keyCheck = validateInventoryCustomPropertyKey(rawKey);
+    if (!keyCheck.ok) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", keyCheck.reason);
+    }
+    let cleanValue: InventoryCustomPropertyValue | null;
+    if (value === null) {
+      if (!allowNull) {
+        throw new OperationRefusalError(
+          422,
+          "INVALID_INPUT",
+          `customProperties.${keyCheck.key} cannot be null when registering a new inventory item.`,
+        );
+      }
+      cleanValue = null;
+    } else if (typeof value === "string" || typeof value === "boolean") {
+      cleanValue = value;
+    } else if (typeof value === "number") {
+      if (!Number.isFinite(value)) {
+        throw new OperationRefusalError(
+          422,
+          "INVALID_INPUT",
+          `customProperties.${keyCheck.key} must be a finite number.`,
+        );
+      }
+      cleanValue = Object.is(value, -0) ? 0 : value;
+    } else if (Array.isArray(value)) {
+      if (value.some((entry) => typeof entry !== "string")) {
+        throw new OperationRefusalError(
+          422,
+          "INVALID_INPUT",
+          `customProperties.${keyCheck.key} list entries must be strings.`,
+        );
+      }
+      cleanValue = [...value];
+    } else {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `customProperties.${keyCheck.key} must be a string, number, boolean, or array of strings.`,
+      );
+    }
+    Object.defineProperty(out, keyCheck.key, {
+      value: cleanValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function optionalInventoryCustomColumns(raw: unknown): CustomImportColumnSpec[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "customColumns must be an array.");
+  }
+  if (raw.length > MAX_CUSTOM_COLUMNS_PER_IMPORT) {
+    throw new OperationRefusalError(
+      422,
+      "INVALID_INPUT",
+      `customColumns has too many entries (${raw.length}; max ${MAX_CUSTOM_COLUMNS_PER_IMPORT}).`,
+    );
+  }
+  const out: CustomImportColumnSpec[] = [];
+  const seenHeaders = new Set<string>();
+  const seenKeysLower = new Set<string>();
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", `customColumns[${i}] must be an object.`);
+    }
+    const spec = entry as Record<string, unknown>;
+    if (typeof spec.header !== "string" || !spec.header.trim()) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", `customColumns[${i}].header must be a non-empty string.`);
+    }
+    const header = spec.header;
+    if (seenHeaders.has(header)) {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `customColumns maps header "${header}" more than once.`,
+      );
+    }
+    const keyCheck = validateInventoryCustomPropertyKey(spec.propertyKey);
+    if (!keyCheck.ok) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", keyCheck.reason);
+    }
+    const lowerKey = keyCheck.key.toLowerCase();
+    if (seenKeysLower.has(lowerKey)) {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `customColumns maps property key "${keyCheck.key}" more than once.`,
+      );
+    }
+    let valueType: CustomImportValueType | undefined;
+    if (spec.type !== undefined) {
+      if (typeof spec.type !== "string" || !CUSTOM_IMPORT_VALUE_TYPE_SET.has(spec.type)) {
+        throw new OperationRefusalError(
+          422,
+          "INVALID_INPUT",
+          `customColumns[${i}].type must be one of text, number, boolean, date, or list.`,
+        );
+      }
+      valueType = spec.type as CustomImportValueType;
+    }
+    seenHeaders.add(header);
+    seenKeysLower.add(lowerKey);
+    out.push({
+      header,
+      propertyKey: keyCheck.key,
+      ...(valueType ? { type: valueType } : {}),
+    });
+  }
+  return out;
+}
+
+function optionalInventorySavedMappingId(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "savedMappingId must be a non-empty string.");
+  }
+  return raw.trim();
+}
+
+function validateExplicitOperationFilters(raw: unknown): InventoryFilterPill[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "filters must be an array.");
+  }
+  if (raw.length > 32) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "At most 32 filters are supported per query.");
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", `filters[${i}] must be an object.`);
+    }
+    const pill = entry as Record<string, unknown>;
+    if (!isValidInventoryFilterFieldId(pill.field)) {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `Filter field "${String(pill.field ?? "")}" is invalid or reserved.`,
+      );
+    }
+    if (typeof pill.operator !== "string" || !INVENTORY_FILTER_OPERATOR_SET.has(pill.operator)) {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `Filter operator "${String(pill.operator ?? "")}" is not supported.`,
+      );
+    }
+    const valueCheck = validateInventoryFilterValue(pill.operator as InventoryFilterOperator, pill.value, undefined, pill.field);
+    if (!valueCheck.ok) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", `filters[${i}]: ${valueCheck.reason}`);
+    }
+  }
+  return sanitizeInventoryFilters(raw);
+}
+
+function validateOperationSortKey(raw: unknown): InventoryTableSortKey | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "sortKey must be a non-empty string.");
+  }
+  if (INVENTORY_BUILTIN_SORT_KEYS.has(raw)) return raw as InventoryTableSortKey;
+  if (raw.startsWith("prop:")) {
+    const propKey = raw.slice(5);
+    if (propKey.length > 0 && propKey === propKey.trim() && isReadableCustomInventoryPropertyKey(propKey)) {
+      return raw as `prop:${string}`;
+    }
+  }
+  throw new OperationRefusalError(422, "INVALID_INPUT", `sortKey "${raw}" is invalid or reserved.`);
+}
+
+function upsertSavedInventoryImportMapping(
+  existing: readonly SavedInventoryImportMapping[],
+  rawInput: Record<string, unknown>,
+  now: number = Date.now(),
+): { mappings: SavedInventoryImportMapping[]; importMapping: SavedInventoryImportMapping; created: boolean } {
+  const clean = sanitizeSavedInventoryImportMappings(existing);
+  const name = typeof rawInput.name === "string"
+    ? rawInput.name.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().slice(0, MAX_IMPORT_MAPPING_NAME_LENGTH).trim()
+    : "";
+  if (!name) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "Import mapping name is required.");
+  }
+  const requestedId = rawInput.id !== undefined ? String(rawInput.id).trim() : undefined;
+  if (requestedId !== undefined) {
+    if (!requestedId || requestedId.length > 80 || PROTOTYPE_KEY_SET.has(requestedId) || /[\u0000-\u001f\u007f-\u009f]/.test(requestedId)) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", "Import mapping id is invalid.");
+    }
+  }
+  const mappingObj = rawInput.mapping !== undefined ? optionalInventoryImportMapping(rawInput.mapping) ?? {} : {};
+  const customColumns = optionalInventoryCustomColumns(rawInput.customColumns);
+  const unknownKindsAsOther = rawInput.unknownKindsAsOther !== undefined
+    ? optionalOperationBoolean(rawInput.unknownKindsAsOther, "importMapping.unknownKindsAsOther")
+    : undefined;
+
+  const nameLower = name.toLowerCase();
+  let existingIndex = requestedId !== undefined
+    ? clean.findIndex((entry) => entry.id === requestedId)
+    : -1;
+  if (existingIndex < 0 && requestedId === undefined) {
+    existingIndex = clean.findIndex((entry) => entry.name.toLowerCase() === nameLower);
+  }
+  const nameConflict = clean.findIndex(
+    (entry, idx) => idx !== existingIndex && entry.name.toLowerCase() === nameLower,
+  );
+  if (nameConflict >= 0) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", `A saved import mapping named "${name}" already exists.`);
+  }
+
+  const safeNow = Number.isFinite(now) ? now : Date.now();
+  let id: string;
+  let createdAt: number;
+  let created: boolean;
+  if (existingIndex >= 0) {
+    id = clean[existingIndex].id;
+    createdAt = clean[existingIndex].createdAt;
+    created = false;
+  } else {
+    if (clean.length >= MAX_SAVED_IMPORT_MAPPINGS) {
+      throw new OperationRefusalError(
+        422,
+        "INVALID_INPUT",
+        `You can save at most ${MAX_SAVED_IMPORT_MAPPINGS} inventory import mappings.`,
+      );
+    }
+    const existingIds = new Set(clean.map((entry) => entry.id));
+    if (requestedId) {
+      id = requestedId;
+    } else {
+      const slug = name
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 32) || "mapping";
+      const base = `mapping-${slug}-${Math.max(0, Math.floor(safeNow)).toString(36)}`;
+      id = base;
+      for (let seq = 2; existingIds.has(id) && seq < 10_000; seq++) {
+        id = `${base}-${seq}`;
+      }
+    }
+    createdAt = safeNow;
+    created = true;
+  }
+
+  const candidate: SavedInventoryImportMapping = {
+    id,
+    name,
+    mapping: mappingObj,
+    ...(customColumns && customColumns.length > 0 ? { customColumns } : {}),
+    ...(unknownKindsAsOther !== undefined ? { unknownKindsAsOther } : {}),
+    version: 1,
+    createdAt,
+    updatedAt: existingIndex >= 0 ? Math.max(clean[existingIndex].updatedAt, safeNow) : safeNow,
+  };
+  const sanitizedCandidate = sanitizeSavedInventoryImportMappings([candidate])[0];
+  if (!sanitizedCandidate) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", "Saved import mapping definition is invalid.");
+  }
+  const next = clean.slice();
+  if (existingIndex >= 0) next[existingIndex] = sanitizedCandidate;
+  else next.push(sanitizedCandidate);
+  return { mappings: next, importMapping: sanitizedCandidate, created };
+}
+
 function inventoryBulkImportOperationOptions(
   input: {
     mapping?: unknown;
+    customColumns?: unknown;
     dryRun?: unknown;
     overwrite?: unknown;
     folder?: unknown;
@@ -885,6 +1827,7 @@ function inventoryBulkImportOperationOptions(
   return {
     dryRun: forceDryRun || optionalOperationBoolean(input.dryRun, "dryRun") === true,
     mapping: optionalInventoryImportMapping(input.mapping),
+    customColumns: optionalInventoryCustomColumns(input.customColumns),
     overwrite: optionalOperationBoolean(input.overwrite, "overwrite") === true,
     folder: optionalInventoryImportFolder(input.folder),
     now: optionalFiniteOperationNumber(input.now, "now"),
@@ -903,11 +1846,18 @@ function inventoryImportReceiptBinding(
   text: string,
   options: BulkImportOptions,
   sourceRevisions: Readonly<Record<string, string>>,
+  savedMappingId?: string,
 ): Record<string, unknown> {
   return {
     text,
     options: {
       mapping: options.mapping ?? {},
+      customColumns: (options.customColumns ?? []).map((spec) => ({
+        header: spec.header,
+        propertyKey: spec.propertyKey,
+        type: spec.type ?? "text",
+      })),
+      savedMappingId: savedMappingId ?? null,
       overwrite: options.overwrite === true,
       folder: normalizeInventoryFolder(options.folder),
       now: options.now,
@@ -935,6 +1885,65 @@ function receiptEffectiveNow(value: unknown): number | undefined {
   return Number.isSafeInteger(now) && (now as number) >= 0 ? now as number : undefined;
 }
 
+const COMPACT_BULK_DRY_RUN_ROW_THRESHOLD = 500;
+const COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT = 200;
+const COMPACT_BULK_DRY_RUN_MAX_ESTIMATED_BYTES = 2 * 1024 * 1024;
+
+function compactLargeBulkDryRunReport(
+  report: BulkImportReport,
+  previewReceipt: WritePreviewReceipt,
+): BulkImportReport & { previewReceipt: WritePreviewReceipt } & Record<string, unknown> {
+  const estimatedBytes =
+    report.created.length * 320
+    + report.errors.length * 200
+    + report.skipped.length * 160
+    + report.conflicts.length * 200
+    + report.warnings.length * 160;
+  const shouldCompact =
+    report.created.length > COMPACT_BULK_DRY_RUN_ROW_THRESHOLD
+    || report.errors.length > COMPACT_BULK_DRY_RUN_ROW_THRESHOLD
+    || report.skipped.length > COMPACT_BULK_DRY_RUN_ROW_THRESHOLD
+    || report.conflicts.length > COMPACT_BULK_DRY_RUN_ROW_THRESHOLD
+    || report.warnings.length > COMPACT_BULK_DRY_RUN_ROW_THRESHOLD
+    || estimatedBytes > COMPACT_BULK_DRY_RUN_MAX_ESTIMATED_BYTES;
+  if (!shouldCompact) {
+    return { ...report, previewReceipt };
+  }
+  const collisionSkips = report.skipped.filter((entry) => entry.reason.startsWith("id-collision"));
+  const allCollisions = [...report.conflicts, ...collisionSkips];
+  const { reviewedPlan, ...rest } = report;
+  return {
+    ...rest,
+    previewReceipt,
+    compact: true,
+    validCount: report.created.length,
+    createdCount: report.created.length,
+    skippedCount: report.skipped.length,
+    errorCount: report.errors.length,
+    conflictCount: report.conflicts.length,
+    collisionCount: allCollisions.length,
+    warningCount: report.warnings.length,
+    created: report.created.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    createdTruncated: report.created.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    skipped: report.skipped.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    skippedTruncated: report.skipped.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    errors: report.errors.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    errorsTruncated: report.errors.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    conflicts: report.conflicts.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    conflictsTruncated: report.conflicts.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    collisions: allCollisions.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    collisionsTruncated: allCollisions.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    warnings: report.warnings.slice(0, COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT),
+    warningsTruncated: report.warnings.length > COMPACT_BULK_DRY_RUN_SAMPLE_LIMIT,
+    ...(reviewedPlan ? {
+      reviewedPlanSummary: {
+        rowCount: reviewedPlan.rows.length,
+        constructCount: reviewedPlan.constructs.length,
+      },
+    } : {}),
+  };
+}
+
 async function executeInventoryBulkImportOperation(
   input: Record<string, unknown>,
   app: unknown,
@@ -946,6 +1955,46 @@ async function executeInventoryBulkImportOperation(
     throw new Error(`text is too large (${input.text.length} bytes; max ${MAX_INVENTORY_BULK_IMPORT_BYTES}).`);
   }
   const options = inventoryBulkImportOperationOptions(input, forceDryRun);
+  const savedMappingId = optionalInventorySavedMappingId(input.savedMappingId);
+  const parsedHeaders = autoDetectAndParse(input.text).headers;
+  if (savedMappingId) {
+    const savedMappings = sanitizeSavedInventoryImportMappings(
+      readInventorySettingsPlugin(app)?.settings?.savedInventoryImportMappings,
+    );
+    const preset = savedMappings.find((entry) => entry.id === savedMappingId);
+    if (!preset || !(await inventorySettingsPrivacy(app)).visibleMapping(preset)) {
+      throw new OperationRefusalError(
+        404,
+        "IMPORT_MAPPING_NOT_FOUND",
+        "Saved import mapping was not found.",
+      );
+    }
+    const applied = applySavedImportMapping(preset, parsedHeaders);
+    const explicitMapping = options.mapping ?? {};
+    const mergedMapping: Partial<ImportColumnMapping> = {
+      ...applied.mappingOverride,
+      ...explicitMapping,
+    };
+    const explicitBuiltInHeaders = new Set(
+      Object.values(explicitMapping).filter((value): value is string => typeof value === "string" && value.length > 0),
+    );
+    const explicitCustom = options.customColumns ?? [];
+    const explicitCustomHeaders = new Set(explicitCustom.map((spec) => spec.header));
+    const explicitCustomKeysLower = new Set(explicitCustom.map((spec) => spec.propertyKey.toLowerCase()));
+    const mergedCustomColumns: CustomImportColumnSpec[] = [
+      ...applied.customColumns.filter((spec) =>
+        !explicitBuiltInHeaders.has(spec.header)
+        && !explicitCustomHeaders.has(spec.header)
+        && !explicitCustomKeysLower.has(spec.propertyKey.toLowerCase()),
+      ),
+      ...explicitCustom,
+    ];
+    options.mapping = mergedMapping;
+    options.customColumns = mergedCustomColumns.length > 0 ? mergedCustomColumns : undefined;
+    if (typeof preset.unknownKindsAsOther === "boolean" && options.unknownKindsAsOther === undefined) {
+      options.unknownKindsAsOther = preset.unknownKindsAsOther;
+    }
+  }
   const dryRun = forceDryRun || options.dryRun === true;
   options.dryRun = dryRun;
   options.now = options.now ?? receiptEffectiveNow(input.previewReceipt) ?? Date.now();
@@ -953,17 +2002,22 @@ async function executeInventoryBulkImportOperation(
   // Both preview entry points enforce the same overwrite preconditions.
   if (forceDryRun) options.requireRevision = operationRequiresOutputRevision(context);
   options.historyActor = operationActor(context);
+  options.signal = context?.signal;
+  const rollbackVault = context?.inventoryRollbackVault;
+  const stockIndex = new InventoryStockIndex((app as App | undefined)?.metadataCache);
+  options.redactPrivateOwners = (path, source) => isStockPathPrivateInIndex(app as App | undefined, stockIndex, path, source, operationRequiresOutputRevision(context));
   // A local save without a receipt still gets the import's final ownership scan.
   // Receipt bytes also seed this call's planning index; do not read the same stock twice for planning.
-  if (!dryRun && !requiresBridgePreviewReceipt(context)) return bulkImportInventory(input.text, app, options);
-  const stockIndex = new InventoryStockIndex((app as App | undefined)?.metadataCache);
-  const sourceRevisions = await collectInventoryItemRevisions(app, stockIndex);
-  const mapping = mergeImportColumnMapping(detectColumnMapping(autoDetectAndParse(input.text).headers), options.mapping);
-  const plasmidReferences = mapping.plasmidPath ? await scanImportPlasmids(app) : [];
-  const batch = { stockIndex, plasmidReferences };
+  if (!dryRun && !requiresBridgePreviewReceipt(context)) {
+    return bulkImportInventory(input.text, app, options, { stockIndex, rollbackVault });
+  }
+  const sourceRevisions = await collectInventoryItemRevisions(app, stockIndex, { redactPrivateOwners: options.redactPrivateOwners });
+  const mapping = mergeImportColumnMapping(detectColumnMapping(parsedHeaders), options.mapping);
+  const plasmidReferences = mapping.plasmidPath ? await scanImportPlasmids(app, undefined, options.redactPrivateOwners) : [];
+  const batch = { stockIndex, plasmidReferences, rollbackVault };
   const preview = await bulkImportInventory(input.text, app, { ...options, dryRun: true }, batch);
   options.reviewedPlan = preview.reviewedPlan ?? { rows: [], constructs: [] };
-  const binding = inventoryImportReceiptBinding(input.text, options, sourceRevisions);
+  const binding = inventoryImportReceiptBinding(input.text, options, sourceRevisions, savedMappingId);
   const receipts = writePreviewReceiptRegistryForApp(app);
   if (!dryRun && requiresBridgePreviewReceipt(context)) {
     // The import takes per-target locks, not one batch lock, so the receipt
@@ -975,7 +2029,7 @@ async function executeInventoryBulkImportOperation(
   const report = dryRun ? preview : await bulkImportInventory(input.text, app, options, batch);
   if (!dryRun) return report;
   const previewReceipt = receipts.issue("inventory-bulk-import", binding, { now: options.now });
-  return { ...report, previewReceipt };
+  return compactLargeBulkDryRunReport(report, previewReceipt);
 }
 
 function optionalInventoryTransactionsByRow(raw: unknown): Record<number, InventoryTransaction> | undefined {
@@ -1008,7 +2062,16 @@ function optionalInventoryClearFieldsByRow(raw: unknown): Record<number, string[
       || !Array.isArray(fields) || fields.some(field => typeof field !== "string" || !field.trim())) {
       throw new Error("clearFieldsByRow must map CSV row numbers starting at 2 to lists of field names, for example {2: [tags]}.");
     }
-    result[Number(row)] = [...new Set(fields as string[])].sort();
+    const cleanFields = [...new Set(fields as string[])];
+    for (const field of cleanFields) {
+      if (field.startsWith("prop:")) {
+        const keyCheck = validateInventoryCustomPropertyKey(field.slice(5));
+        if (!keyCheck.ok) {
+          throw new OperationRefusalError(422, "INVALID_INPUT", keyCheck.reason);
+        }
+      }
+    }
+    result[Number(row)] = cleanFields.sort();
   }
   return result;
 }
@@ -1919,14 +2982,33 @@ function assertOperationInventoryLocation(location: unknown, allowClear = false)
 }
 
 // Inventory drafts read current vault ownership; saving still uses the checked import/UI path.
-async function inventoryDraftStockWarnings(app: unknown, desired: InventoryItem, previous?: InventoryItem, expectedSource?: string): Promise<string[]> {
+async function inventoryDraftStockWarnings(app: unknown, context: OperationExecutionContext | undefined, desired: InventoryItem, previous?: InventoryItem, expectedSource?: string): Promise<string[]> {
   const vault = (app as App | undefined)?.vault;
   if (!vault?.getMarkdownFiles || !(vault.read ?? vault.cachedRead)) {
     throw new Error("Inventory stock checks need a readable open vault; open the vault and draft again.");
   }
   return withInventoryStockWrite(vault, desired, async () => {
+    const stockIndex = new InventoryStockIndex((app as App).metadataCache);
+    const redactPrivateOwners = (path: string) => isStockPathPrivateInIndex(app as App, stockIndex, path, undefined, operationRequiresOutputRevision(context));
     if (!previous && vault.getAbstractFileByPath?.(desired.path)) {
-      throw new Error(`${desired.path} already exists; choose another path for the new stock.`);
+      const existingFile = vault.getAbstractFileByPath(desired.path);
+      let isExistingPrivate = redactPrivateOwners(desired.path);
+      if (!isExistingPrivate && existingFile) {
+        try {
+          const existingSource = await (vault.read ?? vault.cachedRead).call(vault, existingFile as TFile);
+          if (typeof existingSource === "string") {
+            const parsedFm = parseSourceFrontmatter(existingSource);
+            isExistingPrivate = (parsedFm.present && !parsedFm.frontmatter)
+              || (parsedFm.frontmatter ? isInventoryNotePrivateFrontmatter(parsedFm.frontmatter) : false)
+              || hasInlinePrivateTagInMarkdown(existingSource);
+          }
+        } catch {
+          isExistingPrivate = true;
+        }
+      }
+      throw new Error(isExistingPrivate
+        ? `${desired.path} is already claimed by another stock (private); choose another path.`
+        : `${desired.path} already exists; choose another path for the new stock.`);
     }
     let livePrevious: InventoryItem | undefined;
     if (previous) {
@@ -1941,8 +3023,8 @@ async function inventoryDraftStockWarnings(app: unknown, desired: InventoryItem,
       if (expectedSource !== undefined && isRepairStubFrontmatter(parseInventoryFrontmatterMarkdown(source, previous.path))) livePrevious.repairStub = true;
       if (livePrevious.id !== previous.id) throw new Error(`${previous.path} changed inventory identity; read the stock and draft again.`);
     }
-    const skipped = await assertInventoryStockAvailable(vault, desired, new InventoryStockIndex((app as App).metadataCache), livePrevious);
-    const warning = describeSkippedStockNotes(skipped);
+    const skipped = await assertInventoryStockAvailable(vault, desired, stockIndex, livePrevious, { redactPrivateOwners });
+    const warning = describeSkippedStockNotes(skipped, { redactPrivateOwners });
     return warning ? [warning] : [];
   });
 }
@@ -6150,7 +7232,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       }
       frontmatter.set(candidate.path, fm);
       if (!malformed && !isResearchFrontmatterPrivate(fm) && !(fm !== cached && isResearchFrontmatterPrivate(cached))
-        && !(source && isResearchFrontmatterPrivate(extractLightweightExportFrontmatter(source)))) {
+        && !hasPrivateCachedInlineTags(a, candidate)
+        && !(source && (hasInlinePrivateTagInMarkdown(source) || isResearchFrontmatterPrivate(extractLightweightExportFrontmatter(source))))) {
         continue;
       }
       const content = source ?? `---\n${JSON.stringify(fm ?? {})}\n---\n`;
@@ -6656,7 +7739,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       } satisfies Pick<RegisterableOperation<InventoryIndexInput, InventoryIndexResult>, "execute" | "summarize">;
     case OP_INVENTORY_ITEM_REGISTER:
       return {
-      execute: async (input, app) => {
+      execute: async (input, app, context) => {
     assertGraphOperationBudget(input, OP_INVENTORY_ITEM_REGISTER);
     if (!input || typeof input !== "object") throw new Error("input must be an object");
     if (typeof input.id !== "string" || !input.id.trim()) throw new Error("id is required");
@@ -6691,13 +7774,38 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       createdAt,
     };
     if (input.concentration) item.concentration = input.concentration;
+    if (input.sequence) item.sequence = input.sequence;
     if (input.amount) item.amount = input.amount;
     if (input.expiry) item.expiry = input.expiry;
+    if (input.vendor) item.vendor = input.vendor;
+    if (input.catalog) item.catalog = input.catalog;
+    if (input.lot) item.lot = input.lot;
+    if (input.owner) item.owner = input.owner;
+    if (input.biosafety) item.biosafety = input.biosafety;
+    if (input.storageTemp) item.storageTemp = input.storageTemp;
+    if (input.receivedAt) item.receivedAt = input.receivedAt;
+    if (input.openedAt) item.openedAt = input.openedAt;
+    if (input.freezeThawCount !== undefined) {
+      if (!Number.isSafeInteger(input.freezeThawCount) || input.freezeThawCount < 0) {
+        throw new OperationRefusalError(422, "INVALID_INPUT", "freezeThawCount must be a non-negative integer.");
+      }
+      item.freezeThawCount = input.freezeThawCount;
+    }
+    if (input.initialAmount) item.initialAmount = input.initialAmount;
+    if (input.reorderThresholdAmount) item.reorderThresholdAmount = input.reorderThresholdAmount;
+    if (input.reorderThresholdPercent !== undefined) {
+      if (typeof input.reorderThresholdPercent !== "number" || !Number.isFinite(input.reorderThresholdPercent)) {
+        throw new OperationRefusalError(422, "INVALID_INPUT", "reorderThresholdPercent must be a finite number between 0 and 1.");
+      }
+      item.reorderThresholdPercent = input.reorderThresholdPercent;
+    }
+    if (input.reorderTargetAmount) item.reorderTargetAmount = input.reorderTargetAmount;
     if (input.notes) item.notes = input.notes;
     if (input.tags && input.tags.length > 0) item.tags = input.tags;
     if (input.plasmidPath) item.plasmidPath = input.plasmidPath;
     if (input.derivativeOf) item.derivativeOf = input.derivativeOf;
     if (input.barcode) item.barcode = input.barcode;
+    const customProperties = validateOperationCustomProperties(input.customProperties, false);
     // Validate the exact item that will be serialized, after applying the
     // operation's kind/status defaults. Otherwise an amount such as `0 uL`
     // is validated with an undefined status and can slip through as active
@@ -6710,9 +7818,9 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     if (!validation.ok) {
       throw new Error(`inventory item is invalid: ${validation.errors.join("; ")}`);
     }
-    const markdown = buildInventoryItemMarkdown(item);
-    validation.warnings.push(...await inventoryDraftStockWarnings(app, item));
-    return { item, markdown, suggestedPath, validation };
+    const markdown = buildInventoryItemMarkdown(item, customProperties ? { customProperties } : {});
+    validation.warnings.push(...await inventoryDraftStockWarnings(app, context, item));
+    return { item, markdown, suggestedPath, validation, ...(customProperties ? { customProperties } : {}) };
   },
       summarize: ({ input, result }) => {
     const id = result?.item?.id ?? input?.id ?? "(unknown)";
@@ -6726,13 +7834,28 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     status?: InventoryStatus;
     location?: InventoryLocation;
     concentration?: string;
+    sequence?: string;
     amount?: string;
     expiry?: string;
+    vendor?: string;
+    catalog?: string;
+    lot?: string;
+    owner?: string;
+    biosafety?: string;
+    storageTemp?: string;
+    receivedAt?: string;
+    openedAt?: string;
+    freezeThawCount?: number;
+    initialAmount?: string;
+    reorderThresholdAmount?: string;
+    reorderThresholdPercent?: number;
+    reorderTargetAmount?: string;
     notes?: string;
     tags?: string[];
     plasmidPath?: string;
     derivativeOf?: string;
     barcode?: string;
+    customProperties?: Record<string, InventoryCustomPropertyValue>;
     path?: string;
     createdAt?: number;
   }, {
@@ -6740,37 +7863,111 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     markdown: string;
     suggestedPath: string;
     validation: ReturnType<typeof validateInventoryItem>;
+    customProperties?: Record<string, InventoryCustomPropertyValue>;
   }>, "execute" | "summarize">;
     case OP_INVENTORY_ITEM_UPDATE:
       return {
-      execute: async (input, app) => {
+      execute: async (input, app, context) => {
     assertGraphOperationBudget(input, OP_INVENTORY_ITEM_UPDATE);
     if (!input || typeof input !== "object") throw new Error("input must be an object");
     if (!input.existing || typeof input.existing !== "object") throw new Error("existing must be an InventoryItem object");
-    if (!input.patch || typeof input.patch !== "object") throw new Error("patch must be an object");
+    if (!input.patch || typeof input.patch !== "object" || Array.isArray(input.patch)) {
+      throw new OperationRefusalError(422, "INVALID_INPUT", "patch must be a plain object.");
+    }
     if (typeof input.source !== "string") {
       throw new Error("source is required for inventory_item_update; use inventory_item_register for a new draft");
     }
     if (!input.expectedRevision) {
       throw new OperationRevisionRequiredError({ path: input.existing.path });
     }
+    // Validate all own patch keys before parsing or mutating so prototype keys
+    // and unknown properties fail closed with INVALID_PATCH_KEY.
+    const patchRecord = input.patch as Record<string, unknown>;
+    const allowedLocationKeys = new Set(["freezer", "shelf", "box", "well", "notes"]);
+    const cleanPatchObj = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(patchRecord)) {
+      if (key === "customProperties") continue;
+      if (!ALLOWED_INVENTORY_MUTATION_PATCH_KEYS.has(key)) {
+        throw new OperationRefusalError(
+          422,
+          "INVALID_PATCH_KEY",
+          `Inventory item patch field "${key}" is not allowed.`,
+        );
+      }
+      if (key === "location") {
+        const locVal = patchRecord[key];
+        if (locVal !== null && locVal !== undefined) {
+          assertOperationInventoryLocation(locVal, true);
+          const cleanLoc = Object.create(null) as Record<string, unknown>;
+          for (const locKey of Object.keys(locVal as Record<string, unknown>)) {
+            if (!allowedLocationKeys.has(locKey)) {
+              throw new OperationRefusalError(
+                422,
+                "INVALID_PATCH_KEY",
+                `Inventory item location patch field "${locKey}" is not allowed.`,
+              );
+            }
+            Object.defineProperty(cleanLoc, locKey, {
+              value: (locVal as Record<string, unknown>)[locKey],
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          Object.defineProperty(cleanPatchObj, "location", {
+            value: cleanLoc,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+          continue;
+        }
+      }
+      Object.defineProperty(cleanPatchObj, key, {
+        value: patchRecord[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
     // Treat the supplied item as an identity anchor only. The source bytes are
     // authoritative for the merge base; this prevents a stale caller object
     // from dropping managed fields (especially nested location values).
     const current = parseInventoryItemMarkdown(input.source, input.existing.path, {
-      allowRepairStub: input.patch.repairStub === null || input.patch.repairStub === false,
+      allowRepairStub: cleanPatchObj.repairStub === null || cleanPatchObj.repairStub === false,
     });
     if (current.id !== input.existing.id) {
       throw new Error(
         `Inventory source ${input.existing.path} owns stable id ${current.id}, not caller id ${input.existing.id}; refusing mutation.`,
       );
     }
-    if (input.patch.location !== null) assertOperationInventoryLocation(input.patch.location, true);
+    const hasPatchCustom = Object.prototype.hasOwnProperty.call(patchRecord, "customProperties");
+    const patchCustom = hasPatchCustom
+      ? validateOperationCustomProperties(patchRecord.customProperties, true)
+      : undefined;
+    const topCustom = validateOperationCustomProperties(input.customProperties, true);
+    let mergedCustom: InventoryCustomPropertiesPatch | undefined;
+    if (patchCustom || topCustom) {
+      mergedCustom = {};
+      for (const sourceObj of [patchCustom, topCustom]) {
+        if (!sourceObj) continue;
+        for (const key of Object.keys(sourceObj)) {
+          Object.defineProperty(mergedCustom, key, {
+            value: sourceObj[key],
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+    const cleanPatch = cleanPatchObj as Partial<InventoryItem>;
     let preserved: ReturnType<typeof mutateInventoryItemMarkdown>;
     try {
-      preserved = mutateInventoryItemMarkdown(input.source, current, input.patch, {
+      preserved = mutateInventoryItemMarkdown(input.source, current, cleanPatch, {
         expectedRevision: input.expectedRevision,
         now: optionalFiniteOperationNumber(input.now, "now"),
+        ...(mergedCustom ? { customProperties: mergedCustom } : {}),
       });
     } catch (error) {
       if (error instanceof InventoryRevisionConflictError) {
@@ -6779,7 +7976,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       throw error;
     }
     const validation = validateInventoryItem(preserved.item);
-    validation.warnings.push(...await inventoryDraftStockWarnings(app, preserved.item, current, input.source));
+    validation.warnings.push(...await inventoryDraftStockWarnings(app, context, preserved.item, current, input.source));
     return { ...preserved, validation };
   },
       summarize: ({ input, result }) => {
@@ -6787,7 +7984,14 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const fields = input?.patch && typeof input.patch === "object" ? Object.keys(input.patch).length : 0;
     return `Updated inventory item ${id} (${fields} field${fields === 1 ? "" : "s"} patched)`;
   }
-      } satisfies Pick<RegisterableOperation<{ existing: InventoryItem; patch: Partial<InventoryItem>; now?: number; source?: string; expectedRevision?: VaultRevision }, {
+      } satisfies Pick<RegisterableOperation<{
+    existing: InventoryItem;
+    patch: Partial<InventoryItem> & { customProperties?: InventoryCustomPropertiesPatch };
+    customProperties?: InventoryCustomPropertiesPatch;
+    now?: number;
+    source?: string;
+    expectedRevision?: VaultRevision;
+  }, {
     item: InventoryItem;
     markdown: string;
     validation: ReturnType<typeof validateInventoryItem>;
@@ -6895,6 +8099,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       } satisfies Pick<RegisterableOperation<{
     text: string;
     mapping?: Partial<ImportColumnMapping>;
+    customColumns?: CustomImportColumnSpec[];
+    savedMappingId?: string;
     dryRun?: boolean;
     overwrite?: boolean;
     folder?: string;
@@ -6924,6 +8130,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
       } satisfies Pick<RegisterableOperation<{
     text: string;
     mapping?: Partial<ImportColumnMapping>;
+    customColumns?: CustomImportColumnSpec[];
+    savedMappingId?: string;
     folder?: string;
     now?: number;
   }, BulkImportReport>, "execute" | "summarize">;
@@ -7000,7 +8208,7 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     const current = parseInventoryItemMarkdown(source, input.item.path);
     if (current.id !== input.item.id) throw new Error(`${input.item.path} changed inventory identity; read the stock and draft again.`);
     const result = buildInventoryTransaction({ ...input, item: current, transaction: { ...input.transaction, actor: input.transaction.actor ?? operationActor(context) } });
-    result.warnings.push(...await inventoryDraftStockWarnings(app, result.item, current, source));
+    result.warnings.push(...await inventoryDraftStockWarnings(app, context, result.item, current, source));
     const clearFields: string[] = [];
     if (current.tags?.length && !result.item.tags?.length) clearFields.push("tags", "links");
     for (const key of ["freezer", "shelf", "box", "well", "notes"] as const) {
@@ -7612,6 +8820,567 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
     reviewOutputCollision?: boolean;
     overwriteReview?: StrategyCanvasOverwriteReview;
   }, CanvasStrategyEmitResult>, "execute" | "summarize">;
+    case OP_INVENTORY_QUERY:
+      return {
+        execute: async (input, app) => {
+          const a = app as App | undefined;
+          if (!a?.vault?.getMarkdownFiles) {
+            throw new OperationRefusalError(422, "VAULT_UNAVAILABLE", "Inventory query requires a readable open vault.");
+          }
+          const req = (input && typeof input === "object" ? input : {}) as {
+            viewId?: string;
+            viewName?: string;
+            search?: string;
+            kind?: InventoryColumnScopeKey;
+            status?: "all" | InventoryStatus;
+            location?: string;
+            restockOnly?: boolean;
+            filters?: InventoryFilterPill[];
+            sortKey?: string;
+            sortDirection?: "asc" | "desc";
+            includeCustomProperties?: boolean | string[];
+            includeRevision?: boolean;
+            page?: number;
+            pageSize?: number;
+            format?: "json" | "csv";
+            csvMode?: "current-view" | "round-trip";
+          };
+
+          const publicSnapshot = await collectPublicInventoryIndexAsync(a);
+          const publicIndex = publicSnapshot.index;
+          const savedViews = sanitizeSavedInventoryViews(
+            readInventorySettingsPlugin(app)?.settings?.savedInventoryViews,
+          ).filter((entry) => !savedInventoryViewReferencesPrivate(entry, publicSnapshot.privacyContext));
+          let resolvedView: SavedInventoryView | undefined;
+          const requestedViewId = typeof req.viewId === "string" ? req.viewId.trim() : "";
+          const requestedViewName = typeof req.viewName === "string" ? req.viewName.trim() : "";
+          if (requestedViewId) {
+            resolvedView = savedViews.find((entry) => entry.id === requestedViewId);
+            if (!resolvedView) {
+              throw new OperationRefusalError(404, "VIEW_NOT_FOUND", `Saved inventory view "${requestedViewId}" was not found.`);
+            }
+          }
+          if (requestedViewName) {
+            const byName = savedViews.find((entry) => entry.name.toLowerCase() === requestedViewName.toLowerCase());
+            if (!byName) {
+              throw new OperationRefusalError(404, "VIEW_NOT_FOUND", `Saved inventory view "${requestedViewName}" was not found.`);
+            }
+            if (resolvedView && resolvedView.id !== byName.id) {
+              throw new OperationRefusalError(422, "INVALID_INPUT", "viewId and viewName refer to different saved views.");
+            }
+            resolvedView = byName;
+          }
+
+          const explicitFilters = req.filters !== undefined
+            ? validateExplicitOperationFilters(req.filters)
+            : undefined;
+          const explicitSortKey = validateOperationSortKey(req.sortKey);
+
+          const page = req.page !== undefined ? Math.max(1, Math.floor(req.page)) : 1;
+          const pageSize = req.pageSize !== undefined
+            ? Math.max(1, Math.min(1_000, Math.floor(req.pageSize)))
+            : 200;
+
+          const requestedCustomList = Array.isArray(req.includeCustomProperties)
+            ? req.includeCustomProperties.filter((key): key is string => typeof key === "string" && isReadableCustomInventoryPropertyKey(key))
+            : null;
+          const requestedCustomKeySet = requestedCustomList ? new Set(requestedCustomList) : null;
+          const searchCustomKeys: string[] = [];
+          if (req.includeCustomProperties !== false && resolvedView?.columnConfig?.visibleCustomKeys) {
+            for (const key of resolvedView.columnConfig.visibleCustomKeys) {
+              if (!requestedCustomKeySet || requestedCustomKeySet.has(key)) searchCustomKeys.push(key);
+            }
+          }
+          if (requestedCustomList) {
+            for (const key of requestedCustomList) {
+              if (!searchCustomKeys.includes(key)) searchCustomKeys.push(key);
+            }
+          }
+
+          const getFm = (item: InventoryItem) => getInventoryIndexFrontmatter(publicIndex, item.path);
+
+          const queryInput: InventoryQueryInput = {
+            kind: req.kind ?? resolvedView?.kind ?? "all",
+            status: req.status ?? resolvedView?.status ?? "all",
+            location: req.location ?? resolvedView?.location ?? "",
+            restockOnly: req.restockOnly ?? resolvedView?.restockOnly ?? false,
+            search: req.search ?? resolvedView?.search ?? "",
+            filters: explicitFilters ?? resolvedView?.filters ?? [],
+            sortKey: explicitSortKey ?? resolvedView?.sortKey ?? "name",
+            sortDirection: req.sortDirection ?? resolvedView?.sortDirection ?? "asc",
+            offset: (page - 1) * pageSize,
+            limit: pageSize,
+            ...(searchCustomKeys.length > 0 ? { searchCustomKeys } : {}),
+          };
+
+          const queryResult = executeInventoryQuery(publicIndex, queryInput, { getFrontmatter: getFm });
+          const format = req.format === "csv" ? "csv" : "json";
+
+          if (format === "csv") {
+            const csvMode = req.csvMode === "round-trip" ? "round-trip" : "current-view";
+            let csvColumnConfig = resolvedView?.columnConfig;
+            let explicitCustomKeys: string[] | undefined;
+            if (req.includeCustomProperties === false) {
+              explicitCustomKeys = [];
+              if (csvColumnConfig) {
+                csvColumnConfig = {
+                  ...csvColumnConfig,
+                  visibleCustomKeys: [],
+                  ...(csvColumnConfig.columnOrder
+                    ? { columnOrder: csvColumnConfig.columnOrder.filter((id) => !id.startsWith("prop:")) }
+                    : {}),
+                  ...(csvColumnConfig.pinnedColumns
+                    ? { pinnedColumns: csvColumnConfig.pinnedColumns.filter((id) => !id.startsWith("prop:")) }
+                    : {}),
+                };
+              }
+            } else if (requestedCustomList !== null && requestedCustomKeySet !== null) {
+              explicitCustomKeys = requestedCustomList;
+              if (csvColumnConfig) {
+                csvColumnConfig = {
+                  ...csvColumnConfig,
+                  visibleCustomKeys: (csvColumnConfig.visibleCustomKeys ?? []).filter((key) => requestedCustomKeySet.has(key)),
+                  ...(csvColumnConfig.columnOrder
+                    ? {
+                      columnOrder: csvColumnConfig.columnOrder.filter((id) =>
+                        !id.startsWith("prop:") || requestedCustomKeySet.has(id.slice(5)),
+                      ),
+                    }
+                    : {}),
+                  ...(csvColumnConfig.pinnedColumns
+                    ? {
+                      pinnedColumns: csvColumnConfig.pinnedColumns.filter((id) =>
+                        !id.startsWith("prop:") || requestedCustomKeySet.has(id.slice(5)),
+                      ),
+                    }
+                    : {}),
+                };
+              }
+            }
+            const exported = buildInventoryCsvExport({
+              mode: csvMode,
+              items: queryResult.rows,
+              getFrontmatter: getFm,
+              columnConfig: csvColumnConfig,
+              includeId: true,
+              ...(explicitCustomKeys !== undefined
+                ? { explicitCustomKeys, includeDiscoveredCustomKeys: false }
+                : { includeDiscoveredCustomKeys: csvMode === "round-trip" }),
+            });
+            return {
+              format: "csv" as const,
+              csvMode,
+              csv: exported.csv,
+              headers: exported.headers,
+              columnCount: exported.columnCount,
+              totalItems: queryResult.totalItems,
+              totalMatched: queryResult.totalMatches,
+              returnedCount: queryResult.rows.length,
+              page: queryResult.page,
+              pageSize: queryResult.pageSize,
+              totalPages: queryResult.totalPages,
+              hasPrevious: queryResult.hasPrevious,
+              hasNext: queryResult.hasNext,
+              ...(resolvedView ? { viewId: resolvedView.id, viewName: resolvedView.name } : {}),
+            };
+          }
+
+          const includeCustom = req.includeCustomProperties !== false;
+          const includeRevision = req.includeRevision === true;
+
+          const enrichedItems = queryResult.rows.map((item) => {
+            const out: Record<string, unknown> = { ...item };
+            if (includeCustom) {
+              const extracted = extractCustomInventoryProperties(getFm(item));
+              if (requestedCustomKeySet) {
+                const filtered: Record<string, unknown> = {};
+                for (const key of requestedCustomKeySet) {
+                  if (Object.prototype.hasOwnProperty.call(extracted, key)) {
+                    Object.defineProperty(filtered, key, {
+                      value: extracted[key],
+                      enumerable: true,
+                      writable: true,
+                      configurable: true,
+                    });
+                  }
+                }
+                out.customProperties = filtered;
+              } else {
+                out.customProperties = extracted;
+              }
+            }
+            if (includeRevision) {
+              const snapshotSource = publicSnapshot.sourceByPath.get(item.path);
+              if (typeof snapshotSource === "string") {
+                out.revision = computeVaultRevision(snapshotSource);
+              }
+            }
+            return out;
+          });
+
+          return {
+            format: "json" as const,
+            items: enrichedItems,
+            totalItems: queryResult.totalItems,
+            totalMatched: queryResult.totalMatches,
+            returnedCount: enrichedItems.length,
+            page: queryResult.page,
+            pageSize: queryResult.pageSize,
+            totalPages: queryResult.totalPages,
+            hasPrevious: queryResult.hasPrevious,
+            hasNext: queryResult.hasNext,
+            appliedFilters: queryResult.appliedFilters,
+            ...(resolvedView ? { viewId: resolvedView.id, viewName: resolvedView.name } : {}),
+          };
+        },
+        summarize: ({ result }) => {
+          const r = result as { returnedCount?: number; totalMatched?: number; format?: string };
+          return `Queried inventory (${r?.returnedCount ?? 0}/${r?.totalMatched ?? 0} matched, ${r?.format ?? "json"})`;
+        },
+      } satisfies Pick<RegisterableOperation<Record<string, unknown>, Record<string, unknown>>, "execute" | "summarize">;
+    case OP_INVENTORY_PROPERTIES_DISCOVER:
+      return {
+        execute: async (input, app) => {
+          const a = app as App | undefined;
+          if (!a?.vault?.getMarkdownFiles) {
+            throw new OperationRefusalError(422, "VAULT_UNAVAILABLE", "Inventory property discovery requires a readable open vault.");
+          }
+          const req = (input && typeof input === "object" ? input : {}) as {
+            kind?: InventoryColumnScopeKey;
+            status?: "all" | InventoryStatus;
+            location?: string;
+            search?: string;
+            filters?: InventoryFilterPill[];
+            includeBuiltIns?: boolean;
+            topValuesLimit?: number;
+          };
+          const scopeKind: InventoryColumnScopeKey = req.kind ?? "all";
+          const includeBuiltIns = req.includeBuiltIns !== false;
+          const topValuesLimit = req.topValuesLimit !== undefined
+            ? Math.max(1, Math.min(50, Math.floor(req.topValuesLimit)))
+            : 10;
+          const validatedFilters = req.filters !== undefined
+            ? validateExplicitOperationFilters(req.filters)
+            : [];
+
+          const { index: publicIndex } = await collectPublicInventoryIndexAsync(a);
+          const getFm = (item: InventoryItem) => getInventoryIndexFrontmatter(publicIndex, item.path);
+
+          const hasExtraScope = Boolean(
+            (req.status && req.status !== "all")
+            || (typeof req.location === "string" && req.location.trim().length > 0)
+            || (typeof req.search === "string" && req.search.trim().length > 0)
+            || validatedFilters.length > 0,
+          );
+
+          const schema = hasExtraScope
+            ? (() => {
+              const scoped = executeInventoryQuery(publicIndex, {
+                kind: scopeKind,
+                status: req.status ?? "all",
+                location: req.location ?? "",
+                search: req.search ?? "",
+                filters: validatedFilters,
+                page: 1,
+                pageSize: 1,
+              }, { getFrontmatter: getFm });
+              return discoverInventorySchemaAndCoverage(publicIndex, getFm, "all", scoped.matchedIndices);
+            })()
+            : discoverInventorySchemaAndCoverage(publicIndex, getFm, scopeKind);
+
+          const projectSummary = (summary: InventorySchemaFieldSummary) => ({
+            key: summary.key,
+            fieldId: summary.fieldId,
+            label: summary.label,
+            group: summary.group,
+            populatedCount: summary.coverage.populated,
+            missingCount: summary.coverage.missing,
+            totalCount: summary.coverage.total,
+            coverageRatio: summary.coverage.ratio,
+            percentDisplay: summary.coverage.percentDisplay,
+            detectedType: summary.valueType,
+            distinctCount: summary.distinctCount,
+            sampleValues: summary.distinctValues
+              ? summary.distinctValues.slice(0, Math.min(5, topValuesLimit))
+              : (summary.samplePreview ? [summary.samplePreview] : []),
+            ...(summary.distinctValues ? { topValues: summary.distinctValues.slice(0, topValuesLimit) } : {}),
+          });
+
+          return {
+            totalItems: schema.totalRows,
+            scopeKind,
+            builtInProperties: includeBuiltIns ? schema.builtInFields.map(projectSummary) : [],
+            customProperties: schema.customFields.map(projectSummary),
+          };
+        },
+        summarize: ({ result }) => {
+          const r = result as { totalItems?: number; customProperties?: unknown[] };
+          const customCount = Array.isArray(r?.customProperties) ? r.customProperties.length : 0;
+          return `Profiled ${r?.totalItems ?? 0} inventory items (${customCount} custom propert${customCount === 1 ? "y" : "ies"})`;
+        },
+      } satisfies Pick<RegisterableOperation<Record<string, unknown>, Record<string, unknown>>, "execute" | "summarize">;
+    case OP_INVENTORY_VIEWS_LIST:
+      return {
+        execute: async (_input, app) => {
+          const plugin = readInventorySettingsPlugin(app);
+          const allViews = sanitizeSavedInventoryViews(plugin?.settings?.savedInventoryViews);
+          const allImportMappings = sanitizeSavedInventoryImportMappings(plugin?.settings?.savedInventoryImportMappings);
+          const settingsRevision = computeInventoryViewsSettingsRevision(allViews, allImportMappings);
+          const { visibleView, visibleMapping } = await inventorySettingsPrivacy(app);
+          const views = allViews.filter(visibleView);
+          const importMappings = allImportMappings.filter(visibleMapping);
+          return { views, importMappings, settingsRevision };
+        },
+        summarize: ({ result }) => {
+          const r = result as { views?: unknown[]; importMappings?: unknown[] };
+          return `Listed ${r?.views?.length ?? 0} saved inventory views and ${r?.importMappings?.length ?? 0} import mappings`;
+        },
+      } satisfies Pick<RegisterableOperation<Record<string, unknown>, {
+        views: SavedInventoryView[];
+        importMappings: SavedInventoryImportMapping[];
+        settingsRevision: VaultRevision;
+      }>, "execute" | "summarize">;
+    case OP_INVENTORY_VIEW_SAVE:
+      return {
+        execute: async (input, app) => {
+          const req = (input && typeof input === "object" ? input : {}) as {
+            expectedSettingsRevision?: unknown;
+            target?: "view" | "import-mapping";
+            view?: Record<string, unknown>;
+            renameOnly?: boolean;
+            importMapping?: Record<string, unknown>;
+          };
+          const plugin = readInventorySettingsPlugin(app);
+          if (!plugin?.settings) {
+            throw new OperationRefusalError(503, "SETTINGS_UNAVAILABLE", "MolBio plugin settings are not available.");
+          }
+          const currentViews = sanitizeSavedInventoryViews(plugin.settings.savedInventoryViews);
+          const currentMappings = sanitizeSavedInventoryImportMappings(plugin.settings.savedInventoryImportMappings);
+          const currentRevision = computeInventoryViewsSettingsRevision(currentViews, currentMappings);
+          const expectedRevision = assertInventoryViewsSettingsRevision(req.expectedSettingsRevision, currentRevision);
+
+          const target = req.target === "import-mapping" ? "import-mapping" : "view";
+          const { visibleView, visibleMapping } = await inventorySettingsPrivacy(app);
+          if (target === "import-mapping") {
+            if (!req.importMapping || typeof req.importMapping !== "object" || Array.isArray(req.importMapping)) {
+              throw new OperationRefusalError(422, "INVALID_INPUT", "importMapping is required when target is 'import-mapping'.");
+            }
+            const upserted = upsertSavedInventoryImportMapping(currentMappings, req.importMapping);
+            if (currentMappings.some((entry) => entry.id === upserted.importMapping.id && !visibleMapping(entry))
+              || !visibleMapping(upserted.importMapping)) {
+              throw new OperationRefusalError(404, "IMPORT_MAPPING_NOT_FOUND", "Saved import mapping was not found.");
+            }
+            const nextRevision = await persistInventorySettingsCollection(
+              app,
+              plugin,
+              { savedInventoryImportMappings: upserted.mappings },
+              expectedRevision,
+            );
+            return {
+              target: "import-mapping" as const,
+              importMapping: upserted.importMapping,
+              importMappings: upserted.mappings.filter(visibleMapping),
+              settingsRevision: nextRevision,
+              created: upserted.created,
+            };
+          }
+
+          if (!req.view || typeof req.view !== "object" || Array.isArray(req.view)) {
+            throw new OperationRefusalError(422, "INVALID_INPUT", "view is required when target is 'view'.");
+          }
+          const viewInput = req.view;
+          const name = typeof viewInput.name === "string" ? viewInput.name.trim() : "";
+          if (!name) {
+            throw new OperationRefusalError(422, "INVALID_INPUT", "view.name is required.");
+          }
+
+          let nextViews: SavedInventoryView[];
+          let savedView: SavedInventoryView;
+          let created = false;
+          if (req.renameOnly === true) {
+            const viewId = typeof viewInput.id === "string" ? viewInput.id.trim() : "";
+            if (!viewId) {
+              throw new OperationRefusalError(422, "INVALID_INPUT", "view.id is required when renameOnly is true.");
+            }
+            try {
+              const renamed = renameSavedInventoryView(currentViews, viewId, name);
+              nextViews = renamed.views;
+              savedView = renamed.view;
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              const status = /was not found/i.test(msg) ? 404 : 422;
+              throw new OperationRefusalError(status, status === 404 ? "VIEW_NOT_FOUND" : "INVALID_INPUT", msg);
+            }
+          } else {
+            const validatedFilters = viewInput.filters !== undefined
+              ? validateExplicitOperationFilters(viewInput.filters)
+              : [];
+            const validatedSortKey = validateOperationSortKey(viewInput.sortKey) ?? "name";
+            const requestedId = typeof viewInput.id === "string" && viewInput.id.trim() ? viewInput.id.trim() : undefined;
+            const existed = requestedId !== undefined
+              ? currentViews.some((entry) => entry.id === requestedId)
+              : currentViews.some((entry) => entry.name.toLowerCase() === name.toLowerCase());
+            created = !existed;
+            try {
+              const upserted = upsertSavedInventoryView(currentViews, {
+                ...(requestedId ? { id: requestedId } : {}),
+                name,
+                search: typeof viewInput.search === "string" ? viewInput.search : "",
+                kind: (typeof viewInput.kind === "string" ? viewInput.kind : "all") as InventoryColumnScopeKey,
+                status: (typeof viewInput.status === "string" ? viewInput.status : "all") as "all" | InventoryStatus,
+                location: typeof viewInput.location === "string" ? viewInput.location : "",
+                ...(viewInput.restockOnly === true ? { restockOnly: true } : {}),
+                filters: validatedFilters,
+                sortKey: validatedSortKey,
+                sortDirection: viewInput.sortDirection === "desc" ? "desc" : "asc",
+                ...(viewInput.columnConfig && typeof viewInput.columnConfig === "object"
+                  ? { columnConfig: viewInput.columnConfig as InventoryKindColumnConfig }
+                  : {}),
+              });
+              nextViews = upserted.views;
+              savedView = upserted.view;
+            } catch (error) {
+              throw new OperationRefusalError(422, "INVALID_INPUT", error instanceof Error ? error.message : String(error));
+            }
+          }
+
+          if (currentViews.some((entry) => entry.id === savedView.id && !visibleView(entry))
+            || !visibleView(savedView)) {
+            throw new OperationRefusalError(404, "VIEW_NOT_FOUND", "Saved inventory view was not found.");
+          }
+          const nextRevision = await persistInventorySettingsCollection(
+            app,
+            plugin,
+            { savedInventoryViews: nextViews },
+            expectedRevision,
+          );
+          return {
+            target: "view" as const,
+            view: savedView,
+            views: nextViews.filter(visibleView),
+            settingsRevision: nextRevision,
+            created,
+          };
+        },
+        summarize: ({ result }) => {
+          const r = result as { target?: string; view?: { name?: string }; importMapping?: { name?: string }; created?: boolean };
+          const label = r?.target === "import-mapping" ? r?.importMapping?.name : r?.view?.name;
+          return `${r?.created ? "Created" : "Updated"} saved inventory ${r?.target === "import-mapping" ? "import mapping" : "view"} "${label ?? ""}"`;
+        },
+      } satisfies Pick<RegisterableOperation<Record<string, unknown>, Record<string, unknown>>, "execute" | "summarize">;
+    case OP_INVENTORY_VIEW_DELETE:
+      return {
+        execute: async (input, app) => {
+          const req = (input && typeof input === "object" ? input : {}) as {
+            expectedSettingsRevision?: unknown;
+            target?: "view" | "import-mapping";
+            id?: string;
+            name?: string;
+            resetAll?: boolean;
+          };
+          const plugin = readInventorySettingsPlugin(app);
+          if (!plugin?.settings) {
+            throw new OperationRefusalError(503, "SETTINGS_UNAVAILABLE", "MolBio plugin settings are not available.");
+          }
+          const currentViews = sanitizeSavedInventoryViews(plugin.settings.savedInventoryViews);
+          const currentMappings = sanitizeSavedInventoryImportMappings(plugin.settings.savedInventoryImportMappings);
+          const currentRevision = computeInventoryViewsSettingsRevision(currentViews, currentMappings);
+          const expectedRevision = assertInventoryViewsSettingsRevision(req.expectedSettingsRevision, currentRevision);
+
+          const target = req.target === "import-mapping" ? "import-mapping" : "view";
+          const { visibleView, visibleMapping } = await inventorySettingsPrivacy(app);
+          const views = currentViews.filter(visibleView);
+          const mappings = currentMappings.filter(visibleMapping);
+          if (req.resetAll === true) {
+            if (target === "import-mapping") {
+              const nextRevision = await persistInventorySettingsCollection(
+                app,
+                plugin,
+                { savedInventoryImportMappings: currentMappings.filter((entry) => !visibleMapping(entry)) },
+                expectedRevision,
+              );
+              return {
+                target: "import-mapping" as const,
+                deletedId: null,
+                deletedName: null,
+                deletedCount: mappings.length,
+                remainingCount: 0,
+                settingsRevision: nextRevision,
+              };
+            }
+            const nextRevision = await persistInventorySettingsCollection(
+              app,
+              plugin,
+              { savedInventoryViews: currentViews.filter((entry) => !visibleView(entry)) },
+              expectedRevision,
+            );
+            return {
+              target: "view" as const,
+              deletedId: null,
+              deletedName: null,
+              deletedCount: views.length,
+              remainingCount: 0,
+              settingsRevision: nextRevision,
+            };
+          }
+
+          const id = typeof req.id === "string" ? req.id.trim() : "";
+          const name = typeof req.name === "string" ? req.name.trim() : "";
+          if (!id && !name) {
+            throw new OperationRefusalError(422, "INVALID_INPUT", "Provide id, name, or resetAll: true.");
+          }
+
+          if (target === "import-mapping") {
+            const found = id
+              ? mappings.find((entry) => entry.id === id)
+              : mappings.find((entry) => entry.name.toLowerCase() === name.toLowerCase());
+            if (!found) {
+              throw new OperationRefusalError(404, "IMPORT_MAPPING_NOT_FOUND", "Saved import mapping was not found.");
+            }
+            const nextMappings = currentMappings.filter((entry) => entry.id !== found.id);
+            const nextRevision = await persistInventorySettingsCollection(
+              app,
+              plugin,
+              { savedInventoryImportMappings: nextMappings },
+              expectedRevision,
+            );
+            return {
+              target: "import-mapping" as const,
+              deletedId: found.id,
+              deletedName: found.name,
+              remainingCount: mappings.length - 1,
+              settingsRevision: nextRevision,
+            };
+          }
+
+          const found = id
+            ? views.find((entry) => entry.id === id)
+            : views.find((entry) => entry.name.toLowerCase() === name.toLowerCase());
+          if (!found) {
+            throw new OperationRefusalError(404, "VIEW_NOT_FOUND", "Saved inventory view was not found.");
+          }
+          const { views: nextViews } = deleteSavedInventoryView(currentViews, found.id);
+          const nextRevision = await persistInventorySettingsCollection(
+            app,
+            plugin,
+            { savedInventoryViews: nextViews },
+            expectedRevision,
+          );
+          return {
+            target: "view" as const,
+            deletedId: found.id,
+            deletedName: found.name,
+            remainingCount: views.length - 1,
+            settingsRevision: nextRevision,
+          };
+        },
+        summarize: ({ result }) => {
+          const r = result as { deletedName?: string | null; remainingCount?: number };
+          return r?.deletedName
+            ? `Deleted saved inventory entry "${r.deletedName}" (${r.remainingCount ?? 0} remaining)`
+            : `Cleared saved inventory entries (${r?.remainingCount ?? 0} remaining)`;
+        },
+      } satisfies Pick<RegisterableOperation<Record<string, unknown>, Record<string, unknown>>, "execute" | "summarize">;
     default:
       throw new Error(`Unknown built-in operation: ${name}`);
   }

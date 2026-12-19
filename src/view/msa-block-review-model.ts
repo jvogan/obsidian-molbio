@@ -1,5 +1,7 @@
 import { parseYaml } from "obsidian";
-import { buildMsaResultFromAligned, msaDisplayNames, msaExportRows, parseAlignedFasta, savedConsensusThreshold, type MsaResult, type MsaConsensusThreshold } from "../plasmid/msa";
+import { buildMsaResultFromAligned, msaDisplayNames, msaExportRows, parseAlignedFasta, savedConsensusThreshold, type MsaResult, type MsaConsensusThreshold, type MsaTreeMetadata } from "../plasmid/msa";
+import { collectTreeLeaves, validateTreeAgainstAlignment } from "../plasmid/msa-tree";
+import { formatNewick, parseNewick } from "../plasmid/phylo-render";
 import { msaSavedDirectComparisons } from "../plasmid/msa-reference-stats";
 import type { MsaComparison, MsaRowSource } from "./msa-result-overview";
 
@@ -65,28 +67,33 @@ export function parseMsaBlockReviewModel(source: string): { ok: true; model: Msa
     && !Array.isArray(yaml.treeMetadata)
     ? yaml.treeMetadata as Record<string, unknown>
     : {};
-  const treeMethod = typeof treeMetadata.method === "string"
-    ? treeMetadata.method.trim()
-    : newick
-      ? "UPGMA"
-      : "none";
-  const treeSource = typeof treeMetadata.source === "string"
-    ? treeMetadata.source.trim()
-    : newick
-      ? "guide"
-      : "none";
+  const parsedTreeMetadata = parseSavedTreeMetadata(
+    yaml.treeMetadata,
+    newick,
+    parsedFasta.aligned.map((row) => row.name),
+  );
   try {
+    const built = buildMsaResultFromAligned(parsedFasta.aligned, {
+      guideTree: newick,
+      treeMetadata: parsedTreeMetadata,
+      deriveTree: false,
+      consensusThreshold,
+      alphabet: rawAlphabet === "dna" || rawAlphabet === "protein" ? rawAlphabet : undefined,
+    });
+    const treeSource = built.treeMetadata?.source
+      ?? (typeof treeMetadata.source === "string" && treeMetadata.source.trim()
+        ? treeMetadata.source.trim()
+        : newick ? "imported" : "none");
+    const treeMethod = built.treeMetadata?.method
+      ?? (typeof treeMetadata.method === "string" && treeMetadata.method.trim()
+        ? treeMetadata.method.trim()
+        : newick ? (treeSource === "imported" ? "imported" : "UPGMA") : "none");
     return {
       ok: true,
       model: {
         title: typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "Multiple sequence alignment",
         result: {
-          ...buildMsaResultFromAligned(parsedFasta.aligned, {
-            guideTree: newick,
-            deriveTree: false,
-            consensusThreshold,
-            alphabet: rawAlphabet === "dna" || rawAlphabet === "protein" ? rawAlphabet : undefined,
-          }),
+          ...built,
           ...(yaml.directComparisons === undefined ? {} : { directComparisons: msaSavedDirectComparisons(yaml.directComparisons, parsedFasta.aligned) }),
           ...(yaml.comparedWith === "consensus" ? { comparedWith: "consensus" as const } : {}),
         },
@@ -104,6 +111,58 @@ export function parseMsaBlockReviewModel(source: string): { ok: true; model: Msa
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export function parseSavedTreeMetadata(
+  raw: unknown,
+  newick: string,
+  alignmentNames: readonly string[],
+): MsaTreeMetadata | undefined {
+  if (!newick || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const source = typeof record.source === "string" ? record.source.trim() : "";
+  if (source !== "guide" && source !== "derived" && source !== "imported") return undefined;
+  const distanceMetric = typeof record.distanceMetric === "string" ? record.distanceMetric.trim() : "";
+  const savedWarnings = Array.isArray(record.warnings)
+    ? record.warnings.filter((value): value is string => typeof value === "string")
+    : [];
+  let labels: string[] = [];
+  let normalizedNewick = newick;
+  const validationWarnings: string[] = [];
+  try {
+    const root = parseNewick(newick, { preserveOmittedBranchLengths: true });
+    normalizedNewick = formatNewick(root, { fullPrecision: true });
+    labels = collectTreeLeaves(root);
+    if (alignmentNames.length > 0) {
+      validationWarnings.push(...validateTreeAgainstAlignment(root, alignmentNames).warnings);
+    }
+  } catch {
+    // Let buildMsaResultFromAligned report the malformed Newick error consistently.
+  }
+  const seen = new Set<string>();
+  const warnings: string[] = [];
+  for (const warning of [...savedWarnings, ...validationWarnings]) {
+    if (seen.has(warning)) continue;
+    seen.add(warning);
+    warnings.push(warning);
+  }
+  const resolvedMethod: MsaTreeMetadata["method"] = source === "imported" ? "imported" : "UPGMA";
+  const resolvedDistanceMetric: MsaTreeMetadata["distanceMetric"] = source === "imported"
+    ? "imported-newick"
+    : distanceMetric === "pairwise-alignment-identity"
+      ? "pairwise-alignment-identity"
+      : distanceMetric === "pairwise-overlap-identity"
+        ? "pairwise-overlap-identity"
+        : "aligned-column-p-distance";
+  return {
+    source,
+    method: resolvedMethod,
+    distanceMetric: resolvedDistanceMetric,
+    newick: normalizedNewick,
+    labels,
+    leafCount: labels.length,
+    warnings,
+  };
 }
 
 /**

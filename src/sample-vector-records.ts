@@ -88,8 +88,8 @@ export const PET28A_SAMPLE = {
     { id: "mbf_sample_pet28a_his_n", name: "6xHis (N-terminal)", start: 270, end: 287, strand: -1, type: "CDS" },
     { id: "mbf_sample_pet28a_lac_op", name: "lac operator", start: 343, end: 367, strand: -1, type: "protein_bind" },
     { id: "mbf_sample_pet28a_t7_prom", name: "T7 promoter", start: 370, end: 386, strand: -1, type: "promoter" },
-    { id: "mbf_sample_pet28a_laci", name: "lacI", start: 773, end: 1855, strand: 1, type: "CDS" },
-    { id: "mbf_sample_pet28a_rop", name: "rop", start: 2664, end: 2855, strand: 1, type: "CDS" },
+    { id: "mbf_sample_pet28a_laci", name: "lacI", start: 773, end: 1855, strand: 1, type: "CDS", uniprot: "P03023", notes: '[GenBank qualifier: ["transl_table","11"]]' },
+    { id: "mbf_sample_pet28a_rop", name: "rop", start: 2664, end: 2855, strand: 1, type: "CDS", uniprot: "P03051", notes: '[GenBank qualifier: ["transl_table","11"]]' },
     { id: "mbf_sample_pet28a_ori", name: "pBR322 ori", start: 3286, end: 3874, strand: -1, type: "rep_origin" },
     { id: "mbf_sample_pet28a_kan", name: "KanR", start: 3995, end: 4810, strand: 1, type: "CDS" },
     { id: "mbf_sample_pet28a_f1", name: "f1 ori", start: 4903, end: 5358, strand: -1, type: "rep_origin" },
@@ -203,10 +203,45 @@ export const PBR322_SAMPLE = {
     "ATAAAAATAGGCGTATCACGAGGCCCTTTCGTCTTCAAGAA",
   ].join(""),
   features: [
-    { id: "mbf_sample_pbr322_tet", name: "TetA (tet)", start: 86, end: 1276, strand: 1, type: "CDS" },
-    { id: "mbf_sample_pbr322_rop", name: "rop", start: 1915, end: 2106, strand: 1, type: "CDS" },
+    { id: "mbf_sample_pbr322_tet", name: "TetA (tet)", start: 86, end: 1276, strand: 1, type: "CDS", uniprot: "P02981" },
+    { id: "mbf_sample_pbr322_rop", name: "rop", start: 1915, end: 2106, strand: 1, type: "CDS", uniprot: "P03051", notes: '[GenBank qualifier: ["transl_table","11"]]' },
     { id: "mbf_sample_pbr322_ori", name: "pMB1 ori", start: 2535, end: 2535, strand: 1, type: "rep_origin" },
-    { id: "mbf_sample_pbr322_amp", name: "AmpR", start: 3293, end: 4153, strand: -1, type: "CDS" },
+    { id: "mbf_sample_pbr322_amp", name: "AmpR", start: 3293, end: 4153, strand: -1, type: "CDS", uniprot: "P62593" },
     { id: "mbf_sample_pbr322_amp_prom", name: "AmpR promoter", start: 4188, end: 4194, strand: -1, type: "promoter" },
   ],
 } satisfies Plasmid & { sequence: string; topology: "circular" };
+
+export const SAMPLE_RBS = "TAAGGAGGAAAA";
+// EGFP coding sequence from pEGFP-N1, GenBank U55762.1 bases 679..1398
+// (protein AAB02574.1): 239 aa plus the stop codon.
+export const SAMPLE_GFP_CDS_SOURCE = "EGFP CDS from pEGFP-N1, GenBank U55762.1 bases 679..1398 (protein AAB02574.1).";
+export const SAMPLE_GFP_CDS = [
+  "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTG",
+  "TCCGGCGAGGGCGAGGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACC",
+  "CTCGTGACCACCCTGACCTACGGCGTGCAGTGCTTCAGCCGCTACCCCGACCACATGAAGCAGCACGACTTCTTCAAGTCCGCCATGCCC",
+  "GAAGGCTACGTCCAGGAGCGCACCATCTTCTTCAAGGACGACGGCAACTACAAGACCCGCGCCGAGGTGAAGTTCGAGGGCGACACCCTG",
+  "GTGAACCGCATCGAGCTGAAGGGCATCGACTTCAAGGAGGACGGCAACATCCTGGGGCACAAGCTGGAGTACAACTACAACAGCCACAAC",
+  "GTCTATATCATGGCCGACAAGCAGAAGAACGGCATCAAGGTGAACTTCAAGATCCGCCACAACATCGAGGACGGCAGCGTGCAGCTCGCC",
+  "GACCACTACCAGCAGAACACCCCCATCGGCGACGGCCCCGTGCTGCTGCCCGACAACCACTACCTGAGCACCCAGTCCGCCCTGAGCAAA",
+  "GACCCCAACGAGAAGCGCGATCACATGGTCCTGCTGGAGTTCGTGACCGCCGCCGGGATCACTCTCGGCATGGACGAGCTGTACAAGTAA",
+].join("");
+
+export const GFP_FRAGMENT_SAMPLE = {
+  id: "mbp_sample_gfp_fragment",
+  name: "GFP coding fragment",
+  length: SAMPLE_RBS.length + SAMPLE_GFP_CDS.length,
+  topology: "linear",
+  sequence: SAMPLE_RBS + SAMPLE_GFP_CDS,
+  features: [
+    { id: "mbf_sample_gfp_rbs", name: "RBS", start: 1, end: SAMPLE_RBS.length, strand: 1, type: "misc_feature" },
+    {
+      id: "mbf_sample_gfp_cds",
+      name: "EGFP CDS",
+      start: SAMPLE_RBS.length + 1,
+      end: SAMPLE_RBS.length + SAMPLE_GFP_CDS.length,
+      strand: 1,
+      type: "CDS",
+      notes: SAMPLE_GFP_CDS_SOURCE,
+    },
+  ],
+} satisfies Plasmid & { sequence: string; topology: "linear" };

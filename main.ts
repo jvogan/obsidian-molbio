@@ -36,6 +36,10 @@ import { registerAgentRuns } from "./src/view/agent-runs-view";
 import { registerResultParentNotices, startResultSourceTracking } from "./src/view/result-source-check";
 import { addMsaFilesMenuItems, addMsaMenuItem } from "./src/view/msa-open-menu";
 import type { MsaBuilderLaunch } from "./src/view/msa-builder-modal";
+import type { InventoryColumnsByKind, InventoryTableSortKey } from "./src/view/inventory-columns";
+import type { InventoryFilterPill } from "./src/inventory-filters";
+import type { SavedInventoryView } from "./src/inventory-views";
+import type { CustomImportColumnSpec, SavedInventoryImportMapping } from "./src/notebook-inventory-import";
 import { registerLivePreview } from "./src/live-preview-extensions";
 import { inventoryCardSection } from "./src/inventory-note-view";
 import { drawLengthOnlyPlasmidSetupCard, registerPlasmidSetupCard } from "./src/plasmid-note-setup-card";
@@ -569,12 +573,23 @@ interface MolBioSettings {
    *  path so reopening lands on the same scoped view. */
   inventoryViewerState?: {
     search: string;
-    kind: "all" | "tube" | "strain" | "oligo" | "plasmid-stock" | "cell-line" | "antibody" | "chemical" | "kit" | "other";
-    status: "all" | "in-stock" | "low" | "depleted" | "archived" | "lost";
+    kind: "all" | "tube" | "strain" | "oligo" | "plasmid-stock" | "cell-line" | "antibody" | "chemical" | "enzyme" | "kit" | "other";
+    status: "all" | "in-stock" | "low" | "depleted" | "archived" | "lost" | "needs-review";
     location: string;
     lastViewedItemPath?: string;
     view: "table" | "register" | "update";
     cacheKey?: string;
+    columnsByKind?: InventoryColumnsByKind;
+    activeViewId?: string;
+    activeViewColumnDraft?: {
+      kind: SavedInventoryView["kind"];
+      updatedAt: number;
+      columnConfig: NonNullable<SavedInventoryView["columnConfig"]> | null;
+    };
+    filters?: InventoryFilterPill[];
+    restockOnly?: boolean;
+    sortKey?: InventoryTableSortKey;
+    sortDir?: "asc" | "desc";
     version: 1;
     savedAt: number;
   };
@@ -601,9 +616,15 @@ interface MolBioSettings {
       plasmidPath: string;
       derivativeOf: string;
     }>;
+    customColumns?: CustomImportColumnSpec[];
+    activePresetId?: string;
     version: 1;
     savedAt: number;
   };
+  /** Local saved views for the Inventory browser table. */
+  savedInventoryViews?: SavedInventoryView[];
+  /** Local reusable column-mapping presets for Inventory bulk import. */
+  savedInventoryImportMappings?: SavedInventoryImportMapping[];
   /** Per-vault Sankey viewer state. SVG canvas; no positions —
    *  Sankey layout is deterministic given the same view. Persists the
    *  user-curated date range, kind allowlist, min-flow slider, and
@@ -765,6 +786,8 @@ const DEFAULT_SETTINGS: MolBioSettings = {
   operonViewerState: undefined,
   inventoryViewerState: undefined,
   inventoryBulkImportState: undefined,
+  savedInventoryViews: [],
+  savedInventoryImportMappings: [],
   sankeyViewerState: undefined,
   blastSkipPrivacyPrompt: false,
   showAdvancedRibbonIcons: false,
@@ -944,6 +967,242 @@ function normalizeLoadedSettings(record: Record<string, unknown>): {
     changed = true;
   }
   return { settings, changed };
+}
+
+const SETTINGS_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+const SETTINGS_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+const SETTINGS_CONTROL_CHARS_TEST_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const LOADED_INVENTORY_VIEW_SCOPES: ReadonlySet<string> = new Set([
+  "all",
+  "tube",
+  "strain",
+  "oligo",
+  "plasmid-stock",
+  "cell-line",
+  "antibody",
+  "chemical",
+  "enzyme",
+  "kit",
+  "other",
+]);
+const LOADED_INVENTORY_VIEW_STATUSES: ReadonlySet<string> = new Set([
+  "all",
+  "in-stock",
+  "low",
+  "depleted",
+  "archived",
+  "lost",
+  "needs-review",
+]);
+const LOADED_CUSTOM_IMPORT_VALUE_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "number",
+  "boolean",
+  "date",
+  "list",
+]);
+
+function isPlainSettingsObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function stripSettingsPrototypeKeys(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => stripSettingsPrototypeKeys(item, depth + 1));
+  if (!isPlainSettingsObject(value)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (SETTINGS_PROTOTYPE_KEYS.has(key)) continue;
+    const cleaned = stripSettingsPrototypeKeys(value[key], depth + 1);
+    if (cleaned !== undefined) {
+      Object.defineProperty(out, key, {
+        value: cleaned,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+/** Pure load-time sanitization for saved inventory views without importing view modules. */
+function sanitizeLoadedInventoryViews(raw: unknown): SavedInventoryView[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedInventoryView[] = [];
+  const seenIds = new Set<string>();
+  const seenNamesLower = new Set<string>();
+
+  for (let i = 0; i < raw.length && out.length < 100; i++) {
+    const entry = raw[i];
+    if (!isPlainSettingsObject(entry)) continue;
+    if (typeof entry.id !== "string") continue;
+    const id = entry.id.trim();
+    if (!id || id.length > 80 || SETTINGS_PROTOTYPE_KEYS.has(id) || SETTINGS_CONTROL_CHARS_TEST_RE.test(id) || seenIds.has(id)) {
+      continue;
+    }
+    if (typeof entry.name !== "string") continue;
+    const name = entry.name.replace(SETTINGS_CONTROL_CHARS_RE, "").trim().slice(0, 80).trim();
+    if (!name) continue;
+    const nameLower = name.toLowerCase();
+    if (seenNamesLower.has(nameLower)) continue;
+
+    const search = typeof entry.search === "string" ? entry.search.trim().slice(0, 200) : "";
+    const kind = typeof entry.kind === "string" && LOADED_INVENTORY_VIEW_SCOPES.has(entry.kind)
+      ? (entry.kind as SavedInventoryView["kind"])
+      : "all";
+    const status = typeof entry.status === "string" && LOADED_INVENTORY_VIEW_STATUSES.has(entry.status)
+      ? (entry.status as SavedInventoryView["status"])
+      : "all";
+    const location = typeof entry.location === "string" ? entry.location.trim().slice(0, 200) : "";
+    const filters: InventoryFilterPill[] = [];
+    if (Array.isArray(entry.filters)) {
+      for (const pill of entry.filters) {
+        if (filters.length >= 32) break;
+        if (!isPlainSettingsObject(pill)) continue;
+        if (typeof pill.field !== "string" || !pill.field.trim() || typeof pill.operator !== "string" || !pill.operator.trim()) {
+          continue;
+        }
+        const cleanPill = stripSettingsPrototypeKeys(pill) as unknown as InventoryFilterPill;
+        if (cleanPill) filters.push(cleanPill);
+      }
+    }
+    const sortKey = typeof entry.sortKey === "string" && entry.sortKey.trim() && !SETTINGS_PROTOTYPE_KEYS.has(entry.sortKey.trim())
+      ? (entry.sortKey.trim() as InventoryTableSortKey)
+      : "name";
+    const sortDirection: "asc" | "desc" = entry.sortDirection === "desc" ? "desc" : "asc";
+    const includeColumnLayout = typeof entry.includeColumnLayout === "boolean" ? entry.includeColumnLayout : undefined;
+    const columnConfig = includeColumnLayout === false
+      ? undefined
+      : (isPlainSettingsObject(entry.columnConfig)
+        ? (stripSettingsPrototypeKeys(entry.columnConfig) as SavedInventoryView["columnConfig"])
+        : undefined);
+    const createdAt = typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt) && entry.createdAt >= 0
+      ? entry.createdAt
+      : 0;
+    const rawUpdatedAt = typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0
+      ? entry.updatedAt
+      : createdAt;
+    const updatedAt = Math.max(createdAt, rawUpdatedAt);
+
+    seenIds.add(id);
+    seenNamesLower.add(nameLower);
+    const view: SavedInventoryView = {
+      id,
+      name,
+      search,
+      kind,
+      status,
+      location,
+      filters,
+      sortKey,
+      sortDirection,
+      createdAt,
+      updatedAt,
+    };
+    if (entry.restockOnly === true) view.restockOnly = true;
+    if (includeColumnLayout !== undefined) view.includeColumnLayout = includeColumnLayout;
+    if (columnConfig && Object.keys(columnConfig).length > 0) view.columnConfig = columnConfig;
+    out.push(view);
+  }
+  return out;
+}
+
+/** Pure load-time sanitization for saved inventory import mapping presets without importing view modules. */
+function sanitizeLoadedInventoryImportMappings(raw: unknown): SavedInventoryImportMapping[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedInventoryImportMapping[] = [];
+  const seenIds = new Set<string>();
+  const seenNamesLower = new Set<string>();
+
+  for (let i = 0; i < raw.length && out.length < 50; i++) {
+    const entry = raw[i];
+    if (!isPlainSettingsObject(entry) || entry.version !== 1) continue;
+    if (typeof entry.id !== "string") continue;
+    const id = entry.id.replace(SETTINGS_CONTROL_CHARS_RE, "").trim();
+    if (!id || id.length > 80 || SETTINGS_PROTOTYPE_KEYS.has(id) || seenIds.has(id)) continue;
+    if (typeof entry.name !== "string") continue;
+    const name = entry.name.replace(SETTINGS_CONTROL_CHARS_RE, "").trim().slice(0, 80).trim();
+    if (!name) continue;
+    const nameLower = name.toLowerCase();
+    if (seenNamesLower.has(nameLower)) continue;
+
+    const cleanMapping: Record<string, string> = {};
+    if (isPlainSettingsObject(entry.mapping)) {
+      for (const key of Object.keys(entry.mapping)) {
+        if (SETTINGS_PROTOTYPE_KEYS.has(key)) continue;
+        const val = entry.mapping[key];
+        if (typeof val !== "string") continue;
+        if (val === "" || val.trim()) {
+          Object.defineProperty(cleanMapping, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+
+    const cleanCustom: CustomImportColumnSpec[] = [];
+    if (Array.isArray(entry.customColumns)) {
+      const seenHeaders = new Set<string>();
+      const seenKeysLower = new Set<string>();
+      for (const item of entry.customColumns) {
+        if (cleanCustom.length >= 100) break;
+        if (!isPlainSettingsObject(item)) continue;
+        const header = typeof item.header === "string" ? item.header : "";
+        const propertyKey = typeof item.propertyKey === "string" ? item.propertyKey.trim() : "";
+        if (!header.trim() || seenHeaders.has(header)) continue;
+        if (!propertyKey || propertyKey.length > 64 || SETTINGS_PROTOTYPE_KEYS.has(propertyKey) || SETTINGS_CONTROL_CHARS_TEST_RE.test(propertyKey)) {
+          continue;
+        }
+        const keyLower = propertyKey.toLowerCase();
+        if (seenKeysLower.has(keyLower)) continue;
+        const validType = typeof item.type === "string" && LOADED_CUSTOM_IMPORT_VALUE_TYPES.has(item.type)
+          ? (item.type as CustomImportColumnSpec["type"])
+          : undefined;
+        seenHeaders.add(header);
+        seenKeysLower.add(keyLower);
+        cleanCustom.push({
+          header,
+          propertyKey,
+          ...(validType ? { type: validType } : {}),
+        });
+      }
+    }
+
+    const createdAt = typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt) && entry.createdAt >= 0
+      ? entry.createdAt
+      : 0;
+    const updatedAt = typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0
+      ? entry.updatedAt
+      : createdAt;
+
+    seenIds.add(id);
+    seenNamesLower.add(nameLower);
+    out.push({
+      id,
+      name,
+      mapping: cleanMapping as SavedInventoryImportMapping["mapping"],
+      ...(cleanCustom.length > 0 ? { customColumns: cleanCustom } : {}),
+      ...(typeof entry.unknownKindsAsOther === "boolean" ? { unknownKindsAsOther: entry.unknownKindsAsOther } : {}),
+      version: 1,
+      createdAt,
+      updatedAt,
+    });
+  }
+  return out;
 }
 
 /** Push display‐setting values into CSS custom properties so they cascade. */
@@ -6722,7 +6981,7 @@ export default class MolBioPlugin extends Plugin {
     }
     // Persist newly assigned identifiers and normalized legacy definitions
     // once. A later load of the same settings needs no migration write.
-    for (const key of ["customFeatures", "customRestrictionEnzymes", "savedEnzymeSets", "moduleConfigs"] as const) {
+    for (const key of ["customFeatures", "customRestrictionEnzymes", "savedEnzymeSets", "moduleConfigs", "savedInventoryViews", "savedInventoryImportMappings"] as const) {
       if (settingsNeedsSave) break;
       const raw = savedRecord[key];
       if (Array.isArray(raw) && JSON.stringify(raw) !== JSON.stringify(this.settings[key])) settingsNeedsSave = true;
@@ -6834,6 +7093,22 @@ export default class MolBioPlugin extends Plugin {
         `MolBio: refreshed ${refreshedCount} built-in model adapter contract${refreshedCount === 1 ? "" : "s"}; Probe, Test, and approve them again before use.`,
       );
     }
+    const rawSavedInventoryViews = Object.hasOwn(savedRecord, "savedInventoryViews")
+      ? savedRecord.savedInventoryViews
+      : settings.savedInventoryViews;
+    const sanitizedViews = sanitizeLoadedInventoryViews(rawSavedInventoryViews);
+    if (Array.isArray(rawSavedInventoryViews) && JSON.stringify(rawSavedInventoryViews) !== JSON.stringify(sanitizedViews)) {
+      settingsNeedsSave = true;
+    }
+    settings.savedInventoryViews = sanitizedViews;
+    const rawSavedInventoryImportMappings = Object.hasOwn(savedRecord, "savedInventoryImportMappings")
+      ? savedRecord.savedInventoryImportMappings
+      : settings.savedInventoryImportMappings;
+    const sanitizedMappings = sanitizeLoadedInventoryImportMappings(rawSavedInventoryImportMappings);
+    if (Array.isArray(rawSavedInventoryImportMappings) && JSON.stringify(rawSavedInventoryImportMappings) !== JSON.stringify(sanitizedMappings)) {
+      settingsNeedsSave = true;
+    }
+    settings.savedInventoryImportMappings = sanitizedMappings;
     return settingsNeedsSave;
   }
 
@@ -6859,18 +7134,22 @@ export default class MolBioPlugin extends Plugin {
   }
 
   /** Publish replacement lists only after persistence. Never overwrite an intervening edit. */
-  updateSettingsCollections(changes: Partial<Pick<MolBioSettings, "moduleConfigs" | "savedEnzymeSets" | "customRestrictionEnzymes">>): Promise<void> {
+  updateSettingsCollections(changes: Partial<Pick<MolBioSettings, "moduleConfigs" | "savedEnzymeSets" | "customRestrictionEnzymes" | "savedInventoryViews" | "savedInventoryImportMappings">>): Promise<void> {
     const patch = cloneSettingsRecord(changes);
-    // Definitions and saved sets can refer to each other, so check them together.
+    // Coupled settings collections share a composite revision, so check each pair together.
     const keys = new Set(Object.keys(patch) as (keyof typeof changes)[]);
     if (keys.has("customRestrictionEnzymes") || keys.has("savedEnzymeSets")) {
       keys.add("customRestrictionEnzymes");
       keys.add("savedEnzymeSets");
     }
-    const expected = new Map([...keys].map(key => [key, JSON.stringify(this.settings[key])]));
+    if (keys.has("savedInventoryViews") || keys.has("savedInventoryImportMappings")) {
+      keys.add("savedInventoryViews");
+      keys.add("savedInventoryImportMappings");
+    }
+    const expected = new Map([...keys].map(key => [key, JSON.stringify(this.settings[key] ?? [])]));
     return this.writeSettingsData(() => this.settings, undefined, current => {
       for (const [key, value] of expected) {
-        if (JSON.stringify(current[key]) !== value) {
+        if (JSON.stringify(current[key] ?? []) !== value) {
           throw Object.assign(new Error("These settings changed in another window. Reopen the editor and try again."), {
             code: "REVISION_CONFLICT",
           });
@@ -6973,6 +7252,8 @@ export default class MolBioPlugin extends Plugin {
       fresh.customRestrictionEnzymes = current.customRestrictionEnzymes;
       fresh.customRestrictionEnzymeReviewQueue = current.customRestrictionEnzymeReviewQueue;
       fresh.moduleConfigs = current.moduleConfigs;
+      fresh.savedInventoryViews = current.savedInventoryViews;
+      fresh.savedInventoryImportMappings = current.savedInventoryImportMappings;
       fresh.notionSync = current.notionSync;
       fresh.firstRunComplete = current.firstRunComplete;
       fresh.legacyPluginDataMigratedAt = current.legacyPluginDataMigratedAt;

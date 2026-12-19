@@ -303,6 +303,49 @@ function decodePascalString(dv: DataView, offset: number, maxBytes: number): str
   return readAsciiString(dv, offset + 1, available);
 }
 
+/** Prefix marking ABIF CMNT:1 records that declare synthetic trace provenance. */
+export const SYNTHETIC_AB1_COMMENT_PREFIX = "molbio:synthetic-";
+
+/** Canonical CMNT:1 provenance marker emitted for synthetic demonstration traces. */
+export const SYNTHETIC_AB1_COMMENT = "molbio:synthetic-demonstration-trace";
+
+/**
+ * Decode an ABIF comment directory entry from a bounded byte slice using its
+ * declared byte size (`dataSize`) rather than `numElems`.
+ */
+export function decodeAb1CommentEntry(
+  dv: DataView,
+  entry: Pick<DirEntry, "elemType" | "dataSize" | "dataOffset">,
+): string {
+  if (
+    !Number.isSafeInteger(entry.dataSize) ||
+    entry.dataSize <= 0 ||
+    !Number.isSafeInteger(entry.dataOffset) ||
+    entry.dataOffset < 0 ||
+    entry.dataOffset >= dv.byteLength
+  ) {
+    return "";
+  }
+  const inspectLen = Math.min(entry.dataSize, dv.byteLength - entry.dataOffset, 256);
+  if (entry.elemType === 18) {
+    if (inspectLen < 2) return "";
+    const len = Math.min(dv.getUint8(entry.dataOffset), inspectLen - 1, 255);
+    return readAsciiString(dv, entry.dataOffset + 1, len);
+  }
+  if (entry.elemType === 1 || entry.elemType === 2 || entry.elemType === 19) {
+    return readAsciiString(dv, entry.dataOffset, inspectLen);
+  }
+  return "";
+}
+
+/** True when a decoded ABIF comment record declares synthetic trace provenance. */
+export function isSyntheticAb1CommentEntry(
+  dv: DataView,
+  entry: Pick<DirEntry, "elemType" | "dataSize" | "dataOffset">,
+): boolean {
+  return decodeAb1CommentEntry(dv, entry).startsWith(SYNTHETIC_AB1_COMMENT_PREFIX);
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Safety caps
 // ────────────────────────────────────────────────────────────────────────────
@@ -478,6 +521,7 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
     return result;
   }
   const dirMap = new Map<string, DirEntry>();
+  const cmntEntries: DirEntry[] = [];
   const damage = (message: string): void => {
     result.untrusted = true;
     warnings.push(message);
@@ -493,7 +537,8 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
       continue;
     }
     const key = `${entry.tagName.replace(/\0/g, "")}:${entry.tagNum}`;
-    if (dirMap.has(key) && /^(FWO_:1|DATA:(9|10|11|12)|(PBAS|PLOC|PCON):2)$/.test(key)) {
+    if (key === "CMNT:1") cmntEntries.push(entry);
+    if (dirMap.has(key) && /^(FWO_:1|CMNT:1|DATA:(9|10|11|12)|(PBAS|PLOC|PCON):2)$/.test(key)) {
       damage(`Duplicate analyzed payload ${key}`);
     }
     dirMap.set(key, entry);
@@ -697,6 +742,18 @@ function* parseAb1Steps(buffer: ArrayBuffer): Generator<void, Ab1ParseResult, un
         `SMPL:1 payload has ${smplEntry.dataSize} bytes but decoded to an empty name — ` +
         `sample name may use non-ASCII or mixed encoding.`,
       );
+    }
+  }
+
+  // ── 10b. Detect explicit synthetic-trace comment provenance ───────────────
+  if (cmntEntries.length > 0) {
+    try {
+      if (cmntEntries.some((entry) => isSyntheticAb1CommentEntry(dv, entry))) {
+        result.synthesized = true;
+        delete result.signalFingerprint;
+      }
+    } catch {
+      // Ignore unreadable optional comment metadata.
     }
   }
 

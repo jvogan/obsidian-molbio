@@ -27,6 +27,7 @@ import { App, ItemView, Menu, TFile, TFolder, WorkspaceLeaf, setIcon, setTooltip
 import { MOLBIO_PALETTE_CHANGE_EVENT } from "../molbio-theme";
 import { applyInlineMapInk, invalidateInlineMapInkCache } from "./svg-export-style";
 import { parsePlasmidBlockShared } from "../plasmid/parse-memo";
+import { parseDocument } from "../plasmid/yaml-browser";
 import { computeLayout, bpToAngle } from "../plasmid/layout";
 import type { Feature, LayoutOptions, LayoutResult, MapGeometry, Plasmid, RenderedFeature, RenderedRestrictionSite, Strand, Topology, Viewport } from "../plasmid/types";
 import { DEFAULT_VIEWPORT } from "../plasmid/types";
@@ -144,24 +145,54 @@ import {
 } from "../plasmid/derived-notes";
 import { MOLBIO_REPORT_SOURCES, buildOperationReportNote } from "../plasmid/operation-report";
 import { buildLibraryPrimerFromSelection, serializePrimerLibrary } from "../plasmid/primer-library";
-import { PBR322_SAMPLE, PBR322_SOURCE, PET28A_SAMPLE, PET28A_PLUS_SOURCE, PUC19_SAMPLE, PUC19_SOURCE } from "../sample-vector-records";
+import {
+  GFP_FRAGMENT_SAMPLE,
+  PBR322_SAMPLE,
+  PBR322_SOURCE,
+  PET28A_SAMPLE,
+  PET28A_PLUS_SOURCE,
+  PUC19_SAMPLE,
+  PUC19_SOURCE,
+  SAMPLE_GFP_CDS,
+  SAMPLE_GFP_CDS_SOURCE,
+  SAMPLE_RBS,
+} from "../sample-vector-records";
 import {
   SAMPLE_ALIGNMENT_FILENAME,
+  SAMPLE_ARTICLE_FILENAME,
+  SAMPLE_ASSEMBLED_FILENAME,
   SAMPLE_CLONING_FILENAME,
   SAMPLE_DIGEST_FILENAME,
   SAMPLE_DIGEST_GEL_FILENAME,
   SAMPLE_ENTRY_FILENAME,
   SAMPLE_EXAMPLE_FILENAMES,
+  SAMPLE_FP_MSA_FILENAME,
   SAMPLE_FRAGMENT_FILENAME,
   SAMPLE_INVENTORY_FILENAME,
   SAMPLE_MSA_FILENAME,
   SAMPLE_PBR322_FILENAME,
   SAMPLE_PET28A_FILENAME,
+  SAMPLE_PLATE_CSV_FILENAME,
   SAMPLE_PROJECT_FILENAME,
   SAMPLE_PROTEIN_FILENAME,
+  SAMPLE_PROTOCOL_FILENAME,
+  SAMPLE_SANGER_MSA_FILENAME,
   buildSampleMsaNote,
   buildSampleNotebookEntry,
 } from "../sample-notebook-notes";
+import {
+  buildSampleArticleNote,
+  buildSampleAssembledConstructNote,
+  buildSampleFluorescentProteinMsaNote,
+  buildSamplePlateMapCsv,
+  buildSampleProtocolNote,
+  buildSampleSangerMsaNote,
+} from "../sample-cloning-records";
+import {
+  SAMPLE_SANGER_FWD_FILENAME,
+  SAMPLE_SANGER_REV_FILENAME,
+  buildSampleSangerTraces,
+} from "../plasmid/sample-sanger-ab1";
 import { buildSampleCloningOverview, buildSampleInventoryNote, matchesSampleExample } from "../sample-tour";
 import { buildSampleDigestReportNote, sampleDigestGelBytes } from "../sample-digest-gel";
 import { writeWithPrivateOwnership } from "../standalone-export-privacy";
@@ -184,7 +215,7 @@ import {
   readVerificationsList,
   readVerifiedMsaPaths,
   readMsaReviewSnapshots,
-  readBuiltAgainst,
+  readBuiltAgainstPaths,
   writeReverseVerificationLink,
   type SangerReviewEvidenceHashes,
 } from "../vault-metadata";
@@ -1796,7 +1827,7 @@ export class PlasmidView extends ItemView {
           const path = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
           return path === changed.path || this.app.metadataCache.getFirstLinkpathDest(path, reference.path)?.path === changed.path;
         });
-        if (changed.path === reference.path || linked || readBuiltAgainst(this.app, changed) === reference.path) {
+        if (changed.path === reference.path || linked || readBuiltAgainstPaths(this.app, changed).includes(reference.path)) {
           this.renderConnectionsList(reference);
         }
       }));
@@ -8984,8 +9015,24 @@ export class PlasmidView extends ItemView {
     const created: string[] = [];
     const skipped: string[] = [];
     const installedAt = new Date();
+    const installedDate = localDate(installedAt);
+    const projectPath = `${folder}/${SAMPLE_PROJECT_FILENAME}`;
     const reportPath = `${folder}/${SAMPLE_DIGEST_FILENAME}`;
-    const defaultGelPath = `${folder}/${SAMPLE_DIGEST_GEL_FILENAME}`;
+    const msaPath = `${folder}/${SAMPLE_MSA_FILENAME}`;
+    const sangerPath = `${folder}/${SAMPLE_SANGER_MSA_FILENAME}`;
+    const protocolPath = `${folder}/${SAMPLE_PROTOCOL_FILENAME}`;
+    const articlePath = `${folder}/${SAMPLE_ARTICLE_FILENAME}`;
+    const plateCsvPath = `${folder}/${SAMPLE_PLATE_CSV_FILENAME}`;
+    const petPath = `${folder}/${SAMPLE_PET28A_FILENAME}`;
+    const pbrPath = `${folder}/${SAMPLE_PBR322_FILENAME}`;
+    const gfpPath = `${folder}/${SAMPLE_FRAGMENT_FILENAME}`;
+    const assembledPath = `${folder}/${SAMPLE_ASSEMBLED_FILENAME}`;
+    let sangerTraces: ReturnType<typeof buildSampleSangerTraces> | null = null;
+    const getSangerTraces = () => {
+      sangerTraces ??= buildSampleSangerTraces();
+      return sangerTraces;
+    };
+    let verifiedSangerFwdPath = `${folder}/${SAMPLE_SANGER_FWD_FILENAME}`;
     for (const sample of buildMolBioSampleWorkspaceNotes(app, folder, samplePlasmidPath, installedAt)) {
       const existing = app.vault.getAbstractFileByPath(sample.path);
       const superseded = sample.skipIfPathExists
@@ -8994,27 +9041,160 @@ export class PlasmidView extends ItemView {
       if (existing || superseded) {
         skipped.push(sample.path);
         if (sample.path === reportPath && existing) {
-          if (!app.vault.getAbstractFileByPath(defaultGelPath)) {
-            await writeSampleDigestGel(app, defaultGelPath, sampleDigestGelBytes());
-            created.push(defaultGelPath);
+          const existingReportSource = existing instanceof TFile ? await readCurrentSampleNote(app, existing) : null;
+          const extractedGel = existingReportSource ? extractSampleGelPath(existingReportSource) : null;
+          if (!isValidSampleGelPath(folder, extractedGel)) {
+            throw new Error("The sample digest report changed during installation. Try installing the samples again.");
+          }
+          const targetGelPath = extractedGel;
+          const gelBytes = new Uint8Array(sampleDigestGelBytes());
+          if (await matchesSampleBinary(app, targetGelPath, gelBytes)) {
+            skipped.push(targetGelPath);
+          } else if (!app.vault.getAbstractFileByPath(targetGelPath)) {
+            await writeSampleBinaryAsset(app, targetGelPath, sampleBinaryArrayBuffer(gelBytes));
+            if (!await matchesSampleBinary(app, targetGelPath, gelBytes)) {
+              throw new Error("The sample digest gel changed during installation. Try installing the samples again.");
+            }
+            created.push(targetGelPath);
           } else {
-            skipped.push(defaultGelPath);
+            throw new Error(`The sample digest gel at ${targetGelPath} does not match the bundled asset. Try installing the samples again.`);
+          }
+        } else if (sample.path === sangerPath && existing) {
+          const existingSangerSource = existing instanceof TFile ? await readCurrentSampleNote(app, existing) : null;
+          const referencedTraces = existingSangerSource ? extractSampleSangerTracePaths(existingSangerSource) : {};
+          if (!isValidSampleTracePath(folder, referencedTraces.forward)
+            || !isValidSampleTracePath(folder, referencedTraces.reverse)) {
+            throw new Error("The sample Sanger review changed during installation. Try installing the samples again.");
+          }
+          const [fwdTrace, revTrace] = getSangerTraces();
+          const pairs: Array<{ trace: typeof fwdTrace; targetPath: string; isForward: boolean }> = [
+            { trace: fwdTrace, targetPath: referencedTraces.forward, isForward: true },
+            { trace: revTrace, targetPath: referencedTraces.reverse, isForward: false },
+          ];
+          for (const { trace, targetPath, isForward } of pairs) {
+            if (await matchesSampleBinary(app, targetPath, trace.bytes)) {
+              skipped.push(targetPath);
+            } else if (!app.vault.getAbstractFileByPath(targetPath)) {
+              await writeSampleBinaryAsset(app, targetPath, sampleBinaryArrayBuffer(trace.bytes));
+              if (!await matchesSampleBinary(app, targetPath, trace.bytes)) {
+                throw new Error("A sample Sanger trace changed during installation. Try installing the samples again.");
+              }
+              created.push(targetPath);
+            } else {
+              throw new Error(`The sample Sanger trace at ${targetPath} does not match the bundled asset. Try installing the samples again.`);
+            }
+            if (isForward) verifiedSangerFwdPath = targetPath;
           }
         }
         continue;
       }
       let body = sample.body;
+      let verifiedReportGelPath: string | null = null;
+      let reportGelBytes: Uint8Array | null = null;
       if (sample.path === reportPath) {
         await assertCurrentSampleReference(app, reference, samplePlasmidPath);
-        const verifiedGelPath = await ensureSampleDigestGel(app, folder, created, skipped);
+        reportGelBytes = new Uint8Array(sampleDigestGelBytes());
+        verifiedReportGelPath = await ensureSampleDigestGel(app, folder, created, skipped);
+        if (!await matchesSampleBinary(app, verifiedReportGelPath, reportGelBytes)) {
+          throw new Error("The sample digest gel changed during installation. Try installing the samples again.");
+        }
         body = buildSampleDigestReportNote({
           sourceNotePath: samplePlasmidPath,
-          gelImagePath: verifiedGelPath,
+          gelImagePath: verifiedReportGelPath,
           createdAt: installedAt.toISOString(),
           molbioId: createMolBioId("mbp"),
         });
+      } else if (sample.path === msaPath) {
+        const originMsaId = await resolveSampleOriginMsaId(app, msaPath);
+        body = buildSampleMsaNote({ molbioId: originMsaId });
+      } else if (sample.path === assembledPath) {
+        await assertCurrentSamplePlasmid(app, petPath, PET28A_SAMPLE);
+        await assertCurrentSamplePlasmid(app, gfpPath, GFP_FRAGMENT_SAMPLE);
+        const assembledAliasesRaw = plasmidAliasFrontmatter(app, assembledPath, "pET-28a(+)-EGFP").aliases;
+        const assembledAliases = Array.isArray(assembledAliasesRaw)
+          ? assembledAliasesRaw.filter((value): value is string => typeof value === "string")
+          : undefined;
+        body = dedupeWorkbenchSummary(buildSampleAssembledConstructNote({
+          petPath,
+          gfpPath,
+          projectPath,
+          protocolPath,
+          articlePath,
+          createdDate: installedDate,
+          molbioId: createMolBioId("mbp"),
+          aliases: assembledAliases,
+        }));
+      } else if (sample.path === sangerPath) {
+        await assertCurrentSampleReference(app, reference, samplePlasmidPath);
+        const [fwdTrace, revTrace] = getSangerTraces();
+        const existingPlateFile = app.vault.getAbstractFileByPath(plateCsvPath);
+        let verifiedFwdPath: string;
+        if (existingPlateFile) {
+          const existingPlateSource = existingPlateFile instanceof TFile ? await readCurrentSampleNote(app, existingPlateFile) : null;
+          const platePreferredFwd = existingPlateSource ? extractSamplePlateTracePath(existingPlateSource) : null;
+          if (!isValidSampleTracePath(folder, platePreferredFwd)) {
+            throw new Error("The sample plate map changed during installation. Try installing the samples again.");
+          }
+          if (await matchesSampleBinary(app, platePreferredFwd, fwdTrace.bytes)) {
+            skipped.push(platePreferredFwd);
+            verifiedFwdPath = platePreferredFwd;
+          } else if (!app.vault.getAbstractFileByPath(platePreferredFwd)) {
+            await writeSampleBinaryAsset(app, platePreferredFwd, sampleBinaryArrayBuffer(fwdTrace.bytes));
+            created.push(platePreferredFwd);
+            verifiedFwdPath = platePreferredFwd;
+          } else {
+            throw new Error(`The sample Sanger trace at ${platePreferredFwd} does not match the bundled asset. Try installing the samples again.`);
+          }
+        } else {
+          verifiedFwdPath = await ensureSampleBinaryAsset(app, folder, fwdTrace.filename, fwdTrace.bytes, created, skipped);
+        }
+        const verifiedRevPath = await ensureSampleBinaryAsset(app, folder, revTrace.filename, revTrace.bytes, created, skipped);
+        if (!await matchesSampleBinary(app, verifiedFwdPath, fwdTrace.bytes)
+          || !await matchesSampleBinary(app, verifiedRevPath, revTrace.bytes)) {
+          throw new Error("A sample Sanger trace changed during installation. Try installing the samples again.");
+        }
+        verifiedSangerFwdPath = verifiedFwdPath;
+        body = buildSampleSangerMsaNote({
+          samplePlasmidPath,
+          forwardTracePath: verifiedFwdPath,
+          reverseTracePath: verifiedRevPath,
+          molbioId: createMolBioId("mbp"),
+        });
+      } else if (sample.path === plateCsvPath) {
+        const [fwdTrace] = getSangerTraces();
+        if (!await matchesSampleBinary(app, verifiedSangerFwdPath, fwdTrace.bytes)) {
+          throw new Error("A sample Sanger trace changed during installation. Try installing the samples again.");
+        }
+        body = buildSamplePlateMapCsv({
+          samplePlasmidPath,
+          petPath,
+          pbrPath,
+          assembledPath,
+          forwardTracePath: verifiedSangerFwdPath,
+        });
       }
-      await app.vault.create(sample.path, body);
+      const createdNote = await app.vault.create(sample.path, body);
+      if (sample.path === reportPath) {
+        if (!verifiedReportGelPath || !reportGelBytes
+          || !await matchesSampleBinary(app, verifiedReportGelPath, reportGelBytes)) {
+          throw new Error("The sample digest gel changed during installation. Try installing the samples again.");
+        }
+      } else if (sample.path === assembledPath) {
+        await assertCurrentSamplePlasmid(app, petPath, PET28A_SAMPLE);
+        await assertCurrentSamplePlasmid(app, gfpPath, GFP_FRAGMENT_SAMPLE);
+      } else if (sample.path === sangerPath) {
+        const [fwdTrace, revTrace] = getSangerTraces();
+        const createdFile = createdNote instanceof TFile ? createdNote : app.vault.getAbstractFileByPath(sample.path);
+        const writtenSource = createdFile instanceof TFile ? await readCurrentSampleNote(app, createdFile) : null;
+        const writtenRefs = writtenSource ? extractSampleSangerTracePaths(writtenSource) : {};
+        if (!isValidSampleTracePath(folder, writtenRefs.forward)
+          || !isValidSampleTracePath(folder, writtenRefs.reverse)
+          || writtenRefs.forward !== verifiedSangerFwdPath
+          || !await matchesSampleBinary(app, writtenRefs.forward, fwdTrace.bytes)
+          || !await matchesSampleBinary(app, writtenRefs.reverse, revTrace.bytes)) {
+          throw new Error("A sample Sanger trace changed during installation. Try installing the samples again.");
+        }
+      }
       created.push(sample.path);
     }
     return { created, skipped };
@@ -9253,26 +9433,165 @@ function occupiedSamplePlasmid(app: App): TFile | null {
 export async function findInstalledSamplePlasmid(app: App, id: "pUC19" | "pBR322" = "pUC19", forCopy = false): Promise<TFile | null> {
   const workspace = await findSampleWorkspace(app);
   if (id === "pBR322") return workspace?.pbr ?? null;
-  return workspace?.reference ?? (forCopy ? occupiedSamplePlasmid(app) : null);
+  return workspace?.reference ?? (forCopy ? (occupiedSamplePlasmid(app) ?? await findLegacySamplePlasmidAsync(app)) : null);
 }
 
 export async function hasCurrentSampleWorkspace(app: App): Promise<boolean> {
   return (await findSampleWorkspace(app))?.complete === true;
 }
 
+function isLegacySampleFrontmatter(fm: Record<string, unknown> | null | undefined): boolean {
+  return fm?.source === SAMPLE_PLASMID_OPERATION
+    || fm?.["molbio-operation"] === SAMPLE_PLASMID_OPERATION;
+}
+
+function parseMarkdownFrontmatterRecord(source: string): Record<string, unknown> | null {
+  const fmMatch = source.replace(/^\uFEFF/, "").match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (!fmMatch) return null;
+  try {
+    const parsed = parseDocument(fmMatch[1]).toJS();
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function frontmatterHasMolbioId(fm: Record<string, unknown> | null | undefined, id: string): boolean {
+  if (!fm) return false;
+  const underscore = typeof fm.molbio_id === "string" ? fm.molbio_id.trim() : "";
+  const hyphen = typeof fm["molbio-id"] === "string" ? fm["molbio-id"].trim() : "";
+  return underscore === id || hyphen === id;
+}
+
 function findLegacySamplePlasmid(app: App): TFile | null {
   const legacy = app.vault.getAbstractFileByPath(LEGACY_SAMPLE_PLASMID_PATH);
   if (!(legacy instanceof TFile) || legacy.path !== LEGACY_SAMPLE_PLASMID_PATH) return null;
-  const fm = app.metadataCache.getFileCache(legacy)?.frontmatter;
-  const isInstallerSample =
-    fm?.source === SAMPLE_PLASMID_OPERATION
-    || fm?.["molbio-operation"] === SAMPLE_PLASMID_OPERATION;
-  return isInstallerSample ? legacy : null;
+  const fm = app.metadataCache.getFileCache(legacy)?.frontmatter as Record<string, unknown> | undefined;
+  return isLegacySampleFrontmatter(fm) ? legacy : null;
+}
+
+async function findLegacySamplePlasmidAsync(app: App): Promise<TFile | null> {
+  const legacy = app.vault.getAbstractFileByPath(LEGACY_SAMPLE_PLASMID_PATH);
+  if (!(legacy instanceof TFile) || legacy.path !== LEGACY_SAMPLE_PLASMID_PATH) return null;
+  const fm = app.metadataCache.getFileCache(legacy)?.frontmatter as Record<string, unknown> | undefined;
+  if (isLegacySampleFrontmatter(fm)) return legacy;
+  const source = await readCurrentSampleNote(app, legacy);
+  if (source == null) return null;
+  const parsedFm = parseMarkdownFrontmatterRecord(source);
+  return isLegacySampleFrontmatter(parsedFm) ? legacy : null;
 }
 
 async function assertCurrentSampleReference(app: App, reference: TFile, path: string): Promise<void> {
   if (reference.path !== path || !await matchesSample(app, reference, sampleContents(PUC19_SAMPLE))) {
     throw new Error("The pUC19 sample changed during installation. Try installing the samples again.");
+  }
+}
+
+async function assertCurrentSamplePlasmid(app: App, path: string, expected: Plasmid): Promise<void> {
+  const file = app.vault.getAbstractFileByPath(path);
+  if (!(file instanceof TFile) || !await matchesSample(app, file, sampleContents(expected))) {
+    throw new Error(`The ${expected.name} sample changed during installation. Try installing the samples again.`);
+  }
+}
+
+function isDirectChildInFolder(folder: string, candidatePath: string): boolean {
+  if (!candidatePath.startsWith(`${folder}/`)) return false;
+  const rel = candidatePath.slice(folder.length + 1);
+  return rel.length > 0 && !rel.includes("/") && !rel.includes("\\") && rel !== "." && rel !== "..";
+}
+
+function isValidSampleGelPath(folder: string, candidatePath: string | null | undefined): candidatePath is string {
+  return Boolean(candidatePath && isDirectChildInFolder(folder, candidatePath) && /\.png$/i.test(candidatePath));
+}
+
+function isValidSampleTracePath(folder: string, candidatePath: string | null | undefined): candidatePath is string {
+  return Boolean(candidatePath && isDirectChildInFolder(folder, candidatePath) && /\.(?:ab1|abi)$/i.test(candidatePath));
+}
+
+function extractSampleGelPath(source: string): string | null {
+  const embed = source.match(/!\[\[([^|\]]+\.png)(?:\|[^\]]+)?\]\]/i);
+  return embed?.[1]?.trim() || null;
+}
+
+function extractSampleSangerTracePaths(source: string): { forward?: string; reverse?: string } {
+  const block = source.replace(/^\uFEFF/, "").match(/```molbio-sanger-msa[ \t]*\r?\n([\s\S]*?)```/)?.[1];
+  if (!block) return {};
+  try {
+    const parsed = parseDocument(block).toJS();
+    if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { reads?: unknown }).reads)) return {};
+    let forward: string | undefined;
+    let reverse: string | undefined;
+    for (const read of (parsed as { reads: unknown[] }).reads) {
+      if (!read || typeof read !== "object") continue;
+      const rec = read as Record<string, unknown>;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const file = typeof rec.file === "string" ? rec.file.trim() : "";
+      if (!file) continue;
+      if (id === "pUC19_M13rev_fwd") forward = file;
+      else if (id === "pUC19_lacZa_rev") reverse = file;
+    }
+    return { forward, reverse };
+  } catch {
+    return {};
+  }
+}
+
+function parseSampleCsvRow(line: string): string[] {
+  const cols: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (let j = 0; j < line.length; j += 1) {
+    const ch = line[j];
+    if (ch === '"') {
+      if (inQuotes && line[j + 1] === '"') {
+        current += '"';
+        j += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      cols.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current);
+  return cols;
+}
+
+function extractSamplePlateTracePath(source: string): string | null {
+  const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (lines.length < 2) return null;
+  const headerCols = parseSampleCsvRow(lines[0].trim()).map((col) => col.trim());
+  const wellIndex = headerCols.indexOf("well");
+  const wellCol = wellIndex >= 0 ? wellIndex : 0;
+  const traceIndex = headerCols.indexOf("tracePath");
+  const traceCol = traceIndex >= 0 ? traceIndex : 4;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const cols = parseSampleCsvRow(line);
+    if (cols[wellCol]?.trim() !== "A1") continue;
+    return cols[traceCol]?.trim() || null;
+  }
+  return null;
+}
+
+async function matchesSampleBinary(app: App, path: string, expectedBytes: Uint8Array): Promise<boolean> {
+  const file = app.vault.getAbstractFileByPath(path);
+  if (!(file instanceof TFile)) return false;
+  if (typeof app.vault.readBinary !== "function") {
+    return true;
+  }
+  try {
+    const current = await app.vault.readBinary(file);
+    if (file.path !== path || app.vault.getAbstractFileByPath(path) !== file) return false;
+    return sampleBytesEqual(sampleBytesFromVaultBinary(current), expectedBytes);
+  } catch {
+    return false;
   }
 }
 
@@ -9289,7 +9608,11 @@ export async function findSampleWorkspace(app: App): Promise<SampleWorkspace | n
   if (!root) return null;
   const puc19 = sampleContents(PUC19_SAMPLE);
   const pbr322 = sampleContents(PBR322_SAMPLE);
-  const legacy = findLegacySamplePlasmid(app);
+  const pet28a = sampleContents(PET28A_SAMPLE);
+  const gfpFragment = sampleContents(GFP_FRAGMENT_SAMPLE);
+  const expectedGelBytes = new Uint8Array(sampleDigestGelBytes());
+  const [fwdTrace, revTrace] = buildSampleSangerTraces();
+  const legacy = await findLegacySamplePlasmidAsync(app);
   const legacyReference = legacy && await matchesSample(app, legacy, puc19) ? legacy : null;
   let partial: SampleWorkspace | undefined, empty: SampleWorkspace | undefined;
   let fewestMissing = Infinity;
@@ -9309,14 +9632,54 @@ export async function findSampleWorkspace(app: App): Promise<SampleWorkspace | n
 
     // Missing examples can be added. An occupied path must be a compatible
     // sample before the project or the tour can safely link to it.
+    const readSources = new Map<string, string>();
     const compatible = await Promise.all(SAMPLE_EXAMPLE_FILENAMES.map(async name => {
       if (name === SAMPLE_PBR322_FILENAME) return true;
       const file = app.vault.getAbstractFileByPath(`${folder}/${name}`);
       if (!file) return true;
-      const source = file instanceof TFile ? await readCurrentSampleNote(app, file) : null;
-      return source != null && matchesSampleExample(name, source, folder, refPath);
+      if (!(file instanceof TFile)) return false;
+      if (name === SAMPLE_PET28A_FILENAME) return matchesSample(app, file, pet28a);
+      if (name === SAMPLE_FRAGMENT_FILENAME) return matchesSample(app, file, gfpFragment);
+      const source = await readCurrentSampleNote(app, file);
+      if (source == null || !matchesSampleExample(name, source, folder, refPath)) return false;
+      readSources.set(name, source);
+      return true;
     }));
     if (!compatible.every(Boolean)) continue;
+
+    const reportSource = readSources.get(SAMPLE_DIGEST_FILENAME);
+    const extractedGel = reportSource ? extractSampleGelPath(reportSource) : null;
+    if (reportSource && !isValidSampleGelPath(folder, extractedGel)) continue;
+    const gelPath = extractedGel ?? `${folder}/${SAMPLE_DIGEST_GEL_FILENAME}`;
+
+    const sangerSource = readSources.get(SAMPLE_SANGER_MSA_FILENAME);
+    const sangerRefs = sangerSource ? extractSampleSangerTracePaths(sangerSource) : {};
+    if (sangerSource && (
+      !isValidSampleTracePath(folder, sangerRefs.forward)
+      || !isValidSampleTracePath(folder, sangerRefs.reverse)
+    )) continue;
+
+    const plateSource = readSources.get(SAMPLE_PLATE_CSV_FILENAME);
+    const plateTracePath = plateSource ? extractSamplePlateTracePath(plateSource) : null;
+    if (plateSource) {
+      if (!isValidSampleTracePath(folder, plateTracePath)) continue;
+      if (sangerSource && plateTracePath !== sangerRefs.forward) continue;
+    }
+
+    const fwdPath = sangerRefs.forward ?? plateTracePath ?? `${folder}/${SAMPLE_SANGER_FWD_FILENAME}`;
+    const revPath = sangerRefs.reverse ?? `${folder}/${SAMPLE_SANGER_REV_FILENAME}`;
+
+    const [hasGel, hasFwdTrace, hasRevTrace] = await Promise.all([
+      matchesSampleBinary(app, gelPath, expectedGelBytes),
+      matchesSampleBinary(app, fwdPath, fwdTrace.bytes),
+      matchesSampleBinary(app, revPath, revTrace.bytes),
+    ]);
+    // If an existing note references a binary path that is occupied by non-matching bytes,
+    // treat this folder as incompatible so reinstall provisions a clean Updated Samples copy.
+    if (reportSource && app.vault.getAbstractFileByPath(gelPath) && !hasGel) continue;
+    if ((sangerSource || plateSource) && app.vault.getAbstractFileByPath(fwdPath) && !hasFwdTrace) continue;
+    if (sangerSource && app.vault.getAbstractFileByPath(revPath) && !hasRevTrace) continue;
+
     if (!reference && !pbr) {
       if (folder === root || folder.startsWith(`${root}/`)) empty ??= { folder, reference };
       continue;
@@ -9325,8 +9688,12 @@ export async function findSampleWorkspace(app: App): Promise<SampleWorkspace | n
     const installed = (name: string) => app.vault.getAbstractFileByPath(`${folder}/${name}`) instanceof TFile;
     // A root library substitutes for the sample library, just as it does on first install.
     const primers = installed(ROOT_PRIMER_LIBRARY_PATH) || app.vault.getAbstractFileByPath(ROOT_PRIMER_LIBRARY_PATH) instanceof TFile;
+
     const missing = SAMPLE_EXAMPLE_FILENAMES.filter(name => !installed(name)).length
-      + Number(!reference) + Number(!primers) + Number(!installed(SAMPLE_DIGEST_GEL_FILENAME));
+      + Number(!reference) + Number(!primers)
+      + Number(!hasGel)
+      + Number(!hasFwdTrace)
+      + Number(!hasRevTrace);
     if (!missing) return { ...found, complete: true };
     if (missing < fewestMissing || (missing === fewestMissing && reference && !partial?.reference)) {
       partial = found;
@@ -9341,27 +9708,28 @@ export async function findSampleWorkspace(app: App): Promise<SampleWorkspace | n
   return { folder, reference: null };
 }
 
-const SAMPLE_RBS = "TAAGGAGGAAAA";
-// EGFP coding sequence from pEGFP-N1, GenBank U55762.1 bases 679..1398
-// (protein AAB02574.1): 239 aa plus the stop codon.
-const SAMPLE_GFP_CDS_SOURCE = "EGFP CDS from pEGFP-N1, GenBank U55762.1 bases 679..1398 (protein AAB02574.1).";
-const SAMPLE_GFP_CDS = [
-  "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTG",
-  "TCCGGCGAGGGCGAGGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACC",
-  "CTCGTGACCACCCTGACCTACGGCGTGCAGTGCTTCAGCCGCTACCCCGACCACATGAAGCAGCACGACTTCTTCAAGTCCGCCATGCCC",
-  "GAAGGCTACGTCCAGGAGCGCACCATCTTCTTCAAGGACGACGGCAACTACAAGACCCGCGCCGAGGTGAAGTTCGAGGGCGACACCCTG",
-  "GTGAACCGCATCGAGCTGAAGGGCATCGACTTCAAGGAGGACGGCAACATCCTGGGGCACAAGCTGGAGTACAACTACAACAGCCACAAC",
-  "GTCTATATCATGGCCGACAAGCAGAAGAACGGCATCAAGGTGAACTTCAAGATCCGCCACAACATCGAGGACGGCAGCGTGCAGCTCGCC",
-  "GACCACTACCAGCAGAACACCCCCATCGGCGACGGCCCCGTGCTGCTGCCCGACAACCACTACCTGAGCACCCAGTCCGCCCTGAGCAAA",
-  "GACCCCAACGAGAAGCGCGATCACATGGTCCTGCTGGAGTTCGTGACCGCCGCCGGGATCACTCTCGGCATGGACGAGCTGTACAAGTAA",
-].join("");
-
-function resolveSampleMolbioId(app: App, preferredId: string): string {
+async function resolveSampleOriginMsaId(app: App, targetPath: string): Promise<string> {
+  const preferredId = "mbp_sample_origin_msa";
   const files = app.vault.getMarkdownFiles?.() ?? [];
   for (const file of files) {
-    const fm = app.metadataCache.getFileCache(file)?.frontmatter;
-    if (fm?.molbio_id === preferredId) {
+    if (file.path === targetPath) continue;
+    const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+    if (frontmatterHasMolbioId(fm, preferredId)) {
       return createMolBioId("mbp");
+    }
+    try {
+      const text = typeof app.vault.read === "function"
+        ? await app.vault.read(file)
+        : typeof app.vault.cachedRead === "function"
+          ? await app.vault.cachedRead(file)
+          : "";
+      if (!text) continue;
+      const parsed = parseMarkdownFrontmatterRecord(text);
+      if (frontmatterHasMolbioId(parsed, preferredId)) {
+        return createMolBioId("mbp");
+      }
+    } catch {
+      // Ignore unreadable unrelated files.
     }
   }
   return preferredId;
@@ -9390,8 +9758,49 @@ function sampleBytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
-async function writeSampleDigestGel(app: App, path: string, content: ArrayBuffer): Promise<void> {
+function sampleBinaryArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+async function writeSampleBinaryAsset(app: App, path: string, content: ArrayBuffer): Promise<void> {
   await writeWithPrivateOwnership(app, {}, { path, content });
+}
+
+/**
+ * Write or verify a bundled binary sample file before creating a note that links it.
+ * Reuses an existing file only when its bytes match the bundled asset exactly.
+ */
+async function ensureSampleBinaryAsset(
+  app: App,
+  folder: string,
+  filename: string,
+  expectedBytes: Uint8Array,
+  created: string[],
+  skipped: string[],
+): Promise<string> {
+  const dot = filename.lastIndexOf(".");
+  const stem = dot > 0 ? filename.slice(0, dot) : filename;
+  const ext = dot > 0 ? filename.slice(dot) : "";
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const candidatePath = attempt === 0
+      ? `${folder}/${filename}`
+      : `${folder}/${stem} ${attempt + 1}${ext}`;
+    const existing = app.vault.getAbstractFileByPath(candidatePath);
+    if (!existing) {
+      await writeSampleBinaryAsset(app, candidatePath, sampleBinaryArrayBuffer(expectedBytes));
+      created.push(candidatePath);
+      return candidatePath;
+    }
+    if (existing instanceof TFile
+      && typeof app.vault.readBinary === "function"
+      && await matchesSampleBinary(app, candidatePath, expectedBytes)) {
+      skipped.push(candidatePath);
+      return candidatePath;
+    }
+  }
+  throw new Error(`Could not find an available path for ${filename} in ${folder}.`);
 }
 
 /**
@@ -9404,28 +9813,14 @@ async function ensureSampleDigestGel(
   created: string[],
   skipped: string[],
 ): Promise<string> {
-  const gelBytes = sampleDigestGelBytes();
-  const expectedBytes = new Uint8Array(gelBytes);
-  const stem = SAMPLE_DIGEST_GEL_FILENAME.replace(/\.png$/i, "");
-  for (let attempt = 0; attempt < 1000; attempt += 1) {
-    const candidatePath = attempt === 0
-      ? `${folder}/${SAMPLE_DIGEST_GEL_FILENAME}`
-      : `${folder}/${stem} ${attempt + 1}.png`;
-    const existing = app.vault.getAbstractFileByPath(candidatePath);
-    if (!existing) {
-      await writeSampleDigestGel(app, candidatePath, gelBytes);
-      created.push(candidatePath);
-      return candidatePath;
-    }
-    if (existing instanceof TFile && typeof app.vault.readBinary === "function") {
-      const current = await app.vault.readBinary(existing);
-      if (sampleBytesEqual(sampleBytesFromVaultBinary(current), expectedBytes)) {
-        skipped.push(candidatePath);
-        return candidatePath;
-      }
-    }
-  }
-  throw new Error(`Could not find an available digest gel path in ${folder}.`);
+  return ensureSampleBinaryAsset(
+    app,
+    folder,
+    SAMPLE_DIGEST_GEL_FILENAME,
+    new Uint8Array(sampleDigestGelBytes()),
+    created,
+    skipped,
+  );
 }
 
 function buildMolBioSampleWorkspaceNotes(app: App, folder: string, samplePlasmidPath: string, installedAt: Date = new Date()): SampleWorkspaceNote[] {
@@ -9434,9 +9829,15 @@ function buildMolBioSampleWorkspaceNotes(app: App, folder: string, samplePlasmid
   const installedIso = installedAt.toISOString();
   const gfpCdsStart = SAMPLE_RBS.length + 1;
   const gfpCdsEnd = SAMPLE_RBS.length + SAMPLE_GFP_CDS.length;
+  const projectPath = `${folder}/${SAMPLE_PROJECT_FILENAME}`;
   const petPath = `${folder}/${SAMPLE_PET28A_FILENAME}`;
   const pbrPath = `${folder}/${SAMPLE_PBR322_FILENAME}`;
   const gfpPath = `${folder}/${SAMPLE_FRAGMENT_FILENAME}`;
+  const proteinPath = `${folder}/${SAMPLE_PROTEIN_FILENAME}`;
+  const assembledPath = `${folder}/${SAMPLE_ASSEMBLED_FILENAME}`;
+  const protocolPath = `${folder}/${SAMPLE_PROTOCOL_FILENAME}`;
+  const articlePath = `${folder}/${SAMPLE_ARTICLE_FILENAME}`;
+  const plateCsvPath = `${folder}/${SAMPLE_PLATE_CSV_FILENAME}`;
   const primerPath = `${folder}/Primers.md`;
   const gfpPlasmid: Plasmid = {
     id: createMolBioId("mbp"),
@@ -9462,7 +9863,7 @@ function buildMolBioSampleWorkspaceNotes(app: App, folder: string, samplePlasmid
       skipIfPathExists: ROOT_PRIMER_LIBRARY_PATH,
     },
     {
-      path: `${folder}/${SAMPLE_PROJECT_FILENAME}`,
+      path: projectPath,
       // Link the primer list the installer actually keeps: the sample list,
       // or a root Primers.md that makes the installer skip it (see above).
       body: buildSampleProjectNote(folder, samplePlasmidPath,
@@ -9552,8 +9953,9 @@ function buildMolBioSampleWorkspaceNotes(app: App, folder: string, samplePlasmid
       body: "",
     },
     {
+      // Body is built in createSampleWorkspaceNotes after checking vault-wide molbio_id uniqueness.
       path: `${folder}/${SAMPLE_MSA_FILENAME}`,
-      body: buildSampleMsaNote({ molbioId: resolveSampleMolbioId(app, "mbp_sample_origin_msa") }),
+      body: "",
     },
     {
       path: `${folder}/${SAMPLE_CLONING_FILENAME}`,
@@ -9562,6 +9964,51 @@ function buildMolBioSampleWorkspaceNotes(app: App, folder: string, samplePlasmid
     {
       path: `${folder}/${SAMPLE_INVENTORY_FILENAME}`,
       body: buildSampleInventoryNote(folder, samplePlasmidPath, createMolBioId("mbp")),
+    },
+    {
+      // Body is built in createSampleWorkspaceNotes after verifying both parent plasmids.
+      path: assembledPath,
+      body: "",
+    },
+    {
+      path: `${folder}/${SAMPLE_FP_MSA_FILENAME}`,
+      body: buildSampleFluorescentProteinMsaNote({
+        proteinPath,
+        molbioId: createMolBioId("mbp"),
+      }),
+    },
+    {
+      // Body is built in createSampleWorkspaceNotes after writing/verifying the synthetic AB1 traces.
+      path: `${folder}/${SAMPLE_SANGER_MSA_FILENAME}`,
+      body: "",
+    },
+    {
+      path: protocolPath,
+      body: buildSampleProtocolNote({
+        projectPath,
+        petPath,
+        gfpPath,
+        assembledPath,
+        articlePath,
+        plateCsvPath,
+        createdDate: installedDate,
+        molbioId: createMolBioId("mbp"),
+      }),
+    },
+    {
+      path: articlePath,
+      body: buildSampleArticleNote({
+        projectPath,
+        protocolPath,
+        assembledPath,
+        createdDate: installedDate,
+        molbioId: createMolBioId("mbp"),
+      }),
+    },
+    {
+      // Body is built in createSampleWorkspaceNotes after resolving the sample Sanger trace path.
+      path: plateCsvPath,
+      body: "",
     },
   ];
 }
@@ -9588,7 +10035,7 @@ function buildSampleProjectNote(folder: string, samplePlasmidPath: string, prime
     "",
     "# MolBio Sample Workspace",
     "",
-    "Try pUC19, pET-28a(+), and pBR322, each with a complete public sequence. The project also includes a GFP fragment and protein, two alignments, a saved digest report, and a finished notebook entry.",
+    "Try pUC19, pET-28a(+), pBR322, and an assembled pET-28a(+)-EGFP construct, each backed by public sequences. The project also includes a GFP fragment and protein, DNA and protein alignments, a synthetic Sanger review, a saved digest report, a finished notebook entry, a protocol, a reference article, and a 96-well plate layout.",
     "",
     "## Your First Saved Workflow",
     "",
@@ -9608,9 +10055,12 @@ function buildSampleProjectNote(folder: string, samplePlasmidPath: string, prime
     "- With a plasmid open in the Workbench, choose **Cloning**, then **Design primers** to generate primer pairs.",
     `- Open [[${folder}/04 - GFP Coding Fragment|GFP Coding Fragment]] and translate the CDS or design primers.`,
     `- Open [[${folder}/05 - GFP Protein|GFP Protein]] to inspect a protein note in Notebook.`,
+    `- Open [[${folder}/${SAMPLE_ASSEMBLED_FILENAME.slice(0, -3)}|pET-28a(+)-EGFP]] in the Workbench (and **Cloning → Graphical** in a local vault) to inspect the assembled construct, fusion ORF, and Gibson primers.`,
     `- Open [[${folder}/06 - MCS Alignment|MCS Alignment]] to see an inline alignment block.`,
-    `- Open [[${folder}/${SAMPLE_MSA_FILENAME.slice(0, -3)}|Origin of Replication MSA]] to see a multiple sequence alignment of three vectors.`,
+    `- Open [[${folder}/${SAMPLE_MSA_FILENAME.slice(0, -3)}|Origin of Replication MSA]] or [[${folder}/${SAMPLE_FP_MSA_FILENAME.slice(0, -3)}|Fluorescent Protein MSA]] to inspect DNA and protein alignments, guide trees, and tree comparison.`,
+    `- Open [[${folder}/${SAMPLE_SANGER_MSA_FILENAME.slice(0, -3)}|pUC19 MCS Sanger Review]] to inspect simulated demonstration chromatograms aligned across the pUC19 MCS.`,
     `- Open [[${folder}/${SAMPLE_DIGEST_FILENAME.slice(0, -3)}|Sample Digest Report]] to see a durable workflow report.`,
+    `- Open [[${folder}/${SAMPLE_PROTOCOL_FILENAME.slice(0, -3)}|Gibson Assembly Protocol]] and [[${folder}/${SAMPLE_ARTICLE_FILENAME.slice(0, -3)}|Gibson 2009 Assembly Paper]] to explore research notes and citations, or inspect the companion \`${SAMPLE_PLATE_CSV_FILENAME}\` in the sample folder with **Plate map**.`,
     `- Open [[${primerLibraryLink}|Primers]] to see saved primers; sequence views mark where they bind.`,
     "- For definitions of common terms, open **Welcome** from **Home**, then choose **More actions** and **Glossary**.",
     "",
@@ -9638,6 +10088,12 @@ function buildSampleProjectNote(folder: string, samplePlasmidPath: string, prime
     // A shared copy can omit the Canvas. The guide opens it directly in the original vault.
     `| \`${SAMPLE_CLONING_FILENAME}\` | On **Home**, choose **Explore samples** and open **Cloning scheme** to see how the notes connect. |`,
     `| [[${folder}/${SAMPLE_INVENTORY_FILENAME}\\|Sample Inventory]] | A fictional table of linked records, separate from your stock list |`,
+    `| [[${folder}/${SAMPLE_ASSEMBLED_FILENAME.slice(0, -3)}\\|pET-28a(+)-EGFP]] | Saved Gibson assembly with parent lineage, fusion ORF, and Gibson primers |`,
+    `| [[${folder}/${SAMPLE_FP_MSA_FILENAME.slice(0, -3)}\\|Fluorescent Protein MSA]] | Five-protein alignment with ClustalX coloring, guide tree, and tree comparison |`,
+    `| [[${folder}/${SAMPLE_SANGER_MSA_FILENAME.slice(0, -3)}\\|pUC19 MCS Sanger Review]] | Simulated Sanger chromatograms aligned over the pUC19 MCS (non-evidence demo) |`,
+    `| [[${folder}/${SAMPLE_PROTOCOL_FILENAME.slice(0, -3)}\\|Gibson Assembly Protocol]] | Structured protocol linked to sources, article citation, and construct |`,
+    `| [[${folder}/${SAMPLE_ARTICLE_FILENAME.slice(0, -3)}\\|Gibson 2009 Assembly Paper]] | Literature note with DOI and citation metadata for Articles & Citations |`,
+    `| \`${SAMPLE_PLATE_CSV_FILENAME}\` | Companion 96-well plate layout CSV in the sample folder (zero stock added) |`,
     `| [[${primerLibraryLink}\\|Primers]] | Saved primer list and primer binding tracks |`,
     "",
     "## Review",

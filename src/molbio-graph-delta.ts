@@ -110,6 +110,7 @@ import {
   CHILD_LEVEL_KEYS,
   VERIFICATIONS_KEYS,
   BUILT_AGAINST_KEYS,
+  MSA_VERIFICATION_SNAPSHOT_KEYS,
 } from "./molbio-relation-keys";
 import {
   type ProvenanceEvent,
@@ -805,7 +806,7 @@ export async function applySnapshotDelta(
   for (const key of sourceKeys) {
     for (const dependent of snapshot.notebookReferenceRefs.get(key) ?? []) {
       const fm = snapshot.byPath.get(dependent)?.lineage.note.frontmatter;
-      if (dependent !== path && fm && (fm["molbio-msa-review-evidence-hash"] || VERIFICATIONS_KEYS.some(key => fm[key]))) identityDependentPaths.add(dependent);
+      if (dependent !== path && fm && (hasMsaReviewEvidenceHash(fm) || VERIFICATIONS_KEYS.some(key => fm[key]))) identityDependentPaths.add(dependent);
     }
   }
   for (const key of changedIdentityKeys) {
@@ -907,6 +908,8 @@ const NOTEBOOK_REFERENCE_KEYS = [
   ...MATERIAL_KEYS,
   ...PROTEIN_KEYS,
   ...REFERENCE_KEYS,
+  "sanger_compared_to",
+  "molbio-verification-reference-id",
   ...STOCK_KEYS,
   ...PRIMER_KEYS,
   ...ENTRY_PART_KEYS,
@@ -916,10 +919,18 @@ const NOTEBOOK_REFERENCE_KEYS = [
   ...BUILT_AGAINST_KEYS,
 ];
 
+function normalizeReferencePath(value: string): string {
+  return value
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .trim();
+}
+
 function addReferenceKeys(raw: string, keys: Set<string>): void {
   let target = raw.trim().replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
   if (!target || /^[a-z][a-z0-9+.-]*:\/\//i.test(target)) return;
-  target = target.replace(/#.*$/, "").replace(/\^.*$/, "").replace(/\\/g, "/").trim();
+  target = normalizeReferencePath(target.replace(/#.*$/, "").replace(/\^.*$/, "").trim());
   if (!target) return;
   const lower = target.toLowerCase();
   const stripped = lower.replace(/\.md$/i, "");
@@ -945,10 +956,21 @@ function visitReferenceValue(value: unknown, keys: Set<string>): void {
     const wikiLinks = [...value.matchAll(/\[\[([^\]]+)\]\]/g)];
     if (wikiLinks.length) {
       for (const match of wikiLinks) addReferenceKeys(match[1] ?? "", keys);
+      const remainder = value.replace(/\[\[[^\]]+\]\]/g, "");
+      const remainderTrimmed = remainder.replace(/^[,;\s]+|[,;\s]+$/g, "");
+      if (!remainderTrimmed) return;
+      addReferenceKeys(remainderTrimmed, keys);
+      for (const part of remainder.split(/[,;\n]+/)) {
+        const trimmedPart = part.trim();
+        if (trimmedPart) addReferenceKeys(trimmedPart, keys);
+      }
       return;
     }
+    const trimmed = value.trim();
+    if (trimmed) addReferenceKeys(trimmed, keys);
     for (const part of value.split(/[,;\n]+/)) {
-      if (part.trim().length <= 256) addReferenceKeys(part, keys);
+      const trimmedPart = part.trim();
+      if (trimmedPart) addReferenceKeys(trimmedPart, keys);
     }
   } else if (Array.isArray(value)) {
     for (const entry of value) visitReferenceValue(entry, keys);
@@ -957,13 +979,71 @@ function visitReferenceValue(value: unknown, keys: Set<string>): void {
   }
 }
 
+function isNonEmptyEvidenceHash(value: unknown): boolean {
+  return typeof value === "string" ? value.trim().length > 0 : Boolean(value);
+}
+
+function hasMsaReviewEvidenceHash(fm: Record<string, unknown> | undefined): boolean {
+  if (!fm) return false;
+  if (isNonEmptyEvidenceHash(fm["molbio-msa-review-evidence-hash"])) return true;
+  if (Object.keys(fm).some((key) =>
+    /^molbio-msa-review-block-\d+-evidence-hash$/.test(key) && isNonEmptyEvidenceHash(fm[key]),
+  )) {
+    return true;
+  }
+  for (const snapshotKey of MSA_VERIFICATION_SNAPSHOT_KEYS) {
+    const snapshot = fm[snapshotKey];
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) continue;
+    const rec = snapshot as Record<string, unknown>;
+    for (const hashKey of ["evidence-hash", "evidenceHash", "evidence_hash"] as const) {
+      if (isNonEmptyEvidenceHash(rec[hashKey])) return true;
+    }
+  }
+  return false;
+}
+
+function visitExactPathReferenceValue(value: unknown, keys: Set<string>): void {
+  if (typeof value === "string") {
+    const wikiLinks = [...value.matchAll(/\[\[([^\]]+)\]\]/g)];
+    if (wikiLinks.length) {
+      for (const match of wikiLinks) addReferenceKeys(match[1] ?? "", keys);
+      return;
+    }
+    addReferenceKeys(value, keys);
+  } else if (Array.isArray(value)) {
+    for (const entry of value) visitExactPathReferenceValue(entry, keys);
+  } else if (value && typeof value === "object") {
+    for (const entry of Object.values(value as Record<string, unknown>)) visitExactPathReferenceValue(entry, keys);
+  }
+}
+
 function collectSliceNotebookReferenceKeys(slice: PerPathSlice): Set<string> {
   const keys = new Set<string>();
   const frontmatter = slice.lineage.note.frontmatter;
   if (frontmatter) {
-    for (const key of NOTEBOOK_REFERENCE_KEYS) visitReferenceValue(frontmatter[key], keys);
+    for (const key of NOTEBOOK_REFERENCE_KEYS) {
+      visitReferenceValue(frontmatter[key], keys);
+    }
     for (const key of Object.keys(frontmatter)) {
-      if (/^molbio-msa-review-source-\d+-path$/.test(key)) visitReferenceValue(frontmatter[key], keys);
+      if (/^molbio-msa-review-(?:block-\d+-)?(?:source-\d+|reference)-path$/.test(key)) {
+        visitExactPathReferenceValue(frontmatter[key], keys);
+      }
+    }
+    for (const snapshotKey of MSA_VERIFICATION_SNAPSHOT_KEYS) {
+      const snapshot = frontmatter[snapshotKey];
+      if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) continue;
+      const rec = snapshot as Record<string, unknown>;
+      for (const sourcesKey of ["reviewed-sources", "reviewedSources", "reviewed_sources"] as const) {
+        const sources = rec[sourcesKey];
+        if (!Array.isArray(sources)) continue;
+        for (const item of sources) {
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            visitExactPathReferenceValue((item as Record<string, unknown>).path, keys);
+          } else if (typeof item === "string") {
+            visitExactPathReferenceValue(item, keys);
+          }
+        }
+      }
     }
   }
   const content = slice.lineage.note.content ?? "";
@@ -977,11 +1057,14 @@ export function reviewedSourceDependents(snapshot: FactsSnapshot, path: string, 
   const keys = new Set<string>();
   addReferenceKeys(path, keys);
   if (descendants) {
-    const prefix = path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() + "/";
-    for (const key of snapshot.notebookReferenceRefs.keys()) if (key.startsWith(prefix)) keys.add(key);
+    const normalized = normalizeReferencePath(path).replace(/\/+$/, "").toLowerCase();
+    if (normalized) {
+      const prefix = normalized + "/";
+      for (const key of snapshot.notebookReferenceRefs.keys()) if (key.startsWith(prefix)) keys.add(key);
+    }
   }
   return [...new Set([...keys].flatMap(key => [...snapshot.notebookReferenceRefs.get(key) ?? []]))]
-    .filter(review => !!snapshot.byPath.get(review)?.lineage.note.frontmatter?.["molbio-msa-review-evidence-hash"]);
+    .filter(review => hasMsaReviewEvidenceHash(snapshot.byPath.get(review)?.lineage.note.frontmatter));
 }
 
 function addSliceNotebookReferences(

@@ -60,6 +60,11 @@ export interface BioOperation<TInput = unknown, TResult = unknown> {
    */
   inputSchema: Record<string, unknown>;
   /**
+   * Optional node cap for `validateOperationInput` when an operation accepts
+   * large batch payloads (defaults to `OPERATION_VALIDATION_MAX_NODES`).
+   */
+  validationMaxNodes?: number;
+  /**
    * Execute the operation. Receives the parsed request body (for POST)
    * or query params (for GET). The `app` parameter provides vault access.
    * `context` is supplied by structured callers such as the HTTP bridge so
@@ -159,6 +164,8 @@ export interface OperationExecutionContext {
   requestId?: string;
   /** Aborted when the HTTP/MCP client disconnects before the operation settles. */
   signal?: AbortSignal;
+  /** Internal vault for compensating a journaled inventory write after disconnect. */
+  inventoryRollbackVault?: () => unknown;
   /** Strong full-note CAS value supplied by the HTTP transport. */
   expectedRevision?: string;
   /** Effective intent after interpreting the operation's declared branch. */
@@ -287,6 +294,11 @@ export const NATIVE_WORKFLOW_OPERATION_NAMES = [
   "golden_gate_design",
   "golden_gate_domesticate",
   "golden_gate_splitset",
+  "inventory_query",
+  "inventory_properties_discover",
+  "inventory_views_list",
+  "inventory_view_save",
+  "inventory_view_delete",
 ] as const;
 
 export type NativeWorkflowOperationName = typeof NATIVE_WORKFLOW_OPERATION_NAMES[number];
@@ -457,6 +469,7 @@ const GUARDED_VAULT_WRITE_METHODS = new Set([
   "modifyBinaryIfRevision",
   "process",
   "rename",
+  "renameIfRevision",
   "trash",
 ]);
 
@@ -493,6 +506,9 @@ interface OperationMutationState {
   didMutate: boolean;
   targets: OperationMutationTarget[];
   parents: Array<{ path: string; revision: string }>;
+  targetByPath: Map<string, OperationMutationTarget>;
+  parentPaths: Set<string>;
+  reportedParentCount: number;
 }
 
 function mutationPathFromCall(method: string, args: unknown[], result: unknown): string | undefined {
@@ -503,7 +519,7 @@ function mutationPathFromCall(method: string, args: unknown[], result: unknown):
   };
   const resultPath = recordPath(result);
   if (resultPath) return resultPath;
-  if (method === "rename" || method === "renameFile" || method === "copy") {
+  if (method === "rename" || method === "renameIfRevision" || method === "renameFile" || method === "copy") {
     const destination = args[1];
     if (typeof destination === "string" && destination.trim()) return destination.trim();
   }
@@ -566,7 +582,7 @@ function guardedObject(
           // drift and deliberately performed no write. Treating that resolved
           // call as a commit would suppress the caller's retry-safe 409 behind
           // a false committed receipt.
-          if (method !== "modifyBinaryIfRevision" || result === true) {
+          if ((method !== "modifyBinaryIfRevision" && method !== "renameIfRevision") || result === true) {
             await guard.markMutation?.(label, method, args, result);
           }
           return result;
@@ -588,6 +604,7 @@ function appWithWriteGuard(
   app: unknown,
   context: OperationExecutionContext | undefined,
   mutationState: OperationMutationState,
+  phase: "forward" | "inventory-rollback" = "forward",
 ): unknown {
   let readVault: { getAbstractFileByPath?: (path: string) => unknown; read?: (file: unknown) => Promise<string>; readBinary?: (file: unknown) => Promise<ArrayBuffer> } | undefined;
   // Revisions let the ledger name what each write replaced and produced, so a route can later replace its own output.
@@ -599,17 +616,18 @@ function appWithWriteGuard(
       return readVault?.readBinary ? computeVaultBinaryRevision(await readVault.readBinary(file)) : undefined;
     } catch { return undefined; }
   };
+  const signal = phase === "inventory-rollback" ? undefined : context?.signal;
   const guard: OperationMutationGuard = {
     beforeWrite: context?.signal || context?.beforeWrite
       ? async () => {
-        assertOperationNotAborted(context?.signal);
+        assertOperationNotAborted(signal);
         await context?.beforeWrite?.();
-        assertOperationNotAborted(context?.signal);
+        assertOperationNotAborted(signal);
       }
       : undefined,
     blockWrites: context?.writeIntent === "preview",
     inspect: async (method, args) => {
-      const paths = [args[0], ...(/^(?:rename|renameFile|copy)$/.test(method) ? [args[1]] : [])]
+      const paths = [args[0], ...(/^(?:rename|renameIfRevision|renameFile|copy)$/.test(method) ? [args[1]] : [])]
         .map((arg) => typeof arg === "string" ? arg : (arg as { path?: unknown } | null)?.path)
         .filter((path): path is string => typeof path === "string");
       for (const [index, path] of paths.entries()) {
@@ -617,10 +635,12 @@ function appWithWriteGuard(
       }
       // A file this operation already wrote is its own output, not a parent.
       const path = paths[0];
-      if (path && !mutationState.parents.some((parent) => parent.path === path)
-        && !mutationState.targets.some((target) => target.path === path)) {
+      if (path && !mutationState.parentPaths.has(path) && !mutationState.targetByPath.has(path)) {
         const revision = await textRevision(path);
-        if (revision) mutationState.parents.push({ path, revision });
+        if (revision) {
+          mutationState.parentPaths.add(path);
+          mutationState.parents.push({ path, revision });
+        }
       }
     },
     prepare: context?.prepareMutation ? async (method, args) => {
@@ -639,16 +659,24 @@ function appWithWriteGuard(
       else if (method === "append" && source !== undefined && typeof args[1] === "string") next = source + args[1];
       const bytes = /^(?:createBinary|modifyBinary|modifyBinaryIfRevision|writeBinary)$/.test(method) ? args[1] : undefined;
       const revision = bytes instanceof ArrayBuffer || bytes instanceof Uint8Array ? computeVaultBinaryRevision(bytes) : undefined;
-      await context.prepareMutation!({ method, path, source, next, revision, parents: mutationState.parents });
+      const newParents = mutationState.reportedParentCount < mutationState.parents.length
+        ? mutationState.parents.slice(mutationState.reportedParentCount)
+        : undefined;
+      mutationState.reportedParentCount = mutationState.parents.length;
+      await context.prepareMutation!({ method, path, source, next, revision, ...(newParents ? { parents: newParents } : {}) });
     } : undefined,
     markMutation: async (_label, method, args, result) => {
       mutationState.didMutate = true;
       const path = mutationPathFromCall(method, args, result);
       if (!path) return;
       const revision = await textRevision(path);
-      const target = mutationState.targets.find((entry) => entry.path === path);
+      const target = mutationState.targetByPath.get(path);
       if (target) { if (revision) target.revision = revision; else delete target.revision; }
-      else mutationState.targets.push({ path, ...(revision ? { revision } : {}) });
+      else {
+        const entry: OperationMutationTarget = { path, ...(revision ? { revision } : {}) };
+        mutationState.targetByPath.set(path, entry);
+        mutationState.targets.push(entry);
+      }
     },
   };
   // Bridge executions always carry an explicit write intent. Keep the proxy
@@ -677,15 +705,23 @@ function appWithWriteGuard(
         if (guard.blockWrites) throw new OperationPreviewWriteError("vault.process");
         await guard.inspect?.("process", [file]);
         await guard.beforeWrite?.();
-        await context?.prepareMutation?.({ method: "process", path: file.path, source, next, parents: mutationState.parents });
+        const newParents = mutationState.reportedParentCount < mutationState.parents.length
+          ? mutationState.parents.slice(mutationState.reportedParentCount)
+          : undefined;
+        mutationState.reportedParentCount = mutationState.parents.length;
+        await context?.prepareMutation?.({ method: "process", path: file.path, source, next, ...(newParents ? { parents: newParents } : {}) });
         await guard.beforeWrite?.();
       },
       afterWrite: async (file: { path: string }, next: string) => {
         mutationState.didMutate = true;
-        const target = mutationState.targets.find((entry) => entry.path === file.path);
+        const target = mutationState.targetByPath.get(file.path);
         const revision = computeVaultRevision(next);
         if (target) target.revision = revision;
-        else mutationState.targets.push({ path: file.path, revision });
+        else {
+          const entry: OperationMutationTarget = { path: file.path, revision };
+          mutationState.targetByPath.set(file.path, entry);
+          mutationState.targets.push(entry);
+        }
       },
     }]]),
   );
@@ -815,6 +851,7 @@ export const OPERATION_VALIDATION_MAX_NODES = 10_000;
 export const OPERATION_VALIDATION_MAX_DEPTH = 32;
 
 interface OperationValidationBudget {
+  maxNodes: number;
   remainingNodes: number;
   complexityReported: boolean;
   /**
@@ -863,7 +900,7 @@ function consumeValidationNode(
     pushValidationIssue(
       context,
       path,
-      `exceeds validation complexity limit ${OPERATION_VALIDATION_MAX_NODES}`,
+      `exceeds validation complexity limit ${context.budget.maxNodes}`,
     );
   }
   return false;
@@ -1082,11 +1119,16 @@ export function validateOperationInput(
   schema: Record<string, unknown>,
   value: unknown,
   path = "$",
+  options?: { maxNodes?: number },
 ): OperationInputValidationIssue[] {
+  const maxNodes = typeof options?.maxNodes === "number" && Number.isFinite(options.maxNodes) && options.maxNodes > 0
+    ? Math.floor(options.maxNodes)
+    : OPERATION_VALIDATION_MAX_NODES;
   const context: OperationValidationContext = {
     issues: [],
     budget: {
-      remainingNodes: OPERATION_VALIDATION_MAX_NODES,
+      maxNodes,
+      remainingNodes: maxNodes,
       complexityReported: false,
       limitExceeded: false,
     },
@@ -1141,12 +1183,20 @@ export function registerOperation<TInput, TResult>(
     revisionPolicy,
     outputRevisionPolicy: op.outputRevisionPolicy,
     inputSchema: op.inputSchema,
+    ...(op.validationMaxNodes !== undefined ? { validationMaxNodes: op.validationMaxNodes } : {}),
     execute: async (
       input: TInput,
       app: unknown,
       context?: OperationExecutionContext,
     ) => {
-      const mutationState: OperationMutationState = { didMutate: false, targets: [], parents: [] };
+      const mutationState: OperationMutationState = {
+        didMutate: false,
+        targets: [],
+        parents: [],
+        targetByPath: new Map(),
+        parentPaths: new Set(),
+        reportedParentCount: 0,
+      };
       try {
         assertOperationNotAborted(context?.signal);
         if (op.requiresWrites && op.name.startsWith("inventory_") && inventoryRecoveryGate) {
@@ -1156,10 +1206,24 @@ export function registerOperation<TInput, TResult>(
         const executionContext: OperationExecutionContext | undefined = context
           ? {
             ...context,
+            // Only the importer can request this facade, and only after a guarded
+            // write. Keep source checks, protected paths and ledger accounting
+            // active even if the client disconnects midway through recovery.
+            inventoryRollbackVault: op.name === "inventory_bulk_import" && context.signal
+              && (context.writeIntent ?? operationWriteIntent(op, input)) === "write"
+              ? () => {
+                if (!mutationState.didMutate) return undefined;
+                const recovery = appWithWriteGuard(app, context, mutationState, "inventory-rollback");
+                return (recovery as { vault?: unknown })?.vault;
+              }
+              : undefined,
             confirmRollbackComplete: () => {
               mutationState.didMutate = false;
               mutationState.targets = [];
               mutationState.parents = [];
+              mutationState.targetByPath.clear();
+              mutationState.parentPaths.clear();
+              mutationState.reportedParentCount = 0;
             },
           }
           : undefined;

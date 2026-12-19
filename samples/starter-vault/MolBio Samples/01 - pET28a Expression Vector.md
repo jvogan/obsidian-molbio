@@ -113,8 +113,8 @@ features:
   - { id: "mbf_sample_pet28a_his_n", name: "6xHis (N-terminal)", start: 270, end: 287, strand: "-", type: "CDS" }
   - { id: "mbf_sample_pet28a_lac_op", name: "lac operator", start: 343, end: 367, strand: "-", type: "protein_bind" }
   - { id: "mbf_sample_pet28a_t7_prom", name: "T7 promoter", start: 370, end: 386, strand: "-", type: "promoter" }
-  - { id: "mbf_sample_pet28a_laci", name: "lacI", start: 773, end: 1855, strand: "+", type: "CDS" }
-  - { id: "mbf_sample_pet28a_rop", name: "rop", start: 2664, end: 2855, strand: "+", type: "CDS" }
+  - { id: "mbf_sample_pet28a_laci", name: "lacI", start: 773, end: 1855, strand: "+", type: "CDS", uniprot: "P03023", notes: "[GenBank qualifier: [\"transl_table\",\"11\"]]" }
+  - { id: "mbf_sample_pet28a_rop", name: "rop", start: 2664, end: 2855, strand: "+", type: "CDS", uniprot: "P03051", notes: "[GenBank qualifier: [\"transl_table\",\"11\"]]" }
   - { id: "mbf_sample_pet28a_ori", name: "pBR322 ori", start: 3286, end: 3874, strand: "-", type: "rep_origin" }
   - { id: "mbf_sample_pet28a_kan", name: "KanR", start: 3995, end: 4810, strand: "+", type: "CDS" }
   - { id: "mbf_sample_pet28a_f1", name: "f1 ori", start: 4903, end: 5358, strand: "-", type: "rep_origin" }

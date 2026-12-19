@@ -1,3 +1,4 @@
+import { hasInlinePrivateTagInMarkdown } from "../addons/gbrain/src/notebook-privacy.mjs";
 import { hasPublicFragmentEvidence } from "../addons/gbrain/src/fragment-evidence-privacy.mjs";
 /**
  * Public notebook-export projection.
@@ -118,6 +119,11 @@ export const BUILT_IN_PUBLIC_REFERENCE_NAMES = new Set([
   "M13_rev",
   // Public identifiers in the distributed pUC19 reference (M77789.2).
   "pMB1",
+  // Public Swiss-Prot accessions on bundled starter-vault vector features (LacI, Rop, TetA, AmpR).
+  "P03023",
+  "P03051",
+  "P02981",
+  "P62593",
   // Exact public pUC19 records distributed with M77789.2; added fields remain private evidence.
   ...[
     ["lacz", "lacZ-α", 216, 539, "+", "CDS"],
@@ -745,10 +751,10 @@ export function assertPublicNotebookExportArtifact(
         `Public export blocked: Markdown artifact ${path} has malformed frontmatter, so its privacy cannot be verified.`,
       );
     }
-    if (captured.frontmatter && (
+    if (hasInlinePrivateTagInMarkdown(source) || (captured.frontmatter && (
       isResearchFrontmatterPrivate(captured.frontmatter)
       || hasRestrictedArtifactEntries(captured.frontmatter, false, privateReferences, path, input.resolveLinkpath)
-    )) {
+    ))) {
       throw new NotebookExportPrivacyError(
         "private-historical-source",
         path,
@@ -1243,7 +1249,7 @@ export function projectPublicNotebookExportMarkdownArtifact(
   // suffix (for example `.yaml`) bypass the private-note check performed for
   // ordinary `.md` attachments.
   const captured = parseSourceFrontmatter(source);
-  if (captured.frontmatter && isResearchFrontmatterPrivate(captured.frontmatter)) {
+  if (hasInlinePrivateTagInMarkdown(source) || (captured.frontmatter && isResearchFrontmatterPrivate(captured.frontmatter))) {
     throw new NotebookExportPrivacyError(
       "private-historical-source",
       sourcePath,
@@ -1852,6 +1858,18 @@ function privateTextMatcher(references: readonly NotebookExportPrivateReference[
       addPrivateIdentity(add, reference.title);
       addPrivateIdentity(add, pathName);
       addPrivateIdentity(add, stripMarkdownExtension(pathName));
+      // Always match explicit vault-relative paths even when the basename is a short common word.
+      const fullPath = reference.path.normalize("NFC").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+      if (fullPath.includes("/")) {
+        const fullPathNoExt = stripMarkdownExtension(fullPath);
+        add(fullPath);
+        add(fullPath, false, true);
+        add(fullPathNoExt);
+        add(fullPathNoExt, false, true);
+      } else if (/\.md$/i.test(fullPath)) {
+        add(fullPath);
+        add(fullPath, false, true);
+      }
       for (const alias of reference.aliases ?? []) addPrivateIdentity(add, alias);
     }
     if (reference.privateText) {
@@ -3350,10 +3368,10 @@ function assertNativeRecordPublic(
           historicalPath || undefined,
         );
       }
-      if (captured.frontmatter && (
+      if (hasInlinePrivateTagInMarkdown(historicalSource) || (captured.frontmatter && (
         isResearchFrontmatterPrivate(captured.frontmatter)
         || hasRestrictedArtifactEntries(captured.frontmatter, false, privateReferences, historicalPath || sourcePath, resolveLinkpath)
-      )) {
+      ))) {
         throw privateHistoricalSourceError(sourcePath, historicalPath || "embedded historical source");
       }
       const nestedTarget = captured.frontmatter

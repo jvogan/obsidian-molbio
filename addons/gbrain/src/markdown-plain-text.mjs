@@ -2007,8 +2007,8 @@ export function* privacyYamlBodies(source, { mapped = true } = {}) {
       while (end < lines.length && !/^(?:---|\.\.\.)[ \t]*$/.test(content(lines[end]).trimEnd())) end++;
       yield body(index + 1, end); index = end; continue;
     }
-    const fence = /^[ \t]*(`{3,}|~{3,})[ \t]*(ya?ml|\{\.ya?ml\}|plasmid|sequence|alignment|sanger|molbio-(?:primers|msa|sanger-msa))[ \t]*$/i.exec(fenceLine);
-    if (fence) {
+    const fence = /^[ \t]*(`{3,}|~{3,})[ \t]*(ya?ml|\{\.ya?ml\}|plasmid|sequence|alignment|sanger|molbio-(?:primers|msa|sanger-msa))(?=$|[ \t])([^\r\n]*)$/i.exec(fenceLine);
+    if (fence && (!fence[1].startsWith("`") || !fence[3].includes("`"))) {
       let end = index + 1;
       const close = new RegExp(`^[ \\t]*${fence[1][0]}{${fence[1].length},}[ \\t]*$`);
       while (end < lines.length && !close.test(content(lines[end]).trimEnd())) end++;

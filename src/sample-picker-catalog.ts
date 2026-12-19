@@ -44,7 +44,7 @@ const D_SP_MCHERRY_CDS = (
   "TACAAGTAA"
 );
 
-type SampleFeature = FrozenSampleSpec["features"][number] & { id?: string };
+type SampleFeature = FrozenSampleSpec["features"][number] & { id?: string; uniprot?: string; notes?: string };
 
 export interface SamplePlasmidSpec extends FrozenSampleSpec {
   /** Complete bases for a reference or a preassembled example. */
@@ -236,7 +236,7 @@ export function renderSamplePlasmidCodeblock(spec: SamplePlasmidSpec): string {
   const featureLines = allFeatures
     .map(
       (f) =>
-        `  - { ${f.id ? `id: ${JSON.stringify(f.id)}, ` : ""}name: ${f.name}, start: ${f.start}, end: ${f.end}, strand: ${f.strand}, type: ${f.type} }`,
+        `  - { ${f.id ? `id: ${JSON.stringify(f.id)}, ` : ""}name: ${f.name}, start: ${f.start}, end: ${f.end}, strand: ${f.strand}, type: ${f.type}${f.uniprot ? `, uniprot: ${JSON.stringify(f.uniprot)}` : ""}${f.notes ? `, notes: ${JSON.stringify(f.notes)}` : ""} }`,
     )
     .join("\n");
 

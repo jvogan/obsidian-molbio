@@ -21,6 +21,8 @@ const USER_DATA_ARRAY_KEYS = [
   "customRestrictionEnzymeReviewQueue",
   "savedEnzymeSets",
   "moduleConfigs",
+  "savedInventoryViews",
+  "savedInventoryImportMappings",
 ] as const;
 
 export function settingsRecord(raw: unknown): Record<string, unknown> {

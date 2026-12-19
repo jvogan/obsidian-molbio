@@ -38,7 +38,9 @@ import { isLegacyProvenanceSidecarPath } from "../vault-scope";
 import {
   noteOperationFromFrontmatter,
   noteOperationMatchesActivity,
+  type NoteOperationFact,
 } from "../notebook-graph-note-events";
+import { parseSourceFrontmatter } from "../util/source-frontmatter";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Public entry point
@@ -189,19 +191,32 @@ async function collectEventsWithDiagnostics(app: App): Promise<ProvenanceCollect
         }
         continue;
       }
-      // Source note. The async reader merges its appendix and legacy sources.
-      const entries = await readActivityAsync(app, file);
+      // Source note. Read source bytes once so cold metadata cache never hides
+      // fresh frontmatter properties, and reuse the parsed snapshot for activity.
+      const sourceText = typeof app.vault.cachedRead === "function"
+        ? await app.vault.cachedRead(file).catch(() => "")
+        : (typeof app.vault.read === "function" ? await app.vault.read(file).catch(() => "") : "");
+      const parsedFm = parseSourceFrontmatter(sourceText);
+      const frontmatter = parsedFm.present
+        ? parsedFm.frontmatter
+        : app.metadataCache.getFileCache(file)?.frontmatter;
+      const entries = await readActivityAsync(app, file, {
+        sourceText,
+        sourceFrontmatter: frontmatter,
+        sourceFrontmatterFromSource: parsedFm.present,
+      });
       appendEventsFromActivity(out, seenIds, file, entries);
-      const fact = noteOperationFromFrontmatter(file.path, app.metadataCache.getFileCache(file)?.frontmatter, app);
-      if (fact && !entries.some((entry) => entry.action === fact.operation
+      const fact = noteOperationFromFrontmatter(file.path, frontmatter, app);
+      if (fact && !entries.some((entry) => entryDuplicatesNoteOperation(entry, fact, file)
         && noteOperationMatchesActivity(fact, entry.time))) {
         out.push({
           id: `note-property:${file.path}:${fact.operation}`,
           timestamp: Date.parse(fact.timestamp),
+          ...(fact.dateOnly ? { dateOnly: fact.dateOnly } : {}),
           kind: normalizeKind(fact.operation),
           notePath: file.path,
-          actor: typeof app.metadataCache.getFileCache(file)?.frontmatter?.by === "string"
-            ? app.metadataCache.getFileCache(file)?.frontmatter?.by
+          actor: typeof frontmatter?.by === "string"
+            ? frontmatter.by
             : undefined,
           summary: `${fact.report ? "Operation report" : "Imported note"}: ${fact.operation}`,
           artifacts: fact.outputs,
@@ -300,9 +315,13 @@ function appendEventsForPath(
     // forward valid_from / invalidated_by /
     // source so the lens can render the supersession trail.
     const validFromMs = entry.valid_from ? Date.parse(entry.valid_from) : Number.NaN;
+    const dateOnly = typeof entry.time === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.time.trim())
+      ? entry.time.trim()
+      : undefined;
     const event: ProvenanceEvent = {
       id,
       timestamp: ts,
+      ...(dateOnly ? { dateOnly } : {}),
       kind: normalizeKind(entry.action),
       // Note: both `user` and non-user actors are surfaced verbatim; the
       // detail panel decides whether to render an actor chip distinct
@@ -358,6 +377,59 @@ function stableHash(value: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(36);
+}
+
+function normalizeOperationSlug(value: string): string {
+  return value.toLowerCase().trim().replace(/[\s_]+/g, "-");
+}
+
+function sameOperationForDedupe(entryAction: string, factOperation: string): boolean {
+  const entrySlug = normalizeOperationSlug(entryAction);
+  const factSlug = normalizeOperationSlug(factOperation);
+  if (!entrySlug || !factSlug) return false;
+  if (entrySlug === factSlug) return true;
+  // Allow a coarse bucket (such as "assembly" vs "gibson-assembly" or "digest"
+  // vs "simulate-digest") only when one side is the coarse bucket itself, never
+  // when both sides name distinct specific operations (e.g. "import-fasta" vs "import-genbank").
+  const entryKind = normalizeKind(entrySlug);
+  const factKind = normalizeKind(factSlug);
+  if (entryKind !== factKind) return false;
+  return entrySlug === entryKind || factSlug === factKind;
+}
+
+function entryDuplicatesNoteOperation(
+  entry: ActivityEntry,
+  fact: NoteOperationFact,
+  file: TFile,
+): boolean {
+  if (!sameOperationForDedupe(entry.action, fact.operation)) return false;
+  const outputNotePath = typeof entry.metadata?.outputNotePath === "string"
+    ? entry.metadata.outputNotePath.trim()
+    : "";
+  const reportPath = typeof entry.metadata?.reportPath === "string"
+    ? entry.metadata.reportPath.trim()
+    : "";
+  const fullOutputName = typeof entry.metadata?.fullOutputName === "string"
+    ? entry.metadata.fullOutputName.trim()
+    : "";
+  if (fact.report) {
+    const factOutputs = new Set(fact.outputs);
+    const matchesOutput = (candidate: string): boolean => candidate === file.path || factOutputs.has(candidate);
+    if (reportPath) return matchesOutput(reportPath);
+    if (outputNotePath) return matchesOutput(outputNotePath);
+    if (fullOutputName) {
+      return fullOutputName === file.basename
+        || fact.outputs.some((out) => {
+          const base = out.split("/").pop() ?? out;
+          return out === fullOutputName || base === fullOutputName || base.replace(/\.md$/i, "") === fullOutputName;
+        });
+    }
+    return true;
+  }
+  if (reportPath && reportPath !== file.path) return false;
+  if (outputNotePath) return outputNotePath === file.path;
+  if (fullOutputName) return fullOutputName === file.basename;
+  return true;
 }
 
 function normalizeKind(action: string): string {

@@ -183,6 +183,9 @@ function classifyDetailedJunction(
   detail3?: DigestEndDetail | null,
   detail5?: DigestEndDetail | null,
 ): JunctionInfo["type"] | null {
+  if (validateLigationEndDetail(detail3) || validateLigationEndDetail(detail5)) {
+    return "incompatible";
+  }
   const details3 = digestEndDetailOptions(detail3);
   const details5 = digestEndDetailOptions(detail5);
   if (details3.length === 0 || details5.length === 0) return null;
@@ -206,7 +209,9 @@ function digestEndIsBlunt(detail: DigestEndDetail): boolean {
 }
 
 function digestEndTopStrandOverhang(detail: DigestEndDetail): string | undefined {
-  const raw = detail.topStrandOverhang ?? detail.overhangSequence;
+  // Type IIS details without topStrandOverhang record only the protruding strand
+  // without specifying strand orientation, so never mix them into top-strand math.
+  const raw = detail.topStrandOverhang ?? (isTypeIIsEndDetail(detail) ? undefined : detail.overhangSequence);
   if (typeof raw !== "string") return undefined;
   const normalized = raw.trim().toUpperCase().replace(/U/g, "T");
   return normalized.length > 0 ? normalized : undefined;
@@ -287,7 +292,7 @@ function describeEnd(enzymeName: string | null, detail?: DigestEndDetail | null)
   const enz = findEnzyme(enzymeName);
   if (!enz) return `${enzymeName} (unknown overhang)`;
   if (enz.overhang === 0) return `${enzymeName} (blunt)`;
-  const overhangSeq = overhangSequenceFor(enz.recognition, enz.overhang);
+  const overhangSeq = canonicalFixedEnzymeOverhang(enzymeName, detail);
   const polarity = enz.overhang > 0 ? "5'" : "3'";
   const len = Math.abs(enz.overhang);
   if (overhangSeq) {
@@ -319,8 +324,7 @@ function observedEndsForEnd(
       .filter((value): value is string => !!value),
   ));
   if (detailSeqs.length > 0) return detailSeqs.join("/");
-  const enz = enzymeName ? findEnzyme(enzymeName) : null;
-  return enz ? overhangSequenceFor(enz.recognition, enz.overhang) ?? undefined : undefined;
+  return canonicalFixedEnzymeOverhang(enzymeName, detail);
 }
 
 function endActsBlunt(enzymeName: string | null, detail?: DigestEndDetail | null): boolean {
@@ -851,7 +855,7 @@ export function validateLigationSource(
       return `Ligation ${label} fragment ${side} end enzyme must be a non-empty name or null.`;
     }
   }
-  if (fragment.endDetails !== undefined && (!fragment.endDetails || typeof fragment.endDetails !== "object")) {
+  if (fragment.endDetails !== undefined && (!fragment.endDetails || typeof fragment.endDetails !== "object" || Array.isArray(fragment.endDetails))) {
     return `Ligation ${label} fragment end details must be an object when provided.`;
   }
   for (const [side, detail] of [
@@ -885,7 +889,7 @@ export function validateLigationSource(
 
 function validateLigationEndDetail(detail: DigestEndDetail | null | undefined): string | null {
   if (detail == null) return null;
-  if (typeof detail !== "object") return "detail must be an object or null.";
+  if (typeof detail !== "object" || Array.isArray(detail)) return "detail must be an object or null.";
   if (typeof detail.enzyme !== "string" || detail.enzyme.trim().length === 0) {
     return "detail must name its enzyme.";
   }
@@ -938,14 +942,49 @@ function validateLigationEndDetail(detail: DigestEndDetail | null | undefined): 
       return "detail top-strand overhang must be IUPAC DNA matching the declared sticky overhang length.";
     }
   }
+  if (detail.overhangSequence !== undefined && detail.topStrandOverhang !== undefined) {
+    const seq = detail.overhangSequence.toUpperCase();
+    const top = detail.topStrandOverhang.toUpperCase();
+    const compatible = detail.typeIIs
+      ? (!overhangPatternsDisjoint(seq, top) || !overhangPatternsDisjoint(seq, reverseComplement(top)))
+      : !overhangPatternsDisjoint(seq, top);
+    if (!compatible) {
+      return "detail overhang sequence disagrees with its top-strand overhang.";
+    }
+  }
   if (detail.coincidentDetails !== undefined) {
-    if (!Array.isArray(detail.coincidentDetails)) return "coincident details must be an array.";
+    if (!Array.isArray(detail.coincidentDetails) || detail.coincidentDetails.length === 0) {
+      return "coincident details must be a non-empty array.";
+    }
     for (const coincident of detail.coincidentDetails) {
-      const coincidentError = validateLigationEndDetail({ ...coincident, coincidentDetails: undefined });
+      if (!coincident || typeof coincident !== "object" || Array.isArray(coincident)) {
+        return "coincident detail must be an object.";
+      }
+      if (coincident.coincidentDetails !== undefined) {
+        return "coincident detail must not contain nested coincident details.";
+      }
+      const coincidentError = validateLigationEndDetail(coincident);
       if (coincidentError) return `coincident ${coincidentError}`;
+    }
+    if (!detail.coincidentDetails.some((coincident) => endDetailsMatchSingle(detail, coincident))) {
+      return "detail metadata disagrees with its coincident details.";
     }
   }
   return null;
+}
+
+function endDetailsMatchSingle(parent: DigestEndDetail, entry: DigestEndDetail): boolean {
+  return parent.enzyme === entry.enzyme
+    && parent.typeIIs === entry.typeIIs
+    && parent.recognition.toUpperCase() === entry.recognition.toUpperCase()
+    && parent.topCutPosition === entry.topCutPosition
+    && parent.bottomCutPosition === entry.bottomCutPosition
+    && parent.overhangStartPosition === entry.overhangStartPosition
+    && parent.overhangEndPosition === entry.overhangEndPosition
+    && parent.overhangLength === entry.overhangLength
+    && parent.overhangKind === entry.overhangKind
+    && (parent.overhangSequence?.toUpperCase() ?? undefined) === (entry.overhangSequence?.toUpperCase() ?? undefined)
+    && (parent.topStrandOverhang?.toUpperCase() ?? undefined) === (entry.topStrandOverhang?.toUpperCase() ?? undefined);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1018,6 +1057,8 @@ export function reverseLigationInsert(plasmid: Plasmid, fragment: DigestFragment
   ] as const;
   const shifts: number[] = [];
   for (const end of ends) {
+    const detailError = validateLigationEndDetail(end.detail);
+    if (detailError) return { ok: false, error: `its ${end.side} end ${detailError}` };
     const shift = bottomStrandShift(end.enzyme, end.detail);
     if (typeof shift === "string") return { ok: false, error: `its ${end.side} end ${shift}` };
     shifts.push(shift);
@@ -1125,14 +1166,26 @@ function overhangBases(
   const options = digestEndDetailOptions(detail);
   let recorded: string | null | undefined;
   if (options.length > 0) {
-    const topStrand = options.find((option) => isResolvedAcgtOverhang(option.topStrandOverhang))?.topStrandOverhang;
-    if (topStrand) {
-      recorded = topStrand;
-    } else {
-      // A conventional digest records the top-strand bases of the stagger.
-      if (options.some((option) => option.typeIIs)) return null;
-      recorded = options.find((option) => option.overhangSequence)?.overhangSequence;
+    const resolved = new Set<string>();
+    for (const option of options) {
+      const direct = digestEndTopStrandOverhang(option);
+      let value: string | null = null;
+      if (direct !== undefined) {
+        value = isResolvedAcgtOverhang(direct) ? direct.toUpperCase() : null;
+      } else {
+        const enzyme = option.enzyme ? findEnzyme(option.enzyme) : null;
+        const inferred = enzyme && enzyme.palindromic && !enzyme.cutGeometry && !enzyme.typeIIs
+          ? overhangSequenceFor(enzyme.recognition, enzyme.overhang)
+          : null;
+        if (inferred && isResolvedAcgtOverhang(inferred.toUpperCase())) {
+          value = inferred.toUpperCase();
+        }
+      }
+      if (!value) return null;
+      resolved.add(value);
     }
+    if (resolved.size !== 1) return null;
+    recorded = [...resolved][0];
   } else {
     const enzyme = enzymeName ? findEnzyme(enzymeName) : null;
     recorded = enzyme && enzyme.palindromic && !enzyme.cutGeometry && !enzyme.typeIIs
@@ -1167,7 +1220,7 @@ function mirrorEndDetail(detail: DigestEndDetail | null | undefined, L: number):
         : {}),
       ...("overhangSequence" in option
         ? {
-            overhangSequence: option.overhangSequence && !option.typeIIs
+            overhangSequence: option.overhangSequence && !isTypeIIsEndDetail(option)
               ? reverseComplement(option.overhangSequence)
               : option.overhangSequence,
           }

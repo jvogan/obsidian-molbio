@@ -53,6 +53,8 @@
 export interface SankeyEvent {
   /** ISO timestamp. Parsed via `Date.parse`; non-finite values drop the event. */
   timestamp: string;
+  /** Original `YYYY-MM-DD` local calendar day when the source records a date-only value. */
+  dateOnly?: string;
   /** Operation name (e.g., "ligation", "digest", "pcr"). */
   operation: string;
   /** Operation kind/category (cloning / analyze / annotate / etc.) — informational. */
@@ -160,7 +162,7 @@ export function buildOperationSankey(
     if (!Array.isArray(ev.inputs) || !Array.isArray(ev.outputs)) continue;
     const ms = parseTimestamp(ev.timestamp);
     if (!Number.isFinite(ms)) continue;
-    if (ms < fromMs || ms > toMs) continue;
+    if (!eventMatchesDateRange(ev, fromMs, toMs)) continue;
     if (kindAllow && !kindAllow.has((ev.kind ?? "").trim())) continue;
     surviving.push({ event: ev, ms });
     if (ms < earliestMs) earliestMs = ms;
@@ -168,53 +170,26 @@ export function buildOperationSankey(
   }
 
   // ── Step 2 + 3: build nodes and aggregate links ───────────────────────
-  const nodes = new Map<string, MutableNode>();
-  // Link key = `${sourceId}\u0000${targetId}` so commas/colons in ids stay safe.
-  const links = new Map<string, MutableLink>();
-
-  for (const { event } of surviving) {
-    const opNodeId = makeOpNodeId(event.operation);
-    const opNode = upsertNode(nodes, opNodeId, event.operation.trim(), "operation");
-    opNode.events += 1;
-
-    const distinctInputs = uniqueClean(event.inputs);
-    const distinctOutputs = uniqueClean(event.outputs);
-
-    for (const input of distinctInputs) {
-      const inputId = makeArtifactNodeId(input);
-      // An artifact is an input — but if an earlier event already registered
-      // it as an output, keep the "output" role (it's a chain-middle node and
-      // the "output" role is more informative for the visual: filled by an
-      // upstream op). The column-layering pass will compute the actual column
-      // anyway, so role is purely a styling hint.
-      const existing = nodes.get(inputId);
-      if (!existing) {
-        upsertNode(nodes, inputId, input, "input");
-      }
-      bumpLink(links, inputId, opNodeId, 1, event.kind);
-    }
-
-    for (const output of distinctOutputs) {
-      const outputId = makeArtifactNodeId(output);
-      const existing = nodes.get(outputId);
-      if (existing && existing.role === "input") {
-        // Promote to "output" — this artifact is now known to be produced by
-        // an operation, not just consumed.
-        existing.role = "output";
-      } else if (!existing) {
-        upsertNode(nodes, outputId, output, "output");
-      }
-      bumpLink(links, opNodeId, outputId, 1, event.kind);
-    }
-  }
+  let { nodes, links } = buildGraph(surviving);
 
   // ── Step 4: layer DAG by BFS / longest-path-from-source ───────────────
-  // We compute `column = max(parent.column) + 1`. To do this stably we walk
-  // nodes in topological order. The graph is a DAG by construction (links
-  // always go input → op or op → output, and an artifact never points back
-  // to itself or earlier without breaking the convention). Even so we guard
-  // against cycles defensively: any node we cannot resolve gets column 0.
-  computeColumns(nodes, links);
+  // Keep the acyclic fast path unchanged. Only when an operation node lies on
+  // a cycle (for example multi-hop assembly chains sharing `op:assembly`) do we
+  // split cyclic operation nodes by deterministic, order-independent artifact
+  // stage (`op:${opName}`, `op:${opName}#2`, ...).
+  const initialColumns = computeColumns(nodes, links);
+  if (initialColumns.hadCycle) {
+    const cyclicOps = findCyclicOperationNames(nodes, links);
+    if (cyclicOps.size > 0) {
+      const stagedIds = assignCyclicOperationIds(surviving, cyclicOps);
+      if (stagedIds) {
+        const rebuilt = buildGraph(surviving, stagedIds);
+        computeColumns(rebuilt.nodes, rebuilt.links);
+        nodes = rebuilt.nodes;
+        links = rebuilt.links;
+      }
+    }
+  }
 
   // ── Step 5: minWeight filter on LINKS ─────────────────────────────────
   // Drop low-frequency links but keep their endpoints. Iterating + deleting
@@ -317,6 +292,268 @@ function parseTimestamp(raw: unknown): number {
   return Number.isFinite(ms) ? ms : NaN;
 }
 
+function parseLocalDateOnlySpan(raw: string | undefined): [number, number] | null {
+  if (typeof raw !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const start = new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (
+    !Number.isFinite(start.getTime())
+    || start.getFullYear() !== year
+    || start.getMonth() !== month - 1
+    || start.getDate() !== day
+  ) {
+    return null;
+  }
+  const end = new Date(year, month - 1, day, 23, 59, 59, 999);
+  return [start.getTime(), end.getTime()];
+}
+
+/**
+ * Test whether a Sankey event falls within `[fromMs, toMs]`. Date-only events
+ * match when their local calendar day overlaps the requested window.
+ */
+export function eventMatchesDateRange(
+  ev: Pick<SankeyEvent, "timestamp" | "dateOnly">,
+  fromMs: number,
+  toMs: number,
+): boolean {
+  const ms = parseTimestamp(ev.timestamp);
+  if (!Number.isFinite(ms)) return false;
+  if (fromMs > toMs) return false;
+  const localSpan = parseLocalDateOnlySpan(ev.dateOnly);
+  if (localSpan) {
+    return localSpan[1] >= fromMs && localSpan[0] <= toMs;
+  }
+  return ms >= fromMs && ms <= toMs;
+}
+
+function buildGraph(
+  surviving: ReadonlyArray<{ event: SankeyEvent; ms: number }>,
+  opNodeIds?: readonly string[],
+): { nodes: Map<string, MutableNode>; links: Map<string, MutableLink> } {
+  const nodes = new Map<string, MutableNode>();
+  // Link key = `${sourceId}\u0000${targetId}` so commas/colons in ids stay safe.
+  const links = new Map<string, MutableLink>();
+
+  for (let i = 0; i < surviving.length; i++) {
+    const { event } = surviving[i];
+    const opName = event.operation.trim();
+    const opNodeId = opNodeIds?.[i] ?? makeOpNodeId(opName);
+    const opNode = upsertNode(nodes, opNodeId, opName, "operation");
+    opNode.events += 1;
+
+    const distinctInputs = uniqueClean(event.inputs);
+    const distinctOutputs = uniqueClean(event.outputs);
+
+    for (const input of distinctInputs) {
+      const inputId = makeArtifactNodeId(input);
+      // An artifact is an input — but if an earlier event already registered
+      // it as an output, keep the "output" role (it's a chain-middle node and
+      // the "output" role is more informative for the visual: filled by an
+      // upstream op). The column-layering pass will compute the actual column
+      // anyway, so role is purely a styling hint.
+      const existing = nodes.get(inputId);
+      if (!existing) {
+        upsertNode(nodes, inputId, input, "input");
+      }
+      bumpLink(links, inputId, opNodeId, 1, event.kind);
+    }
+
+    for (const output of distinctOutputs) {
+      const outputId = makeArtifactNodeId(output);
+      const existing = nodes.get(outputId);
+      if (existing && existing.role === "input") {
+        // Promote to "output" — this artifact is now known to be produced by
+        // an operation, not just consumed.
+        existing.role = "output";
+      } else if (!existing) {
+        upsertNode(nodes, outputId, output, "output");
+      }
+      bumpLink(links, opNodeId, outputId, 1, event.kind);
+    }
+  }
+  return { nodes, links };
+}
+
+function findCyclicOperationNames(
+  nodes: Map<string, MutableNode>,
+  links: Map<string, MutableLink>,
+): Set<string> {
+  const children = new Map<string, string[]>();
+  for (const link of links.values()) {
+    const list = children.get(link.source);
+    if (list) list.push(link.target);
+    else children.set(link.source, [link.target]);
+  }
+  const cyclicOps = new Set<string>();
+  for (const node of nodes.values()) {
+    if (node.role !== "operation") continue;
+    const direct = children.get(node.id);
+    if (!direct || direct.length === 0) continue;
+    const visited = new Set<string>();
+    const queue = [...direct];
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
+      if (current === node.id) {
+        cyclicOps.add(node.id.startsWith("op:") ? node.id.slice(3) : node.label);
+        break;
+      }
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const next = children.get(current);
+      if (next) {
+        for (const n of next) {
+          if (!visited.has(n)) queue.push(n);
+        }
+      }
+    }
+  }
+  return cyclicOps;
+}
+
+function computeArtifactStages(
+  surviving: ReadonlyArray<{ event: SankeyEvent; ms: number }>,
+): Map<string, number> {
+  const artifacts = new Set<string>();
+  const children = new Map<string, Set<string>>();
+  const parents = new Map<string, Set<string>>();
+  const ensure = (art: string): void => {
+    if (!artifacts.has(art)) {
+      artifacts.add(art);
+      children.set(art, new Set());
+      parents.set(art, new Set());
+    }
+  };
+  for (const { event } of surviving) {
+    const ins = uniqueClean(event.inputs);
+    const outs = uniqueClean(event.outputs);
+    for (const a of ins) ensure(a);
+    for (const a of outs) ensure(a);
+    for (const a of ins) {
+      for (const b of outs) {
+        if (a === b) continue;
+        children.get(a)!.add(b);
+        parents.get(b)!.add(a);
+      }
+    }
+  }
+
+  const sortedArtifacts = [...artifacts].sort();
+  const stage = new Map<string, number>();
+  const incoming = new Map<string, number>();
+  const ready: string[] = [];
+  for (const art of sortedArtifacts) {
+    stage.set(art, 0);
+    const inDeg = parents.get(art)!.size;
+    incoming.set(art, inDeg);
+    if (inDeg === 0) ready.push(art);
+  }
+
+  const resolved = new Set<string>();
+  const resolveArtifact = (current: string): void => {
+    resolved.add(current);
+    incoming.set(current, 0);
+    const currentStage = stage.get(current) ?? 0;
+    const nextIds = [...(children.get(current) ?? [])].sort();
+    for (const childId of nextIds) {
+      if (resolved.has(childId)) continue;
+      const candidate = currentStage + 1;
+      if (candidate > (stage.get(childId) ?? 0)) stage.set(childId, candidate);
+      const remaining = Math.max(0, (incoming.get(childId) ?? 1) - 1);
+      incoming.set(childId, remaining);
+      if (remaining === 0) ready.push(childId);
+    }
+  };
+
+  while (resolved.size < artifacts.size) {
+    if (ready.length > 0) {
+      ready.sort();
+      const next = ready.shift()!;
+      if (resolved.has(next)) continue;
+      resolveArtifact(next);
+      continue;
+    }
+    let best: string | null = null;
+    for (const art of sortedArtifacts) {
+      if (resolved.has(art)) continue;
+      if (best === null) {
+        best = art;
+        continue;
+      }
+      const aStage = stage.get(art) ?? 0;
+      const bStage = stage.get(best) ?? 0;
+      const aHasParent = aStage > 0 ? 0 : 1;
+      const bHasParent = bStage > 0 ? 0 : 1;
+      if (aHasParent !== bHasParent) {
+        if (aHasParent < bHasParent) best = art;
+        continue;
+      }
+      if (aStage !== bStage) {
+        if (aStage < bStage) best = art;
+        continue;
+      }
+      const aIn = incoming.get(art) ?? 0;
+      const bIn = incoming.get(best) ?? 0;
+      if (aIn !== bIn) {
+        if (aIn < bIn) best = art;
+      }
+    }
+    if (best === null) break;
+    resolveArtifact(best);
+  }
+  return stage;
+}
+
+function assignCyclicOperationIds(
+  surviving: ReadonlyArray<{ event: SankeyEvent; ms: number }>,
+  cyclicOps: ReadonlySet<string>,
+): string[] | null {
+  const artifactStage = computeArtifactStages(surviving);
+  const eventStages = new Array<number>(surviving.length).fill(0);
+  const stagesByOp = new Map<string, Set<number>>();
+
+  for (let i = 0; i < surviving.length; i++) {
+    const opName = surviving[i].event.operation.trim();
+    if (!cyclicOps.has(opName)) continue;
+    const ins = uniqueClean(surviving[i].event.inputs);
+    let maxInStage = 0;
+    for (const a of ins) {
+      const s = artifactStage.get(a) ?? 0;
+      if (s > maxInStage) maxInStage = s;
+    }
+    eventStages[i] = maxInStage;
+    let set = stagesByOp.get(opName);
+    if (!set) {
+      set = new Set<number>();
+      stagesByOp.set(opName, set);
+    }
+    set.add(maxInStage);
+  }
+
+  const stageOrdinals = new Map<string, Map<number, number>>();
+  let anySplit = false;
+  for (const [opName, stageSet] of stagesByOp) {
+    const sorted = [...stageSet].sort((a, b) => a - b);
+    if (sorted.length > 1) anySplit = true;
+    const ordMap = new Map<number, number>();
+    sorted.forEach((s, idx) => ordMap.set(s, idx + 1));
+    stageOrdinals.set(opName, ordMap);
+  }
+  if (!anySplit) return null;
+
+  return surviving.map(({ event }, i) => {
+    const opName = event.operation.trim();
+    const ord = stageOrdinals.get(opName)?.get(eventStages[i]) ?? 1;
+    return ord > 1 ? `${makeOpNodeId(opName)}#${ord}` : makeOpNodeId(opName);
+  });
+}
+
 function uniqueClean(values: readonly unknown[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -394,7 +631,7 @@ function bumpLink(
 function computeColumns(
   nodes: Map<string, MutableNode>,
   links: Map<string, MutableLink>,
-): void {
+): { hadCycle: boolean } {
   // Recompute inflow/outflow from the link store so a single source of
   // truth keeps node.value calculation consistent post-filter.
   for (const node of nodes.values()) {
@@ -415,9 +652,7 @@ function computeColumns(
     parents.get(link.target)?.add(link.source);
   }
 
-  // Topological sort via Kahn's algorithm. For nodes that participate in a
-  // cycle (shouldn't happen — DAG by construction — but defensive) we leave
-  // them at column 0 so the layout doesn't blow up.
+  // Topological sort via Kahn's algorithm.
   const incoming = new Map<string, number>();
   for (const [id, ps] of parents) incoming.set(id, ps.size);
 
@@ -437,40 +672,86 @@ function computeColumns(
   // Initialise all columns to 0 (sources start at 0).
   for (const node of nodes.values()) node.column = 0;
 
-  let processed = 0;
+  const resolved = new Set<string>();
+  const resolveNode = (current: string): void => {
+    resolved.add(current);
+    incoming.set(current, 0);
+    const node = nodes.get(current);
+    if (!node) return;
+    const childIds = children.get(current);
+    if (!childIds) return;
+    for (const childId of childIds) {
+      if (resolved.has(childId)) continue;
+      const child = nodes.get(childId);
+      if (!child) continue;
+      // Update child's column to max(current existing, parent + 1).
+      const candidate = node.column + 1;
+      if (candidate > child.column) child.column = candidate;
+      const remaining = Math.max(0, (incoming.get(childId) ?? 1) - 1);
+      incoming.set(childId, remaining);
+      if (remaining === 0) ready.push(childId);
+    }
+  };
+
   while (ready.length > 0) {
     // Sort + pop deterministically each iteration so equal-priority nodes
     // resolve in lex order. This is O(n^2 log n) worst case but n is small
     // for realistic Sankeys (low hundreds at most).
     ready.sort();
     const current = ready.shift()!;
-    processed += 1;
-    const node = nodes.get(current);
-    if (!node) continue;
-    const childIds = children.get(current);
-    if (!childIds) continue;
-    for (const childId of childIds) {
-      const child = nodes.get(childId);
-      if (!child) continue;
-      // Update child's column to max(current existing, parent + 1).
-      const candidate = node.column + 1;
-      if (candidate > child.column) child.column = candidate;
-      const remaining = (incoming.get(childId) ?? 1) - 1;
-      incoming.set(childId, remaining);
-      if (remaining === 0) ready.push(childId);
-    }
+    if (resolved.has(current)) continue;
+    resolveNode(current);
   }
 
-  // If we didn't process every node, there's a cycle. Force the unprocessed
-  // nodes to column 0 and warn nobody — silent guard.
-  if (processed < nodes.size) {
-    for (const [id, count] of incoming) {
-      if ((count ?? 0) > 0) {
-        const n = nodes.get(id);
-        if (n) n.column = 0;
+  const hadCycle = resolved.size < nodes.size;
+  if (hadCycle) {
+    // Residual genuine cycle: resolve remaining components deterministically so
+    // cyclic subgraphs stay layered left-to-right instead of collapsing to col 0.
+    const sortedIds = [...nodes.keys()].sort();
+    while (resolved.size < nodes.size) {
+      if (ready.length > 0) {
+        ready.sort();
+        const current = ready.shift()!;
+        if (resolved.has(current)) continue;
+        resolveNode(current);
+        continue;
       }
+      let bestId: string | null = null;
+      for (const id of sortedIds) {
+        if (resolved.has(id)) continue;
+        if (bestId === null) {
+          bestId = id;
+          continue;
+        }
+        const a = nodes.get(id)!;
+        const b = nodes.get(bestId)!;
+        const aHasParent = a.column > 0 ? 0 : 1;
+        const bHasParent = b.column > 0 ? 0 : 1;
+        if (aHasParent !== bHasParent) {
+          if (aHasParent < bHasParent) bestId = id;
+          continue;
+        }
+        if (aHasParent === 0 && a.column !== b.column) {
+          if (a.column < b.column) bestId = id;
+          continue;
+        }
+        const aRole = a.role === "operation" ? 1 : 0;
+        const bRole = b.role === "operation" ? 1 : 0;
+        if (aRole !== bRole) {
+          if (aRole < bRole) bestId = id;
+          continue;
+        }
+        const aIn = incoming.get(id) ?? 0;
+        const bIn = incoming.get(bestId) ?? 0;
+        if (aIn !== bIn) {
+          if (aIn < bIn) bestId = id;
+        }
+      }
+      if (bestId === null) break;
+      resolveNode(bestId);
     }
   }
+  return { hadCycle };
 }
 
 function computeReachable(

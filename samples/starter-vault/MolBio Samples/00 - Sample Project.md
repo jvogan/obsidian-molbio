@@ -13,7 +13,7 @@ tags:
 
 # MolBio Sample Workspace
 
-Try pUC19, pET-28a(+), and pBR322, each with a complete public sequence. The project also includes a GFP fragment and protein, two alignments, a saved digest report, and a finished notebook entry.
+Try pUC19, pET-28a(+), pBR322, and an assembled pET-28a(+)-EGFP construct, each backed by public sequences. The project also includes a GFP fragment and protein, DNA and protein alignments, a synthetic Sanger review, a saved digest report, a finished notebook entry, a protocol, a reference article, and a 96-well plate layout.
 
 ## Your First Saved Workflow
 
@@ -33,9 +33,12 @@ On **Home**, click **Start with a sequence**. Under **Import**, choose **GenBank
 - With a plasmid open in the Workbench, choose **Cloning**, then **Design primers** to generate primer pairs.
 - Open [[MolBio Samples/04 - GFP Coding Fragment.md|GFP Coding Fragment]] and translate the CDS or design primers.
 - Open [[MolBio Samples/05 - GFP Protein.md|GFP Protein]] to inspect a protein note in Notebook.
+- Open [[MolBio Samples/11 - pET28a-EGFP.md|pET-28a(+)-EGFP]] in the Workbench (and **Cloning → Graphical** in a local vault) to inspect the assembled construct, fusion ORF, and Gibson primers.
 - Open [[MolBio Samples/06 - MCS Alignment.md|MCS Alignment]] to see an inline alignment block.
-- Open [[MolBio Samples/08 - Origin of Replication MSA.md|Origin of Replication MSA]] to see a multiple sequence alignment of three vectors.
+- Open [[MolBio Samples/08 - Origin of Replication MSA.md|Origin of Replication MSA]] or [[MolBio Samples/12 - Fluorescent Protein MSA.md|Fluorescent Protein MSA]] to inspect DNA and protein alignments, guide trees, and tree comparison.
+- Open [[MolBio Samples/13 - pUC19 MCS Sanger Review.md|pUC19 MCS Sanger Review]] to inspect simulated demonstration chromatograms aligned across the pUC19 MCS.
 - Open [[MolBio Samples/07 - Sample Digest Report.md|Sample Digest Report]] to see a durable workflow report.
+- Open [[MolBio Samples/14 - Gibson Assembly Protocol.md|Gibson Assembly Protocol]] and [[MolBio Samples/15 - Gibson 2009 Assembly Paper.md|Gibson 2009 Assembly Paper]] to explore research notes and citations, or inspect the companion `16 - Sample Colony Screen Plate.csv` in the sample folder with **Plate map**.
 - Open [[Primers.md|Primers]] to test primer-library search and primer binding tracks.
 
 > [!tip] Next steps
@@ -59,6 +62,12 @@ On **Home**, click **Start with a sequence**. Under **Import**, choose **GenBank
 | [[MolBio Samples/07 - Sample Digest Report.md\|Sample Digest Report]] | Operation-report indexing and review |
 | `09 - Sample Cloning Overview.canvas` | On **Home**, choose **Explore samples** and open **Cloning scheme** to see how the notes connect. |
 | [[MolBio Samples/10 - Sample Inventory.md\|Sample Inventory]] | A fictional table of linked records, separate from your stock list |
+| [[MolBio Samples/11 - pET28a-EGFP.md\|pET-28a(+)-EGFP]] | Saved Gibson assembly with parent lineage, fusion ORF, and Gibson primers |
+| [[MolBio Samples/12 - Fluorescent Protein MSA.md\|Fluorescent Protein MSA]] | Five-protein alignment with ClustalX coloring, guide tree, and tree comparison |
+| [[MolBio Samples/13 - pUC19 MCS Sanger Review.md\|pUC19 MCS Sanger Review]] | Simulated Sanger chromatograms aligned over the pUC19 MCS (non-evidence demo) |
+| [[MolBio Samples/14 - Gibson Assembly Protocol.md\|Gibson Assembly Protocol]] | Structured protocol linked to sources, article citation, and construct |
+| [[MolBio Samples/15 - Gibson 2009 Assembly Paper.md\|Gibson 2009 Assembly Paper]] | Literature note with DOI and citation metadata for Articles & Citations |
+| `16 - Sample Colony Screen Plate.csv` | Companion 96-well plate layout CSV in the sample folder (zero stock added) |
 | [[Primers.md\|Primers]] | Primer library search, saved primer metadata, and binding-track demos |
 
 ## Review

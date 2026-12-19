@@ -1,8 +1,33 @@
 import type { WorksheetCellError } from "./util/tabular-import";
 import { asError } from "./util/safe-error";
 import { parseDelimitedTable, type DelimitedFormat } from "./util/delimited-records";
-import { inventoryStockFileVersion, prepareInventoryStockOwnership, inventoryImportConflictMessage, inventoryNoteReadFailure, assertInventoryStockAvailable, assertInventoryStockClaimsAvailable, describeSkippedStockNotes, inventoryStockHoldsTube, rawFrontmatterDeclaresInventory, inventoryStockWriteKeys, InventoryStockConflictError, refreshInventoryStockIndex, inventoryStockIdentityPaths, invalidateInventoryStockIndex, InventoryStockIndex, type StockMetadataCache } from "./inventory-stock-constraints";
+import {
+  inventoryStockFileVersion,
+  inventoryStockAddsClaims,
+  inventoryStockBarcodeKey,
+  inventoryStockWellKey,
+  observeInventoryStockInvalidations,
+  prepareInventoryStockOwnership,
+  inventoryImportConflictMessage,
+  inventoryNoteReadFailure,
+  assertInventoryStockAvailable,
+  assertInventoryStockClaimsAvailable,
+  describeSkippedStockNotes,
+  inventoryStockHoldsTube,
+  rawFrontmatterDeclaresInventory,
+  inventoryStockWriteKeys,
+  InventoryStockConflictError,
+  refreshInventoryStockIndex,
+  refreshInventoryStockIndexPaths,
+  inventoryStockIdentityPaths,
+  invalidateInventoryStockIndex,
+  InventoryStockIndex,
+  withBatchInventoryOwnershipSuspension,
+  type InventoryStockCheckOptions,
+  type StockMetadataCache,
+} from "./inventory-stock-constraints";
 import { assertVaultOutputPath } from "./operation-refusal";
+import { isAgentLedgerPath } from "./agent-write-ledger";
 import { assertTeamInventoryWriteAllowed } from "./team-inventory-access";
 import { buildInventoryFormHistory } from "./view/inventory-ui-helpers";
 // @ts-expect-error TS5097 -- direct Node test imports use the explicit TypeScript path.
@@ -49,6 +74,7 @@ import { localDate } from "./util/local-date.ts";
  */
 
 import {
+  assertInventoryWriteReadback,
   buildInventoryItemMarkdown,
   buildInventoryTransaction,
   buildInventoryTransactionMarkdown,
@@ -67,11 +93,14 @@ import {
   readInventoryOperationWitness,
   splitInventoryLocationPath,
   stampInventoryOperationWitness,
+  validateInventoryCustomPropertyKey,
   validateInventoryItem,
   validateInventoryAmount,
   normalizeInventoryIdentity,
   mutateInventoryFrontmatterListMarkdown,
   syncInventoryStockNoteLinks,
+  type InventoryCustomPropertiesPatch,
+  type InventoryCustomPropertyValue,
   type InventoryItem,
   type InventoryItemMutationPatch,
   type InventoryItemKind,
@@ -157,6 +186,53 @@ export interface ImportColumnMapping {
   reorderThresholdPercent?: string;
   reorderTargetAmount?: string;
 }
+
+export type CustomImportValueType = "text" | "number" | "boolean" | "date" | "list";
+
+export interface CustomImportColumnSpec {
+  header: string;
+  propertyKey: string;
+  type?: CustomImportValueType;
+}
+
+export interface SavedInventoryImportMapping {
+  id: string;
+  name: string;
+  mapping: Partial<ImportColumnMapping>;
+  customColumns?: CustomImportColumnSpec[];
+  unknownKindsAsOther?: boolean;
+  version: 1;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResolvedCustomImportColumn {
+  header: string;
+  propertyKey: string;
+  type: CustomImportValueType;
+}
+
+export interface CustomImportColumnsResolution {
+  columns: ResolvedCustomImportColumn[];
+  errors: ValidationError[];
+  warnings: string[];
+}
+
+export type ParseCustomImportCellResult =
+  | { ok: true; value: InventoryCustomPropertyValue | undefined }
+  | { ok: false; error: ValidationError };
+
+export interface AppliedSavedImportMapping {
+  mappingOverride: Partial<ImportColumnMapping>;
+  customColumns: CustomImportColumnSpec[];
+  matchedHeaders: string[];
+  unmatchedHeaders: string[];
+  matchRatio: number;
+}
+
+export const MAX_SAVED_IMPORT_MAPPINGS = 50;
+export const MAX_IMPORT_MAPPING_NAME_LENGTH = 80;
+export const MAX_CUSTOM_COLUMNS_PER_IMPORT = 100;
 
 export interface ParseResult {
   headers: string[];
@@ -256,6 +332,8 @@ export interface BulkImportOptions {
   unknownKindsAsOther?: boolean;
   /** Overrides for header → field mapping. Wins over auto-detection. */
   mapping?: Partial<ImportColumnMapping>;
+  /** Additional spreadsheet columns mapped to custom frontmatter properties. */
+  customColumns?: readonly CustomImportColumnSpec[];
   /**
    * If true, existing vault files at the target path are overwritten.
    * Default false (collisions skipped).
@@ -320,6 +398,31 @@ export interface BulkImportOptions {
    * later write fails or the renderer restarts before commit.
    */
   commitMode?: "atomic" | "best-effort";
+  /**
+   * Agent imports may neither disclose nor write a private stock or construct.
+   * A fresh source, when available, takes precedence over a cached snapshot.
+   */
+  redactPrivateOwners?: (path: string, source?: string) => boolean;
+}
+
+type ImportStockCheckOptions = Pick<BulkImportOptions, "redactPrivateOwners">;
+const PRIVATE_STOCK_COLLISION = "id-collision: already claimed by another stock (private)";
+
+function hasPrivateStockId(
+  id: string | undefined,
+  index: InventoryStockIndex,
+  options?: ImportStockCheckOptions,
+): boolean {
+  const check = options?.redactPrivateOwners;
+  if (!check || !id) return false;
+  return index.identities.get(normalizeInventoryIdentity(id))?.some(path =>
+    check(path, index.get(path)?.source ?? undefined)) ?? false;
+}
+
+function assertImportTargetVisible(path: string, source: string | null, options?: ImportStockCheckOptions): void {
+  if (options?.redactPrivateOwners && (source === null || options.redactPrivateOwners(path, source))) {
+    throw new Error("An inventory import target is private or unreadable. Review the import in Obsidian.");
+  }
 }
 
 // Minimal vault shim; matches operations.ts `VaultLike`.
@@ -337,6 +440,7 @@ interface BulkImportVault {
   vault?: {
     getAbstractFileByPath?: (path: string) => unknown;
     getMarkdownFiles?: () => ReadonlyArray<unknown>;
+    getFiles?: () => ReadonlyArray<unknown>;
     create?: (path: string, content: string) => Promise<unknown>;
     delete?: (file: unknown) => Promise<unknown>;
     modify?: (file: unknown, content: string) => Promise<unknown>;
@@ -358,6 +462,8 @@ interface ResumedStockTarget {
 export interface ImportedPlasmidReference {
   path: string; id?: string; name?: string; aliases?: string[];
   revision?: VaultRevision; vaultName?: string; identityConflict?: boolean; valid?: boolean;
+  /** Keep private matches in the ambiguity index without exposing a link target. */
+  restricted?: boolean;
   /** Retain conflicting block ids so selecting one reports the conflict. */
   claimedIds?: string[];
 }
@@ -426,6 +532,8 @@ export function indexImportedPlasmidReferences(candidates: readonly ImportedPlas
     const matches = byId.length ? byId : explicitPath
       ? [...new Set([...(paths.get(key) ?? []), ...(paths.get(normalizeInventoryIdentity(`${query}.md`)) ?? [])])].sort((a, b) => order.get(a)! - order.get(b)!)
       : names.get(key) ?? [];
+    const unavailable = { state: "missing" as const, message: "The selected plasmid is unavailable. Choose a public note and preview again." };
+    if (matches.some(candidate => candidate.restricted)) return unavailable;
     if (matches.some(candidate => conflictingPaths.has(normalizePlasmidPathIdentity(candidate.path)))) {
       const related = new Set(matches);
       for (const candidate of matches) {
@@ -433,6 +541,7 @@ export function indexImportedPlasmidReferences(candidates: readonly ImportedPlas
           if (other.id === candidate.id) related.add(other);
         }
       }
+      if ([...related].some(candidate => candidate.restricted)) return unavailable;
       const conflictPaths = [...new Set([...related].sort((a, b) => order.get(a)! - order.get(b)!).map(candidate => candidate.path))];
       return { state: "ambiguous", message: `Plasmid identity is duplicated or conflicting in ${conflictPaths.join(", ")}; assign a fresh molbio_id to each duplicate and make its block id agree, then preview again.` };
     }
@@ -486,6 +595,8 @@ interface AtomicBulkImportContext {
   identityIndex: ReadonlyMap<string, readonly string[]>;
   plans: AtomicBulkImportPlan[];
   backlinkPlans: InventoryBulkImportBacklinkTarget[];
+  desiredLinksByPlasmidPath: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  removalsByPlasmidPath: ReadonlyMap<string, ReadonlyMap<string, string>>;
   history: Array<{ path: string; markdown: string }>;
   snapshots: Array<{
     path: string;
@@ -497,8 +608,257 @@ interface AtomicBulkImportContext {
   }>;
 }
 
-const MAX_ATOMIC_BULK_IMPORT_TARGETS = 5_000;
+const MAX_ATOMIC_BULK_IMPORT_TARGETS = 25_000;
+const MAX_ATOMIC_BULK_IMPORT_OVERWRITES = 5_000;
 const MAX_ATOMIC_BULK_PREIMAGE_BYTES = 16 * 1024 * 1024;
+const BULK_IMPORT_YIELD_INTERVAL = 100;
+const LARGE_BATCH_STOCK_INDEX_THRESHOLD = 200;
+const BATCH_FILE_STAMP_SCAN_LIMIT = 500;
+const BATCH_NO_EVENT_STAMP_SCAN_LIMIT = 5_000;
+
+interface BatchVerifiedStockIndex {
+  expectedMarkdownCount: number;
+  ownershipPrepared: boolean;
+  dirtyPaths: Set<string>;
+  activeWritePaths: Set<string>;
+  inManualInvalidation: boolean;
+  eventsObserved: boolean;
+  constructDirty: boolean;
+  hasIndependentNotes: boolean;
+  createdOutputs?: Map<string, string>;
+  ledgerSources?: Map<string, string | undefined>;
+  fileStamps?: Map<string, { file: unknown; mtime: unknown; size: unknown }>;
+  dispose: () => void;
+}
+
+interface BulkImportInternalBatch {
+  stockIndex: InventoryStockIndex;
+  /** Trusted transport facade used only for journal recovery and compensation. */
+  rollbackVault?: () => unknown;
+  plasmidReferences?: readonly ImportedPlasmidReference[];
+  plasmidIndex?: ReturnType<typeof indexImportedPlasmidReferences>;
+  constructCache?: ImportConstructCache;
+  ownershipPlanning?: boolean;
+  ownershipPrepared?: boolean;
+  batchVerifiedStockIndex?: BatchVerifiedStockIndex;
+  existingLinkNames?: Map<string, Set<string>>;
+}
+
+function createBatchVerifiedStockIndex(
+  vault: NonNullable<BulkImportVault["vault"]>,
+  ownershipPrepared: boolean,
+  allowEmptyCreateBatch: boolean,
+): BatchVerifiedStockIndex {
+  const markdownFiles = vault.getMarkdownFiles?.() ?? [];
+  // For large ID-only imports into an empty vault, the durable intent and our
+  // own outputs are the only claims. Check each output before advancing and
+  // check them all again before success. An unannounced edit to an older output
+  // can be detected only on that final pass without a vault-wide snapshot.
+  const ledgerSources = new Map<string, string | undefined>();
+  const emptyCreateBatch = allowEmptyCreateBatch && vault.getAbstractFileByPath
+    && vault.getFiles?.().every(file => {
+      const path = filePathOf(file);
+      if (path && /\.md$/i.test(path) && isAgentLedgerPath(path, "ledger")) {
+        ledgerSources.set(path, undefined);
+        return true;
+      }
+      return path === "_molbio/inventory-ownership.json" || isInventoryReservedNamespacePath(path);
+    });
+  const fileStamps = markdownFiles.length <= BATCH_NO_EVENT_STAMP_SCAN_LIMIT
+    ? new Map<string, { file: unknown; mtime: unknown; size: unknown }>()
+    : undefined;
+  if (fileStamps) {
+    for (const file of markdownFiles) {
+      const p = filePathOf(file);
+      if (!p) continue;
+      const stat = (file as { stat?: { mtime?: unknown; size?: unknown } }).stat;
+      fileStamps.set(p, { file, mtime: stat?.mtime, size: stat?.size });
+    }
+  }
+  const state: BatchVerifiedStockIndex = {
+    expectedMarkdownCount: markdownFiles.length,
+    ownershipPrepared,
+    dirtyPaths: new Set<string>(),
+    activeWritePaths: new Set<string>(),
+    inManualInvalidation: false,
+    eventsObserved: false,
+    constructDirty: false,
+    hasIndependentNotes: !emptyCreateBatch,
+    createdOutputs: emptyCreateBatch ? new Map() : undefined,
+    ledgerSources: emptyCreateBatch ? ledgerSources : undefined,
+    fileStamps,
+    dispose: () => {},
+  };
+  const unobserve = observeInventoryStockInvalidations(vault, (changedPath) => {
+    const clean = normalizeVaultPath(changedPath);
+    if (!clean) return;
+    if (state.activeWritePaths.has(clean)) {
+      if (!state.inManualInvalidation) state.eventsObserved = true;
+      return;
+    }
+    if (isInventoryReservedNamespacePath(clean)) return;
+    state.dirtyPaths.add(clean);
+    state.constructDirty = true;
+  });
+  state.dispose = () => {
+    unobserve();
+  };
+  return state;
+}
+
+async function batchOutputMatches(
+  vault: NonNullable<BulkImportVault["vault"]>,
+  path: string,
+  expected: string,
+): Promise<boolean> {
+  try {
+    const file = vault.getAbstractFileByPath?.(path);
+    return !!file && filePathOf(file) === path && await readInventoryVaultText(vault, file) === expected
+      && vault.getAbstractFileByPath?.(path) === file;
+  } catch {
+    return false;
+  }
+}
+
+function recordBatchOwnFileState(
+  state: BatchVerifiedStockIndex | undefined,
+  path: string,
+  file: unknown,
+  createdNew: boolean,
+): void {
+  if (!state) return;
+  if (createdNew) state.expectedMarkdownCount += 1;
+  if (state.fileStamps) {
+    const stampLimit = state.eventsObserved ? BATCH_FILE_STAMP_SCAN_LIMIT : BATCH_NO_EVENT_STAMP_SCAN_LIMIT;
+    if (state.expectedMarkdownCount > stampLimit || state.fileStamps.size > stampLimit) {
+      state.fileStamps = undefined;
+    } else if (file) {
+      const stat = (file as { stat?: { mtime?: unknown; size?: unknown } }).stat;
+      state.fileStamps.set(path, { file, mtime: stat?.mtime, size: stat?.size });
+    }
+  }
+}
+
+async function syncBatchVerifiedStockIndex(
+  vault: NonNullable<BulkImportVault["vault"]>,
+  stockIndex: InventoryStockIndex,
+  state: BatchVerifiedStockIndex,
+  desired?: InventoryItem,
+  previous?: InventoryItem,
+): Promise<void> {
+  // Events and file stamps are hints. At the write lease, a newly occupied
+  // barcode, well or ID must be checked against current bytes, including plain
+  // notes that became stocks and stocks that moved into text backups.
+  const liveFiles = vault.getMarkdownFiles?.();
+  let countChanged = liveFiles !== undefined && liveFiles.length !== state.expectedMarkdownCount;
+  // The bridge creates private ledger notes before the first stock write.
+  // Check these independent bytes on every save, and reclassify each append.
+  // A ledger path alone is never proof that the note holds no stock claims.
+  if (state.ledgerSources && !state.hasIndependentNotes) {
+    // The bridge may first open its ledger while creating the stock folder,
+    // after this batch took its initial snapshot. Account for the entire
+    // membership change before admitting any new ledger notes.
+    if (liveFiles && countChanged) {
+      const addedLedgers = new Set<string>();
+      for (const file of liveFiles) {
+        const path = filePathOf(file);
+        if (path && (state.createdOutputs?.has(path) || state.ledgerSources.has(path) || isInventoryReservedNamespacePath(path))) continue;
+        if (!path || !isAgentLedgerPath(path, "ledger")) {
+          state.hasIndependentNotes = true;
+          break;
+        }
+        addedLedgers.add(path);
+      }
+      if (!state.hasIndependentNotes && liveFiles.length === state.expectedMarkdownCount + addedLedgers.size) {
+        for (const path of addedLedgers) state.ledgerSources.set(path, undefined);
+        state.expectedMarkdownCount = liveFiles.length;
+        countChanged = false;
+      }
+    }
+    for (const [path, prior] of state.ledgerSources) {
+      const file = vault.getAbstractFileByPath?.(path);
+      const source = file ? await readInventoryVaultText(vault, file).catch(() => null) : null;
+      if (source === null) { state.hasIndependentNotes = true; break; }
+      if (source !== prior) {
+        await refreshInventoryStockIndexPaths(vault, stockIndex, [path]);
+        const entry = stockIndex.get(path);
+        if (!entry || entry.claims || entry.unreadable || !await batchOutputMatches(vault, path, source)) {
+          state.hasIndependentNotes = true;
+          break;
+        }
+        state.ledgerSources.set(path, source);
+      }
+      if (state.fileStamps) {
+        const stat = (file as { stat?: { mtime?: unknown; size?: unknown } }).stat;
+        state.fileStamps.set(path, { file, mtime: stat?.mtime, size: stat?.size });
+      }
+      state.dirtyPaths.delete(path);
+    }
+  }
+  if (countChanged || state.dirtyPaths.size) state.hasIndependentNotes = true;
+  if (desired && inventoryStockAddsClaims(desired, previous)
+    && (state.hasIndependentNotes || previous || inventoryStockBarcodeKey(desired) || inventoryStockWellKey(desired))) {
+    state.constructDirty = true;
+    state.dirtyPaths.clear();
+    await refreshInventoryStockIndex(vault, stockIndex, desired, true);
+    if (liveFiles) state.expectedMarkdownCount = liveFiles.length;
+    return;
+  }
+  if (liveFiles) {
+    const scanStamps = Boolean(
+      state.fileStamps
+      && (
+        countChanged
+        || liveFiles.length <= BATCH_FILE_STAMP_SCAN_LIMIT
+        || (!state.eventsObserved && liveFiles.length <= BATCH_NO_EVENT_STAMP_SCAN_LIMIT)
+      ),
+    );
+    if (scanStamps && state.fileStamps) {
+      const seenPaths = new Set<string>();
+      for (const file of liveFiles) {
+        const p = filePathOf(file);
+        if (!p) continue;
+        seenPaths.add(p);
+        const stat = (file as { stat?: { mtime?: unknown; size?: unknown } }).stat;
+        const prev = state.fileStamps.get(p);
+        if (!prev || prev.file !== file || prev.mtime !== stat?.mtime || prev.size !== stat?.size) {
+          if (!isInventoryReservedNamespacePath(p)) {
+            state.dirtyPaths.add(p);
+            state.constructDirty = true;
+          }
+          state.fileStamps.set(p, { file, mtime: stat?.mtime, size: stat?.size });
+        }
+      }
+      if (state.fileStamps.size > seenPaths.size) {
+        for (const oldPath of [...state.fileStamps.keys()]) {
+          if (!seenPaths.has(oldPath)) {
+            state.fileStamps.delete(oldPath);
+            if (!isInventoryReservedNamespacePath(oldPath)) {
+              state.dirtyPaths.add(oldPath);
+              state.constructDirty = true;
+            }
+          }
+        }
+      }
+      state.expectedMarkdownCount = liveFiles.length;
+    } else if (countChanged) {
+      state.constructDirty = true;
+      await refreshInventoryStockIndex(vault, stockIndex, desired, false);
+      state.expectedMarkdownCount = liveFiles.length;
+      state.dirtyPaths.clear();
+      return;
+    }
+  }
+  if (state.dirtyPaths.size > 0) {
+    const dirty = [...state.dirtyPaths];
+    state.dirtyPaths.clear();
+    await refreshInventoryStockIndexPaths(vault, stockIndex, dirty);
+  }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 class AtomicImportPreflightAbort extends Error {
   constructor(
@@ -584,6 +944,12 @@ const HEADER_ALIASES: Record<keyof ImportColumnMapping, ReadonlyArray<string>> =
   reorderThresholdPercent: ["reorder threshold percent", "low stock percent", "low threshold percent"],
   reorderTargetAmount: ["reorder target amount", "restock target", "target amount"],
 };
+
+const KNOWN_IMPORT_MAPPING_KEYS: ReadonlySet<string> = new Set(Object.keys(HEADER_ALIASES));
+const CUSTOM_IMPORT_VALUE_TYPES: ReadonlySet<string> = new Set(["text", "number", "boolean", "date", "list"]);
+const STRICT_FINITE_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const ISO_DATETIME_PREFIX_RE = /^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?$/;
+const IMPORT_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
 
 /**
  * Lowercase + replace `[_-]` with ` ` + collapse whitespace + trim.
@@ -725,14 +1091,651 @@ export function detectColumnMapping(headers: ReadonlyArray<string>): ImportColum
 }
 
 export function mergeImportColumnMapping(detected: ImportColumnMapping, override?: Partial<ImportColumnMapping>): ImportColumnMapping {
-  if (!override || typeof override !== "object") return detected;
-  const out: ImportColumnMapping = { ...detected };
-  for (const key of Object.keys(override) as Array<keyof ImportColumnMapping>) {
-    const value = override[key];
-    if (typeof value === "string" && value.trim()) out[key] = value;
-    else if (value === "") delete out[key];
+  const out: ImportColumnMapping = {};
+  if (detected && typeof detected === "object") {
+    for (const key of Object.keys(detected)) {
+      if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+      const typedKey = key as keyof ImportColumnMapping;
+      const value = detected[typedKey];
+      if (typeof value === "string" && value.trim()) out[typedKey] = value;
+    }
+  }
+  if (!override || typeof override !== "object") return out;
+  for (const key of Object.keys(override)) {
+    if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+    const typedKey = key as keyof ImportColumnMapping;
+    const value = override[typedKey];
+    if (typeof value === "string" && value.trim()) out[typedKey] = value;
+    else if (value === "") delete out[typedKey];
   }
   return out;
+}
+
+/** Validate and resolve custom frontmatter column mappings against the active table headers and built-in mapping. */
+export function resolveCustomImportColumns(
+  headers: readonly string[],
+  mapping: ImportColumnMapping,
+  customColumns?: readonly CustomImportColumnSpec[],
+): CustomImportColumnsResolution {
+  if (!customColumns || customColumns.length === 0) {
+    return { columns: [], errors: [], warnings: [] };
+  }
+  const errors: ValidationError[] = [];
+  const warnings: string[] = [];
+  const columns: ResolvedCustomImportColumn[] = [];
+
+  if (customColumns.length > MAX_CUSTOM_COLUMNS_PER_IMPORT) {
+    errors.push({
+      rowNumber: 1,
+      field: "customColumns",
+      message: `At most ${MAX_CUSTOM_COLUMNS_PER_IMPORT} custom columns can be mapped per import (received ${customColumns.length}).`,
+    });
+  }
+
+  const builtInHeaderToField = new Map<string, string>();
+  for (const key of Object.keys(mapping)) {
+    if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+    const header = mapping[key as keyof ImportColumnMapping];
+    if (typeof header === "string" && header.length > 0) {
+      builtInHeaderToField.set(header, key);
+    }
+  }
+
+  const headerSet = new Set(headers);
+  const seenSourceHeaders = new Map<string, string>();
+  const seenPropertyKeysLower = new Map<string, { header: string; propertyKey: string }>();
+
+  for (const spec of customColumns.slice(0, MAX_CUSTOM_COLUMNS_PER_IMPORT)) {
+    if (!spec || typeof spec !== "object") {
+      errors.push({
+        rowNumber: 1,
+        field: "customColumns",
+        message: "Custom column mapping entry must be an object.",
+      });
+      continue;
+    }
+    const header = typeof spec.header === "string" ? spec.header : "";
+    if (!header.trim()) {
+      errors.push({
+        rowNumber: 1,
+        field: "customColumns",
+        message: "Custom column mapping requires a non-empty source header.",
+      });
+      continue;
+    }
+    const keyCheck = validateInventoryCustomPropertyKey(spec.propertyKey);
+    if (!keyCheck.ok) {
+      const fieldName = typeof spec.propertyKey === "string" && spec.propertyKey.trim()
+        ? `prop:${spec.propertyKey.trim()}`
+        : "customColumns";
+      errors.push({
+        rowNumber: 1,
+        field: fieldName,
+        message: `Column "${header}": ${keyCheck.reason}`,
+      });
+      continue;
+    }
+    const propertyKey = keyCheck.key;
+    let valueType: CustomImportValueType = "text";
+    if (spec.type !== undefined) {
+      if (typeof spec.type !== "string" || !CUSTOM_IMPORT_VALUE_TYPES.has(spec.type)) {
+        errors.push({
+          rowNumber: 1,
+          field: `prop:${propertyKey}`,
+          message: `Column "${header}": unsupported custom property type "${String(spec.type)}".`,
+        });
+        continue;
+      }
+      valueType = spec.type as CustomImportValueType;
+    }
+
+    const builtInField = builtInHeaderToField.get(header);
+    if (builtInField) {
+      errors.push({
+        rowNumber: 1,
+        field: `prop:${propertyKey}`,
+        message: `Column "${header}" is mapped to both built-in field "${builtInField}" and custom property "${propertyKey}".`,
+      });
+      continue;
+    }
+    const priorPropForHeader = seenSourceHeaders.get(header);
+    if (priorPropForHeader) {
+      errors.push({
+        rowNumber: 1,
+        field: `prop:${propertyKey}`,
+        message: `Column "${header}" is already mapped to custom property "${priorPropForHeader}".`,
+      });
+      continue;
+    }
+    const lowerKey = propertyKey.toLowerCase();
+    const priorForKey = seenPropertyKeysLower.get(lowerKey);
+    if (priorForKey) {
+      errors.push({
+        rowNumber: 1,
+        field: `prop:${propertyKey}`,
+        message: `Custom property key "${propertyKey}" duplicates "${priorForKey.propertyKey}" from column "${priorForKey.header}".`,
+      });
+      continue;
+    }
+
+    seenSourceHeaders.set(header, propertyKey);
+    seenPropertyKeysLower.set(lowerKey, { header, propertyKey });
+
+    if (headers.length > 0 && !headerSet.has(header)) {
+      warnings.push(`Custom column "${header}" was not found in the table headers and was skipped.`);
+      continue;
+    }
+    columns.push({ header, propertyKey, type: valueType });
+  }
+
+  return { columns, errors, warnings };
+}
+
+/** Parse one spreadsheet cell according to its configured custom property type. */
+export function parseCustomImportCell(
+  raw: string,
+  spec: Pick<CustomImportColumnSpec, "header" | "propertyKey" | "type">,
+  rowNumber: number,
+): ParseCustomImportCellResult {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) return { ok: true, value: undefined };
+
+  const field = `prop:${spec.propertyKey}`;
+  const valueType: CustomImportValueType = spec.type ?? "text";
+
+  if (valueType === "text") {
+    return { ok: true, value: trimmed };
+  }
+  if (valueType === "number") {
+    if (!STRICT_FINITE_DECIMAL_RE.test(trimmed)) {
+      return {
+        ok: false,
+        error: {
+          rowNumber,
+          field,
+          message: `${spec.propertyKey} "${trimmed}" is not a valid finite decimal number`,
+        },
+      };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      return {
+        ok: false,
+        error: {
+          rowNumber,
+          field,
+          message: `${spec.propertyKey} "${trimmed}" is not a valid finite decimal number`,
+        },
+      };
+    }
+    return { ok: true, value: Object.is(parsed, -0) ? 0 : parsed };
+  }
+  if (valueType === "boolean") {
+    const lower = trimmed.toLowerCase();
+    if (lower === "true" || lower === "yes" || lower === "1" || lower === "y") {
+      return { ok: true, value: true };
+    }
+    if (lower === "false" || lower === "no" || lower === "0" || lower === "n") {
+      return { ok: true, value: false };
+    }
+    return {
+      ok: false,
+      error: {
+        rowNumber,
+        field,
+        message: `${spec.propertyKey} "${trimmed}" is not a valid boolean (use true/false, yes/no, 1/0, or y/n)`,
+      },
+    };
+  }
+  if (valueType === "date") {
+    if (isValidIsoDate(trimmed)) {
+      return { ok: true, value: trimmed };
+    }
+    const isoMatch = trimmed.match(ISO_DATETIME_PREFIX_RE);
+    if (isoMatch) {
+      const datePart = isoMatch[1];
+      const hours = Number(isoMatch[2]);
+      const minutes = Number(isoMatch[3]);
+      const seconds = isoMatch[4] !== undefined ? Number(isoMatch[4]) : 0;
+      if (isValidIsoDate(datePart) && hours <= 23 && minutes <= 59 && seconds <= 59) {
+        return { ok: true, value: datePart };
+      }
+    }
+    return {
+      ok: false,
+      error: {
+        rowNumber,
+        field,
+        message: `${spec.propertyKey} "${trimmed}" is not a valid YYYY-MM-DD date`,
+      },
+    };
+  }
+  if (valueType === "list") {
+    const entries = parseListCell(trimmed).map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+    return { ok: true, value: entries.length > 0 ? entries : undefined };
+  }
+
+  return {
+    ok: false,
+    error: {
+      rowNumber,
+      field,
+      message: `${spec.propertyKey} has unsupported custom property type "${String(valueType)}"`,
+    },
+  };
+}
+
+/** Extract validated custom frontmatter properties for a single parsed row. */
+export function extractRowCustomProperties(
+  row: ImportRow,
+  customColumns?: readonly CustomImportColumnSpec[],
+): { properties: Record<string, InventoryCustomPropertyValue>; errors: ValidationError[] } {
+  const properties: Record<string, InventoryCustomPropertyValue> = {};
+  const errors: ValidationError[] = [];
+  if (!customColumns || customColumns.length === 0) return { properties, errors };
+  const erroredHeaders = new Set((row.worksheetErrors ?? []).map((entry) => entry.header));
+  for (const spec of customColumns) {
+    if (erroredHeaders.has(spec.header)) continue;
+    if (!Object.prototype.hasOwnProperty.call(row.raw, spec.header)) continue;
+    const raw = readCell(row, spec.header);
+    if (!raw) continue;
+    const parsed = parseCustomImportCell(raw, spec, row.rowNumber);
+    if (!parsed.ok) {
+      errors.push(parsed.error);
+      continue;
+    }
+    if (parsed.value !== undefined) {
+      Object.defineProperty(properties, spec.propertyKey, {
+        value: parsed.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return { properties, errors };
+}
+
+function buildCreateCustomProperties(
+  row: ImportRow,
+  customColumns?: readonly ResolvedCustomImportColumn[],
+): Record<string, InventoryCustomPropertyValue> | undefined {
+  if (!customColumns || customColumns.length === 0) return undefined;
+  const { properties } = extractRowCustomProperties(row, customColumns);
+  return Object.keys(properties).length > 0 ? properties : undefined;
+}
+
+function buildOverwriteCustomPropertiesPatch(
+  row: ImportRow,
+  customColumns?: readonly ResolvedCustomImportColumn[],
+  approvedClearFields: readonly string[] = [],
+  existingFrontmatter?: Readonly<Record<string, unknown>> | null,
+): InventoryCustomPropertiesPatch | undefined {
+  if (!customColumns || customColumns.length === 0) return undefined;
+  const clearSet = new Set(approvedClearFields);
+  const patch: InventoryCustomPropertiesPatch = {};
+  let hasEntries = false;
+  for (const spec of customColumns) {
+    if (!Object.prototype.hasOwnProperty.call(row.raw, spec.header)) continue;
+    const raw = readCell(row, spec.header);
+    if (!raw) {
+      if (clearSet.has(`prop:${spec.propertyKey}`)) {
+        if (!existingFrontmatter || Object.prototype.hasOwnProperty.call(existingFrontmatter, spec.propertyKey)) {
+          Object.defineProperty(patch, spec.propertyKey, {
+            value: null,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+          hasEntries = true;
+        }
+      }
+      continue;
+    }
+    const parsed = parseCustomImportCell(raw, spec, row.rowNumber);
+    if (!parsed.ok) {
+      throw new Error(parsed.error.message);
+    }
+    if (parsed.value !== undefined) {
+      Object.defineProperty(patch, spec.propertyKey, {
+        value: parsed.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      hasEntries = true;
+    }
+  }
+  return hasEntries ? patch : undefined;
+}
+
+const PROTOTYPE_IMPORT_MAPPING_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+const PRIVACY_IMPORT_HEADERS: ReadonlySet<string> = new Set([
+  "private",
+  "visibility",
+  "sensitivity",
+  "privacy",
+  "confidential",
+  "confidentiality",
+  "molbio private",
+  "molbioprivate",
+  "is private",
+  "isprivate",
+  "molbio is private",
+  "molbioisprivate",
+  "privacy status",
+  "privacystatus",
+  "molbio privacy",
+  "molbioprivacy",
+  "molbio privacy status",
+  "molbioprivacystatus",
+  "research sensitivity",
+  "researchsensitivity",
+  "molbio sensitivity",
+  "molbiosensitivity",
+]);
+
+const NON_PRIVATE_IMPORT_VALUES: ReadonlySet<string> = new Set([
+  "false",
+  "0",
+  "no",
+  "n",
+  "f",
+  "none",
+  "off",
+  "public",
+  "open",
+  "unrestricted",
+]);
+
+export function isPrivacyImportHeader(header: string): boolean {
+  const normalized = normaliseHeader(header);
+  if (!normalized) return false;
+  if (PRIVACY_IMPORT_HEADERS.has(normalized)) return true;
+  const compact = normalized.replace(/\s+/g, "");
+  return PRIVACY_IMPORT_HEADERS.has(compact);
+}
+
+function validateImportPrivacy(row: ImportRow): ValidationError[] {
+  const errors: ValidationError[] = [];
+  // Privacy belongs to the source column, even when a saved or manual mapping
+  // sends its values to a different field.
+  for (const header of Object.keys(row.raw ?? {})) {
+    if (!isPrivacyImportHeader(header)) continue;
+    const worksheetError = row.worksheetErrors?.find(error => error.header === header);
+    const clean = readCell(row, header).toLowerCase();
+    if (!worksheetError && (!clean || NON_PRIVATE_IMPORT_VALUES.has(clean))) continue;
+    errors.push({
+      rowNumber: row.rowNumber,
+      field: "privacy",
+      message: worksheetError
+        ? `Correct Excel cell ${worksheetError.address} before importing. Its privacy setting is unknown.`
+        : `Column "${header}" marks this row as private. Create private stock notes directly in Obsidian.`,
+    });
+  }
+  return errors;
+}
+
+/** Sanitize persisted saved import mapping presets loaded from settings or external input. */
+export function sanitizeSavedInventoryImportMappings(raw: unknown): SavedInventoryImportMapping[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedInventoryImportMapping[] = [];
+  const seenIds = new Set<string>();
+  const seenNamesLower = new Set<string>();
+
+  for (const entry of raw) {
+    if (out.length >= MAX_SAVED_IMPORT_MAPPINGS) break;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (record.version !== 1) continue;
+
+    const rawId = typeof record.id === "string" ? record.id.replace(IMPORT_CONTROL_CHARS_RE, "").trim() : "";
+    if (!rawId || rawId.length > 80 || PROTOTYPE_IMPORT_MAPPING_IDS.has(rawId) || seenIds.has(rawId)) continue;
+
+    const rawName = typeof record.name === "string"
+      ? record.name.replace(IMPORT_CONTROL_CHARS_RE, "").trim().slice(0, MAX_IMPORT_MAPPING_NAME_LENGTH).trim()
+      : "";
+    if (!rawName) continue;
+    const nameKey = rawName.toLowerCase();
+    if (seenNamesLower.has(nameKey)) continue;
+
+    const cleanMapping: Partial<ImportColumnMapping> = {};
+    const builtInHeaders = new Set<string>();
+    if (record.mapping && typeof record.mapping === "object" && !Array.isArray(record.mapping)) {
+      const sourceMapping = record.mapping as Record<string, unknown>;
+      for (const key of Object.keys(sourceMapping)) {
+        if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+        const val = sourceMapping[key];
+        if (typeof val !== "string") continue;
+        const typedKey = key as keyof ImportColumnMapping;
+        if (val === "") {
+          cleanMapping[typedKey] = "";
+        } else if (val.trim()) {
+          cleanMapping[typedKey] = val;
+          builtInHeaders.add(val);
+        }
+      }
+    }
+
+    const cleanCustom: CustomImportColumnSpec[] = [];
+    if (Array.isArray(record.customColumns)) {
+      const seenHeaders = new Set<string>();
+      const seenKeysLower = new Set<string>();
+      for (const item of record.customColumns) {
+        if (cleanCustom.length >= MAX_CUSTOM_COLUMNS_PER_IMPORT) break;
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const spec = item as Record<string, unknown>;
+        const header = typeof spec.header === "string" ? spec.header : "";
+        if (!header.trim() || seenHeaders.has(header) || builtInHeaders.has(header)) continue;
+        const keyCheck = validateInventoryCustomPropertyKey(spec.propertyKey);
+        if (!keyCheck.ok) continue;
+        const lowerKey = keyCheck.key.toLowerCase();
+        if (seenKeysLower.has(lowerKey)) continue;
+        const validType = typeof spec.type === "string" && CUSTOM_IMPORT_VALUE_TYPES.has(spec.type)
+          ? (spec.type as CustomImportValueType)
+          : undefined;
+        seenHeaders.add(header);
+        seenKeysLower.add(lowerKey);
+        cleanCustom.push({
+          header,
+          propertyKey: keyCheck.key,
+          ...(validType ? { type: validType } : {}),
+        });
+      }
+    }
+
+    const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && record.createdAt >= 0
+      ? record.createdAt
+      : 0;
+    const updatedAt = typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) && record.updatedAt >= 0
+      ? record.updatedAt
+      : createdAt;
+
+    seenIds.add(rawId);
+    seenNamesLower.add(nameKey);
+    out.push({
+      id: rawId,
+      name: rawName,
+      mapping: cleanMapping,
+      ...(cleanCustom.length > 0 ? { customColumns: cleanCustom } : {}),
+      ...(typeof record.unknownKindsAsOther === "boolean" ? { unknownKindsAsOther: record.unknownKindsAsOther } : {}),
+      version: 1,
+      createdAt,
+      updatedAt,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Match a saved mapping preset against a target table's headers (exact header first,
+ * then unique normalized-header fallback) and explicitly clear any auto-detected
+ * built-in field whose header was reassigned to another field or custom property.
+ */
+export function applySavedImportMapping(
+  saved: Pick<SavedInventoryImportMapping, "mapping" | "customColumns">,
+  headers: readonly string[],
+): AppliedSavedImportMapping {
+  const validHeaders = headers.filter((header): header is string => typeof header === "string" && header.length > 0);
+  const exactHeaders = new Set(validHeaders);
+  const normalizedBuckets = new Map<string, string[]>();
+  for (const header of validHeaders) {
+    const normalized = normaliseHeader(header);
+    if (!normalized) continue;
+    const bucket = normalizedBuckets.get(normalized);
+    if (bucket) bucket.push(header);
+    else normalizedBuckets.set(normalized, [header]);
+  }
+
+  const mappingOverride: Partial<ImportColumnMapping> = {};
+  const customColumns: CustomImportColumnSpec[] = [];
+  const matchedHeaders: string[] = [];
+  const unmatchedHeaders: string[] = [];
+  const claimedHeaders = new Set<string>();
+
+  const builtInEntries: Array<[keyof ImportColumnMapping, string]> = [];
+  if (saved?.mapping && typeof saved.mapping === "object") {
+    for (const key of Object.keys(saved.mapping)) {
+      if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+      const typedKey = key as keyof ImportColumnMapping;
+      const value = saved.mapping[typedKey];
+      if (value === "") {
+        mappingOverride[typedKey] = "";
+      } else if (typeof value === "string" && value.trim()) {
+        builtInEntries.push([typedKey, value]);
+      }
+    }
+  }
+
+  const validCustomSpecs: CustomImportColumnSpec[] = [];
+  const seenCustomKeysLower = new Set<string>();
+  for (const spec of saved?.customColumns ?? []) {
+    if (!spec || typeof spec !== "object") continue;
+    if (typeof spec.header !== "string" || !spec.header.trim()) continue;
+    const keyCheck = validateInventoryCustomPropertyKey(spec.propertyKey);
+    if (!keyCheck.ok) continue;
+    const lowerKey = keyCheck.key.toLowerCase();
+    if (seenCustomKeysLower.has(lowerKey)) continue;
+    seenCustomKeysLower.add(lowerKey);
+    const valueType = typeof spec.type === "string" && CUSTOM_IMPORT_VALUE_TYPES.has(spec.type)
+      ? (spec.type as CustomImportValueType)
+      : undefined;
+    validCustomSpecs.push({
+      header: spec.header,
+      propertyKey: keyCheck.key,
+      ...(valueType ? { type: valueType } : {}),
+    });
+  }
+
+  // Claim exact header matches across built-in and custom columns first
+  // so a normalized fallback cannot steal an exact header owned by another entry.
+  const pendingBuiltIn: Array<[keyof ImportColumnMapping, string]> = [];
+  for (const [field, savedHeader] of builtInEntries) {
+    if (exactHeaders.has(savedHeader) && !claimedHeaders.has(savedHeader)) {
+      claimedHeaders.add(savedHeader);
+      mappingOverride[field] = savedHeader;
+      matchedHeaders.push(savedHeader);
+    } else {
+      pendingBuiltIn.push([field, savedHeader]);
+    }
+  }
+
+  const matchedCustomByIndex = new Map<number, CustomImportColumnSpec>();
+  const pendingCustom: Array<{ index: number; spec: CustomImportColumnSpec }> = [];
+  for (let i = 0; i < validCustomSpecs.length; i++) {
+    const spec = validCustomSpecs[i];
+    if (exactHeaders.has(spec.header) && !claimedHeaders.has(spec.header)) {
+      claimedHeaders.add(spec.header);
+      matchedCustomByIndex.set(i, { ...spec });
+      matchedHeaders.push(spec.header);
+    } else {
+      pendingCustom.push({ index: i, spec });
+    }
+  }
+
+  const uniqueNormalizedMatch = (savedHeader: string): string | null => {
+    const normalized = normaliseHeader(savedHeader);
+    if (!normalized) return null;
+    const bucket = normalizedBuckets.get(normalized);
+    if (!bucket || bucket.length !== 1) return null;
+    const candidate = bucket[0];
+    return claimedHeaders.has(candidate) ? null : candidate;
+  };
+
+  // Use a normalized header only when the remaining match is unique.
+  for (const [field, savedHeader] of pendingBuiltIn) {
+    const fallback = uniqueNormalizedMatch(savedHeader);
+    if (fallback) {
+      claimedHeaders.add(fallback);
+      mappingOverride[field] = fallback;
+      matchedHeaders.push(fallback);
+    } else {
+      unmatchedHeaders.push(savedHeader);
+    }
+  }
+
+  for (const { index, spec } of pendingCustom) {
+    const fallback = uniqueNormalizedMatch(spec.header);
+    if (fallback) {
+      claimedHeaders.add(fallback);
+      matchedCustomByIndex.set(index, {
+        header: fallback,
+        propertyKey: spec.propertyKey,
+        ...(spec.type ? { type: spec.type } : {}),
+      });
+      matchedHeaders.push(fallback);
+    } else {
+      unmatchedHeaders.push(spec.header);
+    }
+  }
+
+  for (let i = 0; i < validCustomSpecs.length; i++) {
+    const resolved = matchedCustomByIndex.get(i);
+    if (resolved) customColumns.push(resolved);
+  }
+
+  // Explicitly clear any auto-detected built-in field whose header was
+  // reassigned to a different built-in field or to a custom property.
+  const detected = detectColumnMapping(validHeaders);
+  const customHeaderSet = new Set(customColumns.map((spec) => spec.header));
+  const assignedHeaderToBuiltIn = new Map<string, keyof ImportColumnMapping>();
+  for (const key of Object.keys(mappingOverride) as Array<keyof ImportColumnMapping>) {
+    const header = mappingOverride[key];
+    if (typeof header === "string" && header.length > 0) {
+      assignedHeaderToBuiltIn.set(header, key);
+    }
+  }
+  for (const field of Object.keys(detected) as Array<keyof ImportColumnMapping>) {
+    const detectedHeader = detected[field];
+    if (!detectedHeader) continue;
+    const reassignedToCustom = customHeaderSet.has(detectedHeader);
+    const ownerField = assignedHeaderToBuiltIn.get(detectedHeader);
+    const reassignedToOtherBuiltIn = ownerField !== undefined && ownerField !== field;
+    if ((reassignedToCustom || reassignedToOtherBuiltIn) && !mappingOverride[field]) {
+      mappingOverride[field] = "";
+    }
+  }
+
+  const totalSaved = matchedHeaders.length + unmatchedHeaders.length;
+  const matchRatio = totalSaved > 0 ? matchedHeaders.length / totalSaved : 0;
+
+  return {
+    mappingOverride,
+    customColumns,
+    matchedHeaders,
+    unmatchedHeaders,
+    matchRatio,
+  };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -741,6 +1744,7 @@ export function mergeImportColumnMapping(detected: ImportColumnMapping, override
 
 function readCell(row: ImportRow, header: string | undefined): string {
   if (!header) return "";
+  if (!Object.prototype.hasOwnProperty.call(row.raw, header)) return "";
   const raw = row.raw[header];
   if (typeof raw !== "string") return "";
   return raw.trim();
@@ -800,6 +1804,8 @@ export function inventoryImportClearFields(
   row: ImportRow,
   mapping: ImportColumnMapping,
   current?: InventoryItem,
+  customColumns?: readonly CustomImportColumnSpec[],
+  currentFrontmatter?: Readonly<Record<string, unknown>> | null,
 ): string[] {
   if (!current) return [];
   const clear: string[] = [];
@@ -849,6 +1855,17 @@ export function inventoryImportClearFields(
     && currentTags.some((tag) => !tag.startsWith("link:"))) clear.push("tags");
   if (mapping.links && Object.prototype.hasOwnProperty.call(row.raw, mapping.links) && !readCell(row, mapping.links)
     && currentTags.some((tag) => tag.startsWith("link:"))) clear.push("links");
+  if (customColumns?.length && currentFrontmatter) {
+    for (const spec of customColumns) {
+      if (!spec.header || !Object.prototype.hasOwnProperty.call(row.raw, spec.header) || readCell(row, spec.header)) continue;
+      if (!Object.prototype.hasOwnProperty.call(currentFrontmatter, spec.propertyKey)) continue;
+      const existingVal = currentFrontmatter[spec.propertyKey];
+      const hasExistingValue = existingVal !== undefined && existingVal !== null
+        && (typeof existingVal === "string" ? existingVal.trim().length > 0
+          : Array.isArray(existingVal) ? existingVal.length > 0 : true);
+      if (hasExistingValue) clear.push(`prop:${spec.propertyKey}`);
+    }
+  }
   return clear;
 }
 
@@ -859,7 +1876,7 @@ function normalizeKindValue(raw: string): InventoryItemKind | undefined {
     plasmid: "plasmid-stock", "plasmid-stock-tube": "plasmid-stock",
     reagent: "chemical", "cell-culture": "cell-line",
   };
-  if (aliases[normalized]) return aliases[normalized];
+  if (Object.hasOwn(aliases, normalized)) return aliases[normalized];
   if (KIND_SET.has(normalized)) return normalized as InventoryItemKind;
   return undefined;
 }
@@ -898,6 +1915,7 @@ export function allocateGeneratedImportIds(
   existingIds: ReadonlyMap<string, readonly string[]>,
   batchId?: string,
   unknownKindsAsOther = false,
+  customColumns?: readonly CustomImportColumnSpec[],
 ): ReadonlyMap<number, string> {
   const reserved = new Set(existingIds.keys());
   for (const row of rows) {
@@ -906,7 +1924,7 @@ export function allocateGeneratedImportIds(
   }
   const allocated = new Map<number, string>();
   for (const row of rows) {
-    if (readCell(row, mapping.id) || validateRow(row, mapping, unknownKindsAsOther).length > 0) continue;
+    if (readCell(row, mapping.id) || validateRow(row, mapping, unknownKindsAsOther, undefined, [], customColumns).length > 0) continue;
     const name = readCell(row, mapping.name);
     const kind = normalizeKindValue(readCell(row, mapping.kind)) ?? (readCell(row, mapping.plasmidPath) ? "plasmid-stock" : "other");
     const base = generatedInventoryImportId(kind, name, row.rowNumber, now, batchId);
@@ -937,7 +1955,7 @@ export function allocateGeneratedImportIds(
  *   - expiry: optional; must be ISO YYYY-MM-DD if present.
  *   - tags / links: comma- or semicolon-separated lists, no validation.
  */
-export function validateRow(row: ImportRow, mapping: ImportColumnMapping, unknownKindsAsOther = false, retained?: InventoryStatus | Partial<InventoryItem>, approvedClearFields: readonly string[] = []): ValidationError[] {
+export function validateRow(row: ImportRow, mapping: ImportColumnMapping, unknownKindsAsOther = false, retained?: InventoryStatus | Partial<InventoryItem>, approvedClearFields: readonly string[] = [], customColumns?: readonly CustomImportColumnSpec[]): ValidationError[] {
   const saved = typeof retained === "string" ? { status: retained } : retained;
   const retainedStatus = saved?.status;
   const errors: ValidationError[] = [];
@@ -945,10 +1963,24 @@ export function validateRow(row: ImportRow, mapping: ImportColumnMapping, unknow
     return [{ rowNumber: 0, field: "row", message: "row is not an object" }];
   }
 
+  const privacyErrors = validateImportPrivacy(row);
+  if (privacyErrors.length > 0) return privacyErrors;
+
   for (const error of row.worksheetErrors ?? []) {
     for (const [field, header] of Object.entries(mapping)) {
       if (header && header === error.header) {
         errors.push({ rowNumber: row.rowNumber, field, message: `Excel cell ${error.address} contains ${error.value}. Correct the workbook or unmap this column.` });
+      }
+    }
+    if (customColumns?.length) {
+      for (const spec of customColumns) {
+        if (spec.header && spec.header === error.header) {
+          errors.push({
+            rowNumber: row.rowNumber,
+            field: `prop:${spec.propertyKey}`,
+            message: `Excel cell ${error.address} contains ${error.value}. Correct the workbook or unmap this column.`,
+          });
+        }
       }
     }
   }
@@ -1117,6 +2149,11 @@ export function validateRow(row: ImportRow, mapping: ImportColumnMapping, unknow
     }
   }
 
+  if (customColumns?.length) {
+    const customResult = extractRowCustomProperties(row, customColumns);
+    errors.push(...customResult.errors);
+  }
+
   return errors;
 }
 
@@ -1171,9 +2208,10 @@ export function rowToInventoryItem(
   unknownKindsAsOther = false,
   retained?: Partial<InventoryItem>,
   approvedClearFields: readonly string[] = [],
+  customColumns?: readonly CustomImportColumnSpec[],
 ): InventoryItem | null {
   if (!row || typeof row !== "object") return null;
-  const errors = validateRow(row, mapping, unknownKindsAsOther, retained, approvedClearFields);
+  const errors = validateRow(row, mapping, unknownKindsAsOther, retained, approvedClearFields, customColumns);
   if (errors.length > 0) return null;
 
   const name = readCell(row, mapping.name);
@@ -1284,7 +2322,7 @@ export async function bulkImport(
   app: unknown,
   options: BulkImportOptions = {},
   /** Internal reuse by staging and journaled rows of this batch. */
-  batch?: { stockIndex: InventoryStockIndex; plasmidReferences?: readonly ImportedPlasmidReference[]; plasmidIndex?: ReturnType<typeof indexImportedPlasmidReferences>; constructCache?: ImportConstructCache; ownershipPlanning?: boolean; ownershipPrepared?: boolean },
+  batch?: BulkImportInternalBatch,
 ): Promise<BulkImportReport> {
   const inputSha256 = stableTextHash(typeof text === "string" ? text : "");
   if (options.approvedInputSha256 !== undefined) {
@@ -1297,6 +2335,22 @@ export async function bulkImport(
   const teamVault = (app as { vault?: object } | null)?.vault;
   if (!dryRun && teamVault) assertTeamInventoryWriteAllowed(teamVault);
   if (!dryRun) await awaitInventoryStartupRecovery();
+  if (!dryRun && teamVault) {
+    return withBatchInventoryOwnershipSuspension(teamVault, () =>
+      runBulkImport(text, app, options, inputSha256, dryRun, batch),
+    );
+  }
+  return runBulkImport(text, app, options, inputSha256, dryRun, batch);
+}
+
+async function runBulkImport(
+  text: string,
+  app: unknown,
+  options: BulkImportOptions,
+  inputSha256: VaultRevision,
+  dryRun: boolean,
+  batch?: BulkImportInternalBatch,
+): Promise<BulkImportReport> {
   const commitMode = options.commitMode ?? "best-effort";
   const overwrite = options.overwrite === true;
   const folder = normalizeInventoryFolder(options.folder);
@@ -1313,9 +2367,40 @@ export async function bulkImport(
 
   const parsed = autoDetectAndParse(text, options.worksheetErrors);
   const mapping = mergeImportColumnMapping(detectColumnMapping(parsed.headers), options.mapping);
-  const mappedHeaders = new Set(Object.values(mapping));
+  const customResolution = resolveCustomImportColumns(parsed.headers, mapping, options.customColumns);
+  const resolvedCustomColumns = customResolution.columns;
+  if (customResolution.warnings.length > 0) {
+    parsed.warnings.push(...customResolution.warnings);
+  }
+  if (customResolution.errors.length > 0) {
+    return {
+      total: parsed.rows.length,
+      created: [],
+      skipped: [],
+      conflicts: [],
+      errors: customResolution.errors,
+      warnings: [...parsed.warnings, "Inventory import aborted because custom column mappings are invalid."],
+      dryRun,
+      commitMode,
+      commitStatus: "aborted",
+      inputSha256,
+    };
+  }
+  const mappedHeaders = new Set<string>();
+  for (const key of Object.keys(mapping)) {
+    if (!KNOWN_IMPORT_MAPPING_KEYS.has(key)) continue;
+    const value = mapping[key as keyof ImportColumnMapping];
+    if (typeof value === "string" && value.length > 0) mappedHeaders.add(value);
+  }
+  for (const spec of resolvedCustomColumns) {
+    mappedHeaders.add(spec.header);
+  }
   for (const header of parsed.headers) {
-    if (header.trim() && !mappedHeaders.has(header)) parsed.warnings.push(`Column "${header}" is ignored; map it before importing if it contains stock data.`);
+    if (header.trim() && !mappedHeaders.has(header)) {
+      parsed.warnings.push(isPrivacyImportHeader(header)
+        ? `Column "${header}" is checked for privacy and will not be saved.`
+        : `Column "${header}" is ignored; map it before importing if it contains stock data.`);
+    }
   }
 
   const errors: ValidationError[] = [];
@@ -1323,6 +2408,9 @@ export async function bulkImport(
   const skipped: BulkImportReport["skipped"] = [];
   const conflicts: BulkImportReport["conflicts"] = [];
   const fnWarnings: string[] = [];
+  const stockCheckOptions: ImportStockCheckOptions | undefined = options.redactPrivateOwners
+    ? { redactPrivateOwners: options.redactPrivateOwners }
+    : undefined;
   // InventoryIndex uses normalizeInventoryIdentity (trim, slash folding,
   // NFC, en-US case folding). Keep the import boundary on that exact rule so
   // existing `ABC` and imported `abc`, or two Unicode aliases in one batch,
@@ -1330,48 +2418,98 @@ export async function bulkImport(
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
   const stockIndex = batch?.stockIndex ?? new InventoryStockIndex((app as { metadataCache?: StockMetadataCache } | null)?.metadataCache);
+  const liveVaultForInitial = (app as BulkImportVault)?.vault;
   let stockIndexError: Error | undefined;
-  try { if (!(dryRun && batch?.ownershipPlanning)) await refreshInventoryStockIndex((app as BulkImportVault)?.vault ?? {}, stockIndex, undefined, false); }
-  catch (error) { stockIndexError = asError(error, "Could not read the stock index."); }
-  const skippedStockNotes = describeSkippedStockNotes(stockIndex.unreadableNotes());
+  try {
+    if (batch?.batchVerifiedStockIndex && liveVaultForInitial) {
+      await syncBatchVerifiedStockIndex(liveVaultForInitial, stockIndex, batch.batchVerifiedStockIndex);
+    } else if (!(dryRun && batch?.ownershipPlanning)) {
+      await refreshInventoryStockIndex(liveVaultForInitial ?? {}, stockIndex, undefined, false);
+    }
+  } catch (error) { stockIndexError = asError(error, "Could not read the stock index."); }
+  const skippedStockNotes = describeSkippedStockNotes(stockIndex.unreadableNotes(), stockCheckOptions);
   if (skippedStockNotes) parsed.warnings.push(skippedStockNotes);
-  const seenBarcodes = new Map<string, string>();
-  const ownBarcodes = new Map<string, string>();
-  const previousStocks = new Map<string, InventoryItem>();
+  stockIndex.ensureAuxiliaryIndexesSynced();
+  const batchAddedBarcodes = new Map<string, { id: string; path: string }>();
   const previewStocks = new InventoryStockIndex();
-  if (dryRun) for (const [path, entry] of stockIndex) previewStocks.set(path, entry);
-  for (const { item } of stockIndex.values()) {
-    if (item) previousStocks.set(normalizeInventoryIdentity(item.id), item);
-    if (!item?.barcode || !inventoryStockHoldsTube(item)) continue;
-    seenBarcodes.set(item.barcode.trim().toLocaleLowerCase(), item.id);
-    ownBarcodes.set(normalizeInventoryIdentity(item.id), item.barcode.trim().toLocaleLowerCase());
+  if (dryRun && !overwrite) {
+    for (const [path, entry] of stockIndex) previewStocks.set(path, entry);
   }
+  const previousStockFor = (id: string): InventoryItem | undefined => {
+    const paths = stockIndex.identities.get(normalizeInventoryIdentity(id));
+    if (!paths?.length) return undefined;
+    for (const candidatePath of paths) {
+      const found = stockIndex.get(candidatePath)?.item;
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const ownBarcodeFor = (id: string): string | undefined => {
+    const prev = previousStockFor(id);
+    if (!prev?.barcode || !inventoryStockHoldsTube(prev)) return undefined;
+    return prev.barcode.trim().normalize("NFC").toLocaleLowerCase("en-US");
+  };
   // Blank or omitted CSV fields preserve the saved status and barcode on overwrite.
   // A historical barcode on a released stock is data, not a current tube claim.
   const rowBarcodeKey = (item: InventoryItem, row: ImportRow): string | undefined => {
-    const previous = overwrite ? previousStocks.get(normalizeInventoryIdentity(item.id)) : undefined;
+    const previous = overwrite ? previousStockFor(item.id) : undefined;
     const patch = previous ? inventoryImportMutationPatch(item, previous, row, mapping, options.clearFieldsByRow?.[row.rowNumber]) : undefined;
     const status = patch?.status ?? previous?.status ?? item.status;
     const barcode = patch?.barcode === null ? undefined : patch?.barcode ?? previous?.barcode ?? item.barcode;
-    return inventoryStockHoldsTube({ status }) ? barcode?.trim().toLocaleLowerCase() : undefined;
+    return inventoryStockHoldsTube({ status }) ? barcode?.trim().normalize("NFC").toLocaleLowerCase("en-US") : undefined;
   };
   /** The stock holding this barcode, unless it is this row's own stock (which keeps a barcode it already shares). */
-  const barcodeHeldByOther = (item: InventoryItem, barcodeKey: string): string | undefined => {
-    const owner = seenBarcodes.get(barcodeKey);
-    if (!owner || normalizeInventoryIdentity(owner) === normalizeInventoryIdentity(item.id)) return undefined;
-    return ownBarcodes.get(normalizeInventoryIdentity(item.id)) === barcodeKey ? undefined : owner;
+  const barcodeHeldByOther = (item: InventoryItem, barcodeKey: string): { ownerId: string; ownerPath?: string } | undefined => {
+    const itemIdKey = normalizeInventoryIdentity(item.id);
+    if (ownBarcodeFor(item.id) === barcodeKey) return undefined;
+    const batchOwner = batchAddedBarcodes.get(barcodeKey);
+    if (batchOwner && normalizeInventoryIdentity(batchOwner.id) !== itemIdKey) {
+      return { ownerId: batchOwner.id, ownerPath: batchOwner.path };
+    }
+    const existingPaths = stockIndex.byBarcode.get(barcodeKey);
+    if (existingPaths) {
+      for (const ownerPath of existingPaths) {
+        const entry = stockIndex.get(ownerPath);
+        const ownerId = entry?.item?.id ?? entry?.claims?.id;
+        if (!ownerId || normalizeInventoryIdentity(ownerId) === itemIdKey) continue;
+        return { ownerId, ownerPath };
+      }
+    }
+    return undefined;
+  };
+  const formatBarcodeConflict = (owner: { ownerId: string; ownerPath?: string }): string => {
+    const entry = owner.ownerPath ? stockIndex.get(owner.ownerPath) : undefined;
+    if (owner.ownerPath && options.redactPrivateOwners?.(owner.ownerPath, entry?.source ?? undefined)) {
+      return "barcode is already claimed by another stock (private)";
+    }
+    const where = owner.ownerPath ? ` (${owner.ownerPath})` : "";
+    const repair = entry?.unreadable || entry?.claims?.quarantined
+      ? ". Open this note and repair its stock details, then retry."
+      : "";
+    return `barcode is already used by ${owner.ownerId}${where}${repair}`;
   };
   const constructCache = batch?.constructCache ?? new Map();
-  const plasmidReferences = batch?.plasmidReferences ?? (mapping.plasmidPath && app ? await scanImportPlasmids(app, constructCache) : []);
+  const plasmidReferences = batch?.plasmidReferences ?? (mapping.plasmidPath && app ? await scanImportPlasmids(app, constructCache, options.redactPrivateOwners) : []);
   const plasmidIndex = batch?.plasmidIndex ?? indexImportedPlasmidReferences(plasmidReferences);
-  const batchContext = { stockIndex, plasmidReferences, plasmidIndex, constructCache, ownershipPrepared: batch?.ownershipPrepared ?? false };
+  const completedRows = new Set(options.completedRows ?? []);
+  const batchContext: BulkImportInternalBatch = {
+    stockIndex,
+    rollbackVault: batch?.rollbackVault,
+    plasmidReferences,
+    plasmidIndex,
+    constructCache,
+    ownershipPrepared: batch?.ownershipPrepared ?? false,
+    batchVerifiedStockIndex: batch?.batchVerifiedStockIndex,
+    existingLinkNames: batch?.existingLinkNames,
+  };
   if (!dryRun && options.reviewedPlan) {
     const fresh = await bulkImport(text, app, { ...options, reviewedPlan: undefined, dryRun: true, now, onRowCommitted: undefined, onBacklinkRowsCommitted: undefined });
     const rows = (entries: BulkImportReport["created"]) => entries.map(({ rowNumber, id, path, plannedContentHash }) => ({ rowNumber, id, path, plannedContentHash }));
-    const reviewed = options.reviewedPlan.rows.filter(entry => !options.completedRows?.includes(entry.rowNumber));
+    const reviewed = options.reviewedPlan.rows.filter(entry => !completedRows.has(entry.rowNumber));
+    const freshConstructs = new Map(fresh.reviewedPlan?.constructs.map(reference => [reference.path, reference]));
     const changedConstruct = options.reviewedPlan.constructs.some(before => {
-      const current = plasmidIndex.byPath.get(before.path);
-      return !current || current.revision !== before.revision || current.id !== before.id || current.identityConflict;
+      const current = freshConstructs.get(before.path) ?? (completedRows.size ? plasmidIndex.byPath.get(before.path) : undefined);
+      return !current || current.restricted || current.revision !== before.revision || current.id !== before.id || current.identityConflict;
     });
     if (changedConstruct || JSON.stringify(rows(fresh.created)) !== JSON.stringify(reviewed)) {
       throw new Error("Inventory or construct details changed after preview; preview the CSV again before importing.");
@@ -1381,20 +2519,36 @@ export async function bulkImport(
     skipped.push(...fresh.skipped.filter(entry => !accepted.has(entry.rowNumber)));
   }
   const reviewedRows = options.reviewedPlan ? new Set(options.reviewedPlan.rows.map(entry => entry.rowNumber)) : undefined;
-  const inventoryPaths = new Map(inventoryStockIdentityPaths(stockIndex));
+  const inventoryPaths = inventoryStockIdentityPaths(stockIndex);
+  // Discover new claims during saves without silently retargeting an overwrite.
+  const stagedOwners = overwrite && !dryRun ? new Map(inventoryPaths) : undefined;
   const unreadableIdentities = new Map<string, { path: string; reason: string }>();
-  for (const [id, paths] of inventoryPaths) for (const path of paths) {
+  for (const path of stockIndex.ambiguousOrUnreadablePaths) {
     const entry = stockIndex.get(path);
-    if (entry?.unreadable && !entry.unreadable.ordinary || entry?.claims?.quarantined) {
-      unreadableIdentities.set(id, { path, reason: entry?.unreadable?.reason ?? "stock details cannot be read cleanly" });
+    if (!entry) continue;
+    if (!(entry.unreadable && !entry.unreadable.ordinary) && !entry.claims?.quarantined) continue;
+    const reason = entry.unreadable?.reason ?? "stock details cannot be read cleanly";
+    const claimsList = entry.alternateClaims?.length
+      ? [entry.claims, ...entry.alternateClaims]
+      : entry.claims ? [entry.claims] : [];
+    for (const claim of claimsList) {
+      if (claim?.id) unreadableIdentities.set(normalizeInventoryIdentity(claim.id), { path, reason });
+    }
+    if (entry.unreadable?.rawId) {
+      unreadableIdentities.set(normalizeInventoryIdentity(entry.unreadable.rawId), { path, reason });
     }
   }
-  const generatedIds = new Map(allocateGeneratedImportIds(parsed.rows, mapping, now, inventoryPaths, options.batchId, options.unknownKindsAsOther));
+  const hasExplicitIdForEveryRow = parsed.rows.every((row) => {
+    const supplied = options.rowIds?.[row.rowNumber];
+    return (typeof supplied === "string" && supplied.trim().length > 0) || Boolean(readCell(row, mapping.id));
+  });
+  const generatedIds = hasExplicitIdForEveryRow
+    ? new Map<number, string>()
+    : new Map(allocateGeneratedImportIds(parsed.rows, mapping, now, inventoryPaths, options.batchId, options.unknownKindsAsOther, resolvedCustomColumns));
   for (const [rowNumberText, id] of Object.entries(options.rowIds ?? {})) {
     const rowNumber = Number(rowNumberText);
     if (Number.isInteger(rowNumber) && rowNumber > 0 && id.trim()) generatedIds.set(rowNumber, id);
   }
-  const completedRows = new Set(options.completedRows ?? []);
   const completedBacklinkRows = new Set(options.completedBacklinkRows ?? []);
   const nestedBacklinkAdditions: NonNullable<BulkImportReport["backlinkAdditions"]> = [];
   const reviewedConstructs = new Map<string, ImportedPlasmidReference>();
@@ -1446,14 +2600,15 @@ export async function bulkImport(
   }
   if (!dryRun && commitMode === "atomic") {
     for (const row of rows) {
-      if (validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]).length > 0) continue;
-      const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+      if (hasPrivateStockId(readCell(row, mapping.id) || generatedIds.get(row.rowNumber), stockIndex, stockCheckOptions)) continue;
+      if (validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns).length > 0) continue;
+      const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
       const barcodeKey = item ? rowBarcodeKey(item, row) : undefined;
       const owner = item && barcodeKey ? barcodeHeldByOther(item, barcodeKey) : undefined;
       if (owner && item) {
         return {
           total: rows.length, created: [], skipped: [{ rowNumber: row.rowNumber, reason: "duplicate-barcode" }],
-          conflicts: [], errors: [{ rowNumber: row.rowNumber, field: "barcode", message: `barcode is already used by ${owner}` }],
+          conflicts: [], errors: [{ rowNumber: row.rowNumber, field: "barcode", message: formatBarcodeConflict(owner) }],
           warnings: parsed.warnings, dryRun: false, commitMode, commitStatus: "aborted", inputSha256,
         };
       }
@@ -1462,6 +2617,7 @@ export async function bulkImport(
   if (!dryRun && commitMode === "atomic" && overwrite && options.requireRevision === true && !signal?.aborted) {
     await preflightBulkImportRevisions(rows, mapping, app, {
       folder,
+      stockCheckOptions,
       now,
       csvLoadedAt,
       onConflict,
@@ -1469,19 +2625,22 @@ export async function bulkImport(
       expectedRevisions: options.expectedRevisions,
       unknownKindsAsOther: options.unknownKindsAsOther,
       clearFieldsByRow: options.clearFieldsByRow,
+      customColumns: resolvedCustomColumns,
     }, generatedIds, stockIndex);
   }
   if (!dryRun && commitMode === "atomic" && !signal?.aborted) {
-    // Reuse the pure stages to stage every row before touching the vault. Any
-    // parse/validation/duplicate failure aborts the whole batch up front.
+    // A reviewed plan only lists accepted rows. Atomic staging must reconsider
+    // every input row, including invalid rows and collisions omitted from it.
     const staged = await bulkImport(text, app, {
       ...options,
+      reviewedPlan: undefined,
       dryRun: true,
       commitMode: "best-effort",
       now,
       signal: undefined,
     }, batchContext);
-    if (staged.errors.length > 0 || staged.skipped.length > 0) {
+    if (staged.errors.length > 0 || staged.skipped.length > 0 || staged.created.length !== rows.length
+      || (reviewedRows && rows.some(row => !reviewedRows.has(row.rowNumber)))) {
       return {
         total: rows.length,
         created: [],
@@ -1506,7 +2665,12 @@ export async function bulkImport(
         return {
           total: rows.length,
           created: [],
-          skipped: collisions.map((entry) => ({ rowNumber: entry.rowNumber, reason: `id-collision: ${entry.path} already exists` })),
+          skipped: collisions.map((entry) => ({
+            rowNumber: entry.rowNumber,
+            reason: options.redactPrivateOwners?.(entry.path)
+              ? PRIVATE_STOCK_COLLISION
+              : `id-collision: ${entry.path} already exists`,
+          })),
           conflicts: [],
           errors: [],
           warnings: [...parsed.warnings, ...fnWarnings, "Atomic inventory batch was not committed because one or more target paths already exist."],
@@ -1545,6 +2709,10 @@ export async function bulkImport(
           clearFieldsByRow: options.clearFieldsByRow,
           historyActor: options.historyActor,
           transactionsByRow: options.transactionsByRow,
+          customColumns: resolvedCustomColumns,
+          batchVerifiedStockIndex: batch?.batchVerifiedStockIndex,
+          existingLinkNames: batch?.existingLinkNames,
+          stockCheckOptions,
         },
         fnWarnings,
         generatedIds,
@@ -1581,7 +2749,7 @@ export async function bulkImport(
             const path = accepted.get(row.rowNumber);
             if (!path || completedRows.has(row.rowNumber) || reviewedRows && !reviewedRows.has(row.rowNumber)) continue;
             const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther,
-              retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+              retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
             if (!item) continue;
             item.path = path;
             const vault = (app as BulkImportVault)?.vault, existing = vault?.getAbstractFileByPath?.(path);
@@ -1595,9 +2763,11 @@ export async function bulkImport(
             }
             if (source && current) {
               if (normalizeInventoryIdentity(current.id) !== normalizeInventoryIdentity(item.id)) continue;
+              const existingFm = resolvedCustomColumns.length > 0 ? safeFrontmatterForCustom(source, path) : null;
+              const customPatch = buildOverwriteCustomPropertiesPatch(row, resolvedCustomColumns, options.clearFieldsByRow?.[row.rowNumber], existingFm);
               const next = mutateInventoryItemMarkdown(source, current,
                 inventoryImportMutationPatch(item, current, row, mapping, options.clearFieldsByRow?.[row.rowNumber]),
-                { now, preservePlasmidLink: true }).item;
+                { now, preservePlasmidLink: true, ...(customPatch ? { customProperties: customPatch } : {}) }).item;
               try { assertInventoryStockClaimsAvailable(next, stockIndex, current); }
               catch { continue; } // Leave the normal row writer to report its precise refusal.
               planned.push(next);
@@ -1612,21 +2782,88 @@ export async function bulkImport(
         batchContext.ownershipPrepared = true;
       } catch (error) { stockIndexError = asError(error, "Could not read the stock index."); }
     }
+    let ownsBatchVerifiedStockIndex = false;
+    let batchVerifiedStockIndex: BatchVerifiedStockIndex | undefined = batch?.batchVerifiedStockIndex;
+    try {
+    const liveVaultForBatch = (app as BulkImportVault)?.vault;
+    const useLargeBatchStockIndex = !dryRun
+      && !stockIndexError
+      && (Boolean(batchVerifiedStockIndex) || rows.length > LARGE_BATCH_STOCK_INDEX_THRESHOLD
+        || (overwrite && options.historyActor && !mapping.plasmidPath
+          && stockIndex.identities.size > LARGE_BATCH_STOCK_INDEX_THRESHOLD));
+    if (useLargeBatchStockIndex && !batchVerifiedStockIndex && !atomicContext && liveVaultForBatch) {
+      try {
+        await refreshInventoryStockIndex(liveVaultForBatch, stockIndex, undefined, true);
+      } catch (error) {
+        stockIndexError = asError(error, "Could not read the stock index.");
+      }
+    }
+    if (useLargeBatchStockIndex && !batchVerifiedStockIndex && !stockIndexError && liveVaultForBatch) {
+      const emptyCreateBatch = rows.length > LARGE_BATCH_STOCK_INDEX_THRESHOLD
+        && !overwrite && !mapping.barcode && !mapping.well && !mapping.plasmidPath
+        && [...stockIndex].every(([path, entry]) => !entry.claims && !entry.unreadable && isAgentLedgerPath(path, "ledger"));
+      batchVerifiedStockIndex = createBatchVerifiedStockIndex(liveVaultForBatch, Boolean(batchContext.ownershipPrepared), emptyCreateBatch);
+      ownsBatchVerifiedStockIndex = true;
+    } else if (batchVerifiedStockIndex) {
+      batchVerifiedStockIndex.ownershipPrepared ||= Boolean(batchContext.ownershipPrepared);
+    }
+    const existingLinkNames = batch?.existingLinkNames ?? buildVaultLinkNameIndex(liveVaultForBatch);
+    batchContext.batchVerifiedStockIndex = batchVerifiedStockIndex;
+    batchContext.existingLinkNames = existingLinkNames;
     const atomicSnapshots = atomicContext?.snapshots ?? [];
     const atomicCreatedFolders: string[] = [];
-    const cancellationReport = async (durableWriteObserved = created.length > 0): Promise<BulkImportReport> => {
-      if (atomicContext) {
-        await markAtomicBulkImportJournal(atomicContext, "rollback-required", "Atomic inventory batch was cancelled.").catch(() => undefined);
+    const rollbackAtomicBatch = async (reason: string, restoreBacklinks = false) => {
+      // Scope the disconnect-independent vault to compensation. Forward writes
+      // continue to use the original facade even in nested best-effort batches.
+      const vault = (batchContext.rollbackVault?.() as BulkImportVault["vault"]) ?? liveVaultForBatch;
+      const recovery = atomicContext && vault ? { ...atomicContext, vault } : atomicContext;
+      if (recovery) {
+        await markAtomicBulkImportJournal(recovery, "rollback-required", reason).catch(() => undefined);
       }
+      const backlinkFailures = restoreBacklinks && recovery ? await restoreAtomicImportedBacklinks(recovery) : [];
+      const manifest = await restoreAtomicInventoryBatch(
+        vault,
+        atomicSnapshots,
+        atomicCreatedFolders,
+        recovery?.heldTargetPaths,
+        recovery?.heldFolderPaths,
+        recovery?.journal,
+      );
+      for (const path of backlinkFailures) {
+        manifest.rollbackFailures.push({ path, message: "The construct link could not be safely restored." });
+      }
+      if (recovery) {
+        const incomplete = manifest.rollbackFailures.length > 0;
+        try {
+          await markAtomicBulkImportJournal(
+            recovery,
+            incomplete ? "needs-review" : "rolled-back",
+            incomplete ? "Atomic inventory batch rollback was incomplete." : restoreBacklinks ? reason : undefined,
+          );
+        } catch {
+          manifest.rollbackFailures.push({ path: recovery.journalPath, message: "Could not record the final rollback state." });
+        }
+      }
+      return manifest;
+    };
+    const atomicFailureReport = async (message: string): Promise<BulkImportReport> => {
+      const recoveryManifest = await rollbackAtomicBatch(message);
+      created.length = 0;
+      const incomplete = recoveryManifest.rollbackFailures.length > 0;
+      warningsForAtomicRollback(fnWarnings, incomplete
+        ? "Atomic inventory batch rollback was incomplete; inspect recoveryManifest before retrying."
+        : "Atomic inventory batch rolled back after a write failure.");
+      return {
+        total: rows.length, created, skipped, conflicts, errors,
+        warnings: [...parsed.warnings, ...fnWarnings],
+        dryRun, commitMode,
+        commitStatus: incomplete ? "partially-rolled-back" : "rolled-back",
+        inputSha256, recoveryManifest,
+      };
+    };
+    const cancellationReport = async (durableWriteObserved = created.length > 0): Promise<BulkImportReport> => {
       const recoveryManifest = commitMode === "atomic"
-        ? await restoreAtomicInventoryBatch(
-          (app as BulkImportVault)?.vault,
-          atomicSnapshots,
-          atomicCreatedFolders,
-          atomicContext?.heldTargetPaths,
-          atomicContext?.heldFolderPaths,
-          atomicContext?.journal,
-        )
+        ? await rollbackAtomicBatch("Atomic inventory batch was cancelled.")
         : undefined;
       const atomicRollbackIncomplete = Boolean(recoveryManifest && recoveryManifest.rollbackFailures.length > 0);
       const allBestEffortRowsCommitted = commitMode === "best-effort"
@@ -1639,13 +2876,6 @@ export async function bulkImport(
           ? "committed"
           : (created.length > 0 ? "partially-committed" : "aborted");
       if (commitMode === "atomic") created.length = 0;
-      if (atomicContext) {
-        await markAtomicBulkImportJournal(
-          atomicContext,
-          atomicRollbackIncomplete ? "needs-review" : "rolled-back",
-          atomicRollbackIncomplete ? "Atomic inventory batch rollback was incomplete." : undefined,
-        ).catch(() => undefined);
-      }
       return {
         total: rows.length,
         created,
@@ -1669,16 +2899,35 @@ export async function bulkImport(
         recoveryManifest,
       };
     };
-    for (const row of rows) {
+    const createdOutputs = ownsBatchVerifiedStockIndex ? batchVerifiedStockIndex?.createdOutputs : undefined;
+    const changedOutputMessage = "A newly imported stock changed or could not be verified. Import stopped. Check the affected stock IDs before retrying.";
+    let outputChanged = false;
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    // Pre-write validation may discover a new stock collision after staging.
+    // A skipped atomic target is a failed batch even when no writer threw.
+    if (atomicContext && created.length !== rowIndex) break;
+    const row = rows[rowIndex];
+    if (rowIndex > 0 && rowIndex % BULK_IMPORT_YIELD_INTERVAL === 0) {
+      await yieldToEventLoop();
+      if (signal?.aborted) {
+        return await cancellationReport();
+      }
+    }
     if (reviewedRows && !reviewedRows.has(row.rowNumber) && !completedRows.has(row.rowNumber)) continue;
+    // Do not even use a private stock's saved fields to validate a proposed
+    // overwrite. Such rows cannot enter the portable review or its receipt.
+    if (hasPrivateStockId(readCell(row, mapping.id) || generatedIds.get(row.rowNumber), stockIndex, stockCheckOptions)) {
+      skipped.push({ rowNumber: row.rowNumber, reason: PRIVATE_STOCK_COLLISION });
+      continue;
+    }
     if (completedRows.has(row.rowNumber)) {
       if (completedBacklinkRows.has(row.rowNumber)) continue;
-      const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+      const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
       if (rowErrors.length > 0) {
         errors.push(...rowErrors);
         continue;
       }
-      const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+      const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
       if (!item?.plasmidPath) continue;
       const resolved = plasmidIndex.resolve(item.plasmidPath);
       if (resolved.state !== "unique" || !resolved.path) {
@@ -1687,7 +2936,7 @@ export async function bulkImport(
       }
       const vault = (app as BulkImportVault)?.vault;
       item.path = options.committedRowPaths?.[row.rowNumber]
-        ?? resolveInventoryImportPath(folder, item, inventoryPaths, vault, fnWarnings, row.rowNumber);
+        ?? resolveInventoryImportPath(folder, item, inventoryPaths, vault, fnWarnings, row.rowNumber, undefined, existingLinkNames);
       try {
         const file = vault?.getAbstractFileByPath?.(item.path);
         if (!vault || !file || isVaultFolderLike(file)) throw new Error("the saved stock note is missing");
@@ -1711,7 +2960,7 @@ export async function bulkImport(
     if (signal?.aborted) {
       return await cancellationReport();
     }
-    const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+    const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
     if (rowErrors.length > 0) {
       errors.push(...rowErrors);
       skipped.push({
@@ -1721,7 +2970,7 @@ export async function bulkImport(
       continue;
     }
 
-    const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+    const item = rowToInventoryItem(row, mapping, now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, overwrite), options.clearFieldsByRow?.[row.rowNumber], resolvedCustomColumns);
     if (!item) {
       errors.push({
         rowNumber: row.rowNumber,
@@ -1745,16 +2994,25 @@ export async function bulkImport(
     if (barcodeKey) {
       const owner = barcodeHeldByOther(item, barcodeKey);
       if (owner) {
-        errors.push({ rowNumber: row.rowNumber, field: "barcode", message: `barcode is already used by ${owner}` });
+        errors.push({ rowNumber: row.rowNumber, field: "barcode", message: formatBarcodeConflict(owner) });
         skipped.push({ rowNumber: row.rowNumber, reason: "duplicate-barcode" });
         continue;
       }
     }
 
     const identityKey = normalizeInventoryIdentity(item.id);
-    const unreadableIdentity = unreadableIdentities.get(identityKey);
+    // A verified scan for an earlier row can discover an owner moved to a
+    // backup after staging. Never attempt to serialize a note at that path.
+    const quarantinedPath = stockIndex.identities.get(identityKey)?.find(path =>
+      stockIndex.get(path)?.unreadable || stockIndex.get(path)?.claims?.quarantined);
+    const unreadableIdentity = quarantinedPath
+      ? { path: quarantinedPath, reason: stockIndex.get(quarantinedPath)?.unreadable?.reason ?? "stock details cannot be read cleanly" }
+      : unreadableIdentities.get(identityKey);
     if (unreadableIdentity) {
-      errors.push({ rowNumber: row.rowNumber, field: "id", message: `Cannot verify inventory identity for ${unreadableIdentity.path}: ${unreadableIdentity.reason.replace(/\.$/, "")}. Open this note and repair its stock details, then retry.` });
+      const message = options.redactPrivateOwners?.(unreadableIdentity.path, stockIndex.get(unreadableIdentity.path)?.source ?? undefined)
+        ? PRIVATE_STOCK_COLLISION
+        : `Cannot verify inventory identity for ${unreadableIdentity.path}: ${unreadableIdentity.reason.replace(/\.$/, "")}. Open this note and repair its stock details, then retry.`;
+      errors.push({ rowNumber: row.rowNumber, field: "id", message });
       skipped.push({ rowNumber: row.rowNumber, reason: "unreadable-stock-identity" });
       continue;
     }
@@ -1763,7 +3021,29 @@ export async function bulkImport(
       continue;
     }
 
-    const path = resolveInventoryImportPath(folder, item, inventoryPaths, (app as BulkImportVault)?.vault, fnWarnings, row.rowNumber, seenPaths);
+    if (stagedOwners) {
+      const original = stagedOwners.get(identityKey) ?? [];
+      const current = inventoryPaths.get(identityKey) ?? [];
+      if (original.length !== current.length || original.some(path => !current.includes(path))) {
+        errors.push({ rowNumber: row.rowNumber, field: "id", message: "Inventory ID ownership changed after staging. Preview the CSV again before importing." });
+        skipped.push({ rowNumber: row.rowNumber, reason: "stock-owner-changed" });
+        continue;
+      }
+    }
+
+    const path = resolveInventoryImportPath(folder, item, inventoryPaths, (app as BulkImportVault)?.vault, fnWarnings, row.rowNumber, seenPaths, existingLinkNames);
+    if (options.redactPrivateOwners && !stockIndex.has(path)) {
+      // Legacy bridge shims may expose a target by path without listing it.
+      const vault = (app as BulkImportVault)?.vault;
+      const existing = vault?.getAbstractFileByPath?.(path);
+      if (existing && vault && !isVaultFolderLike(existing)) {
+        const source = await readInventoryVaultText(vault, existing).catch(() => null);
+        if (source === null || options.redactPrivateOwners(path, source)) {
+          skipped.push({ rowNumber: row.rowNumber, reason: PRIVATE_STOCK_COLLISION });
+          continue;
+        }
+      }
+    }
     const pathIdentity = normalizeInventoryIdentity(path);
     if (seenPaths.has(pathIdentity)) {
       skipped.push({ rowNumber: row.rowNumber, reason: `duplicate-target-path-in-import: ${path}` });
@@ -1772,11 +3052,16 @@ export async function bulkImport(
     const reserveRowClaims = () => {
       seenIds.add(identityKey);
       seenPaths.add(pathIdentity);
-      if (barcodeKey) seenBarcodes.set(barcodeKey, item.id);
+      addVaultLinkName(existingLinkNames, path);
+      if (barcodeKey) batchAddedBarcodes.set(barcodeKey, { id: item.id, path });
     };
 
     item.path = path;
-    const markdown = buildInventoryItemMarkdown(item, { preservePlasmidLink: true });
+    const rowCustomProperties = buildCreateCustomProperties(row, resolvedCustomColumns);
+    const markdown = buildInventoryItemMarkdown(item, {
+      preservePlasmidLink: true,
+      ...(rowCustomProperties ? { customProperties: rowCustomProperties } : {}),
+    });
     const atomicPlan = atomicContext?.plansByPath.get(path);
     const writeContent = atomicPlan?.content ?? markdown;
     const plannedContentHash = stableTextHash(writeContent);
@@ -1795,16 +3080,20 @@ export async function bulkImport(
           }
           if (expected) {
             const source = existing && vault ? await readInventoryVaultText(vault, existing) : null;
+            if (existing) assertImportTargetVisible(path, source, stockCheckOptions);
             const current = source === null ? null : computeVaultRevision(source);
             if (current !== expected) throw new OperationRevisionConflictError({ path }, expected, current);
           }
           if (existing && vault && options.transactionsByRow?.[row.rowNumber]) {
             const source = await readInventoryVaultText(vault, existing);
+            assertImportTargetVisible(path, source, stockCheckOptions);
             if (source === null) throw new Error(`Cannot read ${path}.`);
             const current = parseInventoryItemSource(source, path);
+            const existingFm = resolvedCustomColumns.length > 0 ? safeFrontmatterForCustom(source, path) : null;
+            const customPatch = buildOverwriteCustomPropertiesPatch(row, resolvedCustomColumns, options.clearFieldsByRow?.[row.rowNumber], existingFm);
             const next = mutateInventoryItemMarkdown(source, current,
               inventoryImportMutationPatch(item, current, row, mapping, options.clearFieldsByRow?.[row.rowNumber]),
-              { now, preservePlasmidLink: true }).item;
+              { now, preservePlasmidLink: true, ...(customPatch ? { customProperties: customPatch } : {}) }).item;
             inventoryImportHistory(current, next, options, row.rowNumber, "preview");
           }
         } catch (error) {
@@ -1819,11 +3108,16 @@ export async function bulkImport(
       // Overwrite plans are merged and checked by the atomic update preflight.
       if (!overwrite) {
         if ((app as BulkImportVault)?.vault?.getAbstractFileByPath?.(path)) {
-          skipped.push({ rowNumber: row.rowNumber, reason: `id-collision: ${path} already exists` });
+          skipped.push({
+            rowNumber: row.rowNumber,
+            reason: options.redactPrivateOwners?.(path)
+              ? PRIVATE_STOCK_COLLISION
+              : `id-collision: ${path} already exists`,
+          });
           continue;
         }
         try {
-          assertInventoryStockClaimsAvailable(item, previewStocks);
+          assertInventoryStockClaimsAvailable(item, previewStocks, undefined, stockCheckOptions);
           previewStocks.set(path, { file: { path }, stamp: "preview", version: 0, item });
         } catch (error) {
           const message = inventoryImportConflictMessage(error, item.location?.well);
@@ -1892,7 +3186,7 @@ export async function bulkImport(
         const headers = Object.keys(row.raw);
         const rowText = [headers.map(quote).join(","), headers.map(header => quote(row.raw[header])).join(",")].join("\n");
         const result = await bulkImport(rowText, app, {
-          ...options, mapping, commitMode: "atomic", now, approvedInputSha256: undefined, reviewedPlan: undefined, worksheetErrors: undefined,
+          ...options, mapping, customColumns: resolvedCustomColumns, commitMode: "atomic", now, approvedInputSha256: undefined, reviewedPlan: undefined, worksheetErrors: undefined,
           rowIds: { 2: item.id }, completedRows: [], completedBacklinkRows: [],
           expectedRevisions: { ...options.expectedRevisions, [path]: options.expectedRevisions?.[path] ?? options.expectedRevision ?? relationExpectedRevision! },
           clearFieldsByRow: { 2: options.clearFieldsByRow?.[row.rowNumber] ?? [] },
@@ -1934,10 +3228,15 @@ export async function bulkImport(
         operationWitness: atomicPlan?.witness,
         identityIndex: atomicContext?.identityIndex,
         stockIndex,
+        batchVerifiedStockIndex,
+        stockCheckOptions,
         mapping,
+        customColumns: resolvedCustomColumns,
+        createCustomProperties: rowCustomProperties,
         row,
         approvedClearFields: options.clearFieldsByRow?.[row.rowNumber],
         constructCache,
+        plasmidIndex,
         construct: item.plasmidPath ? plasmidIndex.byPath.get(plasmidIndex.resolve(item.plasmidPath).path ?? "") : undefined,
       }, item);
       if (atomicSnapshot && result.createdFolders) {
@@ -1963,7 +3262,12 @@ export async function bulkImport(
         if (atomicContext && atomicPlan) {
           await updateAtomicBulkImportJournal(atomicContext, path, "skipped");
         }
-        skipped.push({ rowNumber: row.rowNumber, reason: `id-collision: ${path} already exists` });
+        skipped.push({
+          rowNumber: row.rowNumber,
+          reason: options.redactPrivateOwners?.(path)
+            ? PRIVATE_STOCK_COLLISION
+            : `id-collision: ${path} already exists`,
+        });
         continue;
       }
       if (result.action === "conflict-skipped") {
@@ -2031,65 +3335,50 @@ export async function bulkImport(
         await updateAtomicBulkImportJournal(atomicContext, path, "written", result.afterRevision);
       }
       if (signal?.aborted) return await cancellationReport(true);
+      if (createdOutputs && liveVaultForBatch) {
+        createdOutputs.set(path, writeContent);
+        if (!await batchOutputMatches(liveVaultForBatch, path, writeContent)) {
+          outputChanged = true;
+          errors.push({ rowNumber: row.rowNumber, field: "vault", message: changedOutputMessage });
+          break;
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       errors.push({ rowNumber: row.rowNumber, field: err instanceof InventoryStockConflictError ? err.field === "well" ? "duplicate" : err.field : "vault", message: err instanceof InventoryStockConflictError ? inventoryImportConflictMessage(err, item.location?.well) : `write failed: ${msg}` });
       skipped.push({ rowNumber: row.rowNumber, reason: `write-failed: ${msg}` });
-      if (commitMode === "atomic") {
-        if (atomicContext) {
-          await markAtomicBulkImportJournal(atomicContext, "rollback-required", msg).catch(() => undefined);
-        }
-        const recoveryManifest = await restoreAtomicInventoryBatch(
-          (app as BulkImportVault)?.vault,
-          atomicSnapshots,
-          atomicCreatedFolders,
-          atomicContext?.heldTargetPaths,
-          atomicContext?.heldFolderPaths,
-          atomicContext?.journal,
-        );
-        created.length = 0;
-        if (atomicContext) {
-          await markAtomicBulkImportJournal(
-            atomicContext,
-            recoveryManifest.rollbackFailures.length > 0 ? "needs-review" : "rolled-back",
-            recoveryManifest.rollbackFailures.length > 0
-              ? "Atomic inventory batch rollback was incomplete."
-              : undefined,
-          ).catch(() => undefined);
-        }
-        warningsForAtomicRollback(
-          fnWarnings,
-          recoveryManifest.rollbackFailures.length > 0
-            ? "Atomic inventory batch rollback was incomplete; inspect recoveryManifest before retrying."
-            : "Atomic inventory batch rolled back after a write failure.",
-        );
-        // Keep the manifest on the final report through the loop-scoped
-        // variable below; a later row cannot legally continue an atomic batch.
-        return {
-          total: rows.length,
-          created,
-          skipped,
-          conflicts,
-          errors,
-          warnings: [...parsed.warnings, ...fnWarnings],
-          dryRun,
-          commitMode,
-          commitStatus: recoveryManifest.rollbackFailures.length > 0 ? "partially-rolled-back" : "rolled-back",
-          inputSha256,
-          recoveryManifest,
-        };
-      }
+      if (atomicContext) return await atomicFailureReport(msg);
     }
     }
 
     if (signal?.aborted) return await cancellationReport();
+    if (createdOutputs && liveVaultForBatch && !outputChanged) {
+      for (const [path, expected] of createdOutputs) {
+        if (signal?.aborted) return await cancellationReport();
+        if (!await batchOutputMatches(liveVaultForBatch, path, expected)) {
+          outputChanged = true;
+          errors.push({ rowNumber: created.find(entry => entry.path === path)?.rowNumber ?? 0, field: "vault", message: changedOutputMessage });
+          break;
+        }
+      }
+    }
+    if (outputChanged && atomicContext) return await atomicFailureReport(changedOutputMessage);
+    if (atomicContext && created.length !== atomicContext.plans.length) {
+      return await atomicFailureReport("A stock changed after staging. Preview the CSV again before importing.");
+    }
     let backlinkAdditions: NonNullable<BulkImportReport["backlinkAdditions"]> = [];
     if (atomicContext) {
       try {
         for (const history of atomicContext.history) {
           await ensureVaultFolderLocked(atomicContext.vault, parentFolder(history.path));
           if (atomicContext.vault.getAbstractFileByPath?.(history.path)) throw new Error(`Lot history already exists: ${history.path}.`);
-          await atomicContext.vault.create!(history.path, history.markdown);
+          batchVerifiedStockIndex?.activeWritePaths.add(history.path);
+          try {
+            const createdHistory = await atomicContext.vault.create!(history.path, history.markdown);
+            recordBatchOwnFileState(batchVerifiedStockIndex, history.path, createdHistory, true);
+          } finally {
+            batchVerifiedStockIndex?.activeWritePaths.delete(history.path);
+          }
         }
         backlinkAdditions = await applyAtomicImportedBacklinks(
           atomicContext,
@@ -2101,9 +3390,15 @@ export async function bulkImport(
           },
         );
         await markAtomicBulkImportJournal(atomicContext, "committed");
+        const refsByPath = new Map<string, ImportedPlasmidReference[]>();
+        for (const reference of plasmidReferences) {
+          const bucket = refsByPath.get(reference.path);
+          if (bucket) bucket.push(reference);
+          else refsByPath.set(reference.path, [reference]);
+        }
         for (const plan of atomicContext.backlinkPlans) {
-          for (const reference of plasmidReferences) {
-            if (reference.path === plan.path && reference.revision === plan.originalRevision) reference.revision = plan.afterRevision;
+          for (const reference of refsByPath.get(plan.path) ?? []) {
+            if (reference.revision === plan.originalRevision) reference.revision = plan.afterRevision;
           }
         }
       } catch (error) {
@@ -2111,23 +3406,9 @@ export async function bulkImport(
         // journal. Restore both sides with their recorded revisions.
         const message = error instanceof Error ? error.message : String(error);
         errors.push({ rowNumber: 0, field: "journal", message: `atomic inventory commit failed: ${message}` });
-        await markAtomicBulkImportJournal(atomicContext, "rollback-required", message).catch(() => undefined);
-        const backlinkFailures = await restoreAtomicImportedBacklinks(atomicContext);
-        const recoveryManifest = await restoreAtomicInventoryBatch(
-          (app as BulkImportVault)?.vault,
-          atomicSnapshots,
-          atomicCreatedFolders,
-          atomicContext?.heldTargetPaths,
-          atomicContext?.heldFolderPaths,
-          atomicContext?.journal,
-        );
+        const recoveryManifest = await rollbackAtomicBatch(message, true);
         created.length = 0;
-        const incomplete = recoveryManifest.rollbackFailures.length > 0 || backlinkFailures.length > 0;
-        await markAtomicBulkImportJournal(
-          atomicContext,
-          incomplete ? "needs-review" : "rolled-back",
-          incomplete ? "Atomic inventory batch rollback was incomplete after relationship commit failure." : message,
-        ).catch(() => undefined);
+        const incomplete = recoveryManifest.rollbackFailures.length > 0;
         return {
           total: rows.length,
           created,
@@ -2182,6 +3463,11 @@ export async function bulkImport(
       .flatMap((rowNumbers) => [...rowNumbers])
       .filter((rowNumber) => !completedBacklinkRows.has(rowNumber));
     const allRowsCommitted = committedStockRows.size === rows.length;
+    if (dryRun && commitMode === "atomic" && liveVaultForBatch?.getAbstractFileByPath
+      && typeof liveVaultForBatch.renameIfRevision !== "function"
+      && created.some(entry => !liveVaultForBatch.getAbstractFileByPath?.(entry.path))) {
+      parsed.warnings.unshift("If this atomic import fails, new stock notes may remain in place and need manual recovery. This vault cannot safely move them during rollback.");
+    }
     const commitStatus = dryRun
       ? "preview"
       : allRowsCommitted && pendingBacklinkRows.length === 0 && errors.length === 0 && skipped.length === 0
@@ -2207,17 +3493,27 @@ export async function bulkImport(
       } } : {}),
     };
   } finally {
-    if (atomicContext) stockIndex.pendingFinal = undefined;
+    if (ownsBatchVerifiedStockIndex) batchVerifiedStockIndex?.dispose();
+  }
+  } finally {
+    if (atomicContext) {
+      stockIndex.pendingFinal = undefined;
+      stockIndex.pendingSources = undefined;
+    }
     atomicContext?.operationLease.release();
   }
 }
 
 /** Capture strong revisions and retain the verified bytes for this call's import planning. */
-export async function collectInventoryItemRevisions(app: unknown, stockIndex = new InventoryStockIndex((app as { metadataCache?: StockMetadataCache } | null)?.metadataCache)): Promise<Record<string, VaultRevision>> {
+export async function collectInventoryItemRevisions(
+  app: unknown,
+  stockIndex = new InventoryStockIndex((app as { metadataCache?: StockMetadataCache } | null)?.metadataCache),
+  stockCheckOptions?: InventoryStockCheckOptions,
+): Promise<Record<string, VaultRevision>> {
   const revisions: Record<string, VaultRevision> = {};
   const index = await refreshInventoryStockIndex((app as BulkImportVault)?.vault ?? {}, stockIndex);
   const blocked = index.unreadableNotes().filter(note => note.readFailure && !note.ordinary);
-  if (blocked.length) throw new Error(`Cannot verify stock revisions. ${describeSkippedStockNotes(blocked)}`);
+  if (blocked.length) throw new Error(`Cannot verify stock revisions. ${describeSkippedStockNotes(blocked, stockCheckOptions)}`);
   for (const [path, { source }] of index) {
     if (typeof source !== "string" || !rawFrontmatterDeclaresInventory(source)) continue;
     Object.defineProperty(revisions, path, { value: computeVaultRevision(source), enumerable: true, configurable: true, writable: true });
@@ -2225,9 +3521,18 @@ export async function collectInventoryItemRevisions(app: unknown, stockIndex = n
   return revisions;
 }
 
-type ImportConstructCache = Map<string, { file: unknown; stamp: string; references: ImportedPlasmidReference[] }>;
+type ImportConstructCache = Map<string, {
+  file: unknown;
+  stamp: string;
+  references: ImportedPlasmidReference[];
+  privacyCheck?: BulkImportOptions["redactPrivateOwners"];
+}>;
 
-export async function scanImportPlasmids(app: unknown, cache?: ImportConstructCache): Promise<ImportedPlasmidReference[]> {
+export async function scanImportPlasmids(
+  app: unknown,
+  cache?: ImportConstructCache,
+  privacyCheck?: BulkImportOptions["redactPrivateOwners"],
+): Promise<ImportedPlasmidReference[]> {
   const vault = (app as BulkImportVault)?.vault;
   if (!vault?.getMarkdownFiles) return [];
   const references: ImportedPlasmidReference[] = [];
@@ -2237,14 +3542,14 @@ export async function scanImportPlasmids(app: unknown, cache?: ImportConstructCa
     const stat = (file as { stat?: { ctime?: number; mtime?: number; size?: number } }).stat;
     const stamp = `${stat?.ctime}:${stat?.mtime}:${stat?.size}:${inventoryStockFileVersion(vault, path)}`;
     const previous = cache?.get(path);
-    if (previous && previous.file === file && typeof stat?.mtime === "number" && previous.stamp === stamp) {
+    if (previous && previous.privacyCheck === privacyCheck && previous.file === file && typeof stat?.mtime === "number" && previous.stamp === stamp) {
       references.push(...previous.references);
       continue;
     }
     const start = references.length;
     // Cache empty results too: stock notes and ordinary notes are most of a large vault.
     const remembered: ImportedPlasmidReference[] = [];
-    cache?.set(path, { file, stamp, references: remembered });
+    cache?.set(path, { file, stamp, references: remembered, privacyCheck });
     let source: string | null;
     try { source = await readInventoryVaultText(vault, file); }
     catch { cache?.delete(path); continue; }
@@ -2266,12 +3571,14 @@ export async function scanImportPlasmids(app: unknown, cache?: ImportConstructCa
       } catch { /* A malformed block cannot establish a link target. */ }
     }
     if (!blocks.length && !frontmatterIds.length) continue;
+    const restricted = privacyCheck?.(path, source);
     const aliases = fm.aliases ?? fm.alias;
     for (const value of blocks.length ? blocks : [undefined]) {
       const blockId = typeof value?.id === "string" && value.id.trim() ? value.id.trim() : undefined;
       const ids = [...new Set([...frontmatterIds, ...blockId ? [blockId] : []])];
       references.push({
         path, id: frontmatterIds[0] ?? blockId, name: value ? String(value.name) : undefined, valid: !!value,
+        ...(restricted ? { restricted: true } : {}),
         aliases: (Array.isArray(aliases) ? aliases : [aliases]).filter((alias): alias is string => typeof alias === "string"),
         claimedIds: ids, identityConflict: ids.length > 1,
         revision: computeVaultRevision(source),
@@ -2430,15 +3737,8 @@ async function applyAtomicImportedBacklinks(
       if (computeVaultRevision(source) !== plan.originalRevision) {
         throw new Error(`Plasmid backlink target changed during import: ${plan.path}.`);
       }
-      const removed = new Map<string, string>();
-      const desiredLinks = new Map<string, string>();
-      for (const stock of context.plans) {
-        const next = parseInventoryItemSource(stock.content, stock.path);
-        // Only ids recorded in this backlink plan belong to this operation.
-        if (!plan.itemIds.includes(next.id)) continue;
-        if (next.plasmidPath && resolveImportedPlasmidPath(next.plasmidPath, context.backlinkPlans.map(target => ({ path: target.path }))).path === plan.path) desiredLinks.set(next.id, next.path);
-        else removed.set(next.id, next.path);
-      }
+      const removed = context.removalsByPlasmidPath.get(plan.path) ?? new Map<string, string>();
+      const desiredLinks = context.desiredLinksByPlasmidPath.get(plan.path) ?? new Map<string, string>();
       const result = inventoryStockAddition(inventoryStockRemoval(source, plan.path, removed), plan.path, desiredLinks);
       if (computeVaultRevision(result.markdown) !== plan.afterRevision) {
         throw new Error(`Plasmid backlink plan changed during import: ${plan.path}.`);
@@ -2542,6 +3842,10 @@ async function prepareAtomicBulkImportContext(
     clearFieldsByRow?: Readonly<Record<number, readonly string[]>>;
     historyActor?: string;
     transactionsByRow?: Readonly<Record<number, InventoryTransaction>>;
+    customColumns?: readonly ResolvedCustomImportColumn[];
+    batchVerifiedStockIndex?: BatchVerifiedStockIndex;
+    existingLinkNames?: Map<string, Set<string>>;
+    stockCheckOptions?: ImportStockCheckOptions;
   },
   warnings: string[],
   generatedIds: ReadonlyMap<number, string>,
@@ -2552,17 +3856,28 @@ async function prepareAtomicBulkImportContext(
   if (!vault?.getAbstractFileByPath || typeof vault.create !== "function" || typeof vault.process !== "function") {
     throw new Error("Atomic inventory import requires vault get/create/process primitives for durable journaling.");
   }
-  const inventoryPaths = inventoryStockIdentityPaths(await refreshInventoryStockIndex(vault, stockIndex, undefined, false));
+  if (options.batchVerifiedStockIndex) {
+    await syncBatchVerifiedStockIndex(vault, stockIndex, options.batchVerifiedStockIndex);
+  } else {
+    await refreshInventoryStockIndex(vault, stockIndex, undefined, false);
+  }
+  const inventoryPaths = inventoryStockIdentityPaths(stockIndex);
+  const existingLinkNames = options.existingLinkNames ?? buildVaultLinkNameIndex(vault);
   const candidates: Array<{ rowNumber: number; item: InventoryItem; path: string; row: ImportRow }> = [];
   const plans: AtomicBulkImportPlan[] = [];
   const history: AtomicBulkImportContext["history"] = [];
   const snapshots: AtomicBulkImportContext["snapshots"] = [];
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
-  for (const row of rows) {
-    const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, options.overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    if (rowIndex > 0 && rowIndex % 250 === 0) await yieldToEventLoop();
+    const row = rows[rowIndex];
+    if (hasPrivateStockId(readCell(row, mapping.id) || generatedIds.get(row.rowNumber), stockIndex, options.stockCheckOptions)) {
+      throw new AtomicImportPreflightAbort(PRIVATE_STOCK_COLLISION, [{ rowNumber: row.rowNumber, reason: PRIVATE_STOCK_COLLISION }]);
+    }
+    const rowErrors = validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, options.overwrite), options.clearFieldsByRow?.[row.rowNumber], options.customColumns);
     if (rowErrors.length > 0) continue;
-    const item = rowToInventoryItem(row, mapping, options.now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, options.overwrite), options.clearFieldsByRow?.[row.rowNumber]);
+    const item = rowToInventoryItem(row, mapping, options.now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, options.overwrite), options.clearFieldsByRow?.[row.rowNumber], options.customColumns);
     if (!item) continue;
     if (item.plasmidPath) {
       const resolved = plasmidIndex.resolve(item.plasmidPath);
@@ -2577,11 +3892,15 @@ async function prepareAtomicBulkImportContext(
     const identityKey = normalizeInventoryIdentity(item.id);
     if (seenIds.has(identityKey)) continue;
     seenIds.add(identityKey);
-    const path = resolveInventoryImportPath(options.folder, item, inventoryPaths, vault, warnings, row.rowNumber, seenPaths);
+    const path = resolveInventoryImportPath(options.folder, item, inventoryPaths, vault, warnings, row.rowNumber, seenPaths, existingLinkNames);
     if (seenPaths.has(normalizeInventoryIdentity(path))) continue;
     seenPaths.add(normalizeInventoryIdentity(path));
+    addVaultLinkName(existingLinkNames, path);
     item.path = path;
     candidates.push({ rowNumber: row.rowNumber, item, path, row });
+  }
+  if (candidates.length !== rows.length) {
+    throw new AtomicImportPreflightAbort("The inventory changed during staging. Preview every row again before importing.");
   }
   if (candidates.length === 0) {
     throw new Error("Atomic inventory batch has no valid rows to journal.");
@@ -2614,18 +3933,25 @@ async function prepareAtomicBulkImportContext(
     const existing = vault.getAbstractFileByPath(candidate.path);
     if (!existing) { finalStocks.set(normalizeInventoryIdentity(candidate.path), candidate.item); continue; }
     const source = await readInventoryVaultText(vault, existing);
+    assertImportTargetVisible(candidate.path, source, options.stockCheckOptions);
     if (source === null) throw new Error(`Cannot read ${candidate.path}.`);
     const previous = parseInventoryItemSource(source, candidate.path);
+    const previousFm = options.customColumns?.length ? safeFrontmatterForCustom(source, candidate.path) : null;
+    const customPatch = buildOverwriteCustomPropertiesPatch(candidate.row, options.customColumns, options.clearFieldsByRow?.[candidate.rowNumber], previousFm);
     const prospective = mutateInventoryItemMarkdown(source, previous,
       inventoryImportMutationPatch(candidate.item, previous, candidate.row, mapping, options.clearFieldsByRow?.[candidate.rowNumber]),
-      { now: options.now, preservePlasmidLink: true }).item;
+      { now: options.now, preservePlasmidLink: true, ...(customPatch ? { customProperties: customPatch } : {}) }).item;
     finalStocks.set(normalizeInventoryIdentity(candidate.path), prospective);
     for (const key of inventoryStockWriteKeys(prospective)) stockWriteKeys.add(key);
     const old = previous.plasmidPath;
     const relationIntent = mapping.plasmidPath && (candidate.item.plasmidPath || prospective.plasmidPath !== old);
     if (!old || !relationIntent) continue;
     const resolved = plasmidIndex.resolve(old);
-    if (resolved.state !== "unique" || !resolved.path) throw new AtomicImportPreflightAbort(`Previous construct "${old}" needs review before relinking.`);
+    if (resolved.state !== "unique" || !resolved.path) throw new AtomicImportPreflightAbort(
+      options.stockCheckOptions?.redactPrivateOwners
+        ? "The previous construct needs review before relinking."
+        : `Previous construct "${old}" needs review before relinking.`,
+    );
     oldLinkPaths.add(resolved.path);
   }
   const heldTargetPaths = new Set([
@@ -2652,10 +3978,21 @@ async function prepareAtomicBulkImportContext(
     // Scan/parse the vault once under every candidate identity lease. A
     // per-row duplicate scan would be O(rows × vault notes) and make large atomic
     // imports spend most of their lock lifetime reparsing unchanged Markdown.
-    const identityIndex = inventoryStockIdentityPaths(await refreshInventoryStockIndex(vault, stockIndex));
+    if (options.batchVerifiedStockIndex) {
+      await syncBatchVerifiedStockIndex(vault, stockIndex, options.batchVerifiedStockIndex);
+    } else {
+      await refreshInventoryStockIndex(vault, stockIndex);
+    }
+    const identityIndex = inventoryStockIdentityPaths(stockIndex);
     let aggregatePreimageBytes = 0;
-    for (const candidate of candidates) {
+    let overwriteTargets = 0;
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      if (candidateIndex > 0 && candidateIndex % 250 === 0) await yieldToEventLoop();
+      const candidate = candidates[candidateIndex];
       const { item, path, rowNumber, row } = candidate;
+    if (hasPrivateStockId(item.id, stockIndex, options.stockCheckOptions)) {
+      throw new AtomicImportPreflightAbort(PRIVATE_STOCK_COLLISION, [{ rowNumber, reason: PRIVATE_STOCK_COLLISION }]);
+    }
     const existing = vault.getAbstractFileByPath(path);
     if (existing && isVaultFolderLike(existing)) {
       throw new Error(`Cannot overwrite folder at inventory note path: ${path}`);
@@ -2666,9 +4003,19 @@ async function prepareAtomicBulkImportContext(
         [{ rowNumber, reason: `id-collision: ${path} already exists` }],
       );
     }
-    const originalSource = existing ? await settledInventorySource(vault, path, await readInventoryVaultText(vault, existing)) : null;
+    const currentSource = existing ? await readInventoryVaultText(vault, existing) : null;
+    if (existing) assertImportTargetVisible(path, currentSource, options.stockCheckOptions);
+    const originalSource = await settledInventorySource(vault, path, currentSource);
     if (existing && originalSource === null) {
       throw new Error(`Cannot read existing atomic import target ${path}; refusing to journal an unverifiable pre-image.`);
+    }
+    if (originalSource !== null) {
+      overwriteTargets += 1;
+      if (overwriteTargets > MAX_ATOMIC_BULK_IMPORT_OVERWRITES) {
+        throw new AtomicImportPreflightAbort(
+          `Atomic inventory batch exceeds the ${MAX_ATOMIC_BULK_IMPORT_OVERWRITES}-overwrite pre-image limit; split overwritten updates into smaller batches.`,
+        );
+      }
     }
     const rawExpectedRevision = options.expectedRevisions?.[path] ?? options.expectedRevision;
     const expectedRevision = rawExpectedRevision === undefined
@@ -2723,13 +4070,32 @@ async function prepareAtomicBulkImportContext(
         }],
       );
     }
+    const createCustomProps = originalSource === null
+      ? buildCreateCustomProperties(row, options.customColumns)
+      : undefined;
+    const overwriteCustomPatch = originalSource !== null
+      ? buildOverwriteCustomPropertiesPatch(
+        row,
+        options.customColumns,
+        options.clearFieldsByRow?.[rowNumber],
+        options.customColumns?.length ? safeFrontmatterForCustom(originalSource, path) : null,
+      )
+      : undefined;
     const materializedContent = originalSource === null
-      ? buildInventoryItemMarkdown(item, { preservePlasmidLink: true })
+      ? buildInventoryItemMarkdown(item, {
+        preservePlasmidLink: true,
+        ...(createCustomProps ? { customProperties: createCustomProps } : {}),
+      })
       : mutateInventoryItemMarkdown(
         originalSource,
         currentItem as InventoryItem,
         inventoryImportMutationPatch(item, currentItem as InventoryItem, row, mapping, options.clearFieldsByRow?.[rowNumber]),
-        { expectedRevision: originalRevision as VaultRevision, now: item.updatedAt ?? options.now, preservePlasmidLink: true },
+        {
+          expectedRevision: originalRevision as VaultRevision,
+          now: item.updatedAt ?? options.now,
+          preservePlasmidLink: true,
+          ...(overwriteCustomPatch ? { customProperties: overwriteCustomPatch } : {}),
+        },
       ).markdown;
     const witness = operationId;
     const content = stampInventoryOperationWitness(materializedContent, witness);
@@ -2776,14 +4142,20 @@ async function prepareAtomicBulkImportContext(
       lockedFinalStocks.set(normalizeInventoryIdentity(plan.path), next);
     }
     stockIndex.pendingFinal = new Map([...lockedFinalStocks.values()].map(item => [item.path, item]));
-    // External adapters can preserve file stats. Verify possible stocks once more after the
-    // locked preimages; the final stock checks reread every candidate, including nonstocks.
-    for (const [path, entry] of stockIndex) if (entry.item || entry.unreadable) stockIndex.delete(path);
-    // A draft does not reserve a tube: recheck every final claim under the commit lease,
-    // before creating a journal or writing stock/history notes.
+    stockIndex.pendingSources = new Map(plans.map(plan => [plan.path, plan.originalSource]));
+    if (options.batchVerifiedStockIndex) {
+      await syncBatchVerifiedStockIndex(vault, stockIndex, options.batchVerifiedStockIndex);
+    } else {
+      // External adapters can preserve file stats. Verify possible stocks once more after the
+      // locked preimages; the final stock checks reread every candidate, including nonstocks.
+      for (const [path, entry] of stockIndex) if (entry.item || entry.unreadable) stockIndex.delete(path);
+      // A draft does not reserve a tube: recheck every final claim under the commit lease,
+      // before creating a journal or writing stock/history notes.
+      await refreshInventoryStockIndex(vault, stockIndex, undefined, true);
+    }
     for (const plan of plans) {
       const previous = plan.originalSource === null ? null : parseInventoryItemSource(plan.originalSource, plan.path);
-      try { await assertInventoryStockAvailable(vault, lockedFinalStocks.get(normalizeInventoryIdentity(plan.path))!, stockIndex, previous); }
+      try { assertInventoryStockClaimsAvailable(lockedFinalStocks.get(normalizeInventoryIdentity(plan.path))!, stockIndex, previous, options.stockCheckOptions); }
       catch (error) {
         const message = inventoryImportConflictMessage(error, lockedFinalStocks.get(normalizeInventoryIdentity(plan.path))?.location?.well);
         throw new AtomicImportPreflightAbort(message, [], [],
@@ -2816,6 +4188,7 @@ async function prepareAtomicBulkImportContext(
     const file = vault.getAbstractFileByPath(path);
     if (!file || isVaultFolderLike(file)) throw new AtomicImportPreflightAbort(`Plasmid backlink target is missing: ${path}.`);
     const originalSource = await readInventoryVaultText(vault, file);
+    assertImportTargetVisible(path, originalSource, options.stockCheckOptions);
     if (originalSource === null) throw new AtomicImportPreflightAbort(`Cannot read plasmid backlink target: ${path}.`);
     const originalRevision = computeVaultRevision(originalSource);
     if (options.expectedBacklinkRevisions && options.expectedBacklinkRevisions[path] !== originalRevision) {
@@ -2870,13 +4243,20 @@ async function prepareAtomicBulkImportContext(
     // while the operations namespace is prepared and thereby replace the
     // caller's expected revision with a later snapshot.
     await ensureVaultFolderLocked(vault, parentFolder(journalPath));
-    await vault.create(journalPath, buildInventoryOperationJournalMarkdown(journal));
+    const journalMarkdown = buildInventoryOperationJournalMarkdown(journal);
+    options.batchVerifiedStockIndex?.activeWritePaths.add(journalPath);
+    try {
+      const createdJournal = await vault.create(journalPath, journalMarkdown);
+      recordBatchOwnFileState(options.batchVerifiedStockIndex, journalPath, createdJournal, true);
+    } finally {
+      options.batchVerifiedStockIndex?.activeWritePaths.delete(journalPath);
+    }
     return {
       vault,
       operationId,
       journalPath,
       journal,
-      journalRevision: computeVaultRevision(buildInventoryOperationJournalMarkdown(journal)),
+      journalRevision: computeVaultRevision(journalMarkdown),
       operationLease,
       heldTargetPaths,
       heldIdentityKeys,
@@ -2888,11 +4268,14 @@ async function prepareAtomicBulkImportContext(
       identityIndex,
       plans,
       backlinkPlans,
+      desiredLinksByPlasmidPath: plannedLinks,
+      removalsByPlasmidPath: removals,
       history,
       snapshots,
     };
   } catch (error) {
     stockIndex.pendingFinal = undefined;
+    stockIndex.pendingSources = undefined;
     operationLease.release();
     throw error;
   }
@@ -3190,6 +4573,7 @@ async function preflightBulkImportRevisions(
   app: unknown,
   options: {
     folder: string;
+    stockCheckOptions?: ImportStockCheckOptions;
     now: number;
     csvLoadedAt: number | null;
     onConflict: "skip" | "overwrite" | "merge";
@@ -3197,6 +4581,7 @@ async function preflightBulkImportRevisions(
     expectedRevisions?: Readonly<Record<string, string>>;
     unknownKindsAsOther?: boolean;
     clearFieldsByRow?: Readonly<Record<number, readonly string[]>>;
+    customColumns?: readonly ResolvedCustomImportColumn[];
   },
   generatedIds: ReadonlyMap<number, string>,
   stockIndex: InventoryStockIndex,
@@ -3204,17 +4589,21 @@ async function preflightBulkImportRevisions(
   const vault = (app as BulkImportVault)?.vault;
   if (!vault?.getAbstractFileByPath) return;
   const inventoryPaths = inventoryStockIdentityPaths(await refreshInventoryStockIndex(vault, stockIndex, undefined, false));
+  const existingLinkNames = buildVaultLinkNameIndex(vault);
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
 
   for (const row of rows) {
-    if (validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, true), options.clearFieldsByRow?.[row.rowNumber]).length > 0) continue;
-    const item = rowToInventoryItem(row, mapping, options.now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, true), options.clearFieldsByRow?.[row.rowNumber]);
+    // The staging pass records the redacted collision. A missing revision
+    // must never identify a private owner before staging has a chance to run.
+    if (hasPrivateStockId(readCell(row, mapping.id) || generatedIds.get(row.rowNumber), stockIndex, options.stockCheckOptions)) continue;
+    if (validateRow(row, mapping, options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, true), options.clearFieldsByRow?.[row.rowNumber], options.customColumns).length > 0) continue;
+    const item = rowToInventoryItem(row, mapping, options.now, generatedIds.get(row.rowNumber), options.unknownKindsAsOther, retainedInventoryRow(row, mapping, stockIndex, true), options.clearFieldsByRow?.[row.rowNumber], options.customColumns);
     if (!item) continue;
     const identityKey = normalizeInventoryIdentity(item.id);
     if (seenIds.has(identityKey)) continue;
     seenIds.add(identityKey);
-    const path = resolveInventoryImportPath(options.folder, item, inventoryPaths, vault, [], row.rowNumber, seenPaths);
+    const path = resolveInventoryImportPath(options.folder, item, inventoryPaths, vault, [], row.rowNumber, seenPaths, existingLinkNames);
     const pathIdentity = normalizeInventoryIdentity(path);
     if (seenPaths.has(pathIdentity)) continue;
     seenPaths.add(pathIdentity);
@@ -3233,8 +4622,12 @@ async function preflightBulkImportRevisions(
 
     const rawExpected = options.expectedRevisions?.[path] ?? options.expectedRevision;
     const expected = rawExpected ? normalizeVaultRevision(rawExpected) : undefined;
+    const currentSource = expected || options.stockCheckOptions?.redactPrivateOwners
+      ? await readInventoryVaultText(vault, existing)
+      : null;
+    if (options.stockCheckOptions?.redactPrivateOwners
+      && (currentSource === null || options.stockCheckOptions.redactPrivateOwners(path, currentSource))) continue;
     if (!expected) throw new OperationRevisionRequiredError({ path });
-    const currentSource = await readInventoryVaultText(vault, existing);
     const currentRevision = currentSource == null ? null : computeVaultRevision(currentSource);
     if (currentRevision !== expected) {
       throw new OperationRevisionConflictError({ path }, expected, currentRevision);
@@ -3372,6 +4765,9 @@ interface UpsertConflictOpts {
   heldStockWriteKey?: boolean;
   heldStockWriteKeys?: ReadonlySet<string>;
   stockIndex?: InventoryStockIndex;
+  /** Large-batch O(1) stock-index state verified with a full byte scan before the loop. */
+  batchVerifiedStockIndex?: BatchVerifiedStockIndex;
+  stockCheckOptions?: ImportStockCheckOptions;
   /** Parent-folder keys owned by the enclosing atomic batch. */
   heldFolderPaths?: ReadonlySet<string>;
   /** Caller created/verified the parent under a short folder lease. */
@@ -3383,22 +4779,38 @@ interface UpsertConflictOpts {
   /** Immutable identity snapshot owned by an enclosing atomic batch. */
   identityIndex?: ReadonlyMap<string, readonly string[]>;
   mapping?: ImportColumnMapping;
+  customColumns?: readonly ResolvedCustomImportColumn[];
+  createCustomProperties?: Readonly<Record<string, InventoryCustomPropertyValue>>;
   row?: ImportRow;
   approvedClearFields?: readonly string[];
   construct?: ImportedPlasmidReference;
   constructCache?: ImportConstructCache;
+  plasmidIndex?: ReturnType<typeof indexImportedPlasmidReferences>;
 }
 
 /** Re-read a reviewed construct at the write boundary; no filename fallback after review. */
-async function assertImportConstructCurrent(vault: NonNullable<BulkImportVault["vault"]>, construct?: ImportedPlasmidReference, cache?: ImportConstructCache): Promise<void> {
+async function assertImportConstructCurrent(
+  vault: NonNullable<BulkImportVault["vault"]>,
+  options: UpsertConflictOpts,
+): Promise<void> {
+  const { construct, constructCache, plasmidIndex, batchVerifiedStockIndex: batchState, stockIndex, stockCheckOptions } = options;
   if (!construct) return;
   const file = vault.getAbstractFileByPath?.(construct.path);
   const source = file ? await readInventoryVaultText(vault, file) : null;
+  assertImportTargetVisible(construct.path, source, stockCheckOptions);
   if (source === null || !construct.revision || computeVaultRevision(source) !== construct.revision) {
     throw new Error(`Construct ${construct.path} changed after preview; preview the CSV again before importing.`);
   }
-  const resolved = resolveImportedPlasmidPath(construct.path, await scanImportPlasmids({ vault }, cache));
+  if (batchState && stockIndex && plasmidIndex) {
+    await syncBatchVerifiedStockIndex(vault, stockIndex, batchState);
+    if (!batchState.constructDirty) {
+      const fastResolved = plasmidIndex.resolve(construct.path);
+      if (fastResolved.state === "unique") return;
+    }
+  }
+  const resolved = resolveImportedPlasmidPath(construct.path, await scanImportPlasmids({ vault }, constructCache, stockCheckOptions?.redactPrivateOwners));
   if (resolved.state !== "unique") throw new Error(resolved.message ?? `Construct ${construct.path} changed identity; preview the CSV again before importing.`);
+  if (batchState) batchState.constructDirty = false;
 }
 
 async function upsertInventoryNote(
@@ -3443,11 +4855,19 @@ async function upsertInventoryNote(
       && mtime > conflictOpts.csvLoadedAt && conflictOpts.onConflict !== "overwrite";
     if (existing && overwrite && !editedSinceLoad && !isVaultFolderLike(existing) && typeof vault.process === "function") {
       const source = await readInventoryVaultText(vault, existing);
+      assertImportTargetVisible(cleanPath, source, conflictOpts.stockCheckOptions);
       if (source === null) throw new Error(`Cannot read ${cleanPath}.`);
       const current = parseInventoryItemSource(source, cleanPath);
       const patch = conflictOpts.mapping && conflictOpts.row
         ? inventoryImportMutationPatch(desiredItem, current, conflictOpts.row, conflictOpts.mapping, conflictOpts.approvedClearFields) : {};
-      intended = mutateInventoryItemMarkdown(source, current, patch, { now: conflictOpts.writeNow, preservePlasmidLink: true }).item;
+      const customPatch = conflictOpts.row && conflictOpts.customColumns?.length
+        ? buildOverwriteCustomPropertiesPatch(conflictOpts.row, conflictOpts.customColumns, conflictOpts.approvedClearFields, safeFrontmatterForCustom(source, cleanPath))
+        : undefined;
+      intended = mutateInventoryItemMarkdown(source, current, patch, {
+        now: conflictOpts.writeNow,
+        preservePlasmidLink: true,
+        ...(customPatch ? { customProperties: customPatch } : {}),
+      }).item;
     }
     lockKeys.push(...inventoryStockWriteKeys(intended));
   }
@@ -3503,6 +4923,8 @@ async function upsertInventoryNote(
       let racedCsvBaseline = false;
       let ownershipRevision: VaultRevision | undefined;
       let originalSource: string | undefined;
+      let processedWrittenItem: InventoryItem | null = null;
+      let processedOutput: string | undefined;
       if (typeof vault.process === "function") {
         if (desiredItem && !conflictOpts.identityIndex && !conflictOpts.stockIndex) {
           await assertInventoryTargetIdentity(vault, cleanPath, desiredItem);
@@ -3510,7 +4932,9 @@ async function upsertInventoryNote(
           assertInventoryIdentityIndex(conflictOpts.identityIndex, cleanPath, desiredItem);
         }
         if (desiredItem) {
-          const latest = await settledInventorySource(vault, cleanPath, await readInventoryVaultText(vault, existing));
+          const source = await readInventoryVaultText(vault, existing);
+          assertImportTargetVisible(cleanPath, source, conflictOpts.stockCheckOptions);
+          const latest = await settledInventorySource(vault, cleanPath, source);
           if (latest === null) throw new Error(`Cannot read ${cleanPath}.`);
           const current = parseInventoryItemSource(latest, cleanPath);
           if (normalizeInventoryIdentity(current.id) !== normalizeInventoryIdentity(desiredItem.id)) {
@@ -3518,60 +4942,102 @@ async function upsertInventoryNote(
           }
           const patch = conflictOpts.mapping && conflictOpts.row
             ? inventoryImportMutationPatch(desiredItem, current, conflictOpts.row, conflictOpts.mapping, conflictOpts.approvedClearFields) : {};
-          const prospective = mutateInventoryItemMarkdown(latest, current, patch, { now: conflictOpts.writeNow, preservePlasmidLink: true });
+          const customPatch = conflictOpts.row && conflictOpts.customColumns?.length
+            ? buildOverwriteCustomPropertiesPatch(conflictOpts.row, conflictOpts.customColumns, conflictOpts.approvedClearFields, safeFrontmatterForCustom(latest, cleanPath))
+            : undefined;
+          const prospective = mutateInventoryItemMarkdown(latest, current, patch, {
+            now: conflictOpts.writeNow,
+            preservePlasmidLink: true,
+            ...(customPatch ? { customProperties: customPatch } : {}),
+          });
           if (inventoryStockWriteKeys(prospective.item).some(key => !heldStockKeys.has(key))) {
             throw new Error(`Stock ownership changed while waiting to save ${cleanPath}; review and retry.`);
           }
           ownershipRevision = computeVaultRevision(latest);
-          await assertInventoryStockAvailable(vault, prospective.item, conflictOpts.stockIndex, current);
-          await prepareInventoryStockOwnership(vault, [prospective.item], true);
+          if (conflictOpts.batchVerifiedStockIndex && conflictOpts.stockIndex) {
+            await syncBatchVerifiedStockIndex(vault, conflictOpts.stockIndex, conflictOpts.batchVerifiedStockIndex, prospective.item, current);
+            assertInventoryStockClaimsAvailable(prospective.item, conflictOpts.stockIndex, current, conflictOpts.stockCheckOptions);
+            if (!conflictOpts.batchVerifiedStockIndex.ownershipPrepared) {
+              await prepareInventoryStockOwnership(vault, [prospective.item], true);
+            }
+          } else {
+            await assertInventoryStockAvailable(vault, prospective.item, conflictOpts.stockIndex, current, conflictOpts.stockCheckOptions);
+            await prepareInventoryStockOwnership(vault, [prospective.item], true);
+          }
         }
         // Vault.process() supplies the latest source and commits the callback
         // result atomically.  Keep the revision check inside that callback so
         // an external edit between a separate read and modify cannot be
         // silently overwritten.  The path lease still serializes in-process
         // inventory writers.
-        await assertImportConstructCurrent(vault, conflictOpts.construct, conflictOpts.constructCache);
-        await vault.process(existing, (currentSource) => {
-          originalSource = currentSource;
-          conflictOpts.captureExistingSource?.(currentSource);
-          const currentRevision = computeVaultRevision(currentSource);
-          if (expected && currentRevision !== expected) {
-            throw new OperationRevisionConflictError({ path: cleanPath }, expected, currentRevision);
-          }
-          if (csvBaselineRevision && currentRevision !== csvBaselineRevision) {
-            // Return the latest bytes unchanged so Vault.process() commits no
-            // destructive write; the result below is surfaced as a regular
-            // conflict-skipped row for both default and explicit-overwrite
-            // callers. They can retry from the newly observed revision.
-            racedCsvBaseline = true;
-            afterRevision = currentRevision;
-            return currentSource;
-          }
-          if (ownershipRevision && currentRevision !== ownershipRevision) {
-            throw new OperationRevisionConflictError({ path: cleanPath }, ownershipRevision, currentRevision);
-          }
-          const currentItem = desiredItem ? parseInventoryItemSource(currentSource, cleanPath) : null;
-          if (desiredItem && currentItem
-            && normalizeInventoryIdentity(currentItem.id) !== normalizeInventoryIdentity(desiredItem.id)) {
-            throw new Error(`Inventory target ${cleanPath} owns stable id ${currentItem.id}, not ${desiredItem.id}.`);
-          }
-          let output = !desiredItem || !currentItem
-            ? content
-            : mutateInventoryItemMarkdown(
-              currentSource,
-              currentItem,
-              conflictOpts.mapping && conflictOpts.row
-                ? inventoryImportMutationPatch(desiredItem, currentItem, conflictOpts.row, conflictOpts.mapping, conflictOpts.approvedClearFields)
-                : {},
-              { expectedRevision: currentRevision, now: conflictOpts.writeNow ?? desiredItem.updatedAt ?? Date.now(), preservePlasmidLink: true },
-              ).markdown;
-          if (conflictOpts.operationWitness) {
-            output = stampInventoryOperationWitness(output, conflictOpts.operationWitness);
-          }
-          afterRevision = computeVaultRevision(output);
-          return output;
-        });
+        await assertImportConstructCurrent(vault, conflictOpts);
+        conflictOpts.batchVerifiedStockIndex?.activeWritePaths.add(cleanPath);
+        try {
+          await vault.process(existing, (currentSource) => {
+            assertImportTargetVisible(cleanPath, currentSource, conflictOpts.stockCheckOptions);
+            originalSource = currentSource;
+            conflictOpts.captureExistingSource?.(currentSource);
+            const currentRevision = computeVaultRevision(currentSource);
+            if (expected && currentRevision !== expected) {
+              throw new OperationRevisionConflictError({ path: cleanPath }, expected, currentRevision);
+            }
+            if (csvBaselineRevision && currentRevision !== csvBaselineRevision) {
+              // Return the latest bytes unchanged so Vault.process() commits no
+              // destructive write; the result below is surfaced as a regular
+              // conflict-skipped row for both default and explicit-overwrite
+              // callers. They can retry from the newly observed revision.
+              racedCsvBaseline = true;
+              afterRevision = currentRevision;
+              return currentSource;
+            }
+            if (ownershipRevision && currentRevision !== ownershipRevision) {
+              throw new OperationRevisionConflictError({ path: cleanPath }, ownershipRevision, currentRevision);
+            }
+            const currentItem = desiredItem ? parseInventoryItemSource(currentSource, cleanPath) : null;
+            if (desiredItem && currentItem
+              && normalizeInventoryIdentity(currentItem.id) !== normalizeInventoryIdentity(desiredItem.id)) {
+              throw new Error(`Inventory target ${cleanPath} owns stable id ${currentItem.id}, not ${desiredItem.id}.`);
+            }
+            const currentCustomPatch = desiredItem && currentItem && conflictOpts.row && conflictOpts.customColumns?.length
+              ? buildOverwriteCustomPropertiesPatch(
+                conflictOpts.row,
+                conflictOpts.customColumns,
+                conflictOpts.approvedClearFields,
+                safeFrontmatterForCustom(currentSource, cleanPath),
+              )
+              : undefined;
+            let writtenItem: InventoryItem | null = null;
+            let output: string;
+            if (!desiredItem || !currentItem) {
+              output = content;
+            } else {
+              const mutated = mutateInventoryItemMarkdown(
+                currentSource,
+                currentItem,
+                conflictOpts.mapping && conflictOpts.row
+                  ? inventoryImportMutationPatch(desiredItem, currentItem, conflictOpts.row, conflictOpts.mapping, conflictOpts.approvedClearFields)
+                  : {},
+                {
+                  expectedRevision: currentRevision,
+                  now: conflictOpts.writeNow ?? desiredItem.updatedAt ?? Date.now(),
+                  preservePlasmidLink: true,
+                  ...(currentCustomPatch ? { customProperties: currentCustomPatch } : {}),
+                },
+              );
+              output = mutated.markdown;
+              writtenItem = mutated.item;
+            }
+            if (conflictOpts.operationWitness) {
+              output = stampInventoryOperationWitness(output, conflictOpts.operationWitness);
+            }
+            afterRevision = computeVaultRevision(output);
+            processedWrittenItem = writtenItem;
+            processedOutput = output;
+            return output;
+          });
+        } finally {
+          conflictOpts.batchVerifiedStockIndex?.activeWritePaths.delete(cleanPath);
+        }
       } else {
         // A separate read followed by modify() cannot protect the complete
         // source from an external writer in the gap before the write.  The
@@ -3580,7 +5046,7 @@ async function upsertInventoryNote(
         throw new Error(`Cannot safely overwrite ${cleanPath}: this vault does not support safe note updates.`);
       }
       try {
-        await assertImportConstructCurrent(vault, conflictOpts.construct, conflictOpts.constructCache);
+        await assertImportConstructCurrent(vault, conflictOpts);
       } catch (error) {
         if (originalSource !== undefined && afterRevision && vault.process) {
           await vault.process(existing, source => {
@@ -3594,7 +5060,29 @@ async function upsertInventoryNote(
       if (racedCsvBaseline) {
         return { action: "conflict-skipped", fileMtime: fileMtime ?? 0, afterRevision, createdFolders };
       }
-      invalidateInventoryStockIndex(vault, cleanPath);
+      if (conflictOpts.batchVerifiedStockIndex) {
+        conflictOpts.batchVerifiedStockIndex.inManualInvalidation = true;
+        conflictOpts.batchVerifiedStockIndex.activeWritePaths.add(cleanPath);
+        try {
+          invalidateInventoryStockIndex(vault, cleanPath);
+        } finally {
+          conflictOpts.batchVerifiedStockIndex.activeWritePaths.delete(cleanPath);
+          conflictOpts.batchVerifiedStockIndex.inManualInvalidation = false;
+        }
+      } else {
+        invalidateInventoryStockIndex(vault, cleanPath);
+      }
+      if (processedWrittenItem && conflictOpts.batchVerifiedStockIndex && conflictOpts.stockIndex) {
+        const stat = (existing as { stat?: { mtime?: number; size?: number } })?.stat;
+        conflictOpts.stockIndex.set(cleanPath, {
+          file: existing as { path: string; stat?: { ctime?: number; mtime?: number; size?: number } },
+          stamp: `${stat?.mtime}:${stat?.size}`,
+          version: inventoryStockFileVersion(vault, cleanPath),
+          item: processedWrittenItem,
+          source: processedOutput ?? content,
+        });
+        recordBatchOwnFileState(conflictOpts.batchVerifiedStockIndex, cleanPath, existing, false);
+      }
       return (
         conflictOpts.csvLoadedAt !== null
         && fileMtime !== null
@@ -3624,13 +5112,28 @@ async function upsertInventoryNote(
       await assertInventoryTargetIdentity(vault, cleanPath, desiredItem, true);
     }
     if (desiredItem) {
-      await assertInventoryStockAvailable(vault, desiredItem, conflictOpts.stockIndex);
-      await prepareInventoryStockOwnership(vault, [desiredItem], true);
+      if (conflictOpts.batchVerifiedStockIndex && conflictOpts.stockIndex) {
+        await syncBatchVerifiedStockIndex(vault, conflictOpts.stockIndex, conflictOpts.batchVerifiedStockIndex, desiredItem);
+        assertInventoryStockClaimsAvailable(desiredItem, conflictOpts.stockIndex, undefined, conflictOpts.stockCheckOptions);
+        if (!conflictOpts.batchVerifiedStockIndex.ownershipPrepared) {
+          await prepareInventoryStockOwnership(vault, [desiredItem], true);
+        }
+      } else {
+        await assertInventoryStockAvailable(vault, desiredItem, conflictOpts.stockIndex, undefined, conflictOpts.stockCheckOptions);
+        await prepareInventoryStockOwnership(vault, [desiredItem], true);
+      }
+      assertInventoryWriteReadback(content, desiredItem, conflictOpts.createCustomProperties);
     }
-    await assertImportConstructCurrent(vault, conflictOpts.construct, conflictOpts.constructCache);
-    await vault.create(cleanPath, content);
+    await assertImportConstructCurrent(vault, conflictOpts);
+    let createdFile: unknown;
+    conflictOpts.batchVerifiedStockIndex?.activeWritePaths.add(cleanPath);
     try {
-      await assertImportConstructCurrent(vault, conflictOpts.construct, conflictOpts.constructCache);
+      createdFile = await vault.create(cleanPath, content);
+    } finally {
+      conflictOpts.batchVerifiedStockIndex?.activeWritePaths.delete(cleanPath);
+    }
+    try {
+      await assertImportConstructCurrent(vault, conflictOpts);
     } catch (error) {
       // An external replacement can land inside create(). Remove only our exact new bytes.
       const created = vault.getAbstractFileByPath?.(cleanPath);
@@ -3640,7 +5143,30 @@ async function upsertInventoryNote(
       invalidateInventoryStockIndex(vault, cleanPath);
       throw error;
     }
-    invalidateInventoryStockIndex(vault, cleanPath);
+    if (conflictOpts.batchVerifiedStockIndex) {
+      conflictOpts.batchVerifiedStockIndex.inManualInvalidation = true;
+      conflictOpts.batchVerifiedStockIndex.activeWritePaths.add(cleanPath);
+      try {
+        invalidateInventoryStockIndex(vault, cleanPath);
+      } finally {
+        conflictOpts.batchVerifiedStockIndex.activeWritePaths.delete(cleanPath);
+        conflictOpts.batchVerifiedStockIndex.inManualInvalidation = false;
+      }
+    } else {
+      invalidateInventoryStockIndex(vault, cleanPath);
+    }
+    if (desiredItem && conflictOpts.batchVerifiedStockIndex && conflictOpts.stockIndex) {
+      const liveCreated = (createdFile && typeof createdFile === "object" ? createdFile : vault.getAbstractFileByPath?.(cleanPath)) as { path: string; stat?: { ctime?: number; mtime?: number; size?: number } } | undefined;
+      const stat = liveCreated?.stat;
+      conflictOpts.stockIndex.set(cleanPath, {
+        file: liveCreated ?? { path: cleanPath },
+        stamp: `${stat?.mtime}:${stat?.size}`,
+        version: inventoryStockFileVersion(vault, cleanPath),
+        item: desiredItem,
+        source: content,
+      });
+      recordBatchOwnFileState(conflictOpts.batchVerifiedStockIndex, cleanPath, liveCreated, true);
+    }
     return { action: "created", afterRevision: computeVaultRevision(content), createdFolders };
   } finally {
     lease.release();
@@ -3665,6 +5191,14 @@ function assertInventoryIdentityIndex(
 /** Parse a current note just far enough to feed the canonical mutation helper. */
 function parseInventoryItemSource(source: string, path: string): InventoryItem {
   return parseInventoryItemMarkdown(source, path);
+}
+
+function safeFrontmatterForCustom(source: string, path: string): Record<string, unknown> | null {
+  try {
+    return parseInventoryFrontmatterMarkdown(source, path);
+  } catch {
+    return null;
+  }
 }
 
 function inventoryImportMutationPatch(
@@ -3936,6 +5470,7 @@ export function resolveInventoryImportPath(
   warnings: string[],
   rowNumber: number,
   reservedPaths: ReadonlySet<string> = new Set(),
+  existingLinkNames?: ReadonlyMap<string, ReadonlySet<string>>,
 ): string {
   const existing = paths.get(normalizeInventoryIdentity(item.id)) ?? [];
   if (existing.length === 1) return existing[0];
@@ -3944,9 +5479,12 @@ export function resolveInventoryImportPath(
   // The fallback is for older bridge shims without a file listing.
   if (!vault?.getMarkdownFiles && vault?.getAbstractFileByPath?.(legacy)) return legacy;
   const named = canonicalInventoryItemPath(folder, item.id, warnings, rowNumber, item.name);
+  const hasOtherLinkName = existingLinkNames !== undefined
+    ? hasIndexedOtherLinkName(existingLinkNames, named)
+    : vaultHasOtherNoteWithLinkName(vault, named);
   if (!vault?.getAbstractFileByPath?.(named)
     && !reservedPaths.has(normalizeInventoryIdentity(named))
-    && !vaultHasOtherNoteWithLinkName(vault, named)) return named;
+    && !hasOtherLinkName) return named;
   const stem = named.replace(/\.md$/i, "");
   const suffix = truncateInventoryFileName(canonicalInventoryFileName(item.id), 30);
   let candidate = `${stem} — ${suffix}.md`;
@@ -3954,6 +5492,47 @@ export function resolveInventoryImportPath(
     candidate = `${stem} — ${suffix}-${number}.md`;
   }
   return candidate;
+}
+
+/** Pre-index existing vault note basenames once per batch for O(1) link-name collision checks. */
+export function buildVaultLinkNameIndex(
+  vault: { getMarkdownFiles?: () => ReadonlyArray<unknown> } | undefined,
+): Map<string, Set<string>> | undefined {
+  const files = vault?.getMarkdownFiles?.();
+  if (!files) return undefined;
+  const map = new Map<string, Set<string>>();
+  for (const file of files) {
+    const path = file && typeof file === "object" ? (file as { path?: unknown }).path : undefined;
+    if (typeof path !== "string") continue;
+    addVaultLinkName(map, path);
+  }
+  return map;
+}
+
+/** Record a newly created or reserved note path into a pre-built vault link-name index. */
+export function addVaultLinkName(map: Map<string, Set<string>> | undefined, path: string): void {
+  if (!map) return;
+  const key = inventoryLinkNameKey(path);
+  const lower = path.toLowerCase();
+  let bucket = map.get(key);
+  if (!bucket) {
+    bucket = new Set<string>();
+    map.set(key, bucket);
+  }
+  bucket.add(lower);
+}
+
+function hasIndexedOtherLinkName(
+  existingLinkNames: ReadonlyMap<string, ReadonlySet<string>>,
+  candidatePath: string,
+): boolean {
+  const bucket = existingLinkNames.get(inventoryLinkNameKey(candidatePath));
+  if (!bucket || bucket.size === 0) return false;
+  const own = candidatePath.toLowerCase();
+  for (const path of bucket) {
+    if (path !== own) return true;
+  }
+  return false;
 }
 
 /**

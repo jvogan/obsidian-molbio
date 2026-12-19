@@ -2,15 +2,15 @@
 import { isAgentLedgerPath } from "./agent-write-ledger.ts";
 
 /**
- * A refusal an agent can act on: the input is wrong (422), clashes with
- * the vault's current state (409), or the agent ledger cannot record the
- * write (503). The message says what to change.
+ * A refusal an agent can act on: the target does not exist (404), the input is
+ * wrong (422), clashes with the vault's current state (409), or the agent
+ * ledger cannot record the write (503). The message says what to change.
  */
 export class OperationRefusalError extends Error {
-  readonly status: 409 | 422 | 503;
+  readonly status: 404 | 409 | 422 | 503;
   readonly code: string;
 
-  constructor(status: 409 | 422 | 503, code: string, message: string) {
+  constructor(status: 404 | 409 | 422 | 503, code: string, message: string) {
     super(message);
     this.name = "OperationRefusalError";
     this.status = status;

@@ -7,6 +7,44 @@ const MAX_SHEET_CELLS = 150_000;
 const MAX_SHEET_COLUMNS = 256;
 const MAX_SHEET_ROWS = 10_000;
 
+/** Optional explicit size and cell budgets for high-volume tabular imports. */
+export interface TabularImportBudget {
+  readonly maxBytes?: number;
+  readonly maxXmlBytes?: number;
+  readonly maxRows?: number;
+  readonly maxCells?: number;
+}
+
+interface ResolvedTabularBudget {
+  readonly maxBytes: number;
+  readonly maxXmlBytes: number;
+  readonly maxRows: number;
+  readonly maxCells: number;
+}
+
+function positiveBudget(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function resolveTabularBudget(options?: TabularImportBudget): ResolvedTabularBudget {
+  const maxBytes = positiveBudget(options?.maxBytes, MAX_TABULAR_FILE_BYTES);
+  const maxRows = positiveBudget(options?.maxRows, MAX_SHEET_ROWS);
+  const maxCells = positiveBudget(options?.maxCells, MAX_SHEET_CELLS);
+  const expanded = options?.maxBytes !== undefined || options?.maxRows !== undefined || options?.maxCells !== undefined;
+  const defaultXmlBytes = expanded
+    ? Math.max(MAX_XML_BYTES, maxBytes * 2, Math.min(64 * 1024 * 1024, maxCells * 64))
+    : MAX_XML_BYTES;
+  const maxXmlBytes = positiveBudget(options?.maxXmlBytes, defaultXmlBytes);
+  return { maxBytes, maxXmlBytes, maxRows, maxCells };
+}
+
+function formatByteLimitMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+}
+
 export interface WorksheetCellError {
   /** Zero-based column in this view. The address always identifies the original Excel cell. */
   column: number;
@@ -66,19 +104,20 @@ export type TabularFile =
   | { kind: "text"; text: string; encodingNotice?: string }
   | { kind: "workbook"; workbook: TabularWorkbook };
 
-export async function readTabularFile(file: File): Promise<TabularFile> {
-  if (file.size > MAX_TABULAR_FILE_BYTES) throw new Error("Table file exceeds 8 MB. Split it into smaller files.");
+export async function readTabularFile(file: File, options?: TabularImportBudget): Promise<TabularFile> {
+  const budget = resolveTabularBudget(options);
+  if (file.size > budget.maxBytes) throw new Error(`Table file exceeds ${formatByteLimitMb(budget.maxBytes)}. Split it into smaller files.`);
   const extension = /\.([^.]+)$/.exec(file.name)?.[1].toLowerCase();
   if (extension && !["csv", "tsv", "txt", "xlsx"].includes(extension)) {
     throw new Error("Choose a CSV, TSV, TXT or XLSX file. Save other spreadsheet formats as XLSX or CSV first.");
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (!bytes.length) throw new Error("The file is empty.");
-  if (bytes.length > MAX_TABULAR_FILE_BYTES) throw new Error("Table file exceeds 8 MB. Split it into smaller files.");
+  if (bytes.length > budget.maxBytes) throw new Error(`Table file exceeds ${formatByteLimitMb(budget.maxBytes)}. Split it into smaller files.`);
   const signature = bytes.length >= 4 ? new DataView(bytes.buffer).getUint32(0, true) : 0;
   if (signature === 0xe011cfd0) throw new Error("Save legacy or encrypted Excel files as an unencrypted XLSX or CSV first.");
   if (signature === 0x04034b50 || signature === 0x06054b50 || extension === "xlsx") {
-    return { kind: "workbook", workbook: await openXlsxWorkbook(bytes) };
+    return { kind: "workbook", workbook: await openXlsxWorkbook(bytes, options) };
   }
   const table = decodeTableText(bytes);
   if (!table.text.trim()) throw new Error("The file has no table data.");
@@ -111,15 +150,26 @@ function decodeTableText(bytes: Uint8Array): { text: string; encodingNotice?: st
 }
 
 /** Use quoted CSV so separators, tabs and embedded line breaks survive preview and commit. */
-export function worksheetToCsv(sheet: TabularWorksheet, headerRow = sheet.rows[0]?.rowNumber, includeHiddenRows = true): string {
-  return worksheetToCsvWithRows(sheet, headerRow, includeHiddenRows).text;
+export function worksheetToCsv(
+  sheet: TabularWorksheet,
+  headerRow = sheet.rows[0]?.rowNumber,
+  includeHiddenRows = true,
+  options?: Pick<TabularImportBudget, "maxBytes">,
+): string {
+  return worksheetToCsvWithRows(sheet, headerRow, includeHiddenRows, options).text;
 }
 
-export function worksheetToCsvWithRows(sheet: TabularWorksheet, headerRow = sheet.rows[0]?.rowNumber, includeHiddenRows = true): {
+export function worksheetToCsvWithRows(
+  sheet: TabularWorksheet,
+  headerRow = sheet.rows[0]?.rowNumber,
+  includeHiddenRows = true,
+  options?: Pick<TabularImportBudget, "maxBytes">,
+): {
   text: string;
   worksheetRows: ReadonlyMap<number, number>;
   cellErrors: Record<number, readonly WorksheetCellError[]>;
 } {
+  const maxBytes = positiveBudget(options?.maxBytes, MAX_TABULAR_FILE_BYTES);
   const worksheetRows = new Map<number, number>();
   const cellErrors: Record<number, readonly WorksheetCellError[]> = {};
   if (headerRow === undefined) return { text: "", worksheetRows, cellErrors };
@@ -136,12 +186,14 @@ export function worksheetToCsvWithRows(sheet: TabularWorksheet, headerRow = shee
     for (let index = 0; index < Math.max(width, cells.length); index++) {
       const cell = cells[index] ?? "";
       length += cell.length + 3;
-      if (length > MAX_TABULAR_FILE_BYTES) throw new Error("Worksheet values exceed 8 MB. Split the sheet before importing.");
+      if (length > maxBytes) throw new Error(`Worksheet values exceed ${formatByteLimitMb(maxBytes)}. Split the sheet before importing.`);
       const escaped = cell.replace(/"/g, '""');
       length += escaped.length - cell.length;
-      if (length > MAX_TABULAR_FILE_BYTES) throw new Error("Worksheet values exceed 8 MB. Split the sheet before importing.");
+      if (length > maxBytes) throw new Error(`Worksheet values exceed ${formatByteLimitMb(maxBytes)}. Split the sheet before importing.`);
       columns.push(`"${escaped}"`);
-      for (const _ of cell.matchAll(/\r\n|[\r\n]/g)) csvRow++;
+      if (cell.includes("\n") || cell.includes("\r")) {
+        for (const _ of cell.matchAll(/\r\n|[\r\n]/g)) csvRow++;
+      }
     }
     csvRow++;
     return columns.join(",");
@@ -170,7 +222,7 @@ function zipChecksum(bytes: Uint8Array): number {
   return (value ^ 0xffffffff) >>> 0;
 }
 
-function openXlsxPackage(bytes: Uint8Array): (path: string) => Promise<Document> {
+function openXlsxPackage(bytes: Uint8Array, maxXmlBytes = MAX_XML_BYTES): (path: string) => Promise<Document> {
   const malformed = () => new Error("Cannot read this XLSX file. Check that it opens in Excel and save a fresh copy.");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u16 = (at: number) => view.getUint16(at, true);
@@ -208,7 +260,7 @@ function openXlsxPackage(bytes: Uint8Array): (path: string) => Promise<Document>
     if (!part) throw malformed();
     const { offset, compressedSize, size, method, flags, checksum } = part;
     if (flags & 0x2041) throw new Error("Save an unencrypted XLSX or CSV before importing.");
-    if (size > MAX_XML_BYTES) throw new Error("A workbook part exceeds 8 MB unpacked. Split the workbook into smaller sheets or files.");
+    if (size > maxXmlBytes) throw new Error(`A workbook part exceeds ${formatByteLimitMb(maxXmlBytes)} unpacked. Split the workbook into smaller sheets or files.`);
     if (offset + 30 > directory || u32(offset) !== 0x04034b50 || u16(offset + 6) !== flags || u16(offset + 8) !== method) throw malformed();
     if (!(flags & 8) && (u32(offset + 14) !== checksum || u32(offset + 18) !== compressedSize || u32(offset + 22) !== size)) throw malformed();
     const nameEnd = offset + 30 + u16(offset + 26);
@@ -300,9 +352,10 @@ function relationships(doc: Document, source: string) {
   });
 }
 
-export async function openXlsxWorkbook(bytes: Uint8Array): Promise<TabularWorkbook> {
-  if (bytes.length > MAX_TABULAR_FILE_BYTES) throw new Error("XLSX file exceeds 8 MB. Split it into smaller files.");
-  const load = openXlsxPackage(bytes);
+export async function openXlsxWorkbook(bytes: Uint8Array, options?: TabularImportBudget): Promise<TabularWorkbook> {
+  const budget = resolveTabularBudget(options);
+  if (bytes.length > budget.maxBytes) throw new Error(`XLSX file exceeds ${formatByteLimitMb(budget.maxBytes)}. Split it into smaller files.`);
+  const load = openXlsxPackage(bytes, budget.maxXmlBytes);
   const workbookLink = relationships(await load("_rels/.rels"), "").find(link => link.type === "officeDocument");
   if (!workbookLink) throw new Error("This archive does not contain an Excel workbook.");
   const workbookPath = resolvePart("", workbookLink.target);
@@ -343,7 +396,7 @@ export async function openXlsxWorkbook(bytes: Uint8Array): Promise<TabularWorkbo
       common ??= Promise.all([relatedPart("sharedStrings"), relatedPart("styles")])
         .then(([shared, styles]) => parseWorksheetFormats(shared, styles));
       const [doc, formats] = await Promise.all([load(part.path), common]);
-      return readWorksheet(doc.documentElement, formats, date1904);
+      return readWorksheet(doc.documentElement, formats, date1904, budget);
     },
   };
 }
@@ -377,7 +430,7 @@ function parseWorksheetFormats(shared: Element | null, styles: Element | null): 
   };
 }
 
-function readWorksheet(root: Element, formats: WorksheetFormats, date1904: boolean): TabularWorksheet {
+function readWorksheet(root: Element, formats: WorksheetFormats, date1904: boolean, budget: ResolvedTabularBudget): TabularWorksheet {
   if (root.localName !== "worksheet") throw new Error("XLSX worksheet data is malformed.");
   const rows: TabularWorksheet["rows"][number][] = [];
   const hiddenFlags = new Uint8Array(MAX_SHEET_COLUMNS);
@@ -423,7 +476,9 @@ function readWorksheet(root: Element, formats: WorksheetFormats, date1904: boole
         formulaCount++;
       }
       if (!value && !inline) continue; // Formatting-only cells need no import slots.
-      if (column >= MAX_SHEET_COLUMNS || ++cellCount > MAX_SHEET_CELLS) throw new Error("Worksheet exceeds 256 columns or 150,000 populated cells. Split the sheet before importing.");
+      if (column >= MAX_SHEET_COLUMNS || ++cellCount > budget.maxCells) {
+        throw new Error(`Worksheet exceeds ${MAX_SHEET_COLUMNS} columns or ${budget.maxCells.toLocaleString("en-US")} populated cells. Split the sheet before importing.`);
+      }
       if (type === "s") {
         const shared = /^\d+$/.test(value) ? formats.strings[Number(value)] : undefined;
         if (shared === undefined) throw new Error("Worksheet has an invalid shared text reference.");
@@ -457,7 +512,9 @@ function readWorksheet(root: Element, formats: WorksheetFormats, date1904: boole
     if (!cells.some(value => value.trim())) continue;
     const hidden = ["1", "true"].includes(row.getAttribute("hidden") ?? "");
     rows.push({ rowNumber, cells: Array.from(cells, value => value ?? ""), ...(hidden && { hidden }), ...(errors.length && { errors }) });
-    if (rows.length > MAX_SHEET_ROWS) throw new Error("Worksheet exceeds 10,000 populated rows. Split the sheet before importing.");
+    if (rows.length > budget.maxRows) {
+      throw new Error(`Worksheet exceeds ${budget.maxRows.toLocaleString("en-US")} populated rows. Split the sheet before importing.`);
+    }
   }
   const warnings: string[] = [];
   if (formulaCount) warnings.push(`Using saved values for ${formulaCount} formula cells.`);

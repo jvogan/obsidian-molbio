@@ -1,5 +1,11 @@
 import { viewAction } from "./view-action";
-import { prepareStandaloneExport, writeWithPrivateOwnership, StandaloneExportCancelled } from "../standalone-export-privacy";
+import {
+  prepareStandaloneExport,
+  STANDALONE_PRIVATE_OMISSION,
+  writeWithPrivateOwnership,
+  StandaloneExportCancelled,
+} from "../standalone-export-privacy";
+import { isResearchFrontmatterPrivate } from "../notebook-research";
 import { logEpisode } from "./activity-log";
 import {TEAM_INVENTORY_MARKER,teamInventoryAccessMode,teamInventoryForkResolutions} from "../team-inventory-access";
 import type {TeamInventoryCommand,TeamInventoryStatus} from "../team-inventory";
@@ -28,7 +34,10 @@ import { App, Menu, TFile, TFolder, parseYaml, setIcon, type EventRef } from "ob
 import {
   buildInventoryIndex,
   buildInventoryItemMarkdown,
+  extractCustomInventoryProperties,
+  getInventoryIndexFrontmatter,
   INVENTORY_JOURNAL_FOLDER,
+  isReadableCustomInventoryPropertyKey,
   mutateInventoryItemMarkdown,
   mutateInventoryFrontmatterListMarkdown,
   normalizeInventoryIdentity,
@@ -38,12 +47,15 @@ import {
   inventoryAmountUnitError,
   inventoryWellError,
   validateInventoryAmount,
+  validateInventoryCustomPropertyKey,
   inventoryAmountLabel,
   previewInventoryLegacyPropertiesRepair,
   stampInventoryOperationWitness,
   syncInventoryStockNoteLinks,
   updateInventoryIndexPath,
   isInventoryReservedNamespacePath,
+  type InventoryCustomPropertiesPatch,
+  type InventoryCustomPropertyValue,
   type InventoryItemMutationPatch,
   type InventoryIndexResult,
   type InventoryItem,
@@ -52,6 +64,31 @@ import {
   type InventoryStatus,
   INVENTORY_OPERATIONS_FOLDER,
 } from "../notebook-inventory";
+import { updateInventoryIndexForPaths } from "../inventory-index-collector";
+import {
+  InventoryPropertyStore,
+  discoverInventorySchemaAndCoverage,
+  getInventoryPropertyStore,
+  type InventoryFilterFieldId,
+  type InventorySchemaAndCoverageResult,
+} from "../inventory-property-store";
+import {
+  MAX_INVENTORY_FILTER_PILLS,
+  evaluateInventoryFilters,
+  sanitizeInventoryFilters,
+  validateInventoryFilterValue,
+  type InventoryFilterOperator,
+  type InventoryFilterPill,
+} from "../inventory-filters";
+import {
+  deleteSavedInventoryView,
+  isSavedInventoryViewModified,
+  renameSavedInventoryView,
+  sanitizeSavedInventoryViews,
+  upsertSavedInventoryView,
+  type InventoryViewSnapshot,
+  type SavedInventoryView,
+} from "../inventory-views";
 import { assertInventoryStockAvailable, describeSkippedStockNotes, withInventoryStockWrite, invalidateInventoryStockIndex, InventoryStockIndex } from "../inventory-stock-constraints";
 import { computeVaultRevision, type VaultRevision } from "../vault-revision";
 import {
@@ -88,7 +125,7 @@ import {
   type InventoryHealthIssue,
   type InventoryHealthReport,
 } from "../inventory-health";
-import { collectInventoryIndexAsync, updateInventoryIndexForPath } from "./inventory-modal-bootstrap";
+import { collectInventoryIndexAsync } from "./inventory-modal-bootstrap";
 import {
   InventoryHealthModal,
   inventoryHealthIssuePath,
@@ -131,14 +168,49 @@ import {
   formFieldsFromItem,
   inventoryItemFromFields,
   nextInventoryWell,
-  sortInventoryItems,
-  type InventorySortKey,
   parseInventoryTransactionMarkdown,
   type ConsumeInput,
   type DisposeInput,
   type InventoryFormFields,
   type ParsedInventoryTransaction,
 } from "./inventory-ui-helpers";
+import {
+  DEFAULT_TOGGLEABLE_COLUMNS,
+  MAX_INVENTORY_COLUMN_WIDTH_PX,
+  MAX_PINNED_INVENTORY_COLUMNS,
+  MIN_INVENTORY_COLUMN_WIDTH_PX,
+  OPTIONAL_BUILTIN_COLUMNS,
+  buildInventoryCsvExport,
+  computeCustomTableMinWidthPx,
+  formatCustomPropertyValue,
+  formatOptionalBuiltInValue,
+  formatPlasmidPathDisplay,
+  getInventoryColumnMinWidthPx,
+  hasExplicitColumnLayoutSizing,
+  hasExtraInventoryColumns,
+  isColumnConfigCustomized,
+  prettifyPropertyKey,
+  readInventoryItemSequence,
+  resolveInventoryColumns,
+  resolveInventoryNameColumn,
+  sanitizeInventoryColumnsByKind,
+  sanitizeInventoryKindColumnConfig,
+  sortInventoryTableRows,
+  type DiscoveredInventoryProperty,
+  type InventoryColumnId,
+  type InventoryColumnScopeKey,
+  type InventoryColumnsByKind,
+  type InventoryCsvExportMode,
+  type InventoryKindColumnConfig,
+  type InventoryOptionalBuiltInColumnKey,
+  type InventoryTableSortKey,
+  type ResolvedInventoryColumn,
+  type ResolvedInventoryNameColumn,
+} from "./inventory-columns";
+import {
+  InventoryColumnsModal,
+  type InventoryScopeColumnDiscovery,
+} from "./inventory-columns-modal";
 import { readLotRecords } from "./inventory-lot-history";
 import { InventoryConsumeModal, InventoryDisposeModal, InventoryHistoryModal } from "./inventory-row-modals";
 import { EntryLinkSuggest, loadPlasmidLinkCandidates } from "./notebook-entry-links";
@@ -170,12 +242,30 @@ export interface PersistedInventoryViewerState {
   kind: "all" | InventoryItemKind;
   status: "all" | InventoryStatus;
   location: string;
+  /** When true, only items needing restock (low, depleted, or lost) are shown. */
+  restockOnly?: boolean;
   /** Vault path of the last-opened item (used to land the user on the same row). */
   lastViewedItemPath?: string;
   /** Last sub-view. Only "table" is restored across sessions; register/update reopen as table. */
   view: InventoryModalView;
   /** Hash of the persisted view state — used as a cache key for invalidation. */
   cacheKey?: string;
+  /** Per-kind table column customizations (omitted when all scopes use defaults). */
+  columnsByKind?: InventoryColumnsByKind;
+  /** Active saved view identifier (omitted when using the default view). */
+  activeViewId?: string;
+  /** A null draft layout means the user reset the saved layout to defaults. */
+  activeViewColumnDraft?: {
+    kind: InventoryColumnScopeKey;
+    updatedAt: number;
+    columnConfig: InventoryKindColumnConfig | null;
+  };
+  /** Structured property filter pills (omitted when empty). */
+  filters?: InventoryFilterPill[];
+  /** Active table sort column (omitted when default `"name"`). */
+  sortKey?: InventoryTableSortKey;
+  /** Active table sort direction (omitted when default `"asc"`). */
+  sortDir?: "asc" | "desc";
   version: 1;
   savedAt: number;
 }
@@ -189,9 +279,16 @@ export interface InventoryModalPlugin
   stageTeamInventoryFormRequest?(input:InventoryTeamFormRequest):Promise<{requestId:string;status:TeamInventoryStatus;declinedReason?:string}>;
   /** Include durable outbox and authority registration intents after reopen. */
   teamInventoryRegistrationIds?():Promise<string[]>;
+  /** Persist collection settings with conflict detection when supported by the host plugin. */
+  updateSettingsCollections?(changes: {
+    savedInventoryViews?: SavedInventoryView[];
+    savedInventoryImportMappings?: import("../notebook-inventory-import").SavedInventoryImportMapping[];
+  }): Promise<void>;
   settings: {
     inventoryViewerState?: PersistedInventoryViewerState;
     inventoryBulkImportState?: import("./inventory-bulk-import-modal").PersistedInventoryBulkImportState;
+    savedInventoryViews?: SavedInventoryView[];
+    savedInventoryImportMappings?: import("../notebook-inventory-import").SavedInventoryImportMapping[];
   };
 }
 export interface InventoryTeamFormRequest {
@@ -397,6 +494,80 @@ const LARGE_INVENTORY_ROW_BATCH_SIZE = 24;
 const LARGE_INVENTORY_ROW_FILL_BATCH_SIZE = 88;
 const INVENTORY_HEALTH_IDLE_TIMEOUT_MS = 1_000;
 const INVENTORY_HEALTH_FALLBACK_DELAY_MS = 180;
+const MAX_SORT_ORDER_CACHE_ENTRIES = 16;
+const MAX_FORM_DATALIST_OPTIONS = 100;
+const MAX_FORM_AUTOCOMPLETE_MATCHES = 25;
+const KEYBOARD_COLUMN_RESIZE_STEP_PX = 12;
+const KEYBOARD_COLUMN_RESIZE_SHIFT_STEP_PX = 36;
+const PINNED_WIDTH_BUDGET_RATIO = 0.55;
+const NARROW_PIN_SUSPEND_WIDTH_PX = 780;
+const PINNED_ICON_COLUMN_WIDTH_PX = 32;
+const SLOW_VIEW_SAVE_MS = 10_000;
+
+type InventoryViewNamePrompt =
+  | { kind: "save"; onCancel?: () => void }
+  | { kind: "rename"; viewId: string };
+
+interface SortOrderCacheEntry {
+  index: InventoryIndexResult;
+  locale: string;
+  sortKey: InventoryTableSortKey;
+  direction: "asc" | "desc";
+  source: InventoryItem[];
+  names: string[];
+  rows: InventoryItem[];
+}
+
+interface FormCustomPropertyRow {
+  id: number;
+  key: string;
+  value: string;
+  originalKey?: string;
+  originalValue?: unknown;
+  readonlyKey?: boolean;
+  readonlyStructured?: boolean;
+  dirty: boolean;
+  valueDirty?: boolean;
+}
+
+const INVENTORY_FORM_ACCESS_CHANGED =
+  "Inventory access changed while this form was open. Copy any edits you want to keep, then reopen the form to review them.";
+
+function emptyCustomPropertyRenameError(row: FormCustomPropertyRow): string | undefined {
+  // The note writer interprets a blank replacement as deletion, so it cannot carry an empty value to a new key.
+  if (row.originalKey && row.key.trim() !== row.originalKey && typeof row.originalValue === "string"
+    && !row.originalValue.trim() && !row.value.trim()) {
+    return `Enter a value before renaming “${row.originalKey}”, or remove the property explicitly.`;
+  }
+}
+
+const INVENTORY_FILTER_OPERATOR_LABELS: Record<InventoryFilterOperator, string> = {
+  contains: "contains",
+  equals: "=",
+  "is-empty": "is empty",
+  "is-populated": "is populated",
+  gt: ">",
+  lt: "<",
+  before: "before",
+  after: "after",
+};
+
+const INVENTORY_FILTER_OPERATOR_OPTIONS: ReadonlyArray<{ value: InventoryFilterOperator; label: string }> = [
+  { value: "contains", label: "contains" },
+  { value: "equals", label: "equals (=)" },
+  { value: "is-empty", label: "is empty" },
+  { value: "is-populated", label: "is populated" },
+  { value: "gt", label: "greater than (>)" },
+  { value: "lt", label: "less than (<)" },
+  { value: "before", label: "before" },
+  { value: "after", label: "after" },
+];
+
+const RELATIVE_DATE_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: "Today", value: "today" },
+  { label: "+30d", value: "+30d" },
+  { label: "-7d", value: "-7d" },
+];
 
 function yieldInventoryTask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -453,11 +624,51 @@ export class InventoryModal extends MolBioModal {
    */
   private filterPlasmid: { path: string; label: string; stockIds: Set<string> } | null = null;
   private plasmidScopeChipEl: HTMLButtonElement | null = null;
-  private sortKey: InventorySortKey = "name";
+  private sortKey: InventoryTableSortKey = "name";
   private sortDirection: "asc" | "desc" = "asc";
+  private columnsByKind: InventoryColumnsByKind = {};
+  private columnsChipEl: HTMLButtonElement | null = null;
+  private filters: InventoryFilterPill[] = [];
+  private savedViews: SavedInventoryView[] = [];
+  /** Keep the applied version separate from updates received from other open views. */
+  private appliedView: SavedInventoryView | null = null;
+  private activeViewColumnConfig: InventoryKindColumnConfig | null = null;
+  private ignoringOwnViewsEvent = false;
+  private inventoryViewsChangedOff: (() => void) | null = null;
+  private viewStripEl: HTMLDivElement | null = null;
+  private filterPopoverMode:
+    | { kind: "add"; initialField?: InventoryFilterFieldId }
+    | { kind: "edit"; pillId: string }
+    | null = null;
+  private viewNamePromptMode: InventoryViewNamePrompt | null = null;
+  private mountedViewPrompt: {
+    mode: InventoryViewNamePrompt;
+    el: HTMLElement;
+    cancel: () => void;
+    dispose: () => void;
+  } | null = null;
+  private nextFilterPillSeq = 0;
+  private tableScrollLeft = 0;
+  private tableScrollEl: HTMLDivElement | null = null;
+  private pinnedResizeObserver: ResizeObserver | null = null;
+  private activeColumnResizeCleanup: (() => void) | null = null;
+  private activeAutocompleteCleanups: Array<() => void> = [];
+  private activeAutocompleteClosers: Array<() => boolean> = [];
+  private pendingFocusCustomPropKey: string | null = null;
+  private searchCacheCustomKeys = "";
+  private discoveryCache: {
+    index: InventoryIndexResult;
+    byScope: Map<InventoryColumnScopeKey, InventoryScopeColumnDiscovery>;
+  } | null = null;
+  private readonly boundGetItemFrontmatter = (
+    item: InventoryItem,
+  ): Readonly<Record<string, unknown>> | null => this.getItemFrontmatter(item);
 
   // Form state for register/update
   private form: FormState = createBlankForm();
+  private formCustomProperties: FormCustomPropertyRow[] = [];
+  private formInitialCustomKeys: Set<string> = new Set();
+  private nextCustomPropRowSeq = 0;
   private teamInventoryChangedOff: (() => void) | null = null;
   private teamFormRequest: {form:FormState;mode:"register"|"update";input:InventoryTeamFormRequest;result?:{requestId:string;status:TeamInventoryStatus;declinedReason?:string}} | null = null;
   private teamFormSubmission:Promise<void>|null = null;
@@ -490,7 +701,8 @@ export class InventoryModal extends MolBioModal {
   private lastFormFocus: HTMLElement | null = null;
   private openingForm = "";
   private formDiscardPending = false;
-  private registerSaving = false;
+  private savingForm: FormState | null = null;
+  private formAccessMode?: ReturnType<typeof teamInventoryAccessMode>;
   private resetChipEl: HTMLButtonElement | null = null;
   private plasmidSuggest: EntryLinkSuggest | null = null;
   private linkRepairHint: string | null = null;
@@ -530,6 +742,7 @@ export class InventoryModal extends MolBioModal {
     names: string[];
     rows: InventoryItem[];
   } | null = null;
+  private sortOrderCache: Map<string, SortOrderCacheEntry> = new Map();
   private inventoryIdCacheFor: InventoryIndexResult | null = null;
   private inventoryIdCache = new Set<string>();
 
@@ -615,11 +828,25 @@ export class InventoryModal extends MolBioModal {
   onOpen(): void {
     super.onOpen();
     this.formEscapeHandler = (event) => {
-      if (event.key !== "Escape" || this.view === "table") return;
+      if (event.key !== "Escape") return;
+      if (this.view === "table" && !this.viewNamePromptMode) return;
       if (this.isEmbeddedPageSurface && (!focusedView(this.app)?.containerEl.contains(this.contentEl)
         || !this.contentEl.isShown())) return;
       const modals = document.querySelectorAll(".modal-container");
       if (modals.length > 0 && !modals[modals.length - 1].contains(this.modalEl)) return;
+      if (this.view === "table") {
+        if (this.mountedViewPrompt?.mode !== this.viewNamePromptMode) return;
+        if (event.target instanceof Node && event.target !== document.body && !this.modalEl.contains(event.target)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.mountedViewPrompt.cancel();
+        return;
+      }
+      if (this.closeOpenFormAutocomplete()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       this.leaveForm("escape");
@@ -654,9 +881,10 @@ export class InventoryModal extends MolBioModal {
       this.editingItem = null;
       this.form = createBlankForm(this.initialLinkPlasmid ? "plasmid-stock" : undefined);
       if (this.initialLinkPlasmid) this.form.plasmidPath = this.initialLinkPlasmid;
+      this.resetFormCustomPropertiesForRegister();
       this.view = "register";
     }
-    if (this.view === "register") this.openingForm = JSON.stringify(this.form);
+    if (this.view === "register") this.openingForm = this.serializeFormDirtySnapshot();
     this.renderActiveView();
     const onInventoryChange = (file: { path: string }, oldPath?: string) => {
       const isItemPath = (path: string | undefined) => Boolean(path?.toLowerCase().endsWith(".md")
@@ -689,6 +917,11 @@ export class InventoryModal extends MolBioModal {
         if (this.rootEl?.isConnected) { void this.refreshInventoryIndex(); this.renderActiveView(); }
       });
       this.teamInventoryChangedOff = () => workspace.offref?.(teamRef);
+      const viewsRef = workspace.on("molbio:inventory-views-changed", () => {
+        if (this.ignoringOwnViewsEvent || !this.rootEl?.isConnected) return;
+        this.syncSavedViewsFromSettings();
+      });
+      this.inventoryViewsChangedOff = () => workspace.offref?.(viewsRef);
     }
     // The team file coming or going changes this computer's team state; an open stock form redraws for it.
     const onTeamFile = (file: { path: string }, oldPath?: string) => {
@@ -751,6 +984,10 @@ export class InventoryModal extends MolBioModal {
     // Esc on a form returns to the table without losing context.
     this.scope.register([], "Escape", (ev) => {
       if (this.view !== "table") {
+        if (this.closeOpenFormAutocomplete()) {
+          ev.preventDefault();
+          return false;
+        }
         ev.preventDefault();
         this.leaveForm("escape");
         return false;
@@ -761,6 +998,9 @@ export class InventoryModal extends MolBioModal {
   onClose(): void {
     this.teamInventoryChangedOff?.();
     this.teamInventoryChangedOff = null;
+    this.inventoryViewsChangedOff?.();
+    this.inventoryViewsChangedOff = null;
+    this.pendingFocusCustomPropKey = null;
     if (this.formEscapeHandler) window.removeEventListener("keydown", this.formEscapeHandler, true);
     this.formEscapeHandler = null;
     this.lastFormFocus = null;
@@ -775,6 +1015,18 @@ export class InventoryModal extends MolBioModal {
     this.cancelScheduledHealthReport = null;
     this.plasmidSuggest?.close();
     this.plasmidSuggest = null;
+    this.cleanupFormAutocompletes();
+    this.activeColumnResizeCleanup?.();
+    this.activeColumnResizeCleanup = null;
+    this.pinnedResizeObserver?.disconnect();
+    this.pinnedResizeObserver = null;
+    this.tableScrollEl = null;
+    this.tableScrollLeft = 0;
+    this.viewStripEl = null;
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
+    this.mountedViewPrompt?.dispose();
+    this.mountedViewPrompt = null;
     for (const event of this.inventoryVaultEvents) this.app.vault.offref(event);
     this.inventoryVaultEvents = [];
     if (this.inventoryRefreshTimer !== null) window.clearTimeout(this.inventoryRefreshTimer);
@@ -797,7 +1049,11 @@ export class InventoryModal extends MolBioModal {
     this.searchKeyCache.clear();
     this.locationKeyCache.clear();
     this.cacheBuiltFor = null;
+    this.searchCacheCustomKeys = "";
+    this.discoveryCache = null;
+    this.columnsChipEl = null;
     this.nameOrder = null;
+    this.sortOrderCache.clear();
     this.inventoryIdCacheFor = null;
     this.inventoryIdCache.clear();
     this.activeRowEl = null;
@@ -831,11 +1087,9 @@ export class InventoryModal extends MolBioModal {
       dismiss();
       return;
     }
-    const updateSaving = this.view === "update"
-      && this.rootEl?.querySelector('.molbio-inventory-form-submit[aria-busy="true"]');
-    if (this.formDiscardPending || this.registerSaving || updateSaving) return;
+    if (this.formDiscardPending || this.savingForm === this.form) return;
     const badInput = Array.from(this.rootEl?.querySelectorAll("input") ?? []).some((input) => input.validity.badInput);
-    if (JSON.stringify(this.form) === this.openingForm && !badInput) {
+    if (this.serializeFormDirtySnapshot() === this.openingForm && !badInput) {
       dismiss();
       return;
     }
@@ -867,6 +1121,9 @@ export class InventoryModal extends MolBioModal {
     const dismiss = () => {
       this.editingItem = null;
       this.form = createBlankForm();
+      this.formCustomProperties = [];
+      this.formInitialCustomKeys.clear();
+      this.pendingFocusCustomPropKey = null;
       this.setView("table");
     };
     if (this.view === "register" || this.view === "update") this.confirmFormDiscard(dismiss);
@@ -875,8 +1132,16 @@ export class InventoryModal extends MolBioModal {
 
   private setView(next: InventoryModalView): void {
     const previous = this.view;
+    if (next !== "table" && this.mountedViewPrompt) {
+      this.mountedViewPrompt.dispose();
+      this.mountedViewPrompt = null;
+      this.viewNamePromptMode = null;
+    }
     this.view = next;
-    if (next === "update" || (next === "register" && previous !== "register")) this.openingForm = JSON.stringify(this.form);
+    if (next === "update" || (next === "register" && previous !== "register")) {
+      this.openingForm = this.serializeFormDirtySnapshot();
+      this.formAccessMode = teamInventoryAccessMode(this.app.vault);
+    }
     this.renderActiveView();
     if (next === "table") {
       if (this.pendingRowFocusPath) this.focusInventoryRow(this.pendingRowFocusPath);
@@ -884,6 +1149,133 @@ export class InventoryModal extends MolBioModal {
         ?? this.searchInputEl)?.focus({ preventScroll: true });
     }
     void this.persistToSettings();
+  }
+
+  private assertFormAccess(expected: "single" | "authority"): void {
+    if (teamInventoryAccessMode(this.app.vault) !== expected) {
+      throw Object.assign(new Error(INVENTORY_FORM_ACCESS_CHANGED), { plain: true });
+    }
+  }
+
+  private serializeFormDirtySnapshot(): string {
+    return JSON.stringify({
+      form: this.form,
+      customProperties: this.formCustomProperties.map((row) => ({
+        key: row.key,
+        value: row.value,
+        readonlyStructured: !!row.readonlyStructured,
+      })),
+    });
+  }
+
+  private resetFormCustomPropertiesForRegister(): void {
+    this.formAccessMode = teamInventoryAccessMode(this.app.vault);
+    this.formInitialCustomKeys.clear();
+    this.pendingFocusCustomPropKey = null;
+    if (this.formAccessMode !== "single") {
+      this.formCustomProperties = [];
+      return;
+    }
+    const visibleKeys = this.getActiveColumnConfig()?.visibleCustomKeys ?? [];
+    const seen = new Set<string>();
+    const rows: FormCustomPropertyRow[] = [];
+    for (const rawKey of visibleKeys) {
+      if (seen.has(rawKey) || !validateInventoryCustomPropertyKey(rawKey).ok) continue;
+      seen.add(rawKey);
+      rows.push({
+        id: ++this.nextCustomPropRowSeq,
+        key: rawKey,
+        value: "",
+        dirty: false,
+        valueDirty: false,
+      });
+    }
+    this.formCustomProperties = rows;
+  }
+
+  private populateFormCustomPropertiesForUpdate(source: string, path: string): void {
+    this.formAccessMode = teamInventoryAccessMode(this.app.vault);
+    this.formInitialCustomKeys.clear();
+    const rows: FormCustomPropertyRow[] = [];
+    const seen = new Set<string>();
+    try {
+      const fm = parseInventoryFrontmatterMarkdown(source, path);
+      const custom = extractCustomInventoryProperties(fm);
+      for (const [key, rawValue] of Object.entries(custom)) {
+        seen.add(key);
+        const writable = validateInventoryCustomPropertyKey(key).ok;
+        const structured = isStructuredCustomPropertyValue(rawValue);
+        if (writable) this.formInitialCustomKeys.add(key);
+        rows.push({
+          id: ++this.nextCustomPropRowSeq,
+          key,
+          value: structured ? formatReadonlyStructuredPreview(rawValue) : formatEditableCustomPropertyValue(rawValue),
+          originalKey: key,
+          originalValue: rawValue,
+          readonlyKey: !writable,
+          readonlyStructured: structured,
+          dirty: false,
+          valueDirty: false,
+        });
+      }
+    } catch {
+      /* Unreadable frontmatter leaves custom properties untouched. */
+    }
+    if (this.formAccessMode === "single") {
+      const suggestedKeys: string[] = [
+        ...(this.getActiveColumnConfig()?.visibleCustomKeys ?? []),
+        ...this.filters
+          .filter((pill) => pill.operator === "is-empty" && pill.field.startsWith("prop:"))
+          .map((pill) => pill.field.slice(5)),
+      ];
+      for (const key of suggestedKeys) {
+        if (seen.has(key) || !validateInventoryCustomPropertyKey(key).ok) continue;
+        seen.add(key);
+        rows.push({
+          id: ++this.nextCustomPropRowSeq,
+          key,
+          value: "",
+          dirty: false,
+          valueDirty: false,
+        });
+      }
+    }
+    this.formCustomProperties = rows;
+  }
+
+  private closeOpenFormAutocomplete(): boolean {
+    let closed = false;
+    for (const closeIfOpen of this.activeAutocompleteClosers) {
+      try {
+        if (closeIfOpen()) closed = true;
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (!closed && this.rootEl) {
+      const openPopovers = this.rootEl.querySelectorAll<HTMLElement>(
+        ".molbio-inventory-autocomplete-list:not(.is-hidden), .molbio-inventory-suggest-popover:not(.is-hidden)",
+      );
+      if (openPopovers.length > 0) {
+        for (let i = 0; i < openPopovers.length; i += 1) {
+          openPopovers[i].addClass("is-hidden");
+        }
+        closed = true;
+      }
+    }
+    return closed;
+  }
+
+  private cleanupFormAutocompletes(): void {
+    for (const cleanup of this.activeAutocompleteCleanups) {
+      try {
+        cleanup();
+      } catch {
+        /* best-effort */
+      }
+    }
+    this.activeAutocompleteCleanups = [];
+    this.activeAutocompleteClosers = [];
   }
 
   private setActiveInventoryRow(row: HTMLElement, syncButtons: boolean): void {
@@ -945,6 +1337,9 @@ export class InventoryModal extends MolBioModal {
       const emptyStateChanged = (this.index.items.length === 0) !== (index.items.length === 0);
       this.index = index;
       this.cacheBuiltFor = null;
+      this.discoveryCache = null;
+      this.nameOrder = null;
+      this.sortOrderCache.clear();
       this.healthReport = buildInventoryHealthReport({
         index,
         journals: this.healthJournals,
@@ -968,31 +1363,55 @@ export class InventoryModal extends MolBioModal {
     if (this.inventoryPendingPaths.size === 0) return;
     const paths = [...this.inventoryPendingPaths];
     this.inventoryPendingPaths.clear();
-    for (const path of paths) void this.updateInventoryPath(path);
+    void this.updateInventoryPaths(paths);
   }
 
   private updateInventoryPath(path: string, exactSource?: string): Promise<void> {
+    return this.updateInventoryPaths(
+      [path],
+      exactSource === undefined ? undefined : new Map([[path, exactSource]]),
+    );
+  }
+
+  private updateInventoryPaths(
+    paths: readonly string[],
+    exactSources?: ReadonlyMap<string, string>,
+  ): Promise<void> {
+    const uniquePaths = Array.from(new Set(paths));
+    if (uniquePaths.length === 0) return this.inventoryUpdateQueue;
     const session = this.captureModalSession();
     ++this.inventoryRefreshGeneration;
     this.inventoryUpdateQueue = this.inventoryUpdateQueue.then(async () => {
       if (!this.isModalSessionCurrent(session)) return;
-      const next = await updateInventoryIndexForPath(this.app, this.index, path, exactSource);
+      const next = await updateInventoryIndexForPaths(this.app, this.index, uniquePaths, exactSources);
       if (!this.isModalSessionCurrent(session)) return;
       if (next === this.index) return;
       const emptyStateChanged = (this.index.items.length === 0) !== (next.items.length === 0);
       this.index = next;
       this.cacheBuiltFor = null;
-      this.healthLegacyProperties = this.healthLegacyProperties.filter((entry) => entry.path !== path);
-      if (next.items.some((item) => item.path === path)) {
+      this.discoveryCache = null;
+      this.nameOrder = null;
+      this.sortOrderCache.clear();
+      const changedSet = new Set(uniquePaths);
+      this.healthLegacyProperties = this.healthLegacyProperties.filter((entry) => !changedSet.has(entry.path));
+      const indexedPaths = new Set(next.items.map((item) => item.path));
+      for (let i = 0; i < uniquePaths.length; i += 1) {
+        if (i > 0 && i % INVENTORY_HEALTH_BATCH_SIZE === 0) {
+          await yieldInventoryTask();
+          if (!this.isModalSessionCurrent(session)) return;
+        }
+        const path = uniquePaths[i];
+        if (!indexedPaths.has(path)) continue;
         const file = this.app.vault.getAbstractFileByPath(path);
         try {
-          const source = exactSource ?? (file instanceof TFile ? await this.app.vault.cachedRead(file) : null);
+          const source = exactSources?.get(path) ?? (file instanceof TFile ? await this.app.vault.cachedRead(file) : null);
           const draft = source ? previewInventoryLegacyPropertiesRepair(source, path) : null;
           if (draft) this.healthLegacyProperties.push({ path, changes: draft.changes });
         } catch (error) {
           this.healthLegacyProperties.push({ path, changes: [error instanceof Error ? error.message : String(error)], repairable: false });
         }
       }
+      if (!this.isModalSessionCurrent(session)) return;
       if (this.healthContextReady) {
         this.scheduleInventoryHealthReportRefresh();
       } else {
@@ -1003,7 +1422,7 @@ export class InventoryModal extends MolBioModal {
           legacyProperties: this.healthLegacyProperties,
         });
       }
-      if (this.newlyRegisteredPath === path) {
+      if (this.newlyRegisteredPath && changedSet.has(this.newlyRegisteredPath)) {
         this.restoreLastViewedPage = true;
       }
       if (this.view === "table") {
@@ -1064,6 +1483,9 @@ export class InventoryModal extends MolBioModal {
     const emptyStateChanged = (this.index.items.length === 0) !== (next.items.length === 0);
     this.index = next;
     this.cacheBuiltFor = null;
+    this.discoveryCache = null;
+    this.nameOrder = null;
+    this.sortOrderCache.clear();
     this.inventoryIdCacheFor = next;
     this.inventoryIdCache = reservedIds;
     this.healthLegacyProperties = this.healthLegacyProperties.filter((entry) => entry.path !== path);
@@ -1104,10 +1526,16 @@ export class InventoryModal extends MolBioModal {
   }
 
   private renderActiveView(): void {
-    if (this.view === "register" && this.registerSaving) return;
+    if (this.view !== "table" && this.savingForm === this.form) return;
     this.lastFormFocus = null;
     this.plasmidSuggest?.close();
     this.plasmidSuggest = null;
+    this.cleanupFormAutocompletes();
+    this.activeColumnResizeCleanup?.();
+    this.activeColumnResizeCleanup = null;
+    this.pinnedResizeObserver?.disconnect();
+    this.pinnedResizeObserver = null;
+    this.tableScrollEl = null;
     ++this.inventoryTableRenderGeneration;
     this.rootEl.empty();
     // Fade in the new view using opacity only (no transform) so transitions
@@ -1199,6 +1627,7 @@ export class InventoryModal extends MolBioModal {
     });
     search.addEventListener("input", () => {
       this.search = search.value;
+      this.syncViewStrip();
       debouncedSearch();
     });
     search.addEventListener("keydown", (ev) => {
@@ -1262,6 +1691,7 @@ export class InventoryModal extends MolBioModal {
       });
       locationInput.addEventListener("input", () => {
         this.filterLocation = locationInput.value;
+        this.syncViewStrip();
         debouncedLocation();
       });
 
@@ -1303,9 +1733,28 @@ export class InventoryModal extends MolBioModal {
 
     // Excalidraw export chip (hidden in picker mode).
     if (this.pickerMode === "msa-pick") {
+      this.columnsChipEl = null;
       // In picker mode, the Excalidraw export chip is not relevant.
       this.refreshStats();
       return;
+    }
+
+    this.columnsChipEl = null;
+    if (this.index.items.length > 0) {
+      const columnsChip = row.createEl("button", {
+        cls: "molbio-inventory-reset-chip molbio-inventory-columns-chip",
+        attr: {
+          type: "button",
+          "aria-label": "Configure table columns",
+          "aria-haspopup": "dialog",
+        },
+      });
+      const columnsIcon = columnsChip.createSpan({ cls: "molbio-inventory-reset-icon" });
+      setIcon(columnsIcon, "columns-3");
+      columnsChip.createSpan({ text: "Columns" });
+      columnsChip.addEventListener("click", () => this.openColumnsModal());
+      this.columnsChipEl = columnsChip;
+      this.syncColumnsChipState();
     }
 
     // Export keeps the table format and the graph drawing separate.
@@ -1322,8 +1771,18 @@ export class InventoryModal extends MolBioModal {
     exportChip.createSpan({ text: "Export" });
     exportChip.addEventListener("click", () => {
       const menu = new Menu();
-      menu.addItem((item) => item.setTitle("CSV of visible rows").setIcon("table")
-        .onClick(() => void this.exportVisibleInventoryCsv()));
+      const showDualCsv = this.isActiveColumnScopeCustomized()
+        || this.filters.length > 0
+        || this.savedViews.length > 0;
+      if (showDualCsv) {
+        menu.addItem((item) => item.setTitle("CSV of current view (visible columns)").setIcon("table")
+          .onClick(() => void this.exportVisibleInventoryCsv("current-view")));
+        menu.addItem((item) => item.setTitle("CSV of visible rows (all fields, round-trip)").setIcon("table")
+          .onClick(() => void this.exportVisibleInventoryCsv("round-trip")));
+      } else {
+        menu.addItem((item) => item.setTitle("CSV of visible rows").setIcon("table")
+          .onClick(() => void this.exportVisibleInventoryCsv("round-trip")));
+      }
       menu.addItem((item) => item.setTitle("Graph drawing (Excalidraw)").setIcon("image-down")
         .onClick(() => void this.exportInventoryToExcalidraw(exportChip, exportIcon)));
       const rect = exportChip.getBoundingClientRect();
@@ -1371,6 +1830,7 @@ export class InventoryModal extends MolBioModal {
             this.form.location = { ...this.lastRegisteredLocation };
             this.form.location.well = nextInventoryWell(this.form.location.well ?? "");
           }
+          this.resetFormCustomPropertiesForRegister();
           this.setView("register");
         },
       });
@@ -1379,6 +1839,8 @@ export class InventoryModal extends MolBioModal {
 
     }
 
+    this.viewStripEl = null;
+    this.renderViewStrip();
     this.refreshStats();
   }
 
@@ -1434,10 +1896,1816 @@ export class InventoryModal extends MolBioModal {
     }, 0);
   }
 
+  private getItemFrontmatter(item: InventoryItem): Readonly<Record<string, unknown>> | null {
+    const indexed = getInventoryIndexFrontmatter(this.index, item.path);
+    if (indexed) return indexed;
+    const cached = this.app?.metadataCache?.getCache?.(item.path)?.frontmatter;
+    return cached && typeof cached === "object" && !Array.isArray(cached)
+      ? (cached as Record<string, unknown>)
+      : null;
+  }
+
+  private getActiveColumnScope(): InventoryColumnScopeKey {
+    return this.filterKind ?? "all";
+  }
+
+  private getSavedViewColumnScope(): InventoryColumnScopeKey | undefined {
+    const view = this.appliedView;
+    return view && (view.includeColumnLayout ?? (view.columnConfig !== undefined)) ? view.kind : undefined;
+  }
+
+  private getActiveColumnConfig(): InventoryKindColumnConfig | undefined {
+    if (this.getSavedViewColumnScope() === this.getActiveColumnScope()) {
+      return this.activeViewColumnConfig ?? undefined;
+    }
+    return this.columnsByKind?.[this.getActiveColumnScope()];
+  }
+
+  private updateColumnConfig(
+    nextConfig: InventoryKindColumnConfig | undefined,
+    scope = this.getActiveColumnScope(),
+  ): void {
+    const sanitized = sanitizeInventoryKindColumnConfig(nextConfig);
+    if (scope === this.getSavedViewColumnScope()) {
+      this.activeViewColumnConfig = sanitized;
+      return;
+    }
+    const nextMap: InventoryColumnsByKind = { ...this.columnsByKind };
+    if (sanitized) nextMap[scope] = sanitized;
+    else delete nextMap[scope];
+    this.columnsByKind = sanitizeInventoryColumnsByKind(nextMap);
+  }
+
+  private resolveTableColumnsLayout(
+    config: InventoryKindColumnConfig | undefined = this.getActiveColumnConfig(),
+  ): { nameColumn: ResolvedInventoryNameColumn; columns: ResolvedInventoryColumn[] } {
+    const baseName = resolveInventoryNameColumn(config);
+    const baseCols = resolveInventoryColumns(config);
+    if (!baseName.pinnedLeft) {
+      return { nameColumn: baseName, columns: baseCols };
+    }
+    const offset = PINNED_ICON_COLUMN_WIDTH_PX;
+    const nameColumn: ResolvedInventoryNameColumn = {
+      ...baseName,
+      stickyLeftPx: (baseName.stickyLeftPx ?? 0) + offset,
+    };
+    const columns = baseCols.map((col) =>
+      col.pinnedLeft
+        ? { ...col, stickyLeftPx: (col.stickyLeftPx ?? 0) + offset }
+        : col,
+    );
+    return { nameColumn, columns };
+  }
+
+  private getResolvedTableColumns(): ResolvedInventoryColumn[] {
+    return this.resolveTableColumnsLayout().columns;
+  }
+
+  private isActiveColumnScopeCustomized(): boolean {
+    return isColumnConfigCustomized(this.getActiveColumnConfig());
+  }
+
+  private getVisibleCustomPropertyKeys(): string[] {
+    return this.getActiveColumnConfig()?.visibleCustomKeys ?? [];
+  }
+
+  private syncColumnsChipState(): void {
+    const chip = this.columnsChipEl;
+    if (!chip) return;
+    const customized = this.isActiveColumnScopeCustomized();
+    chip.toggleClass("is-customized", customized);
+    chip.setAttribute(
+      "aria-label",
+      customized ? "Configure table columns (customized)" : "Configure table columns",
+    );
+  }
+
+  private reconcileActiveColumnSort(columns: readonly ResolvedInventoryColumn[]): void {
+    if (this.sortKey === "name") return;
+    // A filters-only view can sort by a field outside this kind's baseline layout.
+    const active = this.getActiveSavedView();
+    if (active?.kind === this.filterKind && !this.getSavedViewColumnScope() && active.sortKey === this.sortKey) return;
+    if (!columns.some((col) => col.id === this.sortKey)) {
+      this.sortKey = "name";
+      this.sortDirection = "asc";
+    }
+  }
+
+  private getScopeDiscovery(scope: InventoryColumnScopeKey): InventoryScopeColumnDiscovery {
+    if (!this.discoveryCache || this.discoveryCache.index !== this.index) {
+      this.discoveryCache = { index: this.index, byScope: new Map() };
+    }
+    const cached = this.discoveryCache.byScope.get(scope);
+    if (cached) return cached;
+    const schema = discoverInventorySchemaAndCoverage(
+      this.index,
+      this.boundGetItemFrontmatter,
+      scope,
+    );
+    const customProperties: DiscoveredInventoryProperty[] = schema.customFields.map((field) => ({
+      key: field.key,
+      defaultLabel: field.label,
+      count: field.coverage.populated,
+      samplePreview: field.samplePreview,
+    }));
+    const optionalBuiltInCounts = {} as Record<InventoryOptionalBuiltInColumnKey, number>;
+    for (const spec of OPTIONAL_BUILTIN_COLUMNS) {
+      optionalBuiltInCounts[spec.key] = schema.byFieldId.get(spec.key)?.coverage.populated ?? 0;
+    }
+    const entry: InventoryScopeColumnDiscovery = {
+      customProperties,
+      optionalBuiltInCounts,
+      scopeItemCount: schema.totalRows,
+      schema,
+    };
+    this.discoveryCache.byScope.set(scope, entry);
+    return entry;
+  }
+
+  private openColumnsModal(): void {
+    const session = this.captureModalSession();
+    const currentScope = this.getActiveColumnScope();
+    const viewScope = this.getSavedViewColumnScope();
+    const viewAtOpen = this.getActiveSavedView();
+    const canApply = () => {
+      if (!this.isModalSessionCurrent(session) || this.view !== "table") return false;
+      const current = this.getActiveSavedView();
+      if (viewAtOpen?.id === current?.id && !(viewAtOpen && current && isSavedInventoryViewModified(viewAtOpen, current))) {
+        return true;
+      }
+      notify.warn("The saved view changed. Reopen Columns to edit its current layout.");
+      return false;
+    };
+    const modalColumnsByKind: InventoryColumnsByKind = viewScope
+      ? sanitizeInventoryColumnsByKind({
+          ...this.columnsByKind,
+          [viewScope]: this.activeViewColumnConfig ?? undefined,
+        })
+      : this.columnsByKind;
+    new InventoryColumnsModal(this.app, {
+      initialScope: currentScope,
+      columnsByKind: modalColumnsByKind,
+      getScopeDiscovery: (scope) => this.getScopeDiscovery(scope),
+      onChange: (nextColumnsByKind, activeScope) => {
+        if (!canApply()) return;
+        // The dialog contains both the saved layout and the other kinds' defaults.
+        // Only the edited scope belongs to this change, including a scope reset.
+        this.updateColumnConfig(nextColumnsByKind[activeScope], activeScope);
+        this.syncColumnsChipState();
+        if (this.view === "table" && activeScope === this.getActiveColumnScope()) {
+          this.renderTableBody();
+        }
+        this.syncViewStrip();
+        void this.persistToSettings();
+      },
+      onFilterMissing: (scope, fieldId) => {
+        if (canApply()) this.applyMissingFieldFilter(scope, fieldId);
+      },
+      onSaveCurrentView: (scope) => {
+        if (!canApply()) return;
+        if (scope === this.filterKind) {
+          this.openViewNamePrompt({ kind: "save" });
+          return;
+        }
+        const { filterKind, sortKey, sortDirection, inventoryPage } = this;
+        this.filterKind = scope;
+        this.syncToolbarFilterInputs();
+        this.inventoryPage = 1;
+        this.restoreLastViewedPage = false;
+        this.renderTableBody();
+        this.openViewNamePrompt({
+          kind: "save",
+          onCancel: () => {
+            if (this.filterKind !== scope) return;
+            this.filterKind = filterKind;
+            this.sortKey = sortKey;
+            this.sortDirection = sortDirection;
+            this.inventoryPage = inventoryPage;
+            this.syncToolbarFilterInputs();
+            this.renderTableBody();
+            void this.persistToSettings();
+          },
+        });
+      },
+    }).open();
+  }
+
+  // ──────────────────────────────────────────────────────────────────────
+  // Saved views & multi-pill filter strip
+  // ──────────────────────────────────────────────────────────────────────
+
+  private shouldShowViewStrip(): boolean {
+    if (this.pickerMode === "msa-pick" || this.index.items.length === 0) return false;
+    return (
+      this.savedViews.length > 0
+      || this.filters.length > 0
+      || this.isActiveColumnScopeCustomized()
+      || this.sortKey !== "name"
+      || this.sortDirection !== "asc"
+      || this.search.trim().length > 0
+      || this.filterKind !== "all"
+      || this.filterStatus !== "all"
+      || this.filterLocation.trim().length > 0
+      || this.restockOnly
+      || this.filterPopoverMode !== null
+      || this.viewNamePromptMode !== null
+    );
+  }
+
+  private get activeViewId(): string | null {
+    return this.appliedView?.id ?? null;
+  }
+
+  private clearActiveView(): void {
+    this.appliedView = null;
+    this.activeViewColumnConfig = null;
+  }
+
+  private getActiveSavedView(): SavedInventoryView | null {
+    if (!this.activeViewId || !Array.isArray(this.savedViews)) return null;
+    return this.savedViews.find((view) => view.id === this.activeViewId) ?? null;
+  }
+
+  private syncNextFilterPillSeq(): void {
+    for (const pill of this.filters) {
+      const match = /(\d+)$/.exec(pill.id);
+      if (match) {
+        const num = Number(match[1]);
+        if (Number.isSafeInteger(num) && num > this.nextFilterPillSeq) {
+          this.nextFilterPillSeq = num;
+        }
+      }
+    }
+  }
+
+  private allocateFilterPillId(prefix = "filter"): string {
+    this.syncNextFilterPillSeq();
+    // Persisted IDs can end in any digits. Keep room for every collision below.
+    if (this.nextFilterPillSeq >= Number.MAX_SAFE_INTEGER - this.filters.length) {
+      this.nextFilterPillSeq = 0;
+    }
+    let candidate = `${prefix}-${++this.nextFilterPillSeq}`;
+    while (this.filters.some((pill) => pill.id === candidate)) {
+      candidate = `${prefix}-${++this.nextFilterPillSeq}`;
+    }
+    return candidate;
+  }
+
+  private syncSavedViewsFromSettings(): void {
+    const previous = this.getActiveSavedView();
+    const hasLocalEdits = this.isActiveSavedViewModified() || this.viewNamePromptMode || this.filterPopoverMode;
+    this.savedViews = sanitizeSavedInventoryViews(this.plugin?.settings?.savedInventoryViews);
+    const current = this.getActiveSavedView();
+    if (this.activeViewId && !current) {
+      this.clearActiveView();
+      this.syncColumnsChipState();
+      if (this.view === "table") this.renderTableBody();
+    } else if (previous && current && isSavedInventoryViewModified(previous, current)) {
+      if (!hasLocalEdits) {
+        this.applySavedView(current, false);
+        return;
+      }
+      notify.warn("This view changed elsewhere. Save as a new view, use Revert to load the latest version, or review the overwrite when you save.");
+    }
+    this.syncViewStrip();
+  }
+
+  private async persistSavedViews(nextViews: SavedInventoryView[]): Promise<boolean> {
+    const session = this.captureModalSession();
+    const plugin = this.plugin;
+    const sanitized = sanitizeSavedInventoryViews(nextViews);
+    const cloned = structuredClone(sanitized);
+    if (!plugin) {
+      this.savedViews = sanitized;
+      return true;
+    }
+    const prevSetting = plugin.settings?.savedInventoryViews;
+    try {
+      if (JSON.stringify(sanitizeSavedInventoryViews(prevSetting)) !== JSON.stringify(this.savedViews)) {
+        throw new Error("Saved views changed elsewhere. Review the updated views and try again.");
+      }
+      if (typeof plugin.updateSettingsCollections === "function") {
+        await plugin.updateSettingsCollections({ savedInventoryViews: cloned });
+      } else {
+        plugin.settings.savedInventoryViews = cloned;
+        if (typeof plugin.saveSettings === "function") {
+          await plugin.saveSettings();
+        }
+      }
+      // A delayed acknowledgement can arrive after a second window has saved.
+      // Never treat that earlier response as the newest settings collection.
+      if (JSON.stringify(sanitizeSavedInventoryViews(plugin.settings?.savedInventoryViews)) !== JSON.stringify(sanitized)) {
+        if (this.isModalSessionCurrent(session)) {
+          notify.warn("Saved views changed again. Review the latest version before saving.");
+          this.syncSavedViewsFromSettings();
+        }
+        return false;
+      }
+      if (this.isModalSessionCurrent(session)) this.savedViews = sanitized;
+      const workspace = (this.app as { workspace?: { trigger?(name: string): void } }).workspace;
+      if (workspace?.trigger) {
+        this.ignoringOwnViewsEvent = true;
+        try {
+          workspace.trigger("molbio:inventory-views-changed");
+        } finally {
+          this.ignoringOwnViewsEvent = false;
+        }
+      }
+      return true;
+    } catch (err) {
+      if (plugin.settings?.savedInventoryViews === cloned && JSON.stringify(cloned) === JSON.stringify(sanitized)) {
+        if (prevSetting !== undefined) plugin.settings.savedInventoryViews = prevSetting;
+        else delete plugin.settings.savedInventoryViews;
+      }
+      if (this.isModalSessionCurrent(session)) {
+        notify.error("Saved inventory views", err);
+        this.syncSavedViewsFromSettings();
+      }
+      return false;
+    }
+  }
+
+  private captureViewSnapshot(includeColumns: boolean): InventoryViewSnapshot {
+    const colConfig = includeColumns ? this.getActiveColumnConfig() : undefined;
+    return {
+      search: this.search.trim(),
+      kind: this.filterKind,
+      status: this.filterStatus,
+      location: this.filterLocation.trim(),
+      ...(this.restockOnly ? { restockOnly: true } : {}),
+      filters: this.filters.map((pill) => ({ ...pill })),
+      sortKey: this.sortKey,
+      sortDirection: this.sortDirection,
+      includeColumnLayout: includeColumns,
+      ...(colConfig ? { columnConfig: structuredClone(colConfig) } : {}),
+    };
+  }
+
+  private isActiveSavedViewModified(): boolean {
+    const active = this.getActiveSavedView();
+    if (!active) return false;
+    const includeColumns = active.includeColumnLayout ?? (active.columnConfig !== undefined);
+    return isSavedInventoryViewModified(active, this.captureViewSnapshot(includeColumns));
+  }
+
+  private syncViewStrip(focusSelector?: string): void {
+    if (!this.headerEl || this.pickerMode === "msa-pick") return;
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (
+      !focusSelector
+      && this.viewStripEl
+      && activeEl
+      && this.viewStripEl.contains(activeEl)
+    ) {
+      if (this.filterPopoverMode !== null) {
+        // Preserve active typing focus inside inline popovers during background refreshes.
+        const trigger = this.viewStripEl.querySelector<HTMLButtonElement>(".molbio-inventory-view-trigger");
+        if (trigger) this.updateViewTriggerContent(trigger);
+        return;
+      }
+      // Preserve keyboard focus on strip buttons/pills across table refreshes.
+      const pillHost = activeEl.closest<HTMLElement>(".molbio-inventory-filter-pill[data-filter-pill-id]");
+      if (pillHost?.dataset.filterPillId) {
+        const subCls = activeEl.classList.contains("molbio-inventory-filter-pill-remove")
+          ? ".molbio-inventory-filter-pill-remove"
+          : ".molbio-inventory-filter-pill-edit";
+        focusSelector = `.molbio-inventory-filter-pill[data-filter-pill-id="${cssEscape(pillHost.dataset.filterPillId)}"] ${subCls}`;
+      } else if (activeEl.classList.contains("molbio-inventory-view-trigger")) {
+        focusSelector = ".molbio-inventory-view-trigger";
+      } else if (activeEl.dataset.viewInlineAction) {
+        focusSelector = `.molbio-inventory-view-inline-btn[data-view-inline-action="${cssEscape(activeEl.dataset.viewInlineAction)}"]`;
+      } else if (activeEl.classList.contains("molbio-inventory-add-filter-btn")) {
+        focusSelector = ".molbio-inventory-add-filter-btn";
+      } else if (activeEl.classList.contains("molbio-inventory-save-view-btn")) {
+        focusSelector = ".molbio-inventory-save-view-btn";
+      }
+    }
+    this.renderViewStrip(focusSelector);
+  }
+
+  private renderViewStrip(focusSelector?: string): void {
+    if (!this.headerEl) return;
+    if (this.mountedViewPrompt && this.mountedViewPrompt.mode !== this.viewNamePromptMode) {
+      this.mountedViewPrompt.dispose();
+      this.mountedViewPrompt = null;
+    }
+    if (!this.shouldShowViewStrip()) {
+      this.viewStripEl?.remove();
+      this.viewStripEl = null;
+      return;
+    }
+
+    if (!this.viewStripEl || !this.headerEl.contains(this.viewStripEl)) {
+      this.viewStripEl = this.headerEl.createDiv({ cls: "molbio-inventory-view-strip" });
+    }
+    const strip = this.viewStripEl;
+    // Preserve the prompt's input, focus and pending write across table refreshes.
+    if (this.mountedViewPrompt) {
+      strip.querySelector(".molbio-inventory-view-strip-row")?.remove();
+      if (!strip.contains(this.mountedViewPrompt.el)) strip.append(this.mountedViewPrompt.el);
+    } else strip.empty();
+
+    const mainRow = strip.createDiv({ cls: "molbio-inventory-view-strip-row" });
+    if (this.mountedViewPrompt) strip.prepend(mainRow);
+
+    // Saved view selector (when views exist) or compact "Save view…" trigger.
+    if (this.savedViews.length > 0) {
+      const trigger = mainRow.createEl("button", {
+        cls: "molbio-inventory-view-trigger",
+        attr: {
+          type: "button",
+          "aria-haspopup": "menu",
+          "aria-label": "Select or manage saved inventory views",
+        },
+      });
+      this.updateViewTriggerContent(trigger);
+      trigger.addEventListener("click", () => this.openSavedViewsMenu(trigger));
+
+      const activeView = this.getActiveSavedView();
+      if (activeView && this.isActiveSavedViewModified()) {
+        const inlineSaveBtn = mainRow.createEl("button", {
+          cls: "molbio-inventory-view-inline-btn mod-cta",
+          text: "Save",
+          attr: {
+            type: "button",
+            "data-view-inline-action": "save",
+            "aria-label": `Save changes to view ${activeView.name}`,
+          },
+        });
+        inlineSaveBtn.addEventListener("click", () => {
+          void this.updateActiveSavedView(activeView);
+        });
+
+        const inlineRevertBtn = mainRow.createEl("button", {
+          cls: "molbio-inventory-view-inline-btn",
+          text: "Revert",
+          attr: {
+            type: "button",
+            "data-view-inline-action": "revert",
+            "aria-label": `Revert changes to view ${activeView.name}`,
+          },
+        });
+        inlineRevertBtn.addEventListener("click", () => {
+          this.applySavedView(activeView);
+        });
+      }
+    } else {
+      const saveBtn = mainRow.createEl("button", {
+        cls: "molbio-inventory-save-view-btn",
+        text: "Save view…",
+        attr: {
+          type: "button",
+          "aria-label": "Save view…",
+        },
+      });
+      saveBtn.addEventListener("click", () => this.openViewNamePrompt({ kind: "save" }));
+    }
+
+    // A filters-only view can sort by a column with no visible header.
+    const hiddenSort = this.sortKey !== "name" && !this.getResolvedTableColumns().some((col) => col.id === this.sortKey);
+    if (this.filters.length > 0 || hiddenSort) {
+      const pillsWrap = mainRow.createDiv({
+        cls: "molbio-inventory-filter-pills",
+        attr: { role: "list", "aria-label": hiddenSort ? "Active property filters and sort" : "Active property filters" },
+      });
+      if (hiddenSort) {
+        const label = this.getFieldDisplayLabel(this.sortKey);
+        const ascending = this.sortDirection === "asc";
+        const summary = `Sorted by ${label} ${ascending ? "↑" : "↓"}`;
+        const sortPill = pillsWrap.createDiv({
+          cls: "molbio-inventory-filter-pill molbio-inventory-hidden-sort-pill",
+          attr: { role: "listitem" },
+        });
+        sortPill.createSpan({ cls: "molbio-inventory-hidden-sort-label", text: summary, attr: { title: summary } });
+        const clear = sortPill.createEl("button", {
+          cls: "molbio-inventory-filter-pill-remove",
+          attr: {
+            type: "button",
+            "aria-label": `Clear sort by ${label} ${ascending ? "ascending" : "descending"} and sort by Name ascending`,
+          },
+        });
+        setIcon(clear.createSpan({ cls: "molbio-inventory-filter-pill-remove-icon", attr: { "aria-hidden": "true" } }), "x");
+        clear.addEventListener("click", () => {
+          if (!this.viewStripEl?.contains(clear)) return;
+          this.sortKey = "name";
+          this.sortDirection = "asc";
+          this.inventoryPage = 1;
+          this.renderTableBody();
+          const focus = this.bodyEl?.querySelector<HTMLButtonElement>('th[data-col="name"] .molbio-inventory-sort-button')
+            ?? this.viewStripEl?.querySelector<HTMLButtonElement>(".molbio-inventory-view-trigger");
+          focus?.focus({ preventScroll: true });
+          void this.persistToSettings();
+        });
+      }
+      for (let i = 0; i < this.filters.length; i++) {
+        const pill = this.filters[i];
+        const summary = this.formatFilterPillLabel(pill);
+        const pillEl = pillsWrap.createDiv({
+          cls: "molbio-inventory-filter-pill",
+          attr: { role: "listitem", "data-filter-pill-id": pill.id },
+        });
+        const editBtn = pillEl.createEl("button", {
+          cls: "molbio-inventory-filter-pill-edit",
+          text: summary,
+          attr: {
+            type: "button",
+            "aria-label": `Edit filter: ${summary}`,
+          },
+        });
+        editBtn.addEventListener("click", () => {
+          this.viewNamePromptMode = null;
+          this.filterPopoverMode = { kind: "edit", pillId: pill.id };
+          this.renderViewStrip(".molbio-inventory-filter-popover select, .molbio-inventory-filter-popover input");
+        });
+
+        const removeBtn = pillEl.createEl("button", {
+          cls: "molbio-inventory-filter-pill-remove",
+          attr: {
+            type: "button",
+            "aria-label": `Remove filter ${summary}`,
+          },
+        });
+        const xIcon = removeBtn.createSpan({ cls: "molbio-inventory-filter-pill-remove-icon", attr: { "aria-hidden": "true" } });
+        setIcon(xIcon, "x");
+        removeBtn.addEventListener("click", () => this.removeFilterPill(pill.id, i));
+      }
+    }
+
+    // "+ Filter" trigger.
+    const addFilterBtn = mainRow.createEl("button", {
+      cls: "molbio-inventory-add-filter-btn",
+      text: "+ Filter",
+      attr: {
+        type: "button",
+        "aria-label": "+ Filter by property",
+        "aria-expanded": String(this.filterPopoverMode !== null),
+      },
+    });
+    addFilterBtn.addEventListener("click", () => {
+      this.viewNamePromptMode = null;
+      if (this.filterPopoverMode?.kind === "add") {
+        this.filterPopoverMode = null;
+        this.renderViewStrip(".molbio-inventory-add-filter-btn");
+      } else {
+        this.filterPopoverMode = { kind: "add" };
+        this.renderViewStrip(".molbio-inventory-filter-field-select");
+      }
+    });
+
+    if (this.viewNamePromptMode && !this.mountedViewPrompt) {
+      this.renderViewNamePrompt(strip, this.viewNamePromptMode);
+    }
+
+    if (this.filterPopoverMode) {
+      this.renderFilterPopover(strip, this.filterPopoverMode);
+    }
+
+    if (focusSelector) {
+      const target = strip.querySelector<HTMLElement>(focusSelector);
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  private updateViewTriggerContent(trigger: HTMLButtonElement): void {
+    trigger.empty();
+    const active = this.getActiveSavedView();
+    const modified = this.isActiveSavedViewModified();
+    trigger.toggleClass("is-modified", modified);
+    const label = active ? `View: ${active.name}` : "View: Default";
+    trigger.createSpan({ cls: "molbio-inventory-view-btn-label molbio-inventory-view-trigger-label", text: label });
+    if (active && modified) {
+      trigger.createSpan({ cls: "molbio-inventory-view-modified", text: "• Modified" });
+    }
+    trigger.createSpan({ cls: "molbio-inventory-view-caret", text: "▾", attr: { "aria-hidden": "true" } });
+    trigger.setAttribute(
+      "aria-label",
+      active
+        ? (modified ? `Active view: ${active.name} (modified). Manage views` : `Active view: ${active.name}. Manage views`)
+        : "Active view: Default. Manage views",
+    );
+  }
+
+  private openSavedViewsMenu(anchor: HTMLElement): void {
+    const menu = new Menu();
+    const active = this.getActiveSavedView();
+    const modified = this.isActiveSavedViewModified();
+    const addSep = () => {
+      if (typeof (menu as unknown as { addSeparator?: () => unknown }).addSeparator === "function") {
+        (menu as unknown as { addSeparator: () => unknown }).addSeparator();
+      }
+    };
+    const setItemChecked = (item: unknown, checked: boolean) => {
+      const maybe = item as { setChecked?: (c: boolean) => unknown };
+      if (typeof maybe.setChecked === "function") maybe.setChecked(checked);
+    };
+    const setItemDisabled = (item: unknown, disabled: boolean) => {
+      const maybe = item as { setDisabled?: (d: boolean) => unknown };
+      if (typeof maybe.setDisabled === "function") maybe.setDisabled(disabled);
+    };
+
+    menu.addItem((item) => {
+      item.setTitle(active ? "Default view" : "✓ Default view").setIcon("list")
+        .onClick(() => this.applyDefaultView());
+      setItemChecked(item, !active);
+    });
+
+    for (const view of this.savedViews) {
+      const isCurrent = active?.id === view.id;
+      menu.addItem((item) => {
+        item.setTitle(isCurrent ? `✓ ${view.name}` : view.name).setIcon("bookmark")
+          .onClick(() => this.applySavedView(view));
+        setItemChecked(item, isCurrent);
+      });
+    }
+
+    addSep();
+    menu.addItem((item) => item.setTitle("Save as new view…").setIcon("plus")
+      .onClick(() => this.openViewNamePrompt({ kind: "save" })));
+
+    if (active) {
+      menu.addItem((item) => {
+        item.setTitle(`Update "${active.name}"`).setIcon("save")
+          .onClick(() => {
+            if (!this.isActiveSavedViewModified()) return;
+            void this.updateActiveSavedView(active);
+          });
+        setItemDisabled(item, !modified);
+      });
+      menu.addItem((item) => {
+        item.setTitle("Revert changes").setIcon("rotate-ccw")
+          .onClick(() => {
+            if (!this.isActiveSavedViewModified()) return;
+            this.applySavedView(active);
+          });
+        setItemDisabled(item, !modified);
+      });
+      menu.addItem((item) => item.setTitle("Rename view…").setIcon("pencil")
+        .onClick(() => this.openViewNamePrompt({ kind: "rename", viewId: active.id })));
+      menu.addItem((item) => item.setTitle("Delete view…").setIcon("trash-2")
+        .onClick(() => void this.confirmDeleteSavedView(active)));
+    }
+
+    addSep();
+    menu.addItem((item) => item.setTitle("Reset all display preferences").setIcon("refresh-cw")
+      .onClick(() => this.resetAllDisplayPreferences()));
+
+    const rect = anchor.getBoundingClientRect();
+    menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, anchor.ownerDocument);
+  }
+
+  private openViewNamePrompt(mode: InventoryViewNamePrompt): void {
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = mode;
+    this.renderViewStrip(".molbio-inventory-view-name-input");
+  }
+
+  private renderViewNamePrompt(
+    parent: HTMLElement,
+    mode: InventoryViewNamePrompt,
+  ): void {
+    const promptEl = parent.createDiv({
+      cls: "molbio-inventory-view-prompt",
+      attr: { role: "region", "aria-label": mode.kind === "save" ? "Save inventory view" : "Rename inventory view" },
+    });
+    const targetView = mode.kind === "rename"
+      ? this.savedViews.find((v) => v.id === mode.viewId) ?? null
+      : null;
+
+    const input = promptEl.createEl("input", {
+      type: "text",
+      cls: "molbio-inventory-view-name-input",
+      attr: {
+        maxlength: "80",
+        placeholder: mode.kind === "save" ? "View name (e.g., Rabbit antibodies)" : "New view name",
+        "aria-label": mode.kind === "save" ? "Saved view name" : "Renamed view name",
+      },
+    });
+    input.value = targetView?.name ?? "";
+
+    let includeColsCheckbox: HTMLInputElement | null = null;
+    if (mode.kind === "save") {
+      const checkLabel = promptEl.createEl("label", { cls: "molbio-inventory-view-include-cols" });
+      includeColsCheckbox = checkLabel.createEl("input", {
+        type: "checkbox",
+        attr: { "aria-label": "Include column layout" },
+      });
+      includeColsCheckbox.checked = this.isActiveColumnScopeCustomized();
+      checkLabel.createSpan({ text: "Include column layout" });
+    }
+
+    const errorEl = promptEl.createSpan({
+      cls: "molbio-inventory-view-prompt-error is-hidden",
+      attr: { role: "alert", "aria-live": "assertive" },
+    });
+
+    const progress = promptEl.createSpan({
+      cls: "molbio-inventory-view-prompt-progress",
+      attr: { role: "status", "aria-live": "polite" },
+    });
+    const actions = promptEl.createDiv({ cls: "molbio-inventory-view-prompt-actions" });
+    const cancelBtn = actions.createEl("button", {
+      cls: "molbio-inventory-view-prompt-cancel",
+      text: "Cancel",
+      attr: { type: "button" },
+    });
+    const submitBtn = actions.createEl("button", {
+      cls: "mod-cta molbio-inventory-view-prompt-submit",
+      text: mode.kind === "save" ? "Save view" : "Rename",
+      attr: { type: "button" },
+    });
+
+    const session = this.captureModalSession();
+    let saving = false;
+    let timer: number | undefined;
+    const isCurrent = () => this.isModalSessionCurrent(session) && this.view === "table"
+      && this.viewNamePromptMode === mode && this.mountedViewPrompt?.el === promptEl && this.contentEl.contains(promptEl);
+    const clearTimer = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
+    };
+    const closePrompt = () => {
+      if (cancelBtn.disabled || !isCurrent()) return;
+      this.viewNamePromptMode = null;
+      if (mode.kind === "save") mode.onCancel?.();
+      this.renderViewStrip(".molbio-inventory-view-trigger, .molbio-inventory-save-view-btn");
+      if (!this.viewStripEl) this.searchInputEl?.focus({ preventScroll: true });
+    };
+    this.mountedViewPrompt = { mode, el: promptEl, cancel: closePrompt, dispose: clearTimer };
+
+    const commit = async () => {
+      if (saving || !isCurrent()) return;
+      const rawName = input.value.trim();
+      try {
+        const appliedAtStart = this.appliedView;
+        const workingCopy = JSON.stringify(this.captureViewSnapshot(true));
+        const result = mode.kind === "save"
+          ? upsertSavedInventoryView(this.savedViews,
+            { name: rawName, ...this.captureViewSnapshot(includeColsCheckbox?.checked === true) },
+            { allowOverwrite: false })
+          : renameSavedInventoryView(this.savedViews, mode.viewId, rawName);
+        saving = true;
+        cancelBtn.disabled = submitBtn.disabled = input.readOnly = true;
+        if (includeColsCheckbox) includeColsCheckbox.disabled = true;
+        timer = window.setTimeout(() => {
+          if (!isCurrent() || !saving) return;
+          cancelBtn.disabled = false;
+          progress.setText("Saving is taking longer than expected. Cancel closes this prompt. The save may still finish later.");
+        }, SLOW_VIEW_SAVE_MS);
+        const persisted = await this.persistSavedViews(result.views);
+        if (!persisted || !this.isModalSessionCurrent(session)) return;
+        if (isCurrent()) {
+          this.viewNamePromptMode = null;
+          if (mode.kind === "save" && this.appliedView === appliedAtStart
+            && JSON.stringify(this.captureViewSnapshot(true)) === workingCopy) {
+            this.adoptSavedViewLayout(result.view);
+            this.renderTableBody();
+          }
+          this.renderViewStrip(".molbio-inventory-view-trigger");
+          void this.persistToSettings();
+        } else if (!this.viewNamePromptMode && !this.filterPopoverMode && this.view === "table") {
+          this.syncViewStrip();
+        }
+        notify.ok(mode.kind === "save" ? `Saved view "${result.view.name}"` : `Renamed view to "${result.view.name}"`);
+      } catch (err) {
+        if (!isCurrent()) return;
+        errorEl.setText(err instanceof Error ? err.message : String(err));
+        errorEl.removeClass("is-hidden");
+        input.focus({ preventScroll: true });
+      } finally {
+        clearTimer();
+        saving = false;
+        if (isCurrent()) {
+          cancelBtn.disabled = submitBtn.disabled = input.readOnly = false;
+          if (includeColsCheckbox) includeColsCheckbox.disabled = false;
+          progress.empty();
+        }
+      }
+    };
+
+    input.addEventListener("input", () => {
+      errorEl.empty();
+      errorEl.addClass("is-hidden");
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void commit();
+      }
+    });
+    cancelBtn.addEventListener("click", closePrompt);
+    submitBtn.addEventListener("click", () => { void commit(); });
+  }
+
+  private applyDefaultView(): void {
+    this.clearActiveView();
+    this.search = "";
+    this.filterKind = "all";
+    this.filterStatus = "all";
+    this.filterLocation = "";
+    this.restockOnly = false;
+    this.filterPlasmid = null;
+    this.plasmidScopeChipEl?.remove();
+    this.plasmidScopeChipEl = null;
+    this.filters = [];
+    this.sortKey = "name";
+    this.sortDirection = "asc";
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
+    this.syncToolbarFilterInputs();
+    this.syncColumnsChipState();
+    this.inventoryPage = 1;
+    this.restoreLastViewedPage = false;
+    this.renderViewStrip(".molbio-inventory-view-trigger");
+    this.renderTableBody();
+    void this.persistToSettings();
+  }
+
+  private adoptSavedViewLayout(
+    view: SavedInventoryView,
+    draft?: PersistedInventoryViewerState["activeViewColumnDraft"],
+  ): void {
+    this.appliedView = view;
+    const currentDraft = draft?.kind === view.kind && draft.updatedAt === view.updatedAt
+      ? draft.columnConfig
+      : undefined;
+    this.activeViewColumnConfig = this.getSavedViewColumnScope()
+      ? sanitizeInventoryKindColumnConfig(currentDraft === undefined ? view.columnConfig : currentDraft)
+      : null;
+  }
+
+  private applySavedView(view: SavedInventoryView, fromUser = true): void {
+    this.adoptSavedViewLayout(view);
+    this.search = view.search;
+    this.filterKind = view.kind;
+    this.filterStatus = view.status;
+    this.filterLocation = view.location;
+    this.restockOnly = view.restockOnly === true;
+    this.filterPlasmid = null;
+    this.plasmidScopeChipEl?.remove();
+    this.plasmidScopeChipEl = null;
+    this.filters = sanitizeInventoryFilters(view.filters).map((pill) => ({ ...pill }));
+    this.syncNextFilterPillSeq();
+    this.sortKey = view.sortKey;
+    this.sortDirection = view.sortDirection;
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
+    this.syncToolbarFilterInputs();
+    this.syncColumnsChipState();
+    this.inventoryPage = 1;
+    this.restoreLastViewedPage = false;
+    if (this.view === "table") {
+      if (fromUser) this.renderViewStrip(".molbio-inventory-view-trigger");
+      this.renderTableBody();
+    }
+    if (fromUser) void this.persistToSettings();
+  }
+
+  private async updateActiveSavedView(active: SavedInventoryView): Promise<void> {
+    const session = this.captureModalSession();
+    try {
+      const current = this.getActiveSavedView();
+      if (!current || !this.appliedView || active.id !== current.id) {
+        notify.warn("The selected view changed. Review your edits before saving.");
+        return;
+      }
+      const appliedAtStart = this.appliedView;
+      const layoutAtStart = this.activeViewColumnConfig;
+      const includeColumns = appliedAtStart.includeColumnLayout
+        ?? (appliedAtStart.columnConfig !== undefined || this.isActiveColumnScopeCustomized());
+      const snapshot = this.captureViewSnapshot(includeColumns);
+      if (isSavedInventoryViewModified(appliedAtStart, current)) {
+        const workingCopy = JSON.stringify(this.captureViewSnapshot(true));
+        const confirmed = await confirmDialog(this.app, {
+          title: `Overwrite view "${current.name}"?`,
+          message: "This view changed elsewhere. Overwrite replaces the saved settings with your edits. Cancel to keep editing.",
+          confirmText: "Overwrite",
+          cancelText: "Cancel",
+          destructive: true,
+        });
+        if (!confirmed || !this.isModalSessionCurrent(session)) return;
+        const latest = this.getActiveSavedView();
+        if (this.view !== "table" || this.appliedView !== appliedAtStart || !latest
+          || latest.name !== current.name || latest.updatedAt !== current.updatedAt || latest.createdAt !== current.createdAt
+          || isSavedInventoryViewModified(current, latest)
+          || JSON.stringify(this.captureViewSnapshot(true)) !== workingCopy) {
+          notify.warn("The view or your edits changed during confirmation. Review the latest version before saving.");
+          return;
+        }
+      }
+      const result = upsertSavedInventoryView(this.savedViews, {
+        id: active.id,
+        name: current.name,
+        ...snapshot,
+      });
+      const persisted = await this.persistSavedViews(result.views);
+      if (!persisted || !this.isModalSessionCurrent(session)) return;
+      if (this.appliedView === appliedAtStart) {
+        // The snapshot just saved is the new baseline. A later resize or pin
+        // still belongs to the user's working copy of the same kind.
+        if (this.activeViewColumnConfig !== layoutAtStart && appliedAtStart.kind === result.view.kind) {
+          this.appliedView = result.view;
+        } else {
+          this.adoptSavedViewLayout(result.view);
+        }
+        this.renderViewStrip(".molbio-inventory-view-trigger");
+        void this.persistToSettings();
+      } else {
+        this.syncViewStrip();
+      }
+      notify.ok(`Updated view "${result.view.name}"`);
+    } catch (err) {
+      if (this.isModalSessionCurrent(session)) notify.error("Update view", err);
+    }
+  }
+
+  private async confirmDeleteSavedView(view: SavedInventoryView): Promise<void> {
+    const session = this.captureModalSession();
+    const confirmed = await confirmDialog(this.app, {
+      title: `Delete view "${view.name}"?`,
+      message: "This only removes the saved display view. Your stock notes and inventory records are untouched.",
+      confirmText: "Delete view",
+      cancelText: "Cancel",
+      destructive: true,
+    });
+    if (!confirmed || !this.isModalSessionCurrent(session)) return;
+    const current = this.savedViews.find((candidate) => candidate.id === view.id);
+    if (!current || current.name !== view.name || isSavedInventoryViewModified(view, current)) {
+      notify.warn("This view changed elsewhere. Review the latest version before deleting it.");
+      return;
+    }
+    const result = deleteSavedInventoryView(this.savedViews, view.id);
+    if (!result.deleted) return;
+    const persisted = await this.persistSavedViews(result.views);
+    if (!persisted || !this.isModalSessionCurrent(session)) return;
+    const removedActive = this.activeViewId === view.id;
+    if (removedActive) {
+      this.clearActiveView();
+      this.syncColumnsChipState();
+      if (this.view === "table") this.renderTableBody();
+    }
+    this.renderViewStrip(this.savedViews.length > 0 ? ".molbio-inventory-view-trigger" : undefined);
+    void this.persistToSettings();
+    notify.ok(`Deleted view "${view.name}"`);
+  }
+
+  private resetAllDisplayPreferences(): void {
+    this.columnsByKind = {};
+    this.clearActiveView();
+    this.search = "";
+    this.filterKind = "all";
+    this.filterStatus = "all";
+    this.filterLocation = "";
+    this.restockOnly = false;
+    this.filterPlasmid = null;
+    this.plasmidScopeChipEl?.remove();
+    this.plasmidScopeChipEl = null;
+    this.filters = [];
+    this.sortKey = "name";
+    this.sortDirection = "asc";
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
+    this.tableScrollLeft = 0;
+    this.syncToolbarFilterInputs();
+    this.syncColumnsChipState();
+    this.inventoryPage = 1;
+    this.restoreLastViewedPage = false;
+    this.renderViewStrip();
+    this.renderTableBody();
+    void this.persistToSettings();
+    notify.ok("Reset inventory display preferences");
+  }
+
+  private syncToolbarFilterInputs(): void {
+    if (this.searchInputEl) this.searchInputEl.value = this.search;
+    if (this.kindSelectEl) this.kindSelectEl.value = this.filterKind;
+    if (this.statusSelectEl) this.statusSelectEl.value = this.filterStatus;
+    if (this.locationInputEl) this.locationInputEl.value = this.filterLocation;
+  }
+
+  private getFieldDisplayLabel(fieldId: InventoryFilterFieldId): string {
+    const activeConfig = this.getActiveColumnConfig();
+    const override = activeConfig?.customLabels?.[fieldId];
+    if (typeof override === "string" && override.trim()) return override.trim();
+    if (fieldId === "name") return "Name";
+    const defaultCol = DEFAULT_TOGGLEABLE_COLUMNS.find((c) => c.key === fieldId);
+    if (defaultCol) return defaultCol.defaultLabel;
+    const optCol = OPTIONAL_BUILTIN_COLUMNS.find((c) => c.key === fieldId);
+    if (optCol) return optCol.defaultLabel;
+    const extraLabels: Record<string, string> = {
+      freezer: "Freezer",
+      shelf: "Shelf",
+      box: "Box",
+      well: "Well",
+      locationNotes: "Location notes",
+      createdAt: "Created",
+      updatedAt: "Updated",
+      initialAmount: "Initial amount",
+      reorderThresholdAmount: "Reorder threshold",
+      reorderThresholdPercent: "Reorder threshold %",
+      reorderTargetAmount: "Reorder target",
+    };
+    if (Object.prototype.hasOwnProperty.call(extraLabels, fieldId)) return extraLabels[fieldId];
+    if (fieldId.startsWith("prop:")) return prettifyPropertyKey(fieldId.slice(5)) || fieldId.slice(5);
+    return fieldId;
+  }
+
+  private formatFilterPillLabel(pill: InventoryFilterPill): string {
+    const fieldLabel = this.getFieldDisplayLabel(pill.field);
+    const opLabel = INVENTORY_FILTER_OPERATOR_LABELS[pill.operator] ?? pill.operator;
+    if (pill.operator === "is-empty" || pill.operator === "is-populated") {
+      return `${fieldLabel} ${opLabel}`;
+    }
+    return `${fieldLabel} ${opLabel} ${pill.value ?? ""}`.trim();
+  }
+
+  private removeFilterPill(pillId: string, index: number): void {
+    const remaining = this.filters.filter((pill) => pill.id !== pillId);
+    this.filters = remaining;
+    if (this.filterPopoverMode?.kind === "edit" && this.filterPopoverMode.pillId === pillId) {
+      this.filterPopoverMode = null;
+    }
+    this.inventoryPage = 1;
+    this.restoreLastViewedPage = false;
+
+    const nextTarget = remaining[index] ?? remaining[index - 1];
+    const focusSelector = nextTarget
+      ? `.molbio-inventory-filter-pill[data-filter-pill-id="${cssEscape(nextTarget.id)}"] .molbio-inventory-filter-pill-edit`
+      : ".molbio-inventory-add-filter-btn";
+
+    this.renderTableBody();
+    this.renderViewStrip(focusSelector);
+    if (!this.viewStripEl) {
+      this.searchInputEl?.focus({ preventScroll: true });
+    }
+    void this.persistToSettings();
+  }
+
+  private applyMissingFieldFilter(
+    scope: InventoryColumnScopeKey,
+    fieldId: InventoryFilterFieldId,
+  ): void {
+    const alreadyHasField = this.filters.some((pill) => pill.field === fieldId);
+    if (!alreadyHasField && this.filters.length >= MAX_INVENTORY_FILTER_PILLS) {
+      notify.warn(`At most ${MAX_INVENTORY_FILTER_PILLS} filters can be active at once. Remove a filter before adding another.`);
+      return;
+    }
+    if (this.filterKind !== scope) {
+      this.filterKind = scope;
+      if (this.kindSelectEl) this.kindSelectEl.value = scope;
+    }
+    const discovery = this.getScopeDiscovery(scope);
+    const expectedMissing = discovery.schema?.byFieldId.get(fieldId)?.coverage.missing ?? null;
+
+    const pillId = this.allocateFilterPillId("filter-missing");
+    const nextPill: InventoryFilterPill = {
+      id: pillId,
+      field: fieldId,
+      operator: "is-empty",
+    };
+    // Replace any existing pill on the same field so contradictory rules cannot mask missing rows.
+    this.filters = [
+      ...this.filters.filter((pill) => pill.field !== fieldId),
+      nextPill,
+    ];
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
+    this.inventoryPage = 1;
+    this.restoreLastViewedPage = false;
+    this.renderViewStrip();
+    this.renderTableBody();
+    void this.persistToSettings();
+
+    const matchedCount = this.applyFilters(this.index.items).length;
+    if (expectedMissing !== null && matchedCount < expectedMissing) {
+      notify.ok(
+        `Showing ${matchedCount.toLocaleString()} of ${expectedMissing.toLocaleString()} missing items (other active filters also apply).`,
+      );
+    }
+
+    const focusPill = () => {
+      const target = this.viewStripEl?.querySelector<HTMLElement>(
+        `.molbio-inventory-filter-pill[data-filter-pill-id="${cssEscape(pillId)}"] .molbio-inventory-filter-pill-edit`,
+      );
+      target?.focus({ preventScroll: true });
+    };
+    focusPill();
+    window.requestAnimationFrame(focusPill);
+  }
+
+  private renderFilterPopover(
+    parent: HTMLElement,
+    mode: { kind: "add"; initialField?: InventoryFilterFieldId } | { kind: "edit"; pillId: string },
+  ): void {
+    const editingPill = mode.kind === "edit"
+      ? this.filters.find((pill) => pill.id === mode.pillId) ?? null
+      : null;
+
+    const popover = parent.createDiv({
+      cls: "molbio-inventory-filter-popover",
+      attr: {
+        role: "region",
+        "aria-label": editingPill ? "Edit property filter" : "Add property filter",
+      },
+    });
+
+    const discovery = this.getScopeDiscovery(this.getActiveColumnScope());
+    const schema = discovery.schema;
+
+    const fieldSelect = popover.createEl("select", {
+      cls: "molbio-inventory-filter-field-select",
+      attr: { "aria-label": "Filter property" },
+    });
+
+    const addedFields = new Set<string>();
+    const addOptionGroup = (
+      groupLabel: string,
+      entries: ReadonlyArray<{ id: InventoryFilterFieldId; label: string }>,
+    ) => {
+      if (entries.length === 0) return;
+      const optgroup = fieldSelect.createEl("optgroup", { attr: { label: groupLabel } });
+      for (const entry of entries) {
+        if (addedFields.has(entry.id)) continue;
+        addedFields.add(entry.id);
+        optgroup.createEl("option", { value: entry.id, text: entry.label });
+      }
+    };
+
+    addOptionGroup("Default columns", [
+      { id: "name", label: this.getFieldDisplayLabel("name") },
+      ...DEFAULT_TOGGLEABLE_COLUMNS.map((c) => ({ id: c.key as InventoryFilterFieldId, label: this.getFieldDisplayLabel(c.key) })),
+    ]);
+
+    const customEntries: Array<{ id: InventoryFilterFieldId; label: string }> = [];
+    for (const prop of discovery.customProperties) {
+      const id = `prop:${prop.key}` as InventoryFilterFieldId;
+      customEntries.push({ id, label: `${this.getFieldDisplayLabel(id)} (${prop.key})` });
+    }
+    for (const key of this.getVisibleCustomPropertyKeys()) {
+      const id = `prop:${key}` as InventoryFilterFieldId;
+      if (!customEntries.some((entry) => entry.id === id)) {
+        customEntries.push({ id, label: `${this.getFieldDisplayLabel(id)} (${key})` });
+      }
+    }
+    if (editingPill?.field.startsWith("prop:") && !customEntries.some((entry) => entry.id === editingPill.field)) {
+      customEntries.push({ id: editingPill.field, label: this.getFieldDisplayLabel(editingPill.field) });
+    }
+    if (mode.kind === "add" && mode.initialField?.startsWith("prop:") && !customEntries.some((entry) => entry.id === mode.initialField)) {
+      customEntries.push({ id: mode.initialField, label: this.getFieldDisplayLabel(mode.initialField) });
+    }
+    addOptionGroup("Custom note properties", customEntries);
+
+    addOptionGroup("Location details", [
+      { id: "freezer", label: "Freezer" },
+      { id: "shelf", label: "Shelf" },
+      { id: "box", label: "Box" },
+      { id: "well", label: "Well" },
+      { id: "locationNotes", label: "Location notes" },
+    ]);
+
+    addOptionGroup("Additional stock fields", [
+      ...OPTIONAL_BUILTIN_COLUMNS.map((c) => ({ id: c.key as InventoryFilterFieldId, label: this.getFieldDisplayLabel(c.key) })),
+      { id: "createdAt", label: "Created" },
+      { id: "updatedAt", label: "Updated" },
+    ]);
+
+    const initialField: InventoryFilterFieldId = editingPill?.field
+      ?? (mode.kind === "add" ? mode.initialField : undefined)
+      ?? (customEntries[0]?.id ?? "status");
+    fieldSelect.value = addedFields.has(initialField) ? initialField : "name";
+
+    const opSelect = popover.createEl("select", {
+      cls: "molbio-inventory-filter-op-select",
+      attr: { "aria-label": "Filter operator" },
+    });
+    for (const op of INVENTORY_FILTER_OPERATOR_OPTIONS) {
+      opSelect.createEl("option", { value: op.value, text: op.label });
+    }
+    const defaultOperatorForField = (fieldId: InventoryFilterFieldId): InventoryFilterOperator => {
+      const valueType = schema?.byFieldId.get(fieldId)?.valueType;
+      if (valueType === "date") return "before";
+      if (valueType === "number" || valueType === "quantity") return "gt";
+      return "contains";
+    };
+    const isOperatorCompatibleWithField = (
+      fieldId: InventoryFilterFieldId,
+      op: InventoryFilterOperator,
+    ): boolean => {
+      if (op === "contains" || op === "equals" || op === "is-empty" || op === "is-populated") return true;
+      const valueType = schema?.byFieldId.get(fieldId)?.valueType;
+      if (!valueType) return true;
+      if (op === "before" || op === "after") return valueType === "date";
+      if (op === "gt" || op === "lt") return valueType === "number" || valueType === "quantity";
+      return true;
+    };
+    const syncOperatorOptions = (fieldId: InventoryFilterFieldId, resetIncompatible: boolean) => {
+      const currentOp = opSelect.value as InventoryFilterOperator;
+      const keepCurrent = !resetIncompatible && editingPill !== null && editingPill.field === fieldId;
+      for (const option of Array.from(opSelect.options)) {
+        const opVal = option.value as InventoryFilterOperator;
+        const allowed = isOperatorCompatibleWithField(fieldId, opVal)
+          || (keepCurrent && opVal === currentOp);
+        option.disabled = !allowed;
+      }
+      if (resetIncompatible && !isOperatorCompatibleWithField(fieldId, currentOp)) {
+        opSelect.value = defaultOperatorForField(fieldId);
+      }
+    };
+    opSelect.value = editingPill?.operator ?? defaultOperatorForField(fieldSelect.value as InventoryFilterFieldId);
+    syncOperatorOptions(fieldSelect.value as InventoryFilterFieldId, !editingPill);
+
+    const valueWrap = popover.createDiv({ cls: "molbio-inventory-filter-value-wrap" });
+    const datalistId = `${this.inventoryTableId}-filter-values`;
+    const valueInput = valueWrap.createEl("input", {
+      type: "text",
+      cls: "molbio-inventory-filter-value-input",
+      attr: {
+        placeholder: "Value",
+        maxlength: "200",
+        "aria-label": "Filter value",
+        list: datalistId,
+        autocomplete: "off",
+      },
+    });
+    valueInput.value = editingPill?.value ?? "";
+
+    const datalist = valueWrap.createEl("datalist", { attr: { id: datalistId } });
+    const presetRow = popover.createDiv({ cls: "molbio-inventory-filter-presets is-hidden" });
+    for (const preset of RELATIVE_DATE_PRESETS) {
+      const chip = presetRow.createEl("button", {
+        cls: "molbio-inventory-filter-preset-btn",
+        text: preset.label,
+        attr: { type: "button", "data-date-preset": preset.value },
+      });
+      chip.addEventListener("click", () => {
+        valueInput.value = preset.value;
+        errorEl.empty();
+        errorEl.addClass("is-hidden");
+        valueInput.focus({ preventScroll: true });
+      });
+    }
+
+    const errorEl = popover.createSpan({
+      cls: "molbio-inventory-filter-error is-hidden",
+      attr: { role: "alert", "aria-live": "assertive" },
+    });
+
+    const syncValueControls = () => {
+      const fieldId = fieldSelect.value as InventoryFilterFieldId;
+      const op = opSelect.value as InventoryFilterOperator;
+      const unary = op === "is-empty" || op === "is-populated";
+      valueWrap.toggleClass("is-hidden", unary);
+      valueInput.disabled = unary;
+
+      const isDateOp = op === "before" || op === "after";
+      presetRow.toggleClass("is-hidden", !isDateOp);
+      if (isDateOp) {
+        valueInput.placeholder = "YYYY-MM-DD or +30d, today, -7d";
+      } else if (op === "gt" || op === "lt") {
+        valueInput.placeholder = "Number or quantity (e.g. 5, 500 uL, -80°C)";
+      } else {
+        valueInput.placeholder = "Value";
+      }
+
+      datalist.empty();
+      if (!unary && !isDateOp) {
+        const distinct = schema?.byFieldId.get(fieldId)?.distinctValues;
+        if (distinct && distinct.length > 0 && distinct.length <= 30) {
+          for (const suggestion of distinct) {
+            datalist.createEl("option", { attr: { value: suggestion } });
+          }
+        }
+      }
+      errorEl.empty();
+      errorEl.addClass("is-hidden");
+    };
+
+    fieldSelect.addEventListener("change", () => {
+      const nextField = fieldSelect.value as InventoryFilterFieldId;
+      if (!editingPill) {
+        opSelect.value = defaultOperatorForField(nextField);
+      }
+      syncOperatorOptions(nextField, true);
+      syncValueControls();
+    });
+    opSelect.addEventListener("change", syncValueControls);
+    valueInput.addEventListener("input", () => {
+      errorEl.empty();
+      errorEl.addClass("is-hidden");
+    });
+    syncValueControls();
+    const atFilterLimit = !editingPill && this.filters.length >= MAX_INVENTORY_FILTER_PILLS;
+    if (atFilterLimit) {
+      errorEl.setText(`At most ${MAX_INVENTORY_FILTER_PILLS} filters can be active at once. Remove a filter before adding another.`);
+      errorEl.removeClass("is-hidden");
+    }
+
+    const actions = popover.createDiv({ cls: "molbio-inventory-filter-popover-actions" });
+    const cancelBtn = actions.createEl("button", {
+      cls: "molbio-inventory-filter-cancel-btn",
+      text: "Cancel",
+      attr: { type: "button" },
+    });
+    const submitBtn = actions.createEl("button", {
+      cls: "mod-cta molbio-inventory-filter-apply-btn",
+      text: editingPill ? "Update filter" : "Add filter",
+      attr: { type: "button" },
+    });
+
+    const closePopover = (focusSelector?: string) => {
+      this.filterPopoverMode = null;
+      this.renderViewStrip(focusSelector ?? ".molbio-inventory-add-filter-btn");
+      if (!this.viewStripEl) {
+        this.searchInputEl?.focus({ preventScroll: true });
+      }
+    };
+
+    const commitFilter = () => {
+      if (!editingPill && this.filters.length >= MAX_INVENTORY_FILTER_PILLS) {
+        errorEl.setText(`At most ${MAX_INVENTORY_FILTER_PILLS} filters can be active at once. Remove a filter before adding another.`);
+        errorEl.removeClass("is-hidden");
+        return;
+      }
+      const field = fieldSelect.value as InventoryFilterFieldId;
+      const operator = opSelect.value as InventoryFilterOperator;
+      const rawValue = valueInput.value.trim().slice(0, 200).trim();
+      const validation = validateInventoryFilterValue(operator, rawValue, undefined, field);
+      if (!validation.ok) {
+        errorEl.setText(validation.reason);
+        errorEl.removeClass("is-hidden");
+        valueInput.focus({ preventScroll: true });
+        return;
+      }
+
+      const id = editingPill?.id ?? this.allocateFilterPillId("filter");
+      const nextPill: InventoryFilterPill = operator === "is-empty" || operator === "is-populated"
+        ? { id, field, operator }
+        : { id, field, operator, value: rawValue };
+
+      if (editingPill) {
+        this.filters = this.filters.map((pill) => (pill.id === editingPill.id ? nextPill : pill));
+      } else {
+        this.filters = [...this.filters, nextPill];
+      }
+      this.filterPopoverMode = null;
+      this.inventoryPage = 1;
+      this.restoreLastViewedPage = false;
+      this.renderViewStrip(
+        `.molbio-inventory-filter-pill[data-filter-pill-id="${cssEscape(id)}"] .molbio-inventory-filter-pill-edit`,
+      );
+      this.renderTableBody();
+      void this.persistToSettings();
+    };
+
+    popover.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closePopover(
+          editingPill
+            ? `.molbio-inventory-filter-pill[data-filter-pill-id="${cssEscape(editingPill.id)}"] .molbio-inventory-filter-pill-edit`
+            : ".molbio-inventory-add-filter-btn",
+        );
+      } else if (ev.key === "Enter" && (ev.target === valueInput || ev.target === fieldSelect || ev.target === opSelect)) {
+        ev.preventDefault();
+        commitFilter();
+      }
+    });
+    cancelBtn.addEventListener("click", () => closePopover());
+    submitBtn.addEventListener("click", commitFilter);
+  }
+
+  // ──────────────────────────────────────────────────────────────────────
+  // Column resize, pinning & header quick menu
+  // ──────────────────────────────────────────────────────────────────────
+
+  private openColumnHeaderContextMenu(
+    ev: MouseEvent,
+    colId: InventoryColumnId,
+    label: string,
+  ): void {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const menu = new Menu();
+    const activeConfig = this.getActiveColumnConfig();
+    const pinnedColumns = activeConfig?.pinnedColumns ?? [];
+    const pinnedLeft = pinnedColumns.includes(colId);
+    const pinnedCount = pinnedColumns.length;
+    const hasCustomWidth = typeof activeConfig?.columnWidths?.[colId] === "number";
+
+    menu.addItem((item) => item.setTitle(`Filter by ${label}…`).setIcon("filter")
+      .onClick(() => {
+        this.viewNamePromptMode = null;
+        this.filterPopoverMode = { kind: "add", initialField: colId as InventoryFilterFieldId };
+        this.renderViewStrip(".molbio-inventory-filter-value-input, .molbio-inventory-filter-op-select");
+      }));
+
+    menu.addItem((item) => item.setTitle(`Filter missing ${label}`).setIcon("filter-x")
+      .onClick(() => this.applyMissingFieldFilter(this.getActiveColumnScope(), colId as InventoryFilterFieldId)));
+
+    if (pinnedLeft) {
+      menu.addItem((item) => item.setTitle("Unpin column").setIcon("pin-off")
+        .onClick(() => this.togglePinnedColumn(colId)));
+    } else if (pinnedCount < MAX_PINNED_INVENTORY_COLUMNS) {
+      menu.addItem((item) => item.setTitle("Pin column left").setIcon("pin")
+        .onClick(() => this.togglePinnedColumn(colId)));
+    }
+
+    if (hasCustomWidth) {
+      menu.addItem((item) => item.setTitle("Reset column width").setIcon("rotate-ccw")
+        .onClick(() => this.commitColumnWidth(colId, null, true)));
+    }
+
+    menu.addItem((item) => item.setTitle("Save current view…").setIcon("bookmark")
+      .onClick(() => this.openViewNamePrompt({ kind: "save" })));
+
+    menu.addItem((item) => item.setTitle("Configure columns…").setIcon("columns-3")
+      .onClick(() => this.openColumnsModal()));
+
+    menu.showAtPosition({ x: ev.clientX, y: ev.clientY }, (ev.target as HTMLElement | null)?.ownerDocument ?? document);
+  }
+
+  private togglePinnedColumn(colId: InventoryColumnId): void {
+    const prev = this.getActiveColumnConfig() ?? {};
+    const existing = [...(prev.pinnedColumns ?? [])];
+    const index = existing.indexOf(colId);
+    if (index >= 0) {
+      existing.splice(index, 1);
+    } else {
+      if (existing.length >= MAX_PINNED_INVENTORY_COLUMNS) return;
+      if (colId === "name") existing.unshift("name");
+      else existing.push(colId);
+    }
+    this.updateColumnConfig({
+      ...prev,
+      pinnedColumns: existing,
+    });
+    this.syncColumnsChipState();
+    this.syncViewStrip();
+    this.renderTableBody();
+    void this.persistToSettings();
+  }
+
+  private commitColumnWidth(
+    colId: InventoryColumnId,
+    widthPx: number | null,
+    rerender = false,
+  ): void {
+    const prev = this.getActiveColumnConfig() ?? {};
+    const nextWidths: Record<string, number> = { ...(prev.columnWidths ?? {}) };
+    if (widthPx === null) {
+      delete nextWidths[colId];
+    } else {
+      const minWidth = Math.max(MIN_INVENTORY_COLUMN_WIDTH_PX, getInventoryColumnMinWidthPx(colId));
+      nextWidths[colId] = Math.round(
+        Math.min(MAX_INVENTORY_COLUMN_WIDTH_PX, Math.max(minWidth, widthPx)),
+      );
+    }
+    this.updateColumnConfig({
+      ...prev,
+      columnWidths: nextWidths,
+    });
+    this.syncColumnsChipState();
+    this.syncViewStrip();
+    if (rerender) {
+      this.renderTableBody();
+    }
+    void this.persistToSettings();
+  }
+
+  private applyPinnedCellState(
+    cell: HTMLTableCellElement,
+    pinnedLeft: boolean,
+    stickyLeftPx: number | null,
+    isLastPinnedLeft: boolean,
+  ): void {
+    if (!pinnedLeft) return;
+    cell.addClass("molbio-inventory-col--pinned");
+    if (isLastPinnedLeft) cell.addClass("is-last-pinned-left");
+    cell.style.setProperty("--molbio-pin-left", `${stickyLeftPx ?? 0}px`);
+  }
+
+  private updateTableMinWidthVar(
+    table: HTMLTableElement,
+    colWidths: Map<InventoryColumnId, number>,
+    nameColumn: ResolvedInventoryNameColumn,
+    resolvedColumns: readonly ResolvedInventoryColumn[],
+  ): void {
+    const nameW = colWidths.get("name") ?? nameColumn.widthPx;
+    let totalMinWidth = PINNED_ICON_COLUMN_WIDTH_PX + 140 + nameW;
+    for (const col of resolvedColumns) {
+      totalMinWidth += colWidths.get(col.id) ?? col.widthPx;
+    }
+    table.style.setProperty("--molbio-inventory-cols-min-w", `${totalMinWidth}px`);
+  }
+
+  private updateLiveTableColumnMetrics(
+    table: HTMLTableElement,
+    tableWrap: HTMLDivElement,
+    colWidths: Map<InventoryColumnId, number>,
+    nameColumn: ResolvedInventoryNameColumn,
+    resolvedColumns: readonly ResolvedInventoryColumn[],
+  ): void {
+    this.updateTableMinWidthVar(table, colWidths, nameColumn, resolvedColumns);
+    const nameW = colWidths.get("name") ?? nameColumn.widthPx;
+    let stickyCursor = 0;
+    const pinnedOffsets = new Map<string, number>();
+
+    if (nameColumn.pinnedLeft) {
+      pinnedOffsets.set("icon", 0);
+      stickyCursor += PINNED_ICON_COLUMN_WIDTH_PX;
+      pinnedOffsets.set("name", stickyCursor);
+      stickyCursor += nameW;
+    }
+    for (const col of resolvedColumns) {
+      const w = colWidths.get(col.id) ?? col.widthPx;
+      if (col.pinnedLeft) {
+        pinnedOffsets.set(col.id, stickyCursor);
+        stickyCursor += w;
+      }
+    }
+
+    if (pinnedOffsets.size > 0) {
+      for (const [id, leftPx] of pinnedOffsets) {
+        const value = `${leftPx}px`;
+        const cells = table.querySelectorAll<HTMLElement>(
+          `[data-col="${cssEscape(id)}"].molbio-inventory-col--pinned`,
+        );
+        for (let i = 0; i < cells.length; i++) {
+          cells[i].style.setProperty("--molbio-pin-left", value);
+        }
+      }
+      this.syncPinnedWidthBudget(tableWrap, table, stickyCursor);
+    } else {
+      this.syncPinnedWidthBudget(tableWrap, table, 0);
+    }
+  }
+
+  private syncPinnedWidthBudget(
+    tableWrap: HTMLDivElement,
+    table: HTMLTableElement,
+    totalPinnedWidthPx: number,
+  ): void {
+    const outerWrap = tableWrap.closest<HTMLElement>(".molbio-inventory-table-wrap");
+    const setPinPad = (value: string) => {
+      tableWrap.style.setProperty("--molbio-inventory-pin-pad-left", value);
+      outerWrap?.style.setProperty("--molbio-inventory-pin-pad-left", value);
+    };
+    if (totalPinnedWidthPx <= 0) {
+      table.removeClass("molbio-inventory-table--pin-suspended");
+      setPinPad("0px");
+      return;
+    }
+    const containerWidth = tableWrap.clientWidth;
+    const shouldSuspend = containerWidth > 0
+      && (containerWidth <= NARROW_PIN_SUSPEND_WIDTH_PX
+        || totalPinnedWidthPx > containerWidth * PINNED_WIDTH_BUDGET_RATIO);
+    table.toggleClass("molbio-inventory-table--pin-suspended", shouldSuspend);
+    setPinPad(shouldSuspend ? "0px" : `${totalPinnedWidthPx}px`);
+  }
+
+  private attachColumnResizer(
+    th: HTMLTableCellElement,
+    table: HTMLTableElement,
+    tableWrap: HTMLDivElement,
+    colId: InventoryColumnId,
+    label: string,
+    initialWidthPx: number,
+    defaultWidthPx: number,
+    colWidths: Map<InventoryColumnId, number>,
+    nameColumn: ResolvedInventoryNameColumn,
+    resolvedColumns: readonly ResolvedInventoryColumn[],
+  ): void {
+    const minWidthPx = Math.max(MIN_INVENTORY_COLUMN_WIDTH_PX, getInventoryColumnMinWidthPx(colId));
+    const resizer = th.createDiv({
+      cls: "molbio-inventory-col-resizer",
+      attr: {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": `Resize ${label} column`,
+        "aria-valuemin": String(minWidthPx),
+        "aria-valuemax": String(MAX_INVENTORY_COLUMN_WIDTH_PX),
+        "aria-valuenow": String(initialWidthPx),
+        tabindex: "0",
+        "data-col-resize": colId,
+      },
+    });
+
+    const ensureExplicitLayoutLive = () => {
+      if (!table.classList.contains("molbio-inventory-table--custom-cols")) {
+        table.addClass("molbio-inventory-table--custom-cols");
+        const headerCells = table.querySelectorAll<HTMLTableCellElement>("thead th[data-col]");
+        for (let i = 0; i < headerCells.length; i++) {
+          const cell = headerCells[i];
+          const id = cell.dataset.col as InventoryColumnId | undefined;
+          if (!id || id === ("icon" as string) || id === ("actions" as string)) continue;
+          const w = colWidths.get(id);
+          if (w !== undefined) {
+            cell.style.setProperty("--molbio-col-w", `${w}px`);
+          }
+        }
+      }
+    };
+
+    const applyLiveWidth = (nextWidth: number, deferPinnedMetrics = false) => {
+      const clamped = Math.round(
+        Math.min(MAX_INVENTORY_COLUMN_WIDTH_PX, Math.max(minWidthPx, nextWidth)),
+      );
+      ensureExplicitLayoutLive();
+      colWidths.set(colId, clamped);
+      th.style.setProperty("--molbio-col-w", `${clamped}px`);
+      resizer.setAttribute("aria-valuenow", String(clamped));
+      if (deferPinnedMetrics) {
+        this.updateTableMinWidthVar(table, colWidths, nameColumn, resolvedColumns);
+      } else {
+        this.updateLiveTableColumnMetrics(table, tableWrap, colWidths, nameColumn, resolvedColumns);
+      }
+      return clamped;
+    };
+
+    resizer.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+    });
+
+    resizer.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.commitColumnWidth(colId, null, true);
+      const nextResizer = this.bodyEl?.querySelector<HTMLElement>(
+        `.molbio-inventory-col-resizer[data-col-resize="${cssEscape(colId)}"]`,
+      );
+      nextResizer?.focus({ preventScroll: true });
+    });
+
+    resizer.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const step = ev.shiftKey ? KEYBOARD_COLUMN_RESIZE_SHIFT_STEP_PX : KEYBOARD_COLUMN_RESIZE_STEP_PX;
+        const delta = ev.key === "ArrowRight" ? step : -step;
+        const hasStoredWidth = typeof this.getActiveColumnConfig()?.columnWidths?.[colId] === "number";
+        const measured = Math.round(th.getBoundingClientRect().width);
+        const current = hasStoredWidth
+          ? (colWidths.get(colId) ?? initialWidthPx)
+          : (measured >= minWidthPx ? measured : (colWidths.get(colId) ?? initialWidthPx));
+        const nextWidth = applyLiveWidth(current + delta, false);
+        this.commitColumnWidth(colId, nextWidth, false);
+      } else if (ev.key === "Enter" || ev.key === "0") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const prevExplicit = hasExplicitColumnLayoutSizing(this.getActiveColumnConfig());
+        this.commitColumnWidth(colId, null, false);
+        const nowExplicit = hasExplicitColumnLayoutSizing(this.getActiveColumnConfig());
+        if (prevExplicit !== nowExplicit) {
+          this.renderTableBody();
+          const nextResizer = this.bodyEl?.querySelector<HTMLElement>(
+            `.molbio-inventory-col-resizer[data-col-resize="${cssEscape(colId)}"]`,
+          );
+          nextResizer?.focus({ preventScroll: true });
+        } else {
+          colWidths.set(colId, defaultWidthPx);
+          th.style.setProperty("--molbio-col-w", `${defaultWidthPx}px`);
+          resizer.setAttribute("aria-valuenow", String(defaultWidthPx));
+          this.updateLiveTableColumnMetrics(table, tableWrap, colWidths, nameColumn, resolvedColumns);
+        }
+      }
+    });
+
+    resizer.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 && ev.pointerType === "mouse") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      this.activeColumnResizeCleanup?.();
+
+      const activePointerId = ev.pointerId;
+      const startX = ev.clientX;
+      const measured = Math.round(th.getBoundingClientRect().width);
+      const startWidth = measured >= minWidthPx
+        ? measured
+        : (colWidths.get(colId) ?? initialWidthPx);
+      const hadCustomClass = table.classList.contains("molbio-inventory-table--custom-cols");
+      const prevColWidth = colWidths.get(colId) ?? initialWidthPx;
+      const prevMinWidthProp = table.style.getPropertyValue("--molbio-inventory-cols-min-w");
+      const prevColWidthProp = th.style.getPropertyValue("--molbio-col-w");
+
+      let currentWidth = startWidth;
+      let finished = false;
+      let pendingMetricsRaf: number | null = null;
+      const win = th.ownerDocument.defaultView ?? window;
+
+      const cancelPendingMetricsRaf = () => {
+        if (pendingMetricsRaf !== null) {
+          win.cancelAnimationFrame(pendingMetricsRaf);
+          pendingMetricsRaf = null;
+        }
+      };
+
+      const schedulePinnedMetrics = () => {
+        if (pendingMetricsRaf !== null) return;
+        pendingMetricsRaf = win.requestAnimationFrame(() => {
+          pendingMetricsRaf = null;
+          if (finished || !table.isConnected) return;
+          this.updateLiveTableColumnMetrics(table, tableWrap, colWidths, nameColumn, resolvedColumns);
+        });
+      };
+
+      resizer.addClass("is-resizing");
+      table.addClass("molbio-inventory-table--resizing");
+      try {
+        resizer.setPointerCapture?.(activePointerId);
+      } catch {
+        /* Synthetic test events may omit active pointer capture. */
+      }
+
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        cancelPendingMetricsRaf();
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onCancel);
+        win.removeEventListener("keydown", onKeyDown, true);
+        resizer.removeClass("is-resizing");
+        table.removeClass("molbio-inventory-table--resizing");
+        try {
+          resizer.releasePointerCapture?.(activePointerId);
+        } catch {
+          /* best-effort */
+        }
+        if (this.activeColumnResizeCleanup === cleanup) {
+          this.activeColumnResizeCleanup = null;
+        }
+      };
+
+      const cancelDrag = () => {
+        cleanup();
+        colWidths.set(colId, prevColWidth);
+        if (!hadCustomClass) {
+          table.removeClass("molbio-inventory-table--custom-cols");
+          table.style.removeProperty("--molbio-inventory-cols-min-w");
+          const headers = table.querySelectorAll<HTMLTableCellElement>("thead th[data-col]");
+          for (let i = 0; i < headers.length; i++) {
+            headers[i].style.removeProperty("--molbio-col-w");
+          }
+        } else {
+          if (prevColWidthProp) th.style.setProperty("--molbio-col-w", prevColWidthProp);
+          else th.style.removeProperty("--molbio-col-w");
+          if (prevMinWidthProp) table.style.setProperty("--molbio-inventory-cols-min-w", prevMinWidthProp);
+          this.updateLiveTableColumnMetrics(table, tableWrap, colWidths, nameColumn, resolvedColumns);
+        }
+        resizer.setAttribute("aria-valuenow", String(prevColWidth));
+      };
+
+      const onMove = (moveEv: PointerEvent) => {
+        if (moveEv.pointerId !== activePointerId) return;
+        const deltaX = moveEv.clientX - startX;
+        currentWidth = applyLiveWidth(startWidth + deltaX, true);
+        schedulePinnedMetrics();
+      };
+
+      const onUp = (upEv: PointerEvent) => {
+        if (upEv.pointerId !== activePointerId) return;
+        cleanup();
+        this.updateLiveTableColumnMetrics(table, tableWrap, colWidths, nameColumn, resolvedColumns);
+        if (currentWidth !== startWidth) {
+          this.commitColumnWidth(colId, currentWidth, false);
+        }
+      };
+
+      const onCancel = (cancelEv: PointerEvent) => {
+        if (cancelEv.pointerId !== activePointerId) return;
+        cancelDrag();
+      };
+
+      const onKeyDown = (keyEv: KeyboardEvent) => {
+        if (keyEv.key === "Escape") {
+          keyEv.preventDefault();
+          keyEv.stopImmediatePropagation();
+          cancelDrag();
+        }
+      };
+
+      this.activeColumnResizeCleanup = cleanup;
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onCancel);
+      win.addEventListener("keydown", onKeyDown, true);
+    });
+  }
+
   private renderTableBody(focusControl?: "previous" | "next"): void {
     const focusedPath = this.bodyEl?.contains(document.activeElement)
       ? (document.activeElement as HTMLElement).closest<HTMLElement>(".molbio-inventory-row")?.dataset.path ?? null
       : null;
+    if (this.tableScrollEl) {
+      this.tableScrollLeft = this.tableScrollEl.scrollLeft;
+    }
+    this.activeColumnResizeCleanup?.();
+    this.activeColumnResizeCleanup = null;
+    this.pinnedResizeObserver?.disconnect();
+    this.pinnedResizeObserver = null;
+    this.tableScrollEl = null;
+
     const generation = ++this.inventoryTableRenderGeneration;
     const session = this.captureModalSession();
     const body = this.bodyEl;
@@ -1446,10 +3714,25 @@ export class InventoryModal extends MolBioModal {
     this.cancelInventoryPaginationFocus = null;
     body.empty();
 
+    const isPicker = this.pickerMode === "msa-pick";
+    const activeConfig = isPicker ? undefined : this.getActiveColumnConfig();
+    const resolvedLayout = isPicker
+      ? { nameColumn: resolveInventoryNameColumn(undefined), columns: [] as ResolvedInventoryColumn[] }
+      : this.resolveTableColumnsLayout(activeConfig);
+    const nameColumn = resolvedLayout.nameColumn;
+    const resolvedColumns = resolvedLayout.columns;
+    const hasExplicitSizing = !isPicker && hasExplicitColumnLayoutSizing(activeConfig);
+    const hasExtraCols = !isPicker && hasExtraInventoryColumns(resolvedColumns);
+    if (!isPicker) {
+      this.reconcileActiveColumnSort(resolvedColumns);
+      this.syncColumnsChipState();
+      this.syncViewStrip();
+    }
+
     const rows = this.sortedTableRows();
     this.refreshStats(rows.length);
 
-    if (this.index.items.length === 0 && this.pickerMode !== "msa-pick") {
+    if (this.index.items.length === 0 && !isPicker) {
       this.renderEmptyVault(body);
       return;
     }
@@ -1458,8 +3741,8 @@ export class InventoryModal extends MolBioModal {
       return;
     }
 
-    const revealPath = this.pickerMode !== "msa-pick" ? this.newlyRegisteredPath : null;
-    const restoredPath = this.pickerMode !== "msa-pick" && this.restoreLastViewedPage
+    const revealPath = !isPicker ? this.newlyRegisteredPath : null;
+    const restoredPath = !isPicker && this.restoreLastViewedPage
       ? this.plugin?.settings?.inventoryViewerState?.lastViewedItemPath
       : undefined;
     const lastPath = revealPath ?? restoredPath ?? null;
@@ -1473,8 +3756,21 @@ export class InventoryModal extends MolBioModal {
     const paginationStatusId = `${this.inventoryTableId}-pagination-status`;
 
     const tableWrap = body.createDiv({ cls: "molbio-inventory-table-scroll" });
+    this.tableScrollEl = tableWrap;
+    tableWrap.addEventListener("scroll", () => {
+      this.tableScrollLeft = tableWrap.scrollLeft;
+    }, { passive: true });
+
+    const tableCls = isPicker
+      ? "molbio-inventory-table molbio-inventory-table--picker"
+      : [
+          "molbio-inventory-table",
+          "molbio-inventory-table--semantic-cols",
+          hasExplicitSizing ? "molbio-inventory-table--custom-cols" : "",
+          hasExtraCols ? "molbio-inventory-table--has-extra-cols" : "",
+        ].filter(Boolean).join(" ");
     const table = tableWrap.createEl("table", {
-      cls: this.pickerMode === "msa-pick" ? "molbio-inventory-table molbio-inventory-table--picker" : "molbio-inventory-table",
+      cls: tableCls,
       attr: {
         id: this.inventoryTableId,
         role: "table",
@@ -1482,73 +3778,199 @@ export class InventoryModal extends MolBioModal {
         "aria-describedby": paginationStatusId,
       },
     });
+    if (!isPicker && hasExplicitSizing) {
+      table.style.setProperty(
+        "--molbio-inventory-cols-min-w",
+        `${computeCustomTableMinWidthPx(resolvedColumns, nameColumn.widthPx)}px`,
+      );
+    }
     table.createEl("caption", {
       cls: "molbio-sr-only",
-      text: this.pickerMode === "msa-pick" ? "Inventory items" : "Inventory items. Enter opens the note. Tab for actions.",
+      text: isPicker ? "Inventory items" : "Inventory items. Enter opens the note. Tab for actions.",
       attr: { id: `${this.inventoryTableId}-help` },
     });
     const thead = table.createEl("thead");
     const headRow = thead.createEl("tr");
     headRow.setAttribute("aria-rowindex", "1");
-    // In picker mode, prepend a "Select" column and drop the Export chip.
-    const colLabels = this.pickerMode === "msa-pick"
-      ? ["Select", "", "ID", "Name", "Kind", "Sequence"]
-      : ["", "Name", "Kind", "Location", "Status", "Amount", "Expiry", "Actions"];
-    for (const label of colLabels) {
-      const th = headRow.createEl("th");
-      th.setAttribute("scope", "col");
-      if (label === "Select") th.addClass("molbio-inventory-th-select");
-      const key = label.toLowerCase() as InventorySortKey;
-      if (this.pickerMode !== "msa-pick" && ["id", "name", "kind", "location", "status", "amount", "expiry"].includes(key)) {
+
+    const sortBy = (sortKey: InventoryTableSortKey, restoreHeaderFocus = false) => {
+      this.sortDirection = this.sortKey === sortKey && this.sortDirection === "asc" ? "desc" : "asc";
+      this.sortKey = sortKey;
+      this.inventoryPage = 1;
+      this.renderTableBody();
+      if (restoreHeaderFocus) {
+        const btn = this.bodyEl?.querySelector<HTMLButtonElement>(
+          `thead th[data-col="${cssEscape(sortKey)}"] .molbio-inventory-sort-button`,
+        );
+        btn?.focus({ preventScroll: true });
+      }
+      void this.persistToSettings();
+    };
+
+    const colWidths = new Map<InventoryColumnId, number>();
+    colWidths.set("name", nameColumn.widthPx);
+    for (const col of resolvedColumns) {
+      colWidths.set(col.id, col.widthPx);
+    }
+
+    if (isPicker) {
+      const colLabels = ["Select", "", "ID", "Name", "Kind", "Sequence"];
+      for (const label of colLabels) {
+        const th = headRow.createEl("th");
+        th.setAttribute("scope", "col");
+        if (label === "Select") th.addClass("molbio-inventory-th-select");
+        th.setText(label);
+      }
+    } else {
+      // Fixed icon header (pins alongside Name when Name is pinned left).
+      const iconTh = headRow.createEl("th", {
+        cls: "molbio-inventory-col-icon",
+        attr: { scope: "col", "data-col": "icon" },
+      });
+      this.applyPinnedCellState(iconTh, nameColumn.pinnedLeft, 0, false);
+
+      // Fixed Name header + narrow-pane folded sort menu.
+      const nameTh = headRow.createEl("th", {
+        cls: "molbio-inventory-col-name",
+        attr: { scope: "col", "data-col": "name" },
+      });
+      if (hasExplicitSizing) {
+        nameTh.style.setProperty("--molbio-col-w", `${nameColumn.widthPx}px`);
+      }
+      this.applyPinnedCellState(
+        nameTh,
+        nameColumn.pinnedLeft,
+        nameColumn.stickyLeftPx,
+        nameColumn.isLastPinnedLeft,
+      );
+      nameTh.addEventListener("contextmenu", (ev) => {
+        this.openColumnHeaderContextMenu(ev, "name", nameColumn.label);
+      });
+      const nameSortBtn = nameTh.createEl("button", {
+        cls: "molbio-inventory-sort-button",
+        text: nameColumn.label,
+        attr: { type: "button", "aria-label": `Sort by ${nameColumn.label.toLowerCase()}` },
+      });
+      if (this.sortKey === "name") {
+        nameTh.setAttribute("aria-sort", this.sortDirection === "asc" ? "ascending" : "descending");
+        nameSortBtn.createSpan({
+          text: this.sortDirection === "asc" ? " ↑" : " ↓",
+          attr: { "aria-hidden": "true" },
+        });
+      }
+      nameSortBtn.addEventListener("click", () => sortBy("name", true));
+
+      const foldedKeys: ReadonlyArray<InventoryTableSortKey> = ["kind", "location", "expiry"];
+      const folded: Array<[InventoryTableSortKey, string]> = [];
+      for (const col of resolvedColumns) {
+        if (foldedKeys.includes(col.id)) folded.push([col.id, col.label]);
+      }
+      if (folded.length > 0) {
+        const active = folded.find(([foldedKey]) => foldedKey === this.sortKey);
+        const arrow = this.sortDirection === "asc" ? "↑" : "↓";
+        const sortMenu = nameTh.createEl("button", {
+          cls: "molbio-inventory-sort-narrow",
+          text: active ? `${active[1]} ${arrow}` : "Sort ▾",
+          attr: {
+            type: "button",
+            "aria-haspopup": "menu",
+            "aria-label": formatFoldedSortAriaLabel(folded, active, this.sortDirection),
+          },
+        });
+        sortMenu.addEventListener("click", () => {
+          const menu = new Menu();
+          for (const [foldedKey, text] of folded) {
+            menu.addItem((entry) => entry.setTitle(this.sortKey === foldedKey ? `${text} ${arrow}` : text).onClick(() => {
+              sortBy(foldedKey);
+              this.refocusNarrowSort();
+            }));
+          }
+          const rect = sortMenu.getBoundingClientRect();
+          menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, sortMenu.ownerDocument);
+        });
+      }
+
+      this.attachColumnResizer(
+        nameTh,
+        table,
+        tableWrap,
+        "name",
+        nameColumn.label,
+        nameColumn.widthPx,
+        nameColumn.defaultWidthPx,
+        colWidths,
+        nameColumn,
+        resolvedColumns,
+      );
+
+      // Configurable columns between Name and Actions.
+      for (const col of resolvedColumns) {
+        const th = headRow.createEl("th", {
+          cls: col.colClass,
+          attr: { scope: "col", "data-col": col.id },
+        });
+        if (hasExplicitSizing) {
+          th.style.setProperty("--molbio-col-w", `${col.widthPx}px`);
+        }
+        this.applyPinnedCellState(th, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        th.addEventListener("contextmenu", (ev) => {
+          this.openColumnHeaderContextMenu(ev, col.id, col.label);
+        });
         const button = th.createEl("button", {
           cls: "molbio-inventory-sort-button",
-          text: label,
-          attr: { type: "button", "aria-label": `Sort by ${label.toLowerCase()}` },
+          text: col.label,
+          attr: { type: "button", "aria-label": `Sort by ${col.label.toLowerCase()}` },
         });
-        if (this.sortKey === key) {
+        if (this.sortKey === col.id) {
           th.setAttribute("aria-sort", this.sortDirection === "asc" ? "ascending" : "descending");
-          button.createSpan({ text: this.sortDirection === "asc" ? " ↑" : " ↓", attr: { "aria-hidden": "true" } });
-        }
-        const sortBy = (sortKey: InventorySortKey) => {
-          this.sortDirection = this.sortKey === sortKey && this.sortDirection === "asc" ? "desc" : "asc";
-          this.sortKey = sortKey;
-          this.inventoryPage = 1;
-          this.renderTableBody();
-        };
-        button.addEventListener("click", () => sortBy(key));
-        if (key === "name") {
-          // a narrow pane folds Kind, Location and Expiry under the name (CSS). Their sorts move into one "Sort"
-          // menu here, shown only in that pane, so no sort a wide table has is lost and the active one stays visible.
-          const folded: Array<[InventorySortKey, string]> = [["kind", "Kind"], ["location", "Location"], ["expiry", "Expiry"]];
-          const active = folded.find(([foldedKey]) => foldedKey === this.sortKey);
-          const arrow = this.sortDirection === "asc" ? "↑" : "↓";
-          const sortMenu = th.createEl("button", {
-            cls: "molbio-inventory-sort-narrow",
-            text: active ? `${active[1]} ${arrow}` : "Sort ▾",
-            attr: {
-              type: "button",
-              "aria-haspopup": "menu",
-              "aria-label": active
-                ? `Sort by kind, location or expiry; sorted by ${active[1].toLowerCase()}, ${this.sortDirection === "asc" ? "ascending" : "descending"}`
-                : "Sort by kind, location or expiry",
-            },
-          });
-          sortMenu.addEventListener("click", () => {
-            const menu = new Menu();
-            for (const [foldedKey, text] of folded) {
-              menu.addItem((entry) => entry.setTitle(this.sortKey === foldedKey ? `${text} ${arrow}` : text).onClick(() => {
-                sortBy(foldedKey);
-                this.refocusNarrowSort();
-              }));
-            }
-            const rect = sortMenu.getBoundingClientRect();
-            menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, sortMenu.ownerDocument);
+          button.createSpan({
+            text: this.sortDirection === "asc" ? " ↑" : " ↓",
+            attr: { "aria-hidden": "true" },
           });
         }
-      } else if (label === "Actions") {
-        // A narrow pane shows only the More button here; the name stays for screen readers.
-        th.createSpan({ text: label, cls: "molbio-inventory-th-actions-label" });
-      } else th.setText(label);
+        button.addEventListener("click", () => sortBy(col.id, true));
+
+        this.attachColumnResizer(
+          th,
+          table,
+          tableWrap,
+          col.id,
+          col.label,
+          col.widthPx,
+          col.defaultWidthPx,
+          colWidths,
+          nameColumn,
+          resolvedColumns,
+        );
+      }
+
+      // Fixed Actions header.
+      const actionsTh = headRow.createEl("th", {
+        cls: "molbio-inventory-col-actions",
+        attr: { scope: "col", "data-col": "actions" },
+      });
+      actionsTh.createSpan({ text: "Actions", cls: "molbio-inventory-th-actions-label" });
+
+      // Enforce sticky left budget against container width when pinned columns are active.
+      const totalPinnedWidthPx = (nameColumn.pinnedLeft ? PINNED_ICON_COLUMN_WIDTH_PX + nameColumn.widthPx : 0)
+        + resolvedColumns.reduce((sum, col) => sum + (col.pinnedLeft ? col.widthPx : 0), 0);
+      this.syncPinnedWidthBudget(tableWrap, table, totalPinnedWidthPx);
+      if (totalPinnedWidthPx > 0) {
+        const RO = (tableWrap.ownerDocument.defaultView as (Window & { ResizeObserver?: typeof ResizeObserver }) | null)?.ResizeObserver
+          ?? (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
+        if (RO) {
+          const observer = new RO(() => {
+            const livePinned = (nameColumn.pinnedLeft ? PINNED_ICON_COLUMN_WIDTH_PX + (colWidths.get("name") ?? nameColumn.widthPx) : 0)
+              + resolvedColumns.reduce(
+                (sum, col) => sum + (col.pinnedLeft ? (colWidths.get(col.id) ?? col.widthPx) : 0),
+                0,
+              );
+            this.syncPinnedWidthBudget(tableWrap, table, livePinned);
+          });
+          observer.observe(tableWrap);
+          this.pinnedResizeObserver = observer;
+        }
+      }
     }
 
     const tbody = table.createEl("tbody");
@@ -1556,7 +3978,7 @@ export class InventoryModal extends MolBioModal {
 
     let batchSize = page.rows.length;
     if (this.newlyRegisteredPath !== null) batchSize = INVENTORY_TABLE_RENDER_BATCH_SIZE;
-    else if (this.pickerMode !== "msa-pick" && this.index.items.length >= LARGE_INVENTORY_MIN_ITEMS && !lastPath && !focusedPath) {
+    else if (!isPicker && this.index.items.length >= LARGE_INVENTORY_MIN_ITEMS && !lastPath && !focusedPath) {
       batchSize = LARGE_INVENTORY_ROW_BATCH_SIZE;
     }
     if (page.rows.length > batchSize) {
@@ -1565,22 +3987,25 @@ export class InventoryModal extends MolBioModal {
         : -1;
       let nextIndex: number;
       if (revealIndex >= 0) {
-        this.appendInventoryTableRow(tbody, page, revealIndex, true);
+        this.appendInventoryTableRow(tbody, page, revealIndex, true, resolvedColumns, nameColumn);
         this.revealInventoryTableRow(tableWrap, lastPath);
         nextIndex = 0;
       } else {
         nextIndex = batchSize;
-        this.appendInventoryTableRows(tbody, page, 0, nextIndex);
+        this.appendInventoryTableRows(tbody, page, 0, nextIndex, { columns: resolvedColumns, nameColumn });
       }
       // Start with a small visible batch. Fill the rest in two turns on a full page.
       const fillBatchSize = this.newlyRegisteredPath === null ? LARGE_INVENTORY_ROW_FILL_BATCH_SIZE : batchSize;
-      this.renderInventoryRowsInChunks(tbody, tableWrap, page, nextIndex, lastPath, generation, session, revealIndex, fillBatchSize);
+      this.renderInventoryRowsInChunks(tbody, tableWrap, page, nextIndex, lastPath, generation, session, revealIndex, fillBatchSize, resolvedColumns, nameColumn);
     } else {
-      this.appendInventoryTableRows(tbody, page, 0, page.rows.length);
+      this.appendInventoryTableRows(tbody, page, 0, page.rows.length, { columns: resolvedColumns, nameColumn });
       this.revealInventoryTableRow(tableWrap, lastPath);
     }
+    if (this.tableScrollLeft > 0) {
+      tableWrap.scrollLeft = this.tableScrollLeft;
+    }
     this.renderInventoryPagination(body, page, focusControl);
-    if (this.pickerMode !== "msa-pick") {
+    if (!isPicker) {
       const firstRow = body.querySelector<HTMLElement>(".molbio-inventory-row");
       if (firstRow) this.setActiveInventoryRow(firstRow, false);
     }
@@ -1592,9 +4017,17 @@ export class InventoryModal extends MolBioModal {
     page: InventoryPage<InventoryItem>,
     start: number,
     end: number,
-    options: { ordered?: boolean; skipIndex?: number } = {},
+    options: {
+      ordered?: boolean;
+      skipIndex?: number;
+      columns?: readonly ResolvedInventoryColumn[];
+      nameColumn?: ResolvedInventoryNameColumn;
+    } = {},
   ): void {
     if (start >= end) return;
+    const defaultLayout = (!options.columns || !options.nameColumn) ? this.resolveTableColumnsLayout() : null;
+    const columns = options.columns ?? defaultLayout!.columns;
+    const nameColumn = options.nameColumn ?? defaultLayout!.nameColumn;
     if (options.ordered === true) {
       const doc = tbody.ownerDocument;
       const beforeReveal = doc.createDocumentFragment();
@@ -1611,7 +4044,7 @@ export class InventoryModal extends MolBioModal {
       }
       for (let index = start; index < end; index += 1) {
         if (index === skipIndex) continue;
-        const tr = this.renderItemRow(staging, page.rows[index]);
+        const tr = this.renderItemRow(staging, page.rows[index], columns, nameColumn);
         const rowIndex = page.startIndex + index + 2;
         tr.setAttribute("aria-rowindex", String(rowIndex));
         if (skipIndex >= 0 && rowIndex > revealBoundaryRowIndex) {
@@ -1643,7 +4076,7 @@ export class InventoryModal extends MolBioModal {
     const fragment = doc.createDocumentFragment();
     for (let index = start; index < end; index += 1) {
       if (index === options.skipIndex) continue;
-      const tr = this.renderItemRow(staging, page.rows[index]);
+      const tr = this.renderItemRow(staging, page.rows[index], columns, nameColumn);
       const rowIndex = page.startIndex + index + 2;
       tr.setAttribute("aria-rowindex", String(rowIndex));
       fragment.appendChild(tr);
@@ -1656,8 +4089,10 @@ export class InventoryModal extends MolBioModal {
     page: InventoryPage<InventoryItem>,
     index: number,
     ordered: boolean,
+    columns: readonly ResolvedInventoryColumn[],
+    nameColumn: ResolvedInventoryNameColumn = this.resolveTableColumnsLayout().nameColumn,
   ): void {
-    const tr = this.renderItemRow(tbody, page.rows[index]);
+    const tr = this.renderItemRow(tbody, page.rows[index], columns, nameColumn);
     const rowIndex = page.startIndex + index + 2;
     tr.setAttribute("aria-rowindex", String(rowIndex));
     if (!ordered) return;
@@ -1675,13 +4110,15 @@ export class InventoryModal extends MolBioModal {
     session: number,
     revealIndex: number,
     batchSize: number,
+    columns: readonly ResolvedInventoryColumn[],
+    nameColumn: ResolvedInventoryNameColumn = this.resolveTableColumnsLayout().nameColumn,
   ): void {
     let next = start;
     let timer: number;
     const appendNext = () => {
       if (generation !== this.inventoryTableRenderGeneration || !this.isModalSessionCurrent(session) || !tbody.isConnected) return;
       const end = Math.min(next + batchSize, page.rows.length);
-      this.appendInventoryTableRows(tbody, page, next, end, { ordered: next < revealIndex, skipIndex: revealIndex });
+      this.appendInventoryTableRows(tbody, page, next, end, { ordered: next < revealIndex, skipIndex: revealIndex, columns, nameColumn });
       next = end;
       if (next < page.rows.length) timer = window.setTimeout(appendNext, 0);
       else this.revealInventoryTableRow(tableWrap, lastPath);
@@ -1805,7 +4242,12 @@ export class InventoryModal extends MolBioModal {
     }
   }
 
-  private renderItemRow(tbody: HTMLElement, item: InventoryItem): HTMLTableRowElement {
+  private renderItemRow(
+    tbody: HTMLElement,
+    item: InventoryItem,
+    columns: readonly ResolvedInventoryColumn[] = this.getResolvedTableColumns(),
+    nameColumn: ResolvedInventoryNameColumn = this.resolveTableColumnsLayout().nameColumn,
+  ): HTMLTableRowElement {
     // Both picker and ordinary Inventory surfaces use the same authoritative
     // metadata-cache sequence lookup. Never manufacture an empty cart entry.
     const itemSeq = this.getItemSequence(item);
@@ -1933,19 +4375,34 @@ export class InventoryModal extends MolBioModal {
       return tr;
     }
 
-    // ── View mode (default) — existing rendering below ────────────────────
+    // ── View mode (default) ───────────────────────────────────────────────
     tr.setAttribute("aria-describedby", `${this.inventoryTableId}-help`);
+    const visibleDefaultCols = new Set<string>(
+      columns.filter((col) => col.kind === "default-builtin").map((col) => col.id),
+    );
+    const mapped = !!item.location?.freezer && !!item.location?.box;
 
     // Kind icon.
-    const iconCell = tr.createEl("td", { cls: "molbio-inventory-cell molbio-inventory-cell-icon" });
+    const iconCell = tr.createEl("td", {
+      cls: "molbio-inventory-cell molbio-inventory-cell-icon molbio-inventory-col-icon",
+      attr: { "data-col": "icon" },
+    });
+    this.applyPinnedCellState(iconCell, nameColumn.pinnedLeft, 0, false);
     const iconEl = iconCell.createSpan({ cls: "molbio-inventory-kind-icon" });
     setIcon(iconEl, KIND_ICON[item.kind] ?? "box");
     iconEl.setAttribute("aria-hidden", "true");
 
     // Keep a distinct ID discoverable without spending a full table column.
     const nameCell = tr.createEl("td", {
-      cls: "molbio-inventory-cell molbio-inventory-cell-name",
+      cls: "molbio-inventory-cell molbio-inventory-cell-name molbio-inventory-col-name",
+      attr: { "data-col": "name" },
     });
+    this.applyPinnedCellState(
+      nameCell,
+      nameColumn.pinnedLeft,
+      nameColumn.stickyLeftPx,
+      nameColumn.isLastPinnedLeft,
+    );
     nameCell.createSpan({ text: item.name || "(unnamed)" });
     if (item.id !== item.name) {
       nameCell.createDiv({
@@ -1954,102 +4411,58 @@ export class InventoryModal extends MolBioModal {
         attr: { title: item.id },
       });
     }
-    // A narrow pane hides the Kind and Expiry columns; this line carries
-    // them inside the row instead (CSS shows it only in that layout).
-    nameCell.createDiv({
-      cls: "molbio-inventory-cell-narrow-meta",
-      text: [prettifyKind(item.kind), item.expiry ? `${isExpired ? "Expired" : "Expires"} ${item.expiry}` : ""]
-        .filter(Boolean).join(" · "),
-    });
-    // the same narrow pane also folds Location under the name. A boxed stock's line keeps the freezer-map link
-    // the Location column has, with the same single Tab stop per row.
-    const narrowLocation = formatLocation(item.location);
-    if (narrowLocation && item.location?.freezer && item.location?.box) {
-      const link = nameCell.createEl("button", {
-        cls: "molbio-inventory-cell-narrow-loc",
-        text: narrowLocation,
-        attr: { type: "button" },
+    // A narrow pane folds Kind and Expiry under the name; include Status when
+    // extra columns scroll horizontally or Status is hidden so stock state stays visible.
+    const showNarrowStatus = hasExtraInventoryColumns(columns) || !visibleDefaultCols.has("status");
+    const narrowMetaParts = [
+      visibleDefaultCols.has("kind") ? prettifyKind(item.kind) : "",
+      showNarrowStatus ? prettifyStatus(item.status) : "",
+      visibleDefaultCols.has("expiry") && item.expiry
+        ? `${isExpired ? "Expired" : "Expires"} ${item.expiry}`
+        : "",
+    ].filter(Boolean);
+    if (narrowMetaParts.length > 0) {
+      nameCell.createDiv({
+        cls: "molbio-inventory-cell-narrow-meta",
+        text: narrowMetaParts.join(" · "),
       });
-      link.tabIndex = -1;
-      appendSrOnlyText(link, ", show in freezer map");
-      link.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.openFreezerMap(item);
-      });
-    } else if (narrowLocation) {
-      nameCell.createDiv({ cls: "molbio-inventory-cell-narrow-loc", text: narrowLocation });
     }
-
-    // Kind label.
-    tr.createEl("td", {
-      text: prettifyKind(item.kind),
-      cls: "molbio-inventory-cell molbio-inventory-cell-kind",
-    });
-
-    // Location. A boxed stock's location opens the freezer map at its well.
-    const locationCell = tr.createEl("td", { cls: "molbio-inventory-cell molbio-inventory-cell-location" });
-    const mapped = !!item.location?.freezer && !!item.location?.box;
-    if (mapped) {
-      const locationBtn = locationCell.createEl("button", {
-        cls: "molbio-inventory-location-link",
-        attr: { type: "button" },
-      });
-      // Each part is one unit, so a narrow cell breaks the line at a slash, never inside "Box C1".
-      formatLocation(item.location).split(" / ").forEach((part, i) => {
-        if (i) locationBtn.append(" / ");
-        locationBtn.createSpan({ cls: "molbio-inventory-loc-part", text: part });
-      });
-      locationBtn.tabIndex = -1;
-      appendSrOnlyText(locationBtn, ", show in freezer map");
-      locationBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.openFreezerMap(item);
-      });
-    } else {
-      locationCell.setText(formatLocation(item.location) || "—");
-    }
-
-    // Status pill.
-    // Prefix a Lucide glyph so color-blind users get a
-    // shape cue (✓ in-stock, ⚠ low, ✕ depleted, archive, ?) in addition
-    // to the hue. Icon is `aria-hidden` — the pill's text + aria-label
-    // already convey the status to assistive tech.
-    const statusCell = tr.createEl("td", { cls: "molbio-inventory-cell molbio-inventory-cell-status" });
-    const statusPill = statusCell.createSpan({
-      cls: `molbio-inventory-status-pill molbio-inventory-status-pill--${item.status}`,
-    });
-    statusPill.setAttribute("aria-label", `Status: ${prettifyStatus(item.status)}`);
-    const statusIcon = statusPill.createSpan({
-      cls: "molbio-inventory-status-pill-icon",
-      attr: { "aria-hidden": "true" },
-    });
-    setIcon(statusIcon, statusIconName(item.status));
-    statusPill.createSpan({
-      cls: "molbio-inventory-status-pill-label",
-      text: prettifyStatus(item.status),
-    });
-
-    // Amount.
-    tr.createEl("td", {
-      text: inventoryAmountLabel(item.amount) || "—",
-      cls: "molbio-inventory-cell molbio-inventory-cell-amount",
-    });
-
-    // Expiry.
-    const expiryCell = tr.createEl("td", { cls: "molbio-inventory-cell molbio-inventory-cell-expiry" });
-    if (item.expiry) {
-      const expirySpan = expiryCell.createSpan({ text: item.expiry });
-      if (isExpired) {
-        expirySpan.addClass("molbio-inventory-expiry--expired");
-        expirySpan.setAttribute("aria-label", `${item.expiry}, past expiry`);
-        expirySpan.dataset.inventoryState = "past-expiry";
+    // The same narrow pane folds Location under the name when Location is enabled.
+    if (visibleDefaultCols.has("location")) {
+      const narrowLocation = formatLocation(item.location);
+      if (narrowLocation && mapped) {
+        const link = nameCell.createEl("button", {
+          cls: "molbio-inventory-cell-narrow-loc",
+          text: narrowLocation,
+          attr: { type: "button" },
+        });
+        link.tabIndex = -1;
+        appendSrOnlyText(link, ", show in freezer map");
+        link.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.openFreezerMap(item);
+        });
+      } else if (narrowLocation) {
+        nameCell.createDiv({ cls: "molbio-inventory-cell-narrow-loc", text: narrowLocation });
       }
-    } else {
-      expiryCell.setText("—");
+    }
+
+    // Configurable middle columns (default built-ins, optional built-ins, custom properties).
+    for (const col of columns) {
+      if (col.kind === "default-builtin") {
+        this.renderDefaultBuiltInCell(tr, item, col, isExpired, mapped);
+      } else if (col.kind === "optional-builtin") {
+        this.renderOptionalBuiltInCell(tr, item, col);
+      } else {
+        this.renderCustomPropertyCell(tr, item, col);
+      }
     }
 
     // Obsidian uses each action's aria-label as its hover tooltip too.
-    const actionsCell = tr.createEl("td", { cls: "molbio-inventory-cell molbio-inventory-cell-actions" });
+    const actionsCell = tr.createEl("td", {
+      cls: "molbio-inventory-cell molbio-inventory-cell-actions molbio-inventory-col-actions",
+      attr: { "data-col": "actions" },
+    });
     const updateBtn = actionsCell.createEl("button", {
       cls: "clickable-icon molbio-inventory-action-btn",
       attr: {
@@ -2265,6 +4678,227 @@ export class InventoryModal extends MolBioModal {
     return tr;
   }
 
+  private renderDefaultBuiltInCell(
+    tr: HTMLTableRowElement,
+    item: InventoryItem,
+    col: ResolvedInventoryColumn,
+    isExpired: boolean,
+    mapped: boolean,
+  ): void {
+    switch (col.id) {
+      case "kind": {
+        const td = tr.createEl("td", {
+          text: prettifyKind(item.kind),
+          cls: "molbio-inventory-cell molbio-inventory-cell-kind molbio-inventory-col-kind",
+          attr: { "data-col": "kind" },
+        });
+        this.applyPinnedCellState(td, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        return;
+      }
+      case "location": {
+        const locationCell = tr.createEl("td", {
+          cls: "molbio-inventory-cell molbio-inventory-cell-location molbio-inventory-col-location",
+          attr: { "data-col": "location" },
+        });
+        this.applyPinnedCellState(locationCell, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        if (mapped) {
+          const locationBtn = locationCell.createEl("button", {
+            cls: "molbio-inventory-location-link",
+            attr: { type: "button" },
+          });
+          formatLocation(item.location).split(" / ").forEach((part, i) => {
+            if (i) locationBtn.append(" / ");
+            locationBtn.createSpan({ cls: "molbio-inventory-loc-part", text: part });
+          });
+          locationBtn.tabIndex = -1;
+          appendSrOnlyText(locationBtn, ", show in freezer map");
+          locationBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            this.openFreezerMap(item);
+          });
+        } else {
+          locationCell.setText(formatLocation(item.location) || "—");
+        }
+        return;
+      }
+      case "status": {
+        const statusCell = tr.createEl("td", {
+          cls: "molbio-inventory-cell molbio-inventory-cell-status molbio-inventory-col-status",
+          attr: { "data-col": "status" },
+        });
+        this.applyPinnedCellState(statusCell, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        const statusPill = statusCell.createSpan({
+          cls: `molbio-inventory-status-pill molbio-inventory-status-pill--${item.status}`,
+        });
+        statusPill.setAttribute("aria-label", `Status: ${prettifyStatus(item.status)}`);
+        const statusIcon = statusPill.createSpan({
+          cls: "molbio-inventory-status-pill-icon",
+          attr: { "aria-hidden": "true" },
+        });
+        setIcon(statusIcon, statusIconName(item.status));
+        statusPill.createSpan({
+          cls: "molbio-inventory-status-pill-label",
+          text: prettifyStatus(item.status),
+        });
+        return;
+      }
+      case "amount": {
+        const td = tr.createEl("td", {
+          text: inventoryAmountLabel(item.amount) || "—",
+          cls: "molbio-inventory-cell molbio-inventory-cell-amount molbio-inventory-col-amount",
+          attr: { "data-col": "amount" },
+        });
+        this.applyPinnedCellState(td, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        return;
+      }
+      case "expiry": {
+        const expiryCell = tr.createEl("td", {
+          cls: "molbio-inventory-cell molbio-inventory-cell-expiry molbio-inventory-col-expiry",
+          attr: { "data-col": "expiry" },
+        });
+        this.applyPinnedCellState(expiryCell, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+        if (item.expiry) {
+          const expirySpan = expiryCell.createSpan({ text: item.expiry });
+          if (isExpired) {
+            expirySpan.addClass("molbio-inventory-expiry--expired");
+            expirySpan.setAttribute("aria-label", `${item.expiry}, past expiry`);
+            expirySpan.dataset.inventoryState = "past-expiry";
+          }
+        } else {
+          expiryCell.setText("—");
+        }
+        return;
+      }
+    }
+  }
+
+  private renderOptionalBuiltInCell(
+    tr: HTMLTableRowElement,
+    item: InventoryItem,
+    col: ResolvedInventoryColumn,
+  ): void {
+    const key = col.key as InventoryOptionalBuiltInColumnKey;
+    const td = tr.createEl("td", {
+      cls: [
+        "molbio-inventory-cell",
+        "molbio-inventory-cell-extra",
+        col.colClass,
+        col.monospace ? "molbio-inventory-cell-mono" : "",
+      ].filter(Boolean).join(" "),
+      attr: { "data-col": col.id },
+    });
+    this.applyPinnedCellState(td, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+
+    if (key === "plasmidPath") {
+      if (!item.plasmidPath) {
+        td.setText("—");
+        return;
+      }
+      const display = formatPlasmidPathDisplay(item.plasmidPath);
+      const linkBtn = td.createEl("button", {
+        cls: "molbio-inventory-cell-link",
+        text: display,
+        attr: {
+          type: "button",
+          "aria-label": `Open plasmid ${display}`,
+          "data-plasmid-path": item.plasmidPath,
+        },
+      });
+      linkBtn.tabIndex = -1;
+      linkBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const file = this.app.metadataCache.getFirstLinkpathDest?.(item.plasmidPath!, item.path)
+          ?? this.resolvePlasmidFile(item.plasmidPath!);
+        if (file) {
+          void this.app.workspace.openLinkText(file.path, item.path, this.preferredNavigationLeafMode);
+        } else {
+          notify.warn("Plasmid link no longer resolves. Choose the plasmid in Update.");
+        }
+      });
+      return;
+    }
+
+    if (key === "sequence") {
+      const seq = readInventoryItemSequence(item, this.getItemFrontmatter(item));
+      if (!seq) {
+        td.setText("—");
+        return;
+      }
+      const display = seq.length > 40 ? `${seq.slice(0, 40)}…` : seq;
+      const fullHint = seq.length > 500 ? `${seq.slice(0, 500)}… (${seq.length} nt)` : seq;
+      td.createSpan({
+        cls: "molbio-inventory-cell-seq-text",
+        text: display,
+        attr: { "data-sequence-preview": fullHint },
+      });
+      return;
+    }
+
+    const value = formatOptionalBuiltInValue(item, key, this.getItemFrontmatter(item));
+    if (!value) {
+      td.setText("—");
+      return;
+    }
+
+    if (key === "notes" || value.length > 48) {
+      td.createDiv({
+        cls: "molbio-inventory-cell-clamp",
+        text: value,
+        attr: value.length > 48 ? { "data-full-value": value } : {},
+      });
+    } else {
+      td.setText(value);
+      if (key === "id" || value.length > 28) td.setAttribute("data-full-value", value);
+    }
+  }
+
+  private renderCustomPropertyCell(
+    tr: HTMLTableRowElement,
+    item: InventoryItem,
+    col: ResolvedInventoryColumn,
+  ): void {
+    const td = tr.createEl("td", {
+      cls: "molbio-inventory-cell molbio-inventory-cell-custom molbio-inventory-col-custom",
+      attr: { "data-col": col.id },
+    });
+    this.applyPinnedCellState(td, col.pinnedLeft, col.stickyLeftPx, col.isLastPinnedLeft);
+    const fm = this.getItemFrontmatter(item);
+    const raw = fm && Object.prototype.hasOwnProperty.call(fm, col.key) ? fm[col.key] : undefined;
+    const formatted = formatCustomPropertyValue(raw);
+    if (formatted.tokens.length === 0) {
+      td.setText("—");
+      return;
+    }
+
+    const clamp = td.createDiv({ cls: "molbio-inventory-cell-clamp" });
+    if (formatted.plainText.length > 48) {
+      clamp.setAttribute("data-full-value", formatted.plainText);
+    }
+    for (const token of formatted.tokens) {
+      if (token.type === "text") {
+        clamp.appendText(token.text);
+      } else {
+        const linkBtn = clamp.createEl("button", {
+          cls: "molbio-inventory-cell-link",
+          text: token.display,
+          attr: {
+            type: "button",
+            "aria-label": `Open ${token.display}`,
+          },
+        });
+        linkBtn.tabIndex = -1;
+        linkBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.app.workspace.openLinkText(
+            token.target,
+            item.path,
+            this.preferredNavigationLeafMode,
+          );
+        });
+      }
+    }
+  }
+
   private renderEmptyVault(parent: HTMLElement): void {
     // Hero card: invites the user to register. Three concrete suggestion
     // buttons preset the kind so the form opens already pointed at a
@@ -2325,6 +4959,7 @@ export class InventoryModal extends MolBioModal {
         this.editingItem = null;
         this.form = createBlankForm();
         this.form.kind = sug.kind;
+        this.resetFormCustomPropertiesForRegister();
         this.setView("register");
       });
     }
@@ -2358,6 +4993,7 @@ export class InventoryModal extends MolBioModal {
     moreCard.addEventListener("click", () => {
       this.editingItem = null;
       this.form = createBlankForm();
+      this.resetFormCustomPropertiesForRegister();
       this.pendingFocusKindOnRender = true;
       this.setView("register");
     });
@@ -2370,6 +5006,7 @@ export class InventoryModal extends MolBioModal {
       onClick: () => {
         this.editingItem = null;
         this.form = createBlankForm();
+        this.resetFormCustomPropertiesForRegister();
         this.setView("register");
       },
     });
@@ -2428,7 +5065,9 @@ export class InventoryModal extends MolBioModal {
           : "Add a sequence field to an inventory note."
         : scope
           ? "Clear the filter to see your full inventory."
-          : "Adjust the search, kind, status, or location filters — or clear them all to see your full inventory again.",
+          : this.filters.length > 0
+            ? "Adjust or remove the active property filters, search, kind, status, or location filters — or clear them all to see your full inventory again."
+            : "Adjust the search, kind, status, or location filters — or clear them all to see your full inventory again.",
       cls: "molbio-modal-empty-state-desc",
     });
     if (picker && !hasInventorySequences) return;
@@ -2546,37 +5185,105 @@ export class InventoryModal extends MolBioModal {
   private sortedTableRows(): InventoryItem[] {
     const items = this.index.items;
     const matches = this.applyFilters(items);
-    if (this.sortKey !== "name" || matches.length < LARGE_INVENTORY_MIN_ITEMS) {
-      return sortInventoryItems(matches, this.sortKey, this.sortDirection);
-    }
-    // Filtering a stable full sort preserves the source order of tied names.
-    // Keep scanning the search keys in index order, including for narrow queries.
+    const sortCtx = {
+      formatKind: prettifyKind,
+      formatStatus: prettifyStatus,
+      formatLocation,
+    };
+    const getFm = this.boundGetItemFrontmatter ?? ((item: InventoryItem) => this.getItemFrontmatter(item));
     const locale = new Intl.Collator().resolvedOptions().locale;
-    const order = this.nameOrder;
-    if (order && order.locale === locale && order.direction === this.sortDirection) {
-      if (matches.length === items.length) return order.rows;
+    const cacheKey = `${this.sortKey}\0${this.sortDirection}`;
+
+    if (this.sortKey === "name") {
+      if (matches.length < LARGE_INVENTORY_MIN_ITEMS) {
+        return sortInventoryTableRows(matches, this.sortKey, this.sortDirection, getFm, sortCtx);
+      }
+      const order = this.nameOrder;
+      if (order && order.locale === locale && order.direction === this.sortDirection) {
+        if (matches.length === items.length) return order.rows;
+        const selected = new Set(matches);
+        return order.rows.filter((item) => selected.has(item));
+      }
+      if (matches.length === items.length) {
+        const rows = sortInventoryTableRows(matches, this.sortKey, this.sortDirection, getFm, sortCtx);
+        const entry: SortOrderCacheEntry = {
+          index: this.index,
+          locale,
+          sortKey: "name",
+          direction: this.sortDirection,
+          source: matches,
+          names: matches.map((item) => item.name),
+          rows,
+        };
+        this.nameOrder = entry;
+        this.rememberSortOrder(cacheKey, entry);
+        return rows;
+      }
+      return sortInventoryTableRows(matches, this.sortKey, this.sortDirection, getFm, sortCtx);
+    }
+
+    const cached = this.sortOrderCache.get(cacheKey);
+    if (
+      cached
+      && cached.index === this.index
+      && cached.locale === locale
+      && cached.direction === this.sortDirection
+      && cached.source.length === items.length
+    ) {
+      if (matches.length === items.length) return cached.rows;
       const selected = new Set(matches);
-      return order.rows.filter(item => selected.has(item));
+      return cached.rows.filter((item) => selected.has(item));
     }
-    const rows = sortInventoryItems(matches, this.sortKey, this.sortDirection);
-    if (matches.length === items.length) {
-      this.nameOrder = { locale, direction: this.sortDirection, source: matches, names: matches.map(item => item.name), rows };
+
+    if (items.length >= LARGE_INVENTORY_MIN_ITEMS && matches.length >= LARGE_INVENTORY_MIN_ITEMS) {
+      const fullSorted = sortInventoryTableRows(items, this.sortKey, this.sortDirection, getFm, sortCtx);
+      const entry: SortOrderCacheEntry = {
+        index: this.index,
+        locale,
+        sortKey: this.sortKey,
+        direction: this.sortDirection,
+        source: items,
+        names: items.map((item) => item.name),
+        rows: fullSorted,
+      };
+      this.rememberSortOrder(cacheKey, entry);
+      if (matches.length === items.length) return fullSorted;
+      const selected = new Set(matches);
+      return fullSorted.filter((item) => selected.has(item));
     }
-    return rows;
+
+    return sortInventoryTableRows(matches, this.sortKey, this.sortDirection, getFm, sortCtx);
+  }
+
+  private rememberSortOrder(cacheKey: string, entry: SortOrderCacheEntry): void {
+    this.sortOrderCache.delete(cacheKey);
+    this.sortOrderCache.set(cacheKey, entry);
+    if (this.sortOrderCache.size > MAX_SORT_ORDER_CACHE_ENTRIES) {
+      const oldest = this.sortOrderCache.keys().next().value;
+      if (oldest !== undefined) this.sortOrderCache.delete(oldest);
+    }
   }
 
   private applyFilters(items: ReadonlyArray<InventoryItem>): InventoryItem[] {
     const search = this.search.trim().toLowerCase();
     const location = this.filterLocation.trim().toLowerCase();
+    const visibleCustomKeys = this.pickerMode === "msa-pick" ? [] : this.getVisibleCustomPropertyKeys();
+    const customKeysSig = visibleCustomKeys.join("\0");
     // Normal writes replace the index. Also guard the cached order against an
     // in-place rename, row replacement or change in the order of equal names.
     const order = this.nameOrder;
-    if (this.cacheBuiltFor !== items || (order && (order.source.length !== items.length ||
-      items.some((item, i) => order.source[i] !== item || order.names[i] !== item.name)))) {
-      this.rebuildSearchCaches(items);
+    if (
+      this.cacheBuiltFor !== items
+      || this.searchCacheCustomKeys !== customKeysSig
+      || (order && (order.source.length !== items.length ||
+        items.some((item, i) => order.source[i] !== item || order.names[i] !== item.name)))
+    ) {
+      this.rebuildSearchCaches(items, visibleCustomKeys);
     }
-    const out: InventoryItem[] = [];
-    for (const item of items) {
+    const activeFilters = this.pickerMode === "msa-pick" ? [] : (this.filters ?? []);
+    const candidateIndices: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (this.pickerMode === "msa-pick" && !this.getItemSequence(item)) continue;
       if (this.filterKind !== "all" && item.kind !== this.filterKind) continue;
       if (this.filterStatus !== "all" && item.status !== this.filterStatus) continue;
@@ -2590,7 +5297,19 @@ export class InventoryModal extends MolBioModal {
         const key = this.locationKeyCache.get(item.path);
         if (!key || !key.includes(location)) continue;
       }
-      out.push(item);
+      candidateIndices.push(i);
+    }
+    if (activeFilters.length === 0 || candidateIndices.length === 0) {
+      return candidateIndices.map((idx) => items[idx]);
+    }
+    const getFm = this.boundGetItemFrontmatter ?? ((item: InventoryItem) => this.getItemFrontmatter(item));
+    const store = items === this.index.items
+      ? getInventoryPropertyStore(this.index, getFm)
+      : new InventoryPropertyStore({ ...this.index, items: [...items] }, getFm);
+    const matchedIndices = evaluateInventoryFilters(store, activeFilters, candidateIndices);
+    const out = new Array<InventoryItem>(matchedIndices.length);
+    for (let i = 0; i < matchedIndices.length; i++) {
+      out[i] = items[matchedIndices[i]];
     }
     return out;
   }
@@ -2616,14 +5335,21 @@ export class InventoryModal extends MolBioModal {
    * Populate `searchKeyCache` and `locationKeyCache` for the current items
    * array. Cleared first so stale entries from a previous index do not leak
    * memory. Keep the original id/name/plasmid/tag key intact and append the
-   * barcode, vendor catalog number and lot identifiers.
+   * barcode, vendor catalog number, lot identifiers, and any visible custom
+   * column text.
    */
-  private rebuildSearchCaches(items: ReadonlyArray<InventoryItem>): void {
+  private rebuildSearchCaches(
+    items: ReadonlyArray<InventoryItem>,
+    visibleCustomKeys: readonly string[] = [],
+  ): void {
     this.nameOrder = null;
+    this.sortOrderCache.clear();
     this.searchKeyCache.clear();
     this.locationKeyCache.clear();
+    this.searchCacheCustomKeys = visibleCustomKeys.join("\0");
+    const hasCustom = visibleCustomKeys.length > 0;
     for (const item of items) {
-      const searchKey = [
+      const baseParts = [
         item.id,
         item.name,
         item.plasmidPath,
@@ -2632,7 +5358,19 @@ export class InventoryModal extends MolBioModal {
         item.barcode,
         item.catalog,
         item.lot,
-      ]
+      ];
+      if (hasCustom) {
+        const fm = this.getItemFrontmatter(item);
+        if (fm) {
+          for (let i = 0; i < visibleCustomKeys.length; i++) {
+            const key = visibleCustomKeys[i];
+            if (!Object.prototype.hasOwnProperty.call(fm, key)) continue;
+            const plain = formatCustomPropertyValue(fm[key]).plainText;
+            if (plain) baseParts.push(plain);
+          }
+        }
+      }
+      const searchKey = baseParts
         .map((part) => String(part ?? "").toLowerCase())
         .join(" · ");
       this.searchKeyCache.set(item.path, searchKey);
@@ -2663,7 +5401,8 @@ export class InventoryModal extends MolBioModal {
       this.filterStatus !== "all" ||
       this.filterLocation ||
       this.filterPlasmid ||
-      this.restockOnly;
+      this.restockOnly ||
+      this.filters.length > 0;
 
     this.statsEl.empty();
     // Total / filtered subset.
@@ -2710,13 +5449,22 @@ export class InventoryModal extends MolBioModal {
         this.filterStatus = "all";
         this.filterLocation = "";
         this.filterPlasmid = null;
+        this.plasmidScopeChipEl?.remove();
+        this.plasmidScopeChipEl = null;
+        this.filters = [];
+        this.clearActiveView();
+        this.filterPopoverMode = null;
+        this.viewNamePromptMode = null;
         if (this.searchInputEl) this.searchInputEl.value = "";
         if (this.kindSelectEl) this.kindSelectEl.value = "all";
         this.restockOnly = !this.restockOnly;
         if (this.statusSelectEl) this.statusSelectEl.value = "all";
         if (this.locationInputEl) this.locationInputEl.value = "";
+        this.syncColumnsChipState();
         this.inventoryPage = 1;
+        this.renderViewStrip();
         this.renderTableBody();
+        void this.persistToSettings();
         this.statsEl?.querySelector<HTMLButtonElement>(".molbio-inventory-stat-pill--warn")?.focus({ preventScroll: true });
       });
       pill.createSpan({ text: String(restock), cls: "molbio-inventory-stat-num" });
@@ -3165,10 +5913,16 @@ export class InventoryModal extends MolBioModal {
     this.filterStatus = "all";
     this.restockOnly = false;
     this.filterLocation = "";
+    this.filters = [];
+    this.clearActiveView();
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
     this.inventoryPage = 1;
     this.restoreLastViewedPage = false;
     this.editingItem = null;
     this.form = createBlankForm();
+    this.formCustomProperties = [];
+    this.formInitialCustomKeys.clear();
     this.view = "table";
     // Mounted means onOpen built the root inside this controller's content;
     // before that, onOpen renders the scope itself.
@@ -3192,6 +5946,10 @@ export class InventoryModal extends MolBioModal {
     this.restockOnly = false;
     this.filterLocation = "";
     this.filterPlasmid = null;
+    this.filters = [];
+    this.clearActiveView();
+    this.filterPopoverMode = null;
+    this.viewNamePromptMode = null;
     this.plasmidScopeChipEl?.remove();
     this.plasmidScopeChipEl = null;
     this.inventoryPage = 1;
@@ -3200,58 +5958,201 @@ export class InventoryModal extends MolBioModal {
     if (this.kindSelectEl) this.kindSelectEl.value = "all";
     if (this.statusSelectEl) this.statusSelectEl.value = "all";
     if (this.locationInputEl) this.locationInputEl.value = "";
+    this.syncColumnsChipState();
+    this.renderViewStrip();
     this.renderTableBody();
     void this.persistToSettings();
   }
 
-  private async exportVisibleInventoryCsv(): Promise<void> {
+  private hasPrivateInventoryMetadata(
+    item: InventoryItem,
+    fm = this.getItemFrontmatter(item),
+  ): boolean {
+    if (fm && isResearchFrontmatterPrivate(fm)) return true;
+    const file = this.app?.vault?.getAbstractFileByPath?.(item.path);
+    const metadata = this.app?.metadataCache;
+    const cache = (file instanceof TFile ? metadata?.getFileCache?.(file) : null) ?? metadata?.getCache?.(item.path);
+    if (cache?.frontmatter && cache.frontmatter !== fm && isResearchFrontmatterPrivate(cache.frontmatter)) return true;
+    const tags = cache?.tags;
+    if (!Array.isArray(tags) || tags.length === 0) return false;
+    const tagStrings: string[] = [];
+    for (const entry of tags) {
+      const raw = typeof entry === "string"
+        ? entry
+        : entry && typeof entry === "object" && typeof (entry as { tag?: unknown }).tag === "string"
+          ? (entry as { tag: string }).tag
+          : "";
+      if (!raw) continue;
+      const clean = raw.trim().replace(/^#/, "").toLowerCase();
+      if (!clean) continue;
+      if (clean === "private" || clean.startsWith("private/")) return true;
+      tagStrings.push(raw);
+    }
+    return tagStrings.length > 0 && isResearchFrontmatterPrivate({ tags: tagStrings });
+  }
+
+  private async exportVisibleInventoryCsv(mode: InventoryCsvExportMode = "round-trip"): Promise<void> {
     const session = this.captureModalSession();
     try {
-      const selectedRows = sortInventoryItems(this.applyFilters(this.index.items), this.sortKey, this.sortDirection);
-      const sources = selectedRows.map(item => item.path);
-      const privacy = await prepareStandaloneExport(this.app, sources);
-      const rows = privacy.records(selectedRows, item => JSON.stringify(item));
-      const columns = [
-        "ID", "Name", "Kind", "Status", "Amount", "Unit", "Concentration", "Sequence",
-        "Freezer", "Shelf", "Box", "Well", "Location notes", "Location", "Expiry", "Notes",
-        "Tags", "Links", "Vendor", "Catalog", "Lot", "Barcode", "Received at", "Opened at",
-        "Owner", "Biosafety", "Storage temperature", "Freeze-thaw count", "Plasmid path",
-        "Derived from", "Initial amount", "Reorder threshold amount", "Reorder threshold percent",
-        "Reorder target amount",
-      ];
-      const csvCell = (value: string): string => `"${value.replace(/"/g, '""')}"`;
-      const lines = [columns.join(",")];
-      for (const item of rows) {
-        const tags = (item.tags ?? []).filter((tag) => !tag.startsWith("link:"));
-        const links = (item.tags ?? []).filter((tag) => tag.startsWith("link:")).map((tag) => tag.slice(5));
-        const amountUnit = parseInventoryAmount(item.amount ?? "")?.unit ?? "";
-        lines.push([
-          item.id, item.name, item.kind, item.status, item.amount ?? "", amountUnit, item.concentration ?? "",
-          item.sequence ?? "", item.location?.freezer ?? "", item.location?.shelf ?? "",
-          item.location?.box ?? "", item.location?.well ?? "", item.location?.notes ?? "",
-          formatLocation(item.location), item.expiry ?? "", item.notes ?? "", JSON.stringify(tags),
-          JSON.stringify(links), item.vendor ?? "", item.catalog ?? "", item.lot ?? "", item.barcode ?? "",
-          item.receivedAt ?? "", item.openedAt ?? "", item.owner ?? "", item.biosafety ?? "",
-          item.storageTemp ?? "", item.freezeThawCount === undefined ? "" : String(item.freezeThawCount),
-          item.plasmidPath ?? "", item.derivativeOf ?? "", item.initialAmount ?? "",
-          item.reorderThresholdAmount ?? "", item.reorderThresholdPercent === undefined
-            ? "" : String(item.reorderThresholdPercent * 100), item.reorderTargetAmount ?? "",
-        ].map((value) => csvCell(String(value))).join(","));
-      }
+      // Resolve all display choices and data from one table snapshot. The privacy
+      // scan can yield while the user changes views or a new index is published.
+      const selected = this.applyFilters(this.index.items);
+      const frontmatter = new Map(selected.map((item) => [item, this.getItemFrontmatter(item)] as const));
+      const getFm = (item: InventoryItem) => frontmatter.get(item) ?? null;
+      // A refresh can add or remove private markers during the asynchronous scan.
+      // Public exports must respect the stricter of the two observations.
+      const privateAtClick = new Set(selected.filter((item) => this.hasPrivateInventoryMetadata(item, getFm(item))));
+      const rawColumnConfig = this.getActiveColumnConfig();
       const filters = [
         this.search && `search “${this.search}”`,
         this.filterKind !== "all" && `kind ${prettifyKind(this.filterKind)}`,
         this.filterStatus !== "all" && `status ${prettifyStatus(this.filterStatus)}`,
         this.filterLocation && `location “${this.filterLocation}”`,
+        this.restockOnly && "needs restock",
         this.filterPlasmid && `stocks of ${this.filterPlasmid.label}`,
+        ...(this.filters ?? []).map((pill) => this.formatFilterPillLabel(pill)),
       ].filter(Boolean).join(", ") || "all items";
+      const selectedRows = sortInventoryTableRows(
+        selected,
+        this.sortKey,
+        this.sortDirection,
+        getFm,
+        { formatKind: prettifyKind, formatStatus: prettifyStatus, formatLocation },
+      );
+      const sources = selectedRows.map((item) => item.path);
+      const privacy = await prepareStandaloneExport(this.app, sources);
+      const privateRefPaths = new Set(privacy.references.map((ref) => ref.path));
+      const candidateRows = privacy.isPrivate
+        ? selectedRows
+        : selectedRows.filter((item) => {
+            const isPrivateRow = privateRefPaths.has(item.path)
+              || privateAtClick.has(item)
+              || this.hasPrivateInventoryMetadata(item);
+            if (isPrivateRow) {
+              privacy.notices.add(STANDALONE_PRIVATE_OMISSION);
+              return false;
+            }
+            return true;
+          });
+      let rows = privacy.records(candidateRows, (item) => {
+        const fm = getFm(item);
+        const parts: string[] = [item.path, JSON.stringify(item)];
+        const seq = readInventoryItemSequence(item, fm);
+        if (seq) parts.push(seq);
+        const rawCustom = fm ? extractCustomInventoryProperties(fm) : null;
+        if (rawCustom) {
+          for (const [key, raw] of Object.entries(rawCustom)) {
+            const rawStr = typeof raw === "string"
+              ? raw
+              : Array.isArray(raw)
+                ? raw.map((entry) => String(entry)).join("\n")
+                : JSON.stringify(raw) ?? "";
+            const formatted = formatCustomPropertyValue(raw).plainText;
+            parts.push(`${key}: ${rawStr}`);
+            if (formatted && formatted !== rawStr) parts.push(`${key}: ${formatted}`);
+          }
+        }
+        return parts.join("\n");
+      });
+      const getExportFm = (item: InventoryItem): Readonly<Record<string, unknown>> | null => {
+        const fm = getFm(item);
+        if (!fm || privacy.isPrivate || privacy.references.length === 0) return fm;
+        let filtered: Record<string, unknown> | null = null;
+        for (const [key, raw] of Object.entries(fm)) {
+          const rawStr = typeof raw === "string" ? raw : JSON.stringify(raw) ?? "";
+          if (privacy.matches(key) || (rawStr && privacy.matches(rawStr))) {
+            if (!filtered) filtered = { ...fm };
+            delete filtered[key];
+            privacy.notices.add(STANDALONE_PRIVATE_OMISSION);
+          }
+        }
+        return filtered ?? fm;
+      };
+      let safeColumnConfig = rawColumnConfig;
+      if (rawColumnConfig && !privacy.isPrivate && privacy.references.length > 0) {
+        let configChanged = false;
+        let cleanedLabels = rawColumnConfig.customLabels;
+        if (rawColumnConfig.customLabels) {
+          const nextLabels: Record<string, string> = {};
+          for (const [colId, label] of Object.entries(rawColumnConfig.customLabels)) {
+            if (privacy.matches(label)) {
+              privacy.notices.add(STANDALONE_PRIVATE_OMISSION);
+              configChanged = true;
+            } else {
+              nextLabels[colId] = label;
+            }
+          }
+          if (configChanged) cleanedLabels = nextLabels;
+        }
+        let cleanedCustomKeys = rawColumnConfig.visibleCustomKeys;
+        if (rawColumnConfig.visibleCustomKeys) {
+          const nextKeys = rawColumnConfig.visibleCustomKeys.filter((key) => {
+            if (privacy.matches(key)) {
+              privacy.notices.add(STANDALONE_PRIVATE_OMISSION);
+              configChanged = true;
+              return false;
+            }
+            return true;
+          });
+          if (nextKeys.length !== rawColumnConfig.visibleCustomKeys.length) {
+            cleanedCustomKeys = nextKeys;
+          }
+        }
+        if (configChanged) {
+          safeColumnConfig = {
+            ...rawColumnConfig,
+            ...(cleanedLabels ? { customLabels: cleanedLabels } : {}),
+            ...(cleanedCustomKeys ? { visibleCustomKeys: cleanedCustomKeys } : {}),
+          };
+        }
+      }
+      const buildExport = (exportRows: InventoryItem[]) =>
+        buildInventoryCsvExport({
+          mode,
+          items: exportRows,
+          getFrontmatter: getExportFm,
+          columnConfig: safeColumnConfig,
+          includeDiscoveredCustomKeys: mode === "round-trip",
+          formatKind: prettifyKind,
+          formatStatus: prettifyStatus,
+          formatLocation,
+        });
+      let exported = buildExport(rows);
+      if (!privacy.isPrivate && privacy.references.length > 0 && privacy.matches(exported.csv)) {
+        const screenedRows: InventoryItem[] = [];
+        for (const row of rows) {
+          const rowCsv = buildExport([row]).csv;
+          const dataPart = rowCsv.slice(rowCsv.indexOf("\r\n") + 2);
+          if (privacy.matches(dataPart)) {
+            privacy.notices.add(STANDALONE_PRIVATE_OMISSION);
+          } else {
+            screenedRows.push(row);
+          }
+        }
+        rows = screenedRows;
+        exported = buildExport(rows);
+      }
       await this.ensureFolder(INVENTORY_FOLDER);
-      const path = findUnusedVaultPath(this.app, `${INVENTORY_FOLDER}/Inventory export.csv`);
-      const csv = privacy.text(`${lines.join("\r\n")}\r\n`);
+      const desiredPath = mode === "current-view"
+        ? `${INVENTORY_FOLDER}/Inventory view export.csv`
+        : `${INVENTORY_FOLDER}/Inventory export.csv`;
+      const path = findUnusedVaultPath(this.app, desiredPath);
+      const csv = exported.csv;
       await writeWithPrivateOwnership(this.app, { privacy, sourcePaths: sources }, { path, content: csv });
       if (!this.isModalSessionCurrent(session)) return;
+      const omittedCount = selectedRows.length - rows.length;
+      const omissionDetail = omittedCount > 0
+        ? ` Omitted ${omittedCount} private ${omittedCount === 1 ? "row" : "rows"} (${STANDALONE_PRIVATE_OMISSION})`
+        : privacy.notices.has(STANDALONE_PRIVATE_OMISSION)
+          ? ` ${STANDALONE_PRIVATE_OMISSION}`
+          : "";
+      const summaryText = `Exported ${rows.length} inventory rows (${filters}) to ${path}.${omissionDetail}`;
+      if (typeof document === "undefined") {
+        notify.ok(summaryText);
+        return;
+      }
       const fragment = document.createDocumentFragment();
-      fragment.append(`Exported ${rows.length} inventory rows (${filters}) to ${path}. `);
+      fragment.append(`${summaryText} `);
       const open = document.createElement("button");
       open.type = "button";
       open.textContent = "Open";
@@ -3471,7 +6372,7 @@ export class InventoryModal extends MolBioModal {
     for (const k of ALL_KINDS) appendOption(kindSelect, k, describeKind(k));
     kindSelect.value = this.form.kind;
     kindSelect.addEventListener("change", () => {
-      if (this.registerSaving) {
+      if (this.savingForm === this.form) {
         kindSelect.value = this.form.kind;
         return;
       }
@@ -3626,7 +6527,6 @@ export class InventoryModal extends MolBioModal {
       cls: "molbio-inventory-form-input",
       attr: {
         placeholder: "Search existing inventory by id…",
-        list: "molbio-inventory-derivative-list",
         autocomplete: "off",
         ...(derivRowId ? { id: derivRowId } : {}),
       },
@@ -3635,14 +6535,26 @@ export class InventoryModal extends MolBioModal {
     derivInput.addEventListener("input", () => {
       this.form.derivativeOf = derivInput.value;
     });
-    const derivDatalist = linkageSection.createEl("datalist", {
-      attr: { id: "molbio-inventory-derivative-list" },
-    });
+    const derivCandidates: Array<{ value: string; label?: string; searchText: string }> = [];
+    const seenDerivIds = new Set<string>();
     for (const item of this.index.items) {
-      derivDatalist.createEl("option", {
-        attr: { value: item.id, label: item.name },
+      if (!item.id || seenDerivIds.has(item.id)) continue;
+      seenDerivIds.add(item.id);
+      derivCandidates.push({
+        value: item.id,
+        label: item.name,
+        searchText: `${item.id} ${item.name}`.toLocaleLowerCase(),
       });
     }
+    this.attachBoundedFormAutocomplete(
+      derivRow,
+      derivInput,
+      "molbio-inventory-derivative-list",
+      derivCandidates,
+      (value) => {
+        this.form.derivativeOf = value;
+      },
+    );
 
     // A plasmid stock or a glycerol strain can carry a plasmid.
     if (this.form.kind === "plasmid-stock" || this.form.kind === "strain" || this.form.plasmidPath.trim()) {
@@ -3723,6 +6635,9 @@ export class InventoryModal extends MolBioModal {
       placeholder: "0",
       hint: "Non-negative integer.",
     });
+
+    // ── Section: Custom properties ──
+    this.renderCustomPropertiesFormSection(body, teamMode);
 
     // ── Section: Notes & tags ──
     const notesSection = createFormSection(body, "Notes & tags");
@@ -3816,20 +6731,18 @@ export class InventoryModal extends MolBioModal {
     // transient Notice toast.
     form.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      if (submitBtn.disabled || this.registerSaving || this.formDiscardPending
+      if (submitBtn.disabled || this.savingForm === this.form || this.formDiscardPending
         || this.containerEl?.classList.contains("is-closing")) return;
-      const registering = opts.mode === "register";
       const submittedForm = this.form;
       const currentTeamRequest = () => {
         const request = this.teamFormRequest;
         return teamMode === "authority" && request?.form === submittedForm && request.mode === opts.mode ? request : null;
       };
-      const lockedFields = registering ? this.lockInventoryFormFields() : [];
+      this.savingForm = submittedForm;
       const restoreSaveFocus = submitBtn.ownerDocument.activeElement === submitBtn;
-      if (registering) {
-        this.registerSaving = true;
-        this.plasmidSuggest?.close();
-      }
+      this.plasmidSuggest?.close();
+      this.closeOpenFormAutocomplete();
+      const lockedFields = this.lockInventoryFormFields();
       submitBtn.disabled = true;
       submitBtn.setText("Saving…");
       submitBtn.setAttribute("aria-busy", "true");
@@ -3840,17 +6753,15 @@ export class InventoryModal extends MolBioModal {
         try {
           // Give the progress label a paint before validation and vault work.
           await yieldInventoryTask();
-          if (!this.isModalSessionCurrent(session)) return;
+          if (!this.isModalSessionCurrent(session) || this.form !== submittedForm) return;
           result = await this.submitForm(opts.mode, session);
         } finally {
-          if (registering) {
-            this.registerSaving = false;
-            if (!currentTeamRequest()) for (const field of lockedFields) field.disabled = false;
-          }
+          if (this.savingForm === submittedForm) this.savingForm = null;
+          if (!currentTeamRequest()) for (const field of lockedFields) field.disabled = false;
         }
         // The form may have been closed while the vault mutation was in
         // flight. Do not write an old result into a detached/reopened form.
-        if (!this.isModalSessionCurrent(session)) return;
+        if (!this.isModalSessionCurrent(session) || this.form !== submittedForm) return;
         const request = currentTeamRequest();
         if (!result.ok) {
           submitBtn.disabled = false;
@@ -3897,11 +6808,22 @@ export class InventoryModal extends MolBioModal {
     if (teamMode !== "single" && teamMode !== "authority") this.makeTeamFormReadOnly();
 
     // Auto-focus name on first paint so the user can start typing — unless
-    // the caller asked to focus the kind dropdown instead (e.g., the empty
-    // hero's "Any other kind…" card opens the form pointed at the picker).
+    // the caller asked to focus the kind dropdown instead, or an active
+    // missing-property filter targets a specific custom property value.
+    const missingPropKey = opts.mode === "update" ? this.pendingFocusCustomPropKey : null;
+    this.pendingFocusCustomPropKey = null;
+    const missingPropInput = missingPropKey
+      ? Array.from(form.querySelectorAll<HTMLInputElement>(".molbio-inventory-custom-prop-value"))
+          .find((input) => input.dataset.customPropKey === missingPropKey && !input.readOnly && !input.disabled) ?? null
+      : null;
     if (this.pendingFocusKindOnRender) {
       this.pendingFocusKindOnRender = false;
       queueMicrotask(() => kindSelect.focus({ preventScroll: true }));
+    } else if (missingPropInput) {
+      queueMicrotask(() => {
+        missingPropInput.focus({ preventScroll: true });
+        missingPropInput.scrollIntoView?.({ block: "center", behavior: "instant" });
+      });
     } else {
       queueMicrotask(() => nameInput.focus({ preventScroll: true }));
     }
@@ -3983,10 +6905,10 @@ export class InventoryModal extends MolBioModal {
     placeholder: string,
     precomputed?: readonly string[],
   ): void {
-    // Build a per-field datalist from prior locations so users don't retype
-    // "-80 main facility" five times. Deduped + sorted alphabetically. The list
-    // id pattern matches the field name so each input only autocompletes
-    // against its own column (freezer values into freezer, etc.).
+    // Build a per-field suggestion list from prior locations so users don't
+    // retype "-80 main facility" repeatedly. High-cardinality fields (>100
+    // distinct values) switch to a bounded popover instead of mounting
+    // thousands of <option> nodes into the DOM.
     const listId = `molbio-inventory-loc-${key}-list`;
     // The caption stays above the box once it holds text; a placeholder would not.
     const field = createField(parent, label);
@@ -3994,13 +6916,12 @@ export class InventoryModal extends MolBioModal {
     const input = field.createEl("input", {
       type: "text",
       cls: "molbio-inventory-form-input",
-      attr: { placeholder, "aria-label": `Location ${key}`, list: listId, autocomplete: "off", title: `Choose an existing ${key} or enter a new one`, ...(fieldId ? { id: fieldId } : {}) },
+      attr: { placeholder, "aria-label": `Location ${key}`, autocomplete: "off", title: `Choose an existing ${key} or enter a new one`, ...(fieldId ? { id: fieldId } : {}) },
     });
     input.value = (this.form.location[key]) ?? "";
     input.addEventListener("input", () => {
       this.form.location[key] = input.value;
     });
-    const datalist = field.createEl("datalist", { attr: { id: listId } });
     let sorted: string[];
     if (precomputed) {
       sorted = [...precomputed];
@@ -4014,28 +6935,619 @@ export class InventoryModal extends MolBioModal {
       }
       sorted = Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
     }
-    if (sorted.length > 0) {
-      const doc = field.ownerDocument;
-      const frag = doc.createDocumentFragment();
-      for (const value of sorted) {
-        const option = doc.createElement("option");
-        option.setAttribute("value", value);
-        frag.appendChild(option);
+    const candidates = sorted.map((value) => ({
+      value,
+      searchText: value.toLocaleLowerCase(),
+    }));
+    this.attachBoundedFormAutocomplete(
+      field,
+      input,
+      listId,
+      candidates,
+      (value) => {
+        this.form.location[key] = value;
+      },
+      { canonicalizeOnBlur: true, showNativePickerOnEmptyFocus: true },
+    );
+  }
+
+  private attachBoundedFormAutocomplete(
+    field: HTMLElement,
+    input: HTMLInputElement,
+    listId: string,
+    candidates: ReadonlyArray<{ value: string; label?: string; searchText: string }>,
+    onSelectValue: (value: string) => void,
+    opts: { canonicalizeOnBlur?: boolean; showNativePickerOnEmptyFocus?: boolean } = {},
+  ): void {
+    const canonicalByLower = new Map<string, string>();
+    if (opts.canonicalizeOnBlur) {
+      for (const candidate of candidates) {
+        const lower = candidate.value.toLocaleLowerCase();
+        if (!canonicalByLower.has(lower)) canonicalByLower.set(lower, candidate.value);
       }
-      datalist.appendChild(frag);
     }
-    input.addEventListener("focus", () => {
-      if (sorted.length > 0 && !input.value) {
-        try { input.showPicker?.(); } catch { /* Older Electron versions do not expose text pickers. */ }
+
+    if (candidates.length <= MAX_FORM_DATALIST_OPTIONS) {
+      input.setAttribute("list", listId);
+      const datalist = field.createEl("datalist", { attr: { id: listId } });
+      if (candidates.length > 0) {
+        const doc = field.ownerDocument;
+        const frag = doc.createDocumentFragment();
+        for (const candidate of candidates) {
+          const option = doc.createElement("option");
+          option.setAttribute("value", candidate.value);
+          if (candidate.label && candidate.label !== candidate.value) {
+            option.setAttribute("label", candidate.label);
+          }
+          frag.appendChild(option);
+        }
+        datalist.appendChild(frag);
       }
-    });
-    input.addEventListener("blur", () => {
-      const existing = sorted.find((value) => value.toLocaleLowerCase() === input.value.trim().toLocaleLowerCase());
-      if (existing) {
-        input.value = existing;
-        this.form.location[key] = existing;
+      if (opts.showNativePickerOnEmptyFocus) {
+        input.addEventListener("focus", () => {
+          if (candidates.length > 0 && !input.value) {
+            try { input.showPicker?.(); } catch { /* Older Electron versions do not expose text pickers. */ }
+          }
+        });
       }
+      if (opts.canonicalizeOnBlur) {
+        input.addEventListener("blur", () => {
+          const existing = canonicalByLower.get(input.value.trim().toLocaleLowerCase());
+          if (existing) {
+            input.value = existing;
+            onSelectValue(existing);
+          }
+        });
+      }
+      return;
+    }
+
+    // High-cardinality fields (>100 options) use a bounded top-25 listbox
+    // popover so opening the form on 25,000 items never mounts thousands of
+    // <option> nodes into the DOM.
+    field.addClass("molbio-inventory-form-field--autocomplete");
+    const listboxId = `${listId}-listbox`;
+    const listEl = field.createEl("ul", {
+      cls: "molbio-inventory-autocomplete-list is-hidden",
+      attr: { id: listboxId, role: "listbox" },
     });
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", listboxId);
+    input.setAttribute("aria-expanded", "false");
+
+    let matches: Array<{ value: string; label?: string; searchText: string }> = [];
+    let activeIndex = -1;
+    let isOpen = false;
+    let blurTimer: number | null = null;
+
+    const closeList = () => {
+      if (!isOpen) return;
+      isOpen = false;
+      activeIndex = -1;
+      listEl.addClass("is-hidden");
+      listEl.empty();
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+    };
+
+    const selectMatch = (match: { value: string }) => {
+      input.value = match.value;
+      onSelectValue(match.value);
+      closeList();
+    };
+
+    const syncActiveOption = () => {
+      const items = listEl.querySelectorAll<HTMLElement>(".molbio-inventory-autocomplete-item");
+      items.forEach((el, idx) => {
+        const active = idx === activeIndex;
+        el.toggleClass("is-active", active);
+        el.setAttribute("aria-selected", active ? "true" : "false");
+        if (active) input.setAttribute("aria-activedescendant", el.id);
+      });
+      if (activeIndex < 0) input.removeAttribute("aria-activedescendant");
+    };
+
+    const renderMatches = () => {
+      if (input.disabled || input.readOnly) {
+        closeList();
+        return;
+      }
+      const query = input.value.trim().toLocaleLowerCase();
+      const prefix: typeof matches = [];
+      const contains: typeof matches = [];
+      for (const candidate of candidates) {
+        if (!query) {
+          prefix.push(candidate);
+          if (prefix.length >= MAX_FORM_AUTOCOMPLETE_MATCHES) break;
+          continue;
+        }
+        const lowerVal = candidate.value.toLocaleLowerCase();
+        if (lowerVal.startsWith(query)) {
+          prefix.push(candidate);
+          if (prefix.length >= MAX_FORM_AUTOCOMPLETE_MATCHES) break;
+        } else if (
+          prefix.length + contains.length < MAX_FORM_AUTOCOMPLETE_MATCHES
+          && candidate.searchText.includes(query)
+        ) {
+          contains.push(candidate);
+        }
+      }
+      matches = prefix.length >= MAX_FORM_AUTOCOMPLETE_MATCHES
+        ? prefix.slice(0, MAX_FORM_AUTOCOMPLETE_MATCHES)
+        : [...prefix, ...contains].slice(0, MAX_FORM_AUTOCOMPLETE_MATCHES);
+      listEl.empty();
+      if (matches.length === 0) {
+        closeList();
+        return;
+      }
+      activeIndex = -1;
+      isOpen = true;
+      listEl.removeClass("is-hidden");
+      input.setAttribute("aria-expanded", "true");
+      for (let i = 0; i < matches.length; i += 1) {
+        const match = matches[i];
+        const optionEl = listEl.createEl("li", {
+          cls: "molbio-inventory-autocomplete-item",
+          attr: {
+            id: `${listboxId}-opt-${i}`,
+            role: "option",
+            "aria-selected": "false",
+          },
+        });
+        optionEl.createSpan({ cls: "molbio-inventory-autocomplete-value", text: match.value });
+        if (match.label && match.label !== match.value) {
+          optionEl.createSpan({ cls: "molbio-inventory-autocomplete-label", text: match.label });
+        }
+        optionEl.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          if (blurTimer !== null) {
+            window.clearTimeout(blurTimer);
+            blurTimer = null;
+          }
+          selectMatch(match);
+        });
+      }
+    };
+
+    const onFocus = () => renderMatches();
+    const onInput = () => renderMatches();
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!isOpen || matches.length === 0) return;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        activeIndex = (activeIndex + 1) % matches.length;
+        syncActiveOption();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        activeIndex = activeIndex <= 0 ? matches.length - 1 : activeIndex - 1;
+        syncActiveOption();
+      } else if (ev.key === "Enter" && activeIndex >= 0 && matches[activeIndex]) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectMatch(matches[activeIndex]);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeList();
+      }
+    };
+    const onBlur = () => {
+      if (opts.canonicalizeOnBlur) {
+        const existing = canonicalByLower.get(input.value.trim().toLocaleLowerCase());
+        if (existing) {
+          input.value = existing;
+          onSelectValue(existing);
+        }
+      }
+      blurTimer = window.setTimeout(() => {
+        blurTimer = null;
+        closeList();
+      }, 120);
+    };
+
+    input.addEventListener("focus", onFocus);
+    input.addEventListener("input", onInput);
+    input.addEventListener("keydown", onKeyDown);
+    input.addEventListener("blur", onBlur);
+
+    this.activeAutocompleteClosers.push(() => {
+      if (!isOpen) return false;
+      closeList();
+      return true;
+    });
+    this.activeAutocompleteCleanups.push(() => {
+      if (blurTimer !== null) {
+        window.clearTimeout(blurTimer);
+        blurTimer = null;
+      }
+      input.removeEventListener("focus", onFocus);
+      input.removeEventListener("input", onInput);
+      input.removeEventListener("keydown", onKeyDown);
+      input.removeEventListener("blur", onBlur);
+      closeList();
+    });
+  }
+
+  private renderCustomPropertiesFormSection(
+    body: HTMLElement,
+    teamMode: ReturnType<typeof teamInventoryAccessMode> = teamInventoryAccessMode(this.app.vault),
+  ): void {
+    const isTeamAuthority = teamMode === "authority";
+    const isTeamReadOnly = teamMode !== "single";
+    const grid = createCollapsibleFormSection(
+      body,
+      "Custom properties",
+      "Optional frontmatter fields displayed in custom inventory columns.",
+    );
+    const details = grid.parentElement as HTMLDetailsElement | null;
+    if (details && (this.formCustomProperties.length > 0 || this.pendingFocusCustomPropKey !== null || isTeamAuthority)) {
+      details.open = true;
+    }
+
+    const wrapper = grid.createDiv({
+      cls: "molbio-inventory-form-field molbio-inventory-form-field--full molbio-inventory-custom-props-editor",
+    });
+
+    if (isTeamAuthority) {
+      wrapper.createEl("p", {
+        cls: "molbio-inventory-form-hint molbio-inventory-custom-props-team-notice",
+        text: "Custom frontmatter properties are edited directly on the note after team approval; team stock requests submit standard inventory fields only.",
+      });
+    }
+
+    const suggestedKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    const collectKeys = (scope: InventoryColumnScopeKey) => {
+      const discovery = this.getScopeDiscovery(scope);
+      for (const prop of discovery.customProperties) {
+        if (seenKeys.has(prop.key) || !validateInventoryCustomPropertyKey(prop.key).ok) continue;
+        seenKeys.add(prop.key);
+        suggestedKeys.push(prop.key);
+        if (suggestedKeys.length >= MAX_FORM_DATALIST_OPTIONS) return;
+      }
+    };
+    if (!isTeamReadOnly) {
+      collectKeys(this.form.kind);
+      if (suggestedKeys.length < MAX_FORM_DATALIST_OPTIONS) collectKeys("all");
+    }
+
+    const keyListId = "molbio-inventory-custom-prop-keys-list";
+    const keyDatalist = wrapper.createEl("datalist", { attr: { id: keyListId } });
+    for (const key of suggestedKeys) {
+      keyDatalist.createEl("option", { attr: { value: key } });
+    }
+
+    const rowsEl = wrapper.createDiv({ cls: "molbio-inventory-custom-props-rows" });
+    let addBtn: HTMLButtonElement | null = null;
+    const renderRows = (focusRowId?: number) => {
+      rowsEl.empty();
+      if (this.formCustomProperties.length === 0) {
+        rowsEl.createDiv({
+          cls: "molbio-inventory-custom-props-empty",
+          text: isTeamReadOnly
+            ? "No custom frontmatter properties on this stock."
+            : "No custom properties yet. Add one below to store extra frontmatter metadata on this stock.",
+        });
+        return;
+      }
+
+      const headerEl = rowsEl.createDiv({
+        cls: "molbio-inventory-custom-props-header",
+        attr: { "aria-hidden": "true" },
+      });
+      headerEl.createSpan({ text: "Property" });
+      headerEl.createSpan({ text: "Value" });
+      headerEl.createSpan();
+
+      const rowValidators: Array<() => void> = [];
+      const revalidateAllRows = () => {
+        for (const validate of rowValidators) validate();
+      };
+
+      for (const row of this.formCustomProperties) {
+        const rowEl = rowsEl.createDiv({
+          cls: "molbio-inventory-custom-prop-row",
+          attr: { "data-custom-prop-row-id": String(row.id) },
+        });
+        const fieldsEl = rowEl.createDiv({ cls: "molbio-inventory-custom-prop-fields" });
+        const keyInput = fieldsEl.createEl("input", {
+          type: "text",
+          cls: "molbio-inventory-form-input molbio-inventory-custom-prop-key",
+          attr: {
+            placeholder: "Property key (e.g. host_species)",
+            "aria-label": "Custom property key",
+            list: keyListId,
+            autocomplete: "off",
+            "data-inventory-form-field": `custom-prop-key-${row.id}`,
+          },
+        });
+        keyInput.value = row.key;
+
+        let valueInput: HTMLInputElement | null = null;
+        if (row.readonlyStructured) {
+          const readonlyBox = fieldsEl.createDiv({
+            cls: "molbio-inventory-custom-prop-readonly",
+            attr: {
+              "data-custom-prop-structured": row.key,
+            },
+          });
+          readonlyBox.createSpan({
+            text: row.value || "Structured YAML",
+          });
+          readonlyBox.createSpan({
+            text: "Structured YAML (preserved)",
+          });
+        } else {
+          valueInput = fieldsEl.createEl("input", {
+            type: "text",
+            cls: "molbio-inventory-form-input molbio-inventory-custom-prop-value",
+            attr: {
+              placeholder: "Value",
+              "aria-label": row.key.trim() ? `Value for ${row.key.trim()}` : "Custom property value",
+              autocomplete: "off",
+              "data-inventory-form-field": `custom-prop-value-${row.id}`,
+              "data-custom-prop-key": row.key.trim(),
+            },
+          });
+          valueInput.value = row.value;
+        }
+
+        const hintId = `${this.inventoryTableId}-custom-prop-hint-${row.id}`;
+        const hintEl = rowEl.createSpan({
+          cls: "molbio-inventory-custom-prop-hint is-hidden",
+          attr: { id: hintId, role: "alert" },
+        });
+
+        const setRowHint = (text: string | null, invalid: boolean) => {
+          if (text) {
+            hintEl.setText(text);
+            hintEl.removeClass("is-hidden");
+            keyInput.setAttribute("aria-describedby", hintId);
+          } else {
+            hintEl.empty();
+            hintEl.addClass("is-hidden");
+            keyInput.removeAttribute("aria-describedby");
+          }
+          if (invalid) keyInput.setAttribute("aria-invalid", "true");
+          else keyInput.removeAttribute("aria-invalid");
+        };
+
+        const syncRowValidation = () => {
+          if (isTeamReadOnly) {
+            setRowHint(null, false);
+            return;
+          }
+          const trimmedKey = row.key.trim();
+          if (row.readonlyKey) {
+            setRowHint("Read-only frontmatter property (preserved as-is).", false);
+            return;
+          }
+          if (row.readonlyStructured) {
+            setRowHint(null, false);
+            return;
+          }
+          const renameError = emptyCustomPropertyRenameError(row);
+          if (renameError) {
+            setRowHint(renameError, true);
+            return;
+          }
+          if (!trimmedKey && !row.value.trim()) {
+            setRowHint(null, false);
+            return;
+          }
+          if (!trimmedKey) {
+            setRowHint("Enter a property key for this value.", true);
+            return;
+          }
+          const validation = validateInventoryCustomPropertyKey(trimmedKey);
+          if (!validation.ok) {
+            setRowHint(validation.reason, true);
+            return;
+          }
+          const count = this.formCustomProperties.filter((r) => r.key.trim() === trimmedKey).length;
+          if (count > 1) {
+            setRowHint(`Duplicate property key "${trimmedKey}".`, true);
+            return;
+          }
+          setRowHint(null, false);
+        };
+        rowValidators.push(syncRowValidation);
+
+        if (isTeamReadOnly || row.readonlyKey || row.readonlyStructured) {
+          keyInput.readOnly = true;
+          keyInput.setAttribute("aria-readonly", "true");
+          if (isTeamReadOnly) keyInput.setAttribute("aria-disabled", "true");
+        }
+        if (valueInput && (isTeamReadOnly || row.readonlyKey)) {
+          valueInput.readOnly = true;
+          valueInput.setAttribute("aria-readonly", "true");
+          if (isTeamReadOnly) valueInput.setAttribute("aria-disabled", "true");
+        }
+
+        if (!isTeamReadOnly && !row.readonlyKey) {
+          if (!row.readonlyStructured) {
+            keyInput.addEventListener("input", () => {
+              row.key = keyInput.value;
+              row.dirty = true;
+              const trimmed = row.key.trim();
+              if (valueInput) {
+                valueInput.setAttribute(
+                  "aria-label",
+                  trimmed ? `Value for ${trimmed}` : "Custom property value",
+                );
+                valueInput.dataset.customPropKey = trimmed;
+              }
+              revalidateAllRows();
+            });
+            valueInput?.addEventListener("input", () => {
+              row.value = valueInput!.value;
+              row.dirty = true;
+              row.valueDirty = true;
+              revalidateAllRows();
+            });
+          }
+
+          const removeBtn = fieldsEl.createEl("button", {
+            cls: "molbio-inventory-custom-prop-remove",
+            attr: {
+              type: "button",
+              "aria-label": row.key.trim() ? `Remove property ${row.key.trim()}` : "Remove custom property row",
+            },
+          });
+          setIcon(removeBtn, "x");
+          removeBtn.addEventListener("click", () => {
+            this.formCustomProperties = this.formCustomProperties.filter((entry) => entry.id !== row.id);
+            renderRows();
+            addBtn?.focus({ preventScroll: true });
+          });
+        }
+
+        if (focusRowId === row.id) {
+          keyInput.focus({ preventScroll: true });
+        }
+      }
+
+      revalidateAllRows();
+    };
+
+    if (!isTeamReadOnly) {
+      const actionsEl = wrapper.createDiv({ cls: "molbio-inventory-custom-props-actions" });
+      addBtn = actionsEl.createEl("button", {
+        attr: { type: "button" },
+        cls: "molbio-inventory-custom-prop-add",
+        text: "+ Add custom property",
+      });
+      addBtn.addEventListener("click", () => {
+        if (details) details.open = true;
+        const newRow: FormCustomPropertyRow = {
+          id: ++this.nextCustomPropRowSeq,
+          key: "",
+          value: "",
+          dirty: true,
+          valueDirty: false,
+        };
+        this.formCustomProperties.push(newRow);
+        renderRows(newRow.id);
+      });
+    }
+
+    renderRows();
+  }
+
+  private validateFormCustomProperties(): { ok: true } | { ok: false; error: string; fieldId: string | null } {
+    if (teamInventoryAccessMode(this.app.vault) !== "single") return { ok: true };
+    // Reserve every retained read-only key before evaluating any rename, regardless of YAML order.
+    const seen = new Set(this.formCustomProperties
+      .filter((row) => row.readonlyKey || row.readonlyStructured)
+      .map((row) => row.key.trim()));
+    for (const row of this.formCustomProperties) {
+      if (row.readonlyKey || row.readonlyStructured) continue;
+      const renameError = emptyCustomPropertyRenameError(row);
+      if (renameError) return { ok: false, error: renameError, fieldId: `custom-prop-key-${row.id}` };
+      const trimmedKey = row.key.trim();
+      const trimmedVal = row.value.trim();
+      if (!trimmedKey && !trimmedVal) continue;
+      if (!trimmedKey) {
+        return {
+          ok: false,
+          error: "Enter a property key for each custom property value.",
+          fieldId: `custom-prop-key-${row.id}`,
+        };
+      }
+      const validation = validateInventoryCustomPropertyKey(trimmedKey);
+      if (!validation.ok) {
+        return {
+          ok: false,
+          error: validation.reason,
+          fieldId: `custom-prop-key-${row.id}`,
+        };
+      }
+      if (seen.has(trimmedKey)) {
+        return {
+          ok: false,
+          error: `Duplicate custom property key "${trimmedKey}".`,
+          fieldId: `custom-prop-key-${row.id}`,
+        };
+      }
+      seen.add(trimmedKey);
+    }
+    return { ok: true };
+  }
+
+  private buildFormCustomPropertiesForCreate(): Record<string, InventoryCustomPropertyValue> | undefined {
+    if (teamInventoryAccessMode(this.app.vault) !== "single") return undefined;
+    const out: Record<string, InventoryCustomPropertyValue> = {};
+    for (const row of this.formCustomProperties) {
+      if (row.readonlyKey || row.readonlyStructured) continue;
+      const key = row.key.trim();
+      const value = row.value.trim();
+      if (!key || !value) continue;
+      out[key] = value;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  private buildFormCustomPropertiesPatchForUpdate(): InventoryCustomPropertiesPatch | undefined {
+    if (teamInventoryAccessMode(this.app.vault) !== "single") return undefined;
+    const finalMap = new Map<string, InventoryCustomPropertyValue>();
+    const survivingKeys = new Set<string>();
+
+    for (const row of this.formCustomProperties) {
+      const key = row.key.trim();
+      if (row.readonlyKey || row.readonlyStructured) {
+        if (row.originalKey) survivingKeys.add(row.originalKey);
+        continue;
+      }
+
+      // Exclude untouched rows (or rows whose value still matches the original
+      // formatted value) so numbers, booleans, lists, and empty strings stay verbatim.
+      const valueMatchesOriginal = row.originalKey !== undefined
+        && (!row.valueDirty || row.value === formatEditableCustomPropertyValue(row.originalValue));
+      if (row.originalKey !== undefined && key === row.originalKey && (!row.dirty || valueMatchesOriginal)) {
+        survivingKeys.add(key);
+        continue;
+      }
+
+      if (!key) continue;
+
+      const trimmedValue = row.value.trim();
+      if (row.originalKey !== undefined && key !== row.originalKey && valueMatchesOriginal) {
+        // Key-only rename: carry forward the original typed YAML value verbatim.
+        if (isWritableCustomPropertyValue(row.originalValue)) {
+          const carried = Array.isArray(row.originalValue)
+            ? [...row.originalValue]
+            : row.originalValue;
+          finalMap.set(key, carried);
+          survivingKeys.add(key);
+        } else if (trimmedValue) {
+          finalMap.set(key, trimmedValue);
+          survivingKeys.add(key);
+        }
+        continue;
+      }
+
+      if (!trimmedValue) {
+        // Only treat clearing a scalar input as deletion when the user edited the value.
+        if (!row.valueDirty && row.originalKey !== undefined && key === row.originalKey) {
+          survivingKeys.add(key);
+        }
+        continue;
+      }
+
+      finalMap.set(key, trimmedValue);
+      survivingKeys.add(key);
+    }
+
+    const patch: InventoryCustomPropertiesPatch = {};
+    for (const initialKey of this.formInitialCustomKeys) {
+      if (!survivingKeys.has(initialKey)) {
+        patch[initialKey] = null;
+      }
+    }
+    for (const [key, value] of finalMap) {
+      patch[key] = value;
+    }
+    return Object.keys(patch).length > 0 ? patch : undefined;
   }
 
   // ──────────────────────────────────────────────────────────────────────
@@ -4054,11 +7566,17 @@ export class InventoryModal extends MolBioModal {
       // The plugin's disabled look (dimmed, not-allowed cursor) comes from [aria-disabled="true"]; text stays selectable.
       field.setAttribute("aria-disabled", "true");
     }
+    const customPropButtons = this.rootEl?.querySelectorAll<HTMLButtonElement>(
+      ".molbio-inventory-form .molbio-inventory-custom-prop-add, .molbio-inventory-form .molbio-inventory-custom-prop-remove",
+    ) ?? [];
+    for (const button of Array.from(customPropButtons)) {
+      button.disabled = true;
+    }
   }
 
-  private lockInventoryFormFields(): Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement> {
-    const fields = this.rootEl?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
-      ".molbio-inventory-form input, .molbio-inventory-form textarea, .molbio-inventory-form select") ?? [];
+  private lockInventoryFormFields(): Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement> {
+    const fields = this.rootEl?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>(
+      ".molbio-inventory-form :is(input, textarea, select, .molbio-inventory-custom-prop-add, .molbio-inventory-custom-prop-remove)") ?? [];
     const enabled = Array.from(fields).filter(field => !field.disabled);
     for (const field of enabled) field.disabled = true;
     return enabled;
@@ -4086,6 +7604,8 @@ export class InventoryModal extends MolBioModal {
           const id=await this.allocateUniqueId(fields.kind);
           let built=false;
           try {
+            if (!this.isModalSessionCurrent(session) || this.form !== form) return;
+            this.assertFormAccess("authority");
             const item=inventoryItemFromFields(fields,{id,createdAt:Date.now(),kind:fields.kind});
             item.path=canonicalInventoryItemPath(INVENTORY_FOLDER,item.id,[],2,item.name);
             if ((parseInventoryAmount(item.amount??"")?.value??0)>0) item.initialAmount=item.amount;
@@ -4102,6 +7622,7 @@ export class InventoryModal extends MolBioModal {
       }
       this.lockInventoryFormFields();
       if (!request.result) {
+        this.assertFormAccess("authority");
         const result=await this.plugin!.stageTeamInventoryFormRequest!(structuredClone(request.input));
         if (result.requestId===request.input.requestId && result.status==="declined") {
           // A declined ID is final: the next Send starts a new request instead of resending this one.
@@ -4137,6 +7658,10 @@ export class InventoryModal extends MolBioModal {
     if (!this.isModalSessionCurrent(session)) return { ok: true };
     const teamMode=teamInventoryAccessMode(this.app.vault);
     if (teamMode!=="single" && teamMode!=="authority") return {ok:false,error:"Only the team hub can add a stock or change its details. From this computer you can send a use or restock request: open Team inventory, Requests.",fieldId:null};
+    // A redraw can change the available action while the draft still belongs to the original mode.
+    if (this.formAccessMode !== undefined && teamMode !== this.formAccessMode) {
+      return { ok: false, error: INVENTORY_FORM_ACCESS_CHANGED, fieldId: null };
+    }
     if (teamMode==="authority" && this.teamFormRequest?.form===this.form && this.teamFormRequest.mode===mode) {
       try {await this.stageTeamForm(mode,session);return {ok:true};}
       catch(error){return {ok:false,error:`Sending was interrupted. Send the same request again; the change won't apply twice. ${error instanceof Error?error.message:String(error)}`,fieldId:null};}
@@ -4148,6 +7673,8 @@ export class InventoryModal extends MolBioModal {
     if (amountError) return { ok: false, error: amountError, fieldId: "amount" };
     const wellError = inventoryWellError(this.form.location);
     if (wellError) return { ok: false, error: wellError, fieldId: "well" };
+    const customPropsValidation = this.validateFormCustomProperties();
+    if (!customPropsValidation.ok) return customPropsValidation;
     const parentId = this.form.derivativeOf.trim();
     if (parentId && parentId !== this.editingItem?.derivativeOf?.trim()) {
       const parent = this.index.items.find((item) => normalizeInventoryIdentity(item.id) === normalizeInventoryIdentity(parentId));
@@ -4201,12 +7728,14 @@ export class InventoryModal extends MolBioModal {
 
   private async createNewItem(session = this.captureModalSession()): Promise<void> {
     if (!this.isModalSessionCurrent(session)) return;
-    const kind = this.form.kind;
+    const fields = structuredClone(this.form);
+    const customProperties = this.buildFormCustomPropertiesForCreate();
+    const kind = fields.kind;
     const id = await this.allocateUniqueId(kind);
     const allocator = inventoryIdAllocatorFor(this.app.vault);
     try {
       if (!this.isModalSessionCurrent(session)) return;
-      await this.createNewItemWithId(id, kind, session);
+      await this.createNewItemWithId(id, kind, session, { fields, customProperties });
     } finally {
       allocator.reservations.delete(normalizeInventoryIdentity(id));
     }
@@ -4216,14 +7745,20 @@ export class InventoryModal extends MolBioModal {
     id: string,
     kind: InventoryItemKind,
     session: number,
+    draft = { fields: this.form, customProperties: this.buildFormCustomPropertiesForCreate() },
   ): Promise<void> {
     if (!this.isModalSessionCurrent(session)) return;
-    const item = this.toInventoryItemFromForm(id, kind, Date.now());
+    this.assertFormAccess("single");
+    const { fields, customProperties } = draft;
+    const item = inventoryItemFromFields(fields, { id, kind, createdAt: Date.now() });
     if ((parseInventoryAmount(item.amount ?? "")?.value ?? 0) > 0) item.initialAmount = item.amount;
 
     const path = resolveInventoryImportPath(INVENTORY_FOLDER, item, new Map(), this.app.vault, [], 0);
     item.path = path;
-    let markdown = buildInventoryItemMarkdown(item);
+    let markdown = buildInventoryItemMarkdown(
+      item,
+      customProperties ? { customProperties } : undefined,
+    );
     return withInventoryStockWrite(this.app.vault, item, () => withInventoryOperationSourceLock(path, async () => {
       const reverseLinkPath = item.plasmidPath ?? this.initialLinkPlasmid;
       let reverseTarget: (PlasmidLinkCandidate & { file: TFile; plasmid?: unknown; sourceText?: string }) | null = null;
@@ -4244,6 +7779,7 @@ export class InventoryModal extends MolBioModal {
         await yieldInventoryTask();
         if (!this.isModalSessionCurrent(session)) return;
       }
+      this.assertFormAccess("single");
       await this.ensureFolder(INVENTORY_FOLDER);
       if (reverseLinkPath) {
         await this.ensureFolder(INVENTORY_JOURNAL_FOLDER);
@@ -4276,6 +7812,7 @@ export class InventoryModal extends MolBioModal {
           createdAt,
           updatedAt: createdAt,
         };
+        this.assertFormAccess("single");
         await this.app.vault.create(journalPath, buildInventoryOperationJournalMarkdown(journal));
       }
       const revalidateRegistrationTarget = async (): Promise<void> => {
@@ -4297,7 +7834,10 @@ export class InventoryModal extends MolBioModal {
           }
           item.plasmidPath = observedPath;
           const nextMarkdown = stampInventoryOperationWitness(
-            buildInventoryItemMarkdown(item),
+            buildInventoryItemMarkdown(
+              item,
+              customProperties ? { customProperties } : undefined,
+            ),
             journal.operationId,
           );
           const nextPlasmidRevision = computeVaultRevision(sourceText);
@@ -4345,6 +7885,7 @@ export class InventoryModal extends MolBioModal {
         const skippedStock = await assertInventoryStockAvailable(this.app.vault, item, new InventoryStockIndex(this.app.metadataCache));
         if (skippedStock.length && this.isModalSessionCurrent(session)) notify.warn(describeSkippedStockNotes(skippedStock));
         if (!this.isModalSessionCurrent(session)) return;
+        this.assertFormAccess("single");
         file = await this.app.vault.create(path, markdown);
         invalidateInventoryStockIndex(this.app.vault, path);
         createdStockPath = file.path;
@@ -4372,6 +7913,7 @@ export class InventoryModal extends MolBioModal {
               const expectedStockRevision = computeVaultRevision(stockMarkdown);
               const nextStockMarkdown = markdown;
               await this.app.vault.process(file, (latest) => {
+                this.assertFormAccess("single");
                 if (computeVaultRevision(latest) !== expectedStockRevision) {
                   throw new Error(`${file.path} changed while its moved plasmid link was being repaired; refusing to overwrite it.`);
                 }
@@ -4459,16 +8001,14 @@ export class InventoryModal extends MolBioModal {
       if (!this.isModalSessionCurrent(session)) return;
       if (this.plugin?.settings) {
         const current = this.plugin.settings.inventoryViewerState ?? null;
-        this.plugin.settings.inventoryViewerState = {
+        this.plugin.settings.inventoryViewerState = this.buildPersistedViewerState({
           search: current?.search ?? "",
           kind: current?.kind ?? "all",
           status: current?.status ?? "all",
           location: current?.location ?? "",
-          view: "table",
+          restockOnly: current?.restockOnly === true,
           lastViewedItemPath: file.path,
-          version: 1,
-          savedAt: Date.now(),
-        };
+        });
       }
       if (!this.isModalSessionCurrent(session)) return;
       this.lastRegisteredKind = kind;
@@ -4476,8 +8016,12 @@ export class InventoryModal extends MolBioModal {
       this.search = "";
       this.filterKind = "all";
       this.filterStatus = "all";
+      this.restockOnly = false;
       this.filterLocation = "";
       this.filterPlasmid = null;
+      this.filters = [];
+      this.filterPopoverMode = null;
+      this.viewNamePromptMode = null;
       this.restoreLastViewedPage = true;
       this.beginNewlyRegisteredReveal(file.path);
       // Apply only this saved note to the current inventory snapshot so the
@@ -4488,6 +8032,8 @@ export class InventoryModal extends MolBioModal {
       if (!this.isModalSessionCurrent(session)) return;
       this.editingItem = null;
       this.form = createBlankForm();
+      this.formCustomProperties = [];
+      this.formInitialCustomKeys.clear();
       this.setView("table");
       this.updateSavedPathAfterPaint(file.path, markdown, session);
       notify.ok(`Registered ${item.name}`);
@@ -4895,6 +8441,7 @@ export class InventoryModal extends MolBioModal {
     }
     const expectedRevision = this.editingItemRevision;
     const patch = this.inventoryMutationPatchFromForm();
+    const customPropertiesPatch = this.buildFormCustomPropertiesPatchForUpdate();
     const intended = this.toInventoryItemFromForm(target.id, this.form.kind, target.createdAt);
     const stockPathRefusal = (): string | undefined => {
       const current = this.app.vault.getAbstractFileByPath(target.path);
@@ -4929,6 +8476,7 @@ export class InventoryModal extends MolBioModal {
       // Build the preservation-aware mutation before creating any journal or
       // relation side effects. The old/new link diff is part of the same
       // durable operation when the forward pointer changes.
+      this.assertFormAccess("single");
       source = await settleInventoryOperationActivity(this.app, target.path, source);
       if (!this.isModalSessionCurrent(session)) return;
       const requestedOldPlasmidPath = target.plasmidPath?.trim() ?? "";
@@ -5008,15 +8556,18 @@ export class InventoryModal extends MolBioModal {
       if (!this.isModalSessionCurrent(session)) return;
       patch.plasmidPath = newPlasmidPath || null;
       if (linkUnchanged) delete patch.plasmidPath;
+      this.assertFormAccess("single");
       let updated = mutateInventoryItemMarkdown(source, target, patch, {
         expectedRevision: computeVaultRevision(source),
         now: Date.now(),
+        ...(customPropertiesPatch ? { customProperties: customPropertiesPatch } : {}),
       });
       let storedItem: InventoryItem | null = null;
       try { storedItem = parseInventoryItemMarkdown(source, target.path); } catch { /* an unreadable current note is checked as new */ }
       const skippedStock = await assertInventoryStockAvailable(this.app.vault, parseInventoryItemMarkdown(updated.markdown, target.path), new InventoryStockIndex(this.app.metadataCache), storedItem);
       if (skippedStock.length && this.isModalSessionCurrent(session)) notify.warn(describeSkippedStockNotes(skippedStock));
       if (!this.isModalSessionCurrent(session)) return;
+      this.assertFormAccess("single");
       // Keep these explicit locals for the relation journal below.
       // Keep the forward-link transition explicit. The actual relation diff
       // below also handles unlinking (newPlasmidPath === ""), but this branch
@@ -5082,6 +8633,7 @@ export class InventoryModal extends MolBioModal {
           createdAt,
           updatedAt: createdAt,
         };
+        this.assertFormAccess("single");
         await this.app.vault.create(journalPath, buildInventoryOperationJournalMarkdown(journal));
       }
       try {
@@ -5089,6 +8641,7 @@ export class InventoryModal extends MolBioModal {
           await this.ensureFolder(TRANSACTIONS_FOLDER);
           for (const record of history) {
             const path = `${TRANSACTIONS_FOLDER}/${record.transaction.id}.md`;
+            this.assertFormAccess("single");
             await this.app.vault.create(path, record.markdown);
           }
           await assertInventoryOperationTransactions(this.app.vault, journal!);
@@ -5097,6 +8650,7 @@ export class InventoryModal extends MolBioModal {
           invalidateInventoryStockIndex(this.app.vault, file.path);
           try {
             await this.app.vault.process(file, (latest) => {
+              this.assertFormAccess("single");
               const refusal = stockPathRefusal();
               if (refusal) throw new InventoryStockUpdateRefusedError(refusal);
               if (computeVaultRevision(latest) !== updated.beforeRevision) {
@@ -5278,21 +8832,22 @@ export class InventoryModal extends MolBioModal {
       this.editingItemSource = null;
       if (this.plugin?.settings) {
         const current = this.plugin.settings.inventoryViewerState ?? null;
-        this.plugin.settings.inventoryViewerState = {
+        this.plugin.settings.inventoryViewerState = this.buildPersistedViewerState({
           search: current?.search ?? "",
           kind: current?.kind ?? "all",
           status: current?.status ?? "all",
           location: current?.location ?? "",
-          view: "table",
+          restockOnly: current?.restockOnly === true,
           lastViewedItemPath: target.path,
-          version: 1,
-          savedAt: Date.now(),
-        };
+        });
       }
       if (!this.isModalSessionCurrent(session)) return;
       this.editingItem = null;
       this.form = createBlankForm();
+      this.formCustomProperties = [];
+      this.formInitialCustomKeys.clear();
       this.pendingRowFocusPath = file.path;
+      this.publishSavedInventoryPath(file.path, updated.markdown, updated.item, session);
       this.setView("table");
       this.updateSavedPathAfterPaint(file.path, updated.markdown, session);
     }));
@@ -5515,18 +9070,9 @@ export class InventoryModal extends MolBioModal {
     void (async () => {
       try {
         if (this.plugin?.settings) {
-          const current = this.plugin.settings.inventoryViewerState ?? null;
-          this.plugin.settings.inventoryViewerState = {
-            search: this.search,
-            kind: this.filterKind,
-            status: this.filterStatus,
-            location: this.filterLocation,
-            view: "table",
+          this.plugin.settings.inventoryViewerState = this.buildPersistedViewerState({
             lastViewedItemPath: item.path,
-            version: 1,
-            savedAt: Date.now(),
-          };
-          void (current); // unused
+          });
           try {
             await this.plugin.saveSettings();
           } catch {
@@ -5565,6 +9111,11 @@ export class InventoryModal extends MolBioModal {
       }
       this.editingItem = captured;
       this.form = { ...formFromItem(captured), ...preset };
+      const missingCustomPill = teamInventoryAccessMode(this.app.vault) === "single"
+        ? this.filters.find((pill) => pill.operator === "is-empty" && pill.field.startsWith("prop:"))
+        : undefined;
+      this.pendingFocusCustomPropKey = missingCustomPill ? missingCustomPill.field.slice(5) : null;
+      this.populateFormCustomPropertiesForUpdate(source, item.path);
       this.editingItemSource = source;
       this.editingItemRevision = computeVaultRevision(source);
     } catch (err) {
@@ -6090,7 +9641,62 @@ export class InventoryModal extends MolBioModal {
   // Persistence
   // ──────────────────────────────────────────────────────────────────────
 
+  private buildPersistedViewerState(overrides?: {
+    search?: string;
+    kind?: "all" | InventoryItemKind;
+    status?: "all" | InventoryStatus;
+    location?: string;
+    restockOnly?: boolean;
+    lastViewedItemPath?: string;
+    includeCacheKey?: boolean;
+    activeViewId?: string | null;
+    filters?: InventoryFilterPill[];
+    sortKey?: InventoryTableSortKey;
+    sortDir?: "asc" | "desc";
+  }): PersistedInventoryViewerState {
+    const search = overrides?.search ?? this.search;
+    const kind = overrides?.kind ?? this.filterKind;
+    const status = overrides?.status ?? this.filterStatus;
+    const location = overrides?.location ?? this.filterLocation;
+    const restockOnly = overrides?.restockOnly ?? this.restockOnly;
+    const sanitizedColumns = sanitizeInventoryColumnsByKind(this.columnsByKind);
+    const hasColumns = Object.keys(sanitizedColumns).length > 0;
+    const sanitizedFilters = sanitizeInventoryFilters(overrides?.filters ?? this.filters);
+    const rawActiveViewId = overrides?.activeViewId !== undefined ? overrides.activeViewId : this.activeViewId;
+    const active = rawActiveViewId ? this.savedViews.find((view) => view.id === rawActiveViewId) : undefined;
+    let activeViewColumnDraft: PersistedInventoryViewerState["activeViewColumnDraft"];
+    if (active && this.getSavedViewColumnScope() === active.kind && active.id === this.activeViewId) {
+      const columnConfig = sanitizeInventoryKindColumnConfig(this.activeViewColumnConfig);
+      if (isSavedInventoryViewModified(active, { ...active, columnConfig: columnConfig ?? undefined })) {
+        activeViewColumnDraft = { kind: active.kind, updatedAt: active.updatedAt, columnConfig };
+      }
+    }
+    const sortKey = overrides?.sortKey ?? this.sortKey;
+    const sortDir = overrides?.sortDir ?? this.sortDirection;
+    return {
+      search,
+      kind,
+      status,
+      location,
+      ...(restockOnly ? { restockOnly: true } : {}),
+      view: "table",
+      lastViewedItemPath: overrides?.lastViewedItemPath,
+      ...(overrides?.includeCacheKey
+        ? { cacheKey: computeViewerCacheKey(search, kind, status, location, restockOnly) }
+        : {}),
+      ...(hasColumns ? { columnsByKind: sanitizedColumns } : {}),
+      ...(active ? { activeViewId: active.id } : {}),
+      ...(activeViewColumnDraft ? { activeViewColumnDraft } : {}),
+      ...(sanitizedFilters.length > 0 ? { filters: sanitizedFilters } : {}),
+      ...(sortKey !== "name" ? { sortKey } : {}),
+      ...(sortDir !== "asc" ? { sortDir } : {}),
+      version: 1,
+      savedAt: Date.now(),
+    };
+  }
+
   private restoreFromSettings(): void {
+    this.savedViews = sanitizeSavedInventoryViews(this.plugin?.settings?.savedInventoryViews);
     const saved = this.plugin?.settings?.inventoryViewerState;
     if (!saved || saved.version !== 1) return;
     if (typeof saved.search === "string") this.search = saved.search;
@@ -6101,33 +9707,32 @@ export class InventoryModal extends MolBioModal {
       this.filterStatus = saved.status;
     }
     if (typeof saved.location === "string") this.filterLocation = saved.location;
+    this.restockOnly = saved.restockOnly === true;
+    this.columnsByKind = sanitizeInventoryColumnsByKind(saved.columnsByKind);
+    this.filters = sanitizeInventoryFilters(saved.filters);
+    this.syncNextFilterPillSeq();
+    this.sortKey = validatePersistedSortKey(saved.sortKey);
+    this.sortDirection = saved.sortDir === "desc" ? "desc" : "asc";
+    const activeView = this.savedViews.find((view) => view.id === saved.activeViewId);
+    if (activeView) {
+      this.adoptSavedViewLayout(activeView, saved.activeViewColumnDraft);
+    } else {
+      this.clearActiveView();
+    }
     // We never restore "register" or "update" mid-session — see onOpen.
     if (saved.view === "table") this.view = "table";
   }
 
   private async persistToSettings(): Promise<void> {
-    if (this.onRegistered) return;
+    if (this.onRegistered || this.pickerMode === "msa-pick") return;
     const plugin = this.plugin;
     if (!plugin || typeof plugin.saveSettings !== "function") return;
     try {
       const current = plugin.settings.inventoryViewerState ?? null;
-      const next: PersistedInventoryViewerState = {
-        search: this.search,
-        kind: this.filterKind,
-        status: this.filterStatus,
-        location: this.filterLocation,
-        view: this.view === "table" ? "table" : "table",
+      plugin.settings.inventoryViewerState = this.buildPersistedViewerState({
         lastViewedItemPath: current?.lastViewedItemPath,
-        cacheKey: computeViewerCacheKey(
-          this.search,
-          this.filterKind,
-          this.filterStatus,
-          this.filterLocation,
-        ),
-        version: 1,
-        savedAt: Date.now(),
-      };
-      plugin.settings.inventoryViewerState = next;
+        includeCacheKey: true,
+      });
       await plugin.saveSettings();
     } catch (err) {
       console.warn("[molbio] failed to persist inventory viewer state:", err);
@@ -6144,6 +9749,20 @@ export class InventoryModal extends MolBioModal {
 // helpers so all existing call sites stay source-stable. `createBlankForm`
 // accepts an optional kind so the "Register another" affordance can preserve
 // the last-registered kind (sticky-kind) instead of snapping back to "tube".
+function formatFoldedSortAriaLabel(
+  folded: ReadonlyArray<[InventoryTableSortKey, string]>,
+  active: [InventoryTableSortKey, string] | undefined,
+  direction: "asc" | "desc",
+): string {
+  const names = folded.map(([, label]) => label.toLowerCase());
+  const list = names.length <= 1
+    ? (names[0] ?? "")
+    : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+  const base = `Sort by ${list}`;
+  if (!active) return base;
+  return `${base}; sorted by ${active[1].toLowerCase()}, ${direction === "asc" ? "ascending" : "descending"}`;
+}
+
 function createBlankForm(kind?: InventoryItemKind): FormState {
   return blankInventoryFormFields(kind);
 }
@@ -6364,8 +9983,11 @@ function computeViewerCacheKey(
   kind: "all" | InventoryItemKind,
   status: "all" | InventoryStatus,
   location: string,
+  restockOnly = false,
 ): string {
-  const seed = `${search}|${kind}|${status}|${location}`;
+  const seed = restockOnly
+    ? `${search}|${kind}|${status}|${location}|restock`
+    : `${search}|${kind}|${status}|${location}`;
   let hash = 5381;
   for (let i = 0; i < seed.length; i++) {
     hash = (hash * 33) ^ seed.charCodeAt(i);
@@ -6520,6 +10142,65 @@ function cssEscape(value: string): string {
 
 function appendSrOnlyText(parent: HTMLElement, text: string): void {
   parent.createSpan({ cls: "molbio-sr-only", text });
+}
+
+function isWritableCustomPropertyValue(value: unknown): value is InventoryCustomPropertyValue {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) {
+    return value.length > 0 && value.every((entry) => typeof entry === "string" && entry.trim().length > 0);
+  }
+  return false;
+}
+
+function isStructuredCustomPropertyValue(raw: unknown): boolean {
+  if (raw === null || raw === undefined) return false;
+  if (typeof raw === "string" || typeof raw === "boolean") return false;
+  if (typeof raw === "number") return !Number.isFinite(raw);
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return true;
+    return raw.some((entry) => typeof entry !== "string" || entry.trim().length === 0);
+  }
+  return typeof raw === "object";
+}
+
+function formatReadonlyStructuredPreview(raw: unknown): string {
+  try {
+    const json = JSON.stringify(raw);
+    if (!json) return "";
+    return json.length > 64 ? `${json.slice(0, 61)}…` : json;
+  } catch {
+    return "";
+  }
+}
+
+function formatEditableCustomPropertyValue(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => (typeof entry === "string" || typeof entry === "number" || typeof entry === "boolean" ? String(entry).trim() : ""))
+      .filter(Boolean)
+      .join(", ");
+  }
+  return formatCustomPropertyValue(raw).plainText;
+}
+
+const VALID_BUILT_IN_SORT_KEYS = new Set<string>([
+  "name",
+  ...DEFAULT_TOGGLEABLE_COLUMNS.map((col) => col.key),
+  ...OPTIONAL_BUILTIN_COLUMNS.map((col) => col.key),
+]);
+
+function validatePersistedSortKey(raw: unknown): InventoryTableSortKey {
+  if (typeof raw !== "string" || !raw) return "name";
+  if (VALID_BUILT_IN_SORT_KEYS.has(raw)) return raw as InventoryTableSortKey;
+  if (raw.startsWith("prop:") && isReadableCustomInventoryPropertyKey(raw.slice(5))) {
+    return raw as InventoryTableSortKey;
+  }
+  return "name";
 }
 
 class InventoryCsvPreviewModal extends MolBioModal {

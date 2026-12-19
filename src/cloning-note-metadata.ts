@@ -81,8 +81,9 @@ function sameValue(left: unknown, right: unknown): boolean {
   }
 }
 
-function cloningBlock(source: string): { start: number; end: number; section: string } | null {
-  const markers = maskFencedCode(source);
+function cloningBlock(source: string, masked?: string): { start: number; end: number; section: string } | null {
+  if (!source.includes(START)) return null;
+  const markers = masked ?? maskFencedCode(source);
   const start = markers.indexOf(START);
   if (start < 0) return null;
   const endMarker = markers.indexOf(END, start + START.length);
@@ -105,11 +106,12 @@ interface StoredCloningBlock {
 }
 
 function parseStoredCloningBlock(source: string): StoredCloningBlock {
+  if (!source.includes(START) && !source.includes(END)) return { present: false, valid: true, metadata: {} };
   const markers = maskFencedCode(source);
   const hasStart = markers.includes(START);
   const hasEnd = markers.includes(END);
   if (!hasStart && !hasEnd) return { present: false, valid: true, metadata: {} };
-  const block = cloningBlock(source);
+  const block = cloningBlock(source, markers);
   if (!block || markers.indexOf(START, block.start + START.length) >= 0
     || markers.indexOf(END) < block.start || markers.indexOf(END, block.end) >= 0) {
     return { present: true, valid: false, metadata: {}, reason: "MolBio hidden metadata markers are incomplete or duplicated." };
@@ -152,10 +154,11 @@ export function readStoredCloningNoteMetadata(source: string): Record<string, un
 
 /** Return the exact local display string generated for a hidden inventory timestamp. */
 export function readStoredInventoryTimestampDisplay(
-  source: string,
+  source: string | Readonly<Record<string, unknown>>,
   key: typeof INVENTORY_TIMESTAMP_KEYS[number],
 ): string | undefined {
-  const displays = readStoredCloningNoteMetadata(source)[INVENTORY_TIMESTAMP_DISPLAYS_KEY];
+  const stored = typeof source === "string" ? readStoredCloningNoteMetadata(source) : source;
+  const displays = stored[INVENTORY_TIMESTAMP_DISPLAYS_KEY];
   if (!record(displays)) return undefined;
   const value = displays[key];
   return typeof value === "string" ? value : undefined;
@@ -205,7 +208,7 @@ export function writeCloningNoteMetadata(
   }
   const block = cloningBlock(source);
   if (block) return source.slice(0, block.start) + section + source.slice(block.end);
-  if (fencedCodeRanges(source).some((range) => !range.closed && range.containerDepth === 0 && range.end === source.length)) {
+  if ((source.includes("```") || source.includes("~~~")) && fencedCodeRanges(source).some((range) => !range.closed && range.containerDepth === 0 && range.end === source.length)) {
     throw new Error("Close the unfinished Markdown fence before updating MolBio metadata.");
   }
   const separator = !source ? "" : source.endsWith("\n") ? newline : newline + newline;

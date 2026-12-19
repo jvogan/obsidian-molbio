@@ -8,6 +8,8 @@
  */
 
 export const MAX_PORTABLE_PATH_SEGMENT_LENGTH = 180;
+const MAX_PORTABLE_PATH_SEGMENT_UTF8_BYTES = 255;
+const UTF8_ENCODER = new TextEncoder();
 
 const WINDOWS_RESERVED_BASENAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
@@ -59,7 +61,9 @@ export function portableIdentityKey(value: unknown): string {
  * required-field policy.
  */
 export function portableSourcePathReason(value: string | undefined): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
+  if (typeof value !== "string") return undefined;
+  if (/[\u0000-\u001F\u007F]/.test(value)) return "control character";
+  if (!value.trim()) return undefined;
   const raw = value.trim().replace(/\\/g, "/");
 
   const decoded = decodePortablePath(raw);
@@ -69,8 +73,10 @@ export function portableSourcePathReason(value: string | undefined): string | un
     // A percent-decoded backslash is a path separator on Windows just as a
     // literal backslash is. Normalize after decoding as well as before it so
     // `%2e%2e%5csecret` and encoded UNC paths cannot cross the package root.
-    const candidate = encodedCandidate.replace(/\\/g, "/");
-    if (/[\u0000-\u001F\u007F]/.test(candidate)) return "control character";
+    const normalized = encodedCandidate.replace(/\\/g, "/");
+    if (/[\u0000-\u001F\u007F]/.test(normalized)) return "control character";
+    const candidate = normalized.trim();
+    if (!candidate) return "empty path segment";
     if (
       candidate.startsWith("/")
       || candidate.startsWith("~/")
@@ -80,13 +86,14 @@ export function portableSourcePathReason(value: string | undefined): string | un
     ) {
       return /^[A-Za-z]:/.test(candidate) ? "drive-relative or absolute path" : "URI or absolute path";
     }
-    if (candidate.split("/").some((segment) => segment === "..")) {
+    const segments = candidate.split("/");
+    if (segments.some((segment) => segment.trim() === "..")) {
       return "parent traversal";
     }
-    if (candidate.split("/").some((segment) => segment === ".")) {
+    if (segments.some((segment) => segment.trim() === ".")) {
       return "current-directory segment";
     }
-    if (candidate.split("/").some((segment) => segment.length === 0)) {
+    if (segments.some((segment) => segment.trim().length === 0)) {
       return "empty path segment";
     }
   }
@@ -95,13 +102,14 @@ export function portableSourcePathReason(value: string | undefined): string | un
 
 function decodePortablePath(value: string): string | null {
   try {
-    // Decode to a fixed point so no depth of nested encoding can survive as
-    // `%2e%2e` and become traversal when a downstream path library performs
-    // one more decode. Reject excessive nesting instead of continuing for a
-    // number of full-string passes proportional to attacker-controlled input.
+    // Decode valid percent-escape runs to a fixed point so no depth of nested
+    // encoding can survive as `%2e%2e` when a downstream path library performs
+    // one more decode. Literal `%` characters not followed by two hex digits
+    // stay intact, while malformed UTF-8 escapes and excessive nesting still
+    // fail closed.
     let current = value;
     for (let pass = 0; pass < 32; pass++) {
-      const next = decodeURIComponent(current);
+      const next = current.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => decodeURIComponent(run));
       if (next === current) return current;
       current = next;
     }
@@ -109,6 +117,40 @@ function decodePortablePath(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+function guardWindowsReservedBasename(value: string): string {
+  const firstDot = value.indexOf(".");
+  // Windows trims trailing dots/spaces before the first dot while resolving
+  // reserved device names, so `CON.foo.txt`, `CON .txt`, and `AUX..csv` must
+  // all be guarded just like their canonical spellings.
+  const basename = (firstDot > 0 ? value.slice(0, firstDot) : value).replace(/[. ]+$/g, "");
+  return WINDOWS_RESERVED_BASENAME.test(basename) ? `_${value}` : value;
+}
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
+function fitsSegmentLimits(value: string, maxLength: number, maxBytes: number): boolean {
+  return value.length <= maxLength && utf8ByteLength(value) <= maxBytes;
+}
+
+function sliceSafeSegment(value: string, maxLength: number, maxBytes: number): string {
+  if (maxLength <= 0 || maxBytes <= 0) return "";
+  if (fitsSegmentLimits(value, maxLength, maxBytes)) return value;
+  let out = "";
+  let codeUnits = 0;
+  let bytes = 0;
+  for (const cp of value) {
+    const cpUnits = cp.length;
+    const cpBytes = utf8ByteLength(cp);
+    if (codeUnits + cpUnits > maxLength || bytes + cpBytes > maxBytes) break;
+    out += cp;
+    codeUnits += cpUnits;
+    bytes += cpBytes;
+  }
+  return out;
 }
 
 function sanitizeComponent(value: unknown, maxLength: number, fallback: string): string {
@@ -121,19 +163,38 @@ function sanitizeComponent(value: unknown, maxLength: number, fallback: string):
     .trim();
   if (!clean) return fallback;
 
-  const extensionIndex = clean.lastIndexOf(".");
-  // Windows trims trailing dots/spaces from the basename while resolving
-  // reserved device names, so `CON .txt` and `AUX..csv` must be guarded just
-  // like their canonical spellings.
-  const basename = (extensionIndex > 0 ? clean.slice(0, extensionIndex) : clean).replace(/[. ]+$/g, "");
-  if (WINDOWS_RESERVED_BASENAME.test(basename)) clean = `_${clean}`;
-  return truncatePathComponent(clean, maxLength);
+  clean = guardWindowsReservedBasename(clean);
+  const truncated = truncatePathComponent(clean, maxLength, MAX_PORTABLE_PATH_SEGMENT_UTF8_BYTES);
+  return truncated || fallback;
 }
 
-function truncatePathComponent(value: string, maxLength: number): string {
-  if (value.length <= maxLength) return value;
-  const dot = value.lastIndexOf(".");
-  const extension = dot > 0 && dot < value.length - 1 ? value.slice(dot) : "";
-  const stemLength = Math.max(1, maxLength - extension.length);
-  return `${value.slice(0, stemLength)}${extension}`.slice(0, maxLength);
+function truncatePathComponent(value: string, maxLength: number, maxBytes: number): string {
+  let result = value;
+  if (!fitsSegmentLimits(result, maxLength, maxBytes)) {
+    const dot = result.lastIndexOf(".");
+    const extension = dot > 0 && dot < result.length - 1 ? result.slice(dot) : "";
+    const extBytes = extension ? utf8ByteLength(extension) : 0;
+    if (extension && extension.length < maxLength && extBytes < maxBytes) {
+      const stem = sliceSafeSegment(result.slice(0, dot), maxLength - extension.length, maxBytes - extBytes)
+        .replace(/[. ]+$/g, "")
+        .trim();
+      result = stem ? `${stem}${extension}` : sliceSafeSegment(result, maxLength, maxBytes);
+    } else {
+      result = sliceSafeSegment(result, maxLength, maxBytes);
+    }
+  }
+  result = result.replace(/[. ]+$/g, "").trim();
+  if (!result) return "";
+  const guarded = guardWindowsReservedBasename(result);
+  if (fitsSegmentLimits(guarded, maxLength, maxBytes)) return guarded;
+  const dot = result.lastIndexOf(".");
+  const extension = dot > 0 && dot < result.length - 1 ? result.slice(dot) : "";
+  const extBytes = extension ? utf8ByteLength(extension) : 0;
+  if (extension && extension.length + 1 < maxLength && extBytes + 1 < maxBytes) {
+    const stem = sliceSafeSegment(result.slice(0, dot), maxLength - 1 - extension.length, maxBytes - 1 - extBytes)
+      .replace(/[. ]+$/g, "")
+      .trim();
+    if (stem) return `_${stem}${extension}`;
+  }
+  return `_${sliceSafeSegment(result, maxLength - 1, maxBytes - 1)}`.replace(/[. ]+$/g, "").trim();
 }

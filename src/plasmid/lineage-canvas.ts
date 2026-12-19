@@ -25,6 +25,7 @@ import {
   cleanVaultPathReference,
   unresolvedVaultPath,
   type VaultPathIdentityLookup,
+  type VaultPathResolution,
 } from "../vault-path-resolver";
 
 /**
@@ -197,7 +198,17 @@ export function buildLineageGraph(
     const childName = noteDisplayName(note);
     const childPath = normalizeLineagePath(note.path);
     const childNode = ensureGraphNode(nodesByPath, childPath, childName, false);
-    const parents = extractLineageParentReferences(note);
+    const rawParents = extractLineageParentReferences(note);
+    const wikiProtected = new Set(
+      rawParents
+        .filter((parent) => parent.includes("[["))
+        .map((parent) => cleanVaultPathReference(parent).toLowerCase()),
+    );
+    const parents = rawParents.flatMap((rawParent) =>
+      wikiProtected.has(cleanVaultPathReference(rawParent).toLowerCase())
+        ? [rawParent]
+        : expandResolvableLineageParentReference(rawParent, (target) => pathResolver.resolve(target)),
+    );
 
     for (const rawParent of parents) {
       const resolution = pathResolver.resolve(rawParent);
@@ -267,6 +278,88 @@ export function extractLineageParents(note: LineageCanvasNote): string[] {
   return names;
 }
 
+function hasMatchingWikiClose(value: string, openIndex: number): boolean {
+  const closeIndex = value.indexOf("]]", openIndex + 2);
+  if (closeIndex < 0) return false;
+  const nextOpenIndex = value.indexOf("[[", openIndex + 2);
+  return nextOpenIndex < 0 || closeIndex < nextOpenIndex;
+}
+
+/** Split a delimited list while keeping commas and semicolons inside `[[...]]` intact. */
+function splitWikiAwareList(value: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let inWiki = false;
+  for (let i = 0; i < value.length; i++) {
+    if (!inWiki && value[i] === "[" && value[i + 1] === "[" && hasMatchingWikiClose(value, i)) {
+      if (current.trim().endsWith("]]")) {
+        out.push(current.trim());
+        current = "";
+      }
+      inWiki = true;
+      current += "[[";
+      i++;
+      continue;
+    }
+    if (inWiki && value[i] === "]" && value[i + 1] === "]") {
+      inWiki = false;
+      current += "]]";
+      i++;
+      continue;
+    }
+    if (!inWiki && (value[i] === "," || value[i] === ";" || value[i] === "\n")) {
+      if (current.trim()) out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += value[i];
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
+/**
+ * Split an unresolved non-wikilink parent reference on `,`, `;`, or newlines only
+ * when at least one split part resolves to a vault note, leaving missing paths
+ * with literal commas intact.
+ */
+export function expandResolvableLineageParentReference(
+  rawParent: string,
+  resolvePath: (target: string) => VaultPathResolution,
+): string[] {
+  if (
+    !rawParent.includes("[[")
+    && /[,;\n]/.test(rawParent)
+    && resolvePath(rawParent) === "unresolved"
+  ) {
+    const splitParts = rawParent.split(/[,;\n]+/).map((part) => part.trim()).filter(Boolean);
+    if (splitParts.length > 1 && splitParts.some((part) => resolvePath(part) !== "unresolved")) {
+      return splitParts;
+    }
+  }
+  return [rawParent];
+}
+
+/** Expand strings containing wikilinks while preserving single paths (including paths with commas). */
+function expandLineageParentReferences(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const wikiLinks = [...trimmed.matchAll(/\[\[[^[\]]+\]\]/g)].map((match) => match[0]);
+    if (wikiLinks.length > 0 && !/^\[\[[^[\]]+\]\]$/.test(trimmed)) {
+      for (const part of splitWikiAwareList(trimmed)) {
+        const partLinks = [...part.matchAll(/\[\[[^[\]]+\]\]/g)].map((match) => match[0]);
+        if (partLinks.length > 1) out.push(...partLinks);
+        else out.push(part);
+      }
+    } else {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 /** Parent references before basename normalization, for path-based graph joins. */
 export function extractLineageParentReferences(note: LineageCanvasNote): string[] {
   const parents: string[] = [];
@@ -283,14 +376,14 @@ export function extractLineageParentReferences(note: LineageCanvasNote): string[
     parents.push(...readParentNotesFromFrontmatterBlock(note.content));
     parents.push(...readDerivedFromLinks(note.content));
   }
-  return parents;
+  return expandLineageParentReferences(parents);
 }
 
 /** Keep the assertion's key separate from the parent endpoint. */
 export function extractLineageParentAssertions(note: LineageCanvasNote): Array<{ reference: string; frontmatterKey?: string }> {
   const assertions: Array<{ reference: string; frontmatterKey?: string }> = [];
   for (const key of LINEAGE_FRONTMATTER_KEYS) {
-    for (const reference of readAllRelationFromKeys(note.frontmatter ?? {}, [key])) {
+    for (const reference of expandLineageParentReferences(readAllRelationFromKeys(note.frontmatter ?? {}, [key]))) {
       assertions.push({ reference, frontmatterKey: key });
     }
   }
@@ -330,7 +423,7 @@ export function extractLineageParentsFromFrontmatter(
   if (frontmatter) {
     all.push(...readAllRelationFromKeys(frontmatter, LINEAGE_FRONTMATTER_KEYS));
   }
-  return dedupeAndNormalize(all);
+  return dedupeAndNormalize(expandLineageParentReferences(all));
 }
 
 /**
@@ -355,7 +448,7 @@ export function extractLineageParentsFromBody(
     all.push(...readParentNotesFromFrontmatterBlock(content));
     all.push(...readDerivedFromLinks(content));
   }
-  return dedupeAndNormalize(all);
+  return dedupeAndNormalize(expandLineageParentReferences(all));
 }
 
 function dedupeAndNormalize(parents: readonly string[]): string[] {
@@ -720,10 +813,59 @@ function readDerivedFromLinks(content: string): string[] {
 function parseYamlScalarOrList(value: string): string[] {
   const trimmed = value.trim();
   if (!trimmed) return [];
-  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+  const isBareWikilink = trimmed.startsWith("[[") && !trimmed.startsWith("[[[");
+  if (!isBareWikilink && trimmed.startsWith("[") && trimmed.endsWith("]")) {
     const inner = trimmed.slice(1, -1).trim();
     if (!inner) return [];
-    return inner.split(",").map((item) => stripYamlQuote(item.trim())).filter(Boolean);
+    const items: string[] = [];
+    let current = "";
+    let quote: "\"" | "'" | null = null;
+    let inWiki = false;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (quote) {
+        if (quote === "\"" && ch === "\\" && i + 1 < inner.length) {
+          current += ch + inner[i + 1];
+          i++;
+          continue;
+        }
+        if (quote === "'" && ch === "'" && inner[i + 1] === "'") {
+          current += "''";
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        current += ch;
+        continue;
+      }
+      if ((ch === "\"" || ch === "'") && current.trim().length === 0) {
+        quote = ch;
+        current += ch;
+        continue;
+      }
+      if (!inWiki && ch === "[" && inner[i + 1] === "[" && hasMatchingWikiClose(inner, i)) {
+        inWiki = true;
+        current += "[[";
+        i++;
+        continue;
+      }
+      if (inWiki && ch === "]" && inner[i + 1] === "]") {
+        inWiki = false;
+        current += "]]";
+        i++;
+        continue;
+      }
+      if (!inWiki && ch === ",") {
+        const item = stripYamlQuote(current.trim());
+        if (item) items.push(item);
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    const last = stripYamlQuote(current.trim());
+    if (last) items.push(last);
+    return items;
   }
   return [stripYamlQuote(trimmed)];
 }

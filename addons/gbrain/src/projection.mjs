@@ -3,7 +3,7 @@ import { createHash } from "crypto";
 import { privateSourceBiologicalSequenceRuns, publicBiologicalSequenceKmers, publicBiologicalSequenceWindows } from "./private-sequence-evidence.mjs";
 import { CURATED_PUBLIC_SEQUENCES } from "./public-sequence-corpus.mjs";
 import { createPublicSequenceIndex, addPublicSequenceNote, finishPublicSequenceIndex, privateSequenceKmersOutsideWhitelist, publicSequenceSourcesByPath, privateSequenceMatches, publicReferenceProseSource, publicReferenceProseValue } from "./public-sequence-policy.mjs";
-import { projectGenBankArchives, readGenBankArchiveEvidence, privateGenBankArchiveReviewReason, PRIVATE_DNA_WIDTH, biologicalSequenceRuns, biologicalSequenceKmers } from "./genbank-archive-privacy.mjs";
+import { fencedCodeRanges, projectGenBankArchives, readGenBankArchiveEvidence, privateGenBankArchiveReviewReason, PRIVATE_DNA_WIDTH, biologicalSequenceRuns, biologicalSequenceKmers } from "./genbank-archive-privacy.mjs";
 import { privateProseSpans, privateFrontmatterProseSpans, privateProseOccurs, distinctivePrivateIdentifiers, PUBLIC_SOURCE_IDENTIFIER_LABELS, normalizePrivateProse, distinctivePrivateHeadings, privateReferenceLinks, privateProseExactTerms, addPrivateRuns, firstPrivateRun, privateRunTexts, privateFrontmatterRunTexts } from "./private-prose.mjs";
 import { markdownPlainText, publishedPrivacyText, markdownWikilinkLabel, stripMarkdownComments, privacyYamlBodies, privacyYamlQuotedScalars } from "./markdown-plain-text.mjs";
 import { createPublicReferenceCheck } from "./projection-public-references.mjs";
@@ -21,7 +21,7 @@ import { htmlReference } from "./html-entity-table.mjs";
 
 import { MOLBIO_ID_FIELDS as IDENTITY_FIELDS, readMolBioId } from "./molbio-identity.mjs";
 
-import { isResearchFrontmatterPrivate } from "./notebook-privacy.mjs";
+import { hasInlinePrivateTagInMarkdown, isResearchFrontmatterPrivate } from "./notebook-privacy.mjs";
 import { NOTE_REFERENCE_FIELDS } from "./note-reference-fields.mjs";
 import { NOTE_REFERENCE_ADVICE } from "./note-reference-advice.mjs";
 
@@ -80,7 +80,7 @@ const FOLDER_KIND_HINTS = [
 ];
 
 const SECRET_KEY = /(api[-_ ]?key|access[-_ ]?token|auth(orization)?|bearer|cookie|credential|password|private[-_ ]?key|client[-_ ]?secret)/i;
-const SEQUENCE_KEY = /(^|[-_ ])(sequence|sequences|bases|raw[-_ ]?(trace|reads?)|fasta|fastq|genbank|amino[-_ ]?acids?|nucleotides?|translation)($|[-_ ])/i;
+const SEQUENCE_KEY = /(^|[-_ ])(sequence|sequences|bases|raw[-_ ]?(trace|reads?)|(?:aligned[-_ ]?)?(?:fasta|clustalw?|stockholm)|fastq|genbank|amino[-_ ]?acids?|nucleotides?|translation)($|[-_ ])/i;
 const SECRET_LINE = /^.*(?:api[-_ ]?key|access[-_ ]?token|authorization|bearer|credential|password|private[-_ ]?key|client[-_ ]?secret)\s*[:=].*$/gim;
 const MARKDOWN_REFERENCE = /&(?:#(?:x([0-9a-f]{1,6})|(\d{1,7}))|([a-z][a-z0-9]*));/gi;
 const GENERIC_PRIVATE_NAMES = new Set([
@@ -116,6 +116,10 @@ const RELATION_FIELDS = [
   { output: "inputs", label: "Inputs", keys: ["inputs", "input", "input-notes", "input-paths", "input_paths", "molbio-inputs", "molbio-source-notes", "molbio-source-note", "source-notes", "source_note", "source_id", "source_plasmid", "source_plasmid_id", "molbio-tree-source", "sources"] },
 ];
 
+function isPrivateRecord(record) {
+  return isResearchFrontmatterPrivate(record.frontmatter) || hasInlinePrivateTagInMarkdown(record.sourceText ?? record.body ?? "");
+}
+
 /** Attach Share's public-provenance context to a captured vault. Bare records
  * remain conservative, just like Share references without an explicit whitelist.
  * @template {{sourcePath: string, frontmatter: object, body: string, sourceText?: string, unreadableFrontmatter?: boolean, managedExport?: boolean}} T
@@ -125,11 +129,11 @@ const RELATION_FIELDS = [
  */
 export function withGBrainPublicSequenceWhitelist(records, builtInSequences = CURATED_PUBLIC_SEQUENCES, scopePaths = records.map(record => record.sourcePath)) {
   const included = new Set(scopePaths.map(path => path.toLocaleLowerCase("en-US")));
-  const privateRecords = records.filter(record => !isAgentLedgerPath(record.sourcePath) && isResearchFrontmatterPrivate(record.frontmatter));
+  const privateRecords = records.filter(record => !isAgentLedgerPath(record.sourcePath) && isPrivateRecord(record));
   const runs = privateRecords.flatMap((record, sourceIndex) => privateSourceBiologicalSequenceRuns(record.sourceText ?? record.body,
     record.unreadableFrontmatter ? null : record.frontmatter).map(run => ({ ...run, sourceIndex })));
   const index = createPublicSequenceIndex(builtInSequences, runs, privateRecords.map(record => record.sourceText ?? record.body));
-  const notes = records.filter(record => !isAgentLedgerPath(record.sourcePath) && !isResearchFrontmatterPrivate(record.frontmatter)
+  const notes = records.filter(record => !isAgentLedgerPath(record.sourcePath) && !isPrivateRecord(record)
     && !record.managedExport && !isManagedExportPath(record.sourcePath)
     && !included.has(record.sourcePath.toLocaleLowerCase("en-US"))).map(publicSequenceSource);
   for (const note of publicSequenceSourcesByPath(notes).values()) addPublicSequenceNote(index, note);
@@ -196,7 +200,7 @@ function* projectionSteps(records, options) {
   for (const value of records) {
     const record = normalizeRecord(value);
     normalized.push(record);
-    (isAgentLedgerPath(record.sourcePath) || isResearchFrontmatterPrivate(record.frontmatter) ? privateRecords : publicRecords).push(record);
+    (isAgentLedgerPath(record.sourcePath) || isPrivateRecord(record) ? privateRecords : publicRecords).push(record);
     // Artifact privacy also applies to references in the containing note's body.
     for (const artifact of isAgentLedgerPath(record.sourcePath) ? [] : structuredArtifacts(record.frontmatter)) {
       if (!isResearchFrontmatterPrivate(artifact)) continue;
@@ -228,7 +232,7 @@ function* projectionSteps(records, options) {
         skipped.push({ sourcePath: "", reason: "missing sourcePath" });
         return false;
       }
-      if (isAgentLedgerPath(record.sourcePath) || isResearchFrontmatterPrivate(record.frontmatter)) {
+      if (isAgentLedgerPath(record.sourcePath) || isPrivateRecord(record)) {
         skipped.push({ sourcePath: record.sourcePath, reason: "private note" });
         return false;
       }
@@ -273,6 +277,13 @@ function* projectionSteps(records, options) {
     const [directory, pageType] = routeForKind(record.kind);
     const preferredId = readMolBioId(record.frontmatter)
       || basenameWithoutExtension(record.sourcePath);
+    const sequences = sequenceProperties(record.frontmatter, includeSequences);
+    // Replacing an identifier would silently change the identity and all
+    // incoming links. Omit the page before it can become a link destination.
+    if (sequences.label(preferredId) !== preferredId) {
+      skipPrivate(record, "its identifier contains withheld sequence data");
+      continue;
+    }
     const baseSlug = slugify(preferredId) || slugify(basenameWithoutExtension(record.sourcePath)) || "record";
     const basePath = `${directory}/${baseSlug}.md`;
     const seen = pathCounts.get(basePath) ?? 0;
@@ -284,7 +295,7 @@ function* projectionSteps(records, options) {
       throw new Error("MolBio IDs produce the same page path; repair the IDs and preview again.");
     }
     if (seen > 0) warnings.push(`${record.sourcePath}: projection slug collision at ${basePath}; added a stable path suffix.`);
-    planned.push({ ...record, pageType, relativePath, slug: relativePath.replace(/\.md$/i, "") });
+    planned.push({ ...record, pageType, relativePath, slug: relativePath.replace(/\.md$/i, ""), sequences });
     yield { completed: ++completed, total };
   }
 
@@ -582,9 +593,196 @@ function sequenceSummary(sequence) {
 
 // Explicit sequence properties can hold short oligos, but a settings object
 // is still an object. Only residue-valued scalars receive a summary.
-function sequenceResidues(value) {
+function residueSummary(value) {
   return typeof value === "string" && /^[A-Za-z*\s\d.-]+$/.test(value) && /[A-Za-z]/.test(value)
-    ? value.replace(/[^A-Za-z*]/g, "").toUpperCase() : null;
+    ? sequenceSummary(value) : null;
+}
+
+// A FASTA scalar can contain several wrapped, gapped proteins. Never count
+// descriptions as residues or publish an unrecognized row unchanged.
+function fastaSummary(value) {
+  const rows = value.replace(/^[ \t]*;[^\r\n]*/gm, "")
+    .split(/^[ \t]*>[^\r\n]*/m).filter(row => row.trim());
+  return rows.length ? rows.map(row => residueSummary(row) ?? "[Sequence withheld]").join("\n")
+    : "[Sequence withheld]";
+}
+
+function sequenceValueSummary(value) {
+  if (typeof value === "string" && /^[ \t]*>/m.test(value)) return fastaSummary(value);
+  return residueSummary(value);
+}
+
+const WITHHELD_SUMMARY_BLOCK = /^(?:\[Sequence withheld(?:: \d+ residues; SHA-256 [0-9a-f]{64})?\](?:\r?\n)?)+$/;
+const ALIGNMENT_FASTA_LANG = /^(?:fasta|aligned-fasta|afa)$/i;
+const ALIGNMENT_CLUSTAL_LANG = /^(?:clustalw?|aln)$/i;
+const ALIGNMENT_STOCKHOLM_LANG = /^(?:stockholm|sto)$/i;
+
+// Saved MSA reports repeat the alignment in interleaved Clustal blocks.
+// Reassemble each row before hashing, omitting the conservation lines.
+function clustalSummary(value) {
+  const rows = new Map();
+  for (const line of value.split(/\r?\n/)) {
+    if (!line.trim() || /^[ \t][ *:.\t]+$/.test(line) || (!rows.size && /^(?:CLUSTAL|MUSCLE|Kalign)\b/i.test(line))) continue;
+    const match = /^\s*(\S+)\s+([A-Za-z*.-]+)(?:\s+\d+)?\s*$/.exec(line);
+    if (!match) return "[Sequence withheld]";
+    const [, name, chunk] = match;
+    rows.set(name, (rows.get(name) ?? "") + chunk);
+  }
+  return [...rows.values()].map(sequenceSummary).join("\n") || "[Sequence withheld]";
+}
+
+// Reassemble Stockholm alignment rows while dropping annotation markup lines.
+function stockholmSummary(value) {
+  const rows = new Map();
+  for (const line of value.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === "//" || trimmed.startsWith("#")) continue;
+    const match = /^\s*(\S+)\s+([A-Za-z*.-]+)\s*$/.exec(line);
+    if (!match) return "[Sequence withheld]";
+    const [, name, chunk] = match;
+    rows.set(name, (rows.get(name) ?? "") + chunk);
+  }
+  return [...rows.values()].map(sequenceSummary).join("\n") || "[Sequence withheld]";
+}
+
+function alignmentFenceSummary(language, contents) {
+  if (ALIGNMENT_FASTA_LANG.test(language)) return fastaSummary(contents);
+  if (ALIGNMENT_STOCKHOLM_LANG.test(language)) return stockholmSummary(contents);
+  if (ALIGNMENT_CLUSTAL_LANG.test(language)) {
+    if (/^[ \t]*>/m.test(contents)) return fastaSummary(contents);
+    if (/^[ \t]*#[ \t]*STOCKHOLM\b/im.test(contents)) return stockholmSummary(contents);
+    return clustalSummary(contents);
+  }
+  return null;
+}
+
+// Marked raw sequence fields in YAML never leak verbatim on non-residue characters.
+function markedSequenceSummary(value, fieldKey = "") {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || /^(?:true|false|null|~|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)$/i.test(trimmed)) return null;
+  if (WITHHELD_SUMMARY_BLOCK.test(trimmed)) return null;
+  if (/clustal/i.test(fieldKey) || /^[ \t]*CLUSTAL\b/im.test(value)) return clustalSummary(value);
+  if (/stockholm/i.test(fieldKey) || /^[ \t]*#[ \t]*STOCKHOLM\b/im.test(value)) return stockholmSummary(value);
+  return sequenceValueSummary(value) ?? "[Sequence withheld]";
+}
+
+// Parse optional YAML anchor (&name) and explicit tag (!tag, !!str, !<uri>) prefixes in either order.
+function parseYamlNodeProps(raw) {
+  let rest = raw;
+  let anchor = null;
+  let tag = null;
+  while (true) {
+    const match = /^(?:(&[^\s,\[\]{}]+)|(![<][^>\r\n]+[>]|![^\s,\[\]{}]*))(?:[ \t]+|$)/.exec(rest);
+    if (!match) break;
+    if (match[1]) {
+      if (anchor) break;
+      anchor = match[1];
+    } else if (match[2]) {
+      if (tag) break;
+      tag = match[2];
+    }
+    rest = rest.slice(match[0].length);
+  }
+  return { anchor, tag, rest, prefixLength: raw.length - rest.length };
+}
+
+// Strip an exact CommonMark blockquote nesting depth so bare ">" blank lines continue
+// blockquoted block scalars while deeper ">" markers (such as FASTA headers) stay intact.
+function stripBlockquotePrefix(line, depth) {
+  if (depth === 0) return line;
+  let rest = line;
+  for (let i = 0; i < depth; i++) {
+    const match = /^[ \t]*>[ \t]?/.exec(rest);
+    if (!match) return null;
+    rest = rest.slice(match[0].length);
+  }
+  return rest;
+}
+
+const PROTEIN_FENCE = /^(?:protein|peptide|amino[-_ ]?acids?|faa)$/i;
+const RAW_FENCE = /^(?:sequence|dna|rna|fastq|fq|fna|genbank)$/i;
+
+function fenceLanguage(info) {
+  const label = info.trim().replace(/^\{\.?/, "").replace(/^molbio[-_]/i, "");
+  return (/^amino acids?\b/i.exec(label)?.[0] ?? label.split(/[\s{}]/, 1)[0])
+    .replace(/^(protein|peptide|dna|rna)[-_]?sequence$/i, "$1").toLowerCase();
+}
+
+function sequenceFence(language) {
+  return PROTEIN_FENCE.test(language) || RAW_FENCE.test(language)
+    || ALIGNMENT_FASTA_LANG.test(language) || ALIGNMENT_CLUSTAL_LANG.test(language) || ALIGNMENT_STOCKHOLM_LANG.test(language);
+}
+
+function markedFenceSummary(language, contents) {
+  if (language === "sequence" && contents.trim() && contents.split("\n").every(line =>
+    !line.trim() || /^\s*(?:name|showEnzymes|fontSize|showFeatures|showTranslation|showRuler|lineWidth|basesPerLine)\s*:/i.test(line))) {
+    // A display configuration can be a complete sequence block on its own.
+    return null;
+  }
+  if (PROTEIN_FENCE.test(language)) {
+    // A saved protein block has a metadata header followed by a separator.
+    // Summarize only the payload and omit the header, just as for FASTA.
+    const separator = /^[ \t]*---[ \t]*$/m.exec(contents);
+    if (separator) contents = contents.slice(separator.index + separator[0].length);
+  }
+  if (language === "genbank") {
+    contents = /^[ \t]*ORIGIN\b[^\n]*\n([\s\S]*?)(?:^[ \t]*\/\/|$(?![\s\S]))/im.exec(contents)?.[1] ?? "";
+  }
+  if (/^(?:fastq|fq)$/.test(language)) {
+    const lines = contents.trim().split("\n"), rows = [];
+    for (let i = 0; i < lines.length; i += 4) {
+      if (!lines[i].trimStart().startsWith("@") || !lines[i + 2]?.trimStart().startsWith("+") || !lines[i + 3]) {
+        return "[Sequence withheld]";
+      }
+      rows.push(residueSummary(lines[i + 1]) ?? "[Sequence withheld]");
+    }
+    return rows.join("\n");
+  }
+  return alignmentFenceSummary(language, contents) ?? sequenceValueSummary(contents) ?? "[Sequence withheld]";
+}
+
+function withholdSequenceFences(text) {
+  if (!/`{3,}|~{3,}/.test(text)) return text;
+  for (const range of fencedCodeRanges(text).reverse()) {
+    const language = fenceLanguage(range.info);
+    // Alignment and Sanger reports write the consensus as a text or bare fence under its own heading.
+    const consensus = (language === "text" || language === "")
+      && /(?:^|\n)[ >\t]*#{1,6}[ \t]+Consensus(?:\s+Sequence\b[^\r\n]*|\s+#+)?[ \t]*(?:\r?\n[ >\t]*)*$/i.test(text.slice(0, range.start));
+    if (!consensus && !sequenceFence(language)) continue;
+    const lines = range.unwrapped.trimEnd().split(/\r\n?|\n/);
+    const contents = lines.slice(1, range.closed ? -1 : undefined).join("\n");
+    const summary = markedFenceSummary(language, contents);
+    if (summary === null) continue;
+    const original = text.slice(range.start, range.end);
+    const [, prefix, fence] = /^([^~`]*)(`{3,}|~{3,})/.exec(original);
+    const continuation = prefix.replace(/[^>\t]/g, " ");
+    const block = [prefix + fence + language, ...summary.split("\n").map(line => continuation + line), continuation + fence].join("\n");
+    text = text.slice(0, range.start) + block + (original.match(/(?:\r\n?|\n)$/)?.[0] ?? "") + text.slice(range.end);
+  }
+  // A pasted example can be inside another code block or indented beyond
+  // CommonMark's fence grammar. Its literal contents are still published.
+  const markers = /^([ \t>]*)(`{3,}|~{3,})([^\r\n]*)(?:\r\n?|\n|$)/gm;
+  let match, cursor = 0;
+  const chunks = [];
+  while ((match = markers.exec(text))) {
+    const [, prefix, fence, info] = match, language = fenceLanguage(info);
+    if (!sequenceFence(language)) continue;
+    const close = new RegExp("^[> \\t]*" + fence[0] + "{" + fence.length + ",}[ \\t]*$", "gm");
+    close.lastIndex = markers.lastIndex;
+    const end = close.exec(text);
+    const depth = (prefix.match(/>/g) ?? []).length;
+    const contents = text.slice(markers.lastIndex, end?.index).split(/\r\n?|\n/)
+      .map(line => (stripBlockquotePrefix(line, depth) ?? line).trimStart()).join("\n");
+    markers.lastIndex = end ? close.lastIndex : text.length;
+    if (WITHHELD_SUMMARY_BLOCK.test(contents.trim())) continue;
+    const summary = markedFenceSummary(language, contents);
+    if (summary === null) continue;
+    chunks.push(text.slice(cursor, match.index), prefix + fence + language + "\n",
+      ...summary.split("\n").map(line => prefix + line + "\n"), prefix + fence);
+    cursor = markers.lastIndex;
+  }
+  return cursor ? chunks.join("") + text.slice(cursor) : text;
 }
 
 function withholdSequences(text) {
@@ -593,31 +791,65 @@ function withholdSequences(text) {
     const replacements = new Map();
     for (const body of [{ text, originalOffset: at => at }, ...privacyYamlBodies(text)]) {
       const anchors = new Map();
-      const replace = (start, end, text) => replacements.set(body.originalOffset(start), { end: body.originalOffset(end - 1) + 1, text });
-      function withholdYamlSequenceValue(text, sequence, offset) {
+      const replace = (start, end, replacementText) => {
+        const origStart = body.originalOffset(start);
+        const origEnd = body.originalOffset(end - 1) + 1;
+        const existing = replacements.get(origStart);
+        if (!existing || origEnd > existing.end) {
+          replacements.set(origStart, { end: origEnd, text: replacementText });
+        }
+      };
+      function withholdYamlSequenceValue(text, sequence, offset, initialFieldKey = "") {
         const scopes = [];
         const edits = new Map();
         const edit = (start, end, value) => start >= offset && end <= offset + text.length
           ? edits.set(start - offset, { end: end - offset, text: value }) : replace(start, end, value);
         let key = "";
-        text.replace(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|#[^\r\n]*|[\[\]{},:]|[^\[\]{},:'"#]+/g, (token, at) => {
+        let fieldKey = initialFieldKey;
+        let pendingAnchor = null;
+        text.replace(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|!<[^>\r\n]+>|#[^\r\n]*|[\[\]{},:]|[^\[\]{},:'"#]+/g, (token, at) => {
           const value = token.trim();
           if (!value || value.startsWith("#")) return token;
-          if (value === "[" || value === "{") { scopes.push({ array: value === "[", sequence }); sequence = value === "[" && sequence; }
-          else if (value === "]" || value === "}") { scopes.pop(); sequence = false; }
-          else if (value === ",") sequence = scopes.at(-1)?.array && scopes.at(-1).sequence;
-          else if (value === ":") sequence = isRawSequenceField(key);
-          else {
-            const anchor = /^&([^\s]+)[ \t]+([\s\S]*)$/.exec(value);
-            const scalar = anchor ? anchor[2] : value;
-            key = /^["']/.test(scalar) ? [...privacyYamlQuotedScalars(scalar)][0] : scalar;
-            const range = { value: key, start: offset + at + token.indexOf(scalar), end: offset + at + token.indexOf(scalar) + scalar.length };
-            if (anchor) anchors.set(anchor[1], range);
-            const aliased = /^\*([^\s]+)$/.exec(scalar);
+          if (value === "[" || value === "{") {
+            pendingAnchor = null;
+            scopes.push({ array: value === "[", sequence, fieldKey });
+            sequence = value === "[" && sequence;
+          } else if (value === "]" || value === "}") {
+            pendingAnchor = null;
+            scopes.pop();
+            sequence = false;
+            fieldKey = "";
+          } else if (value === ",") {
+            pendingAnchor = null;
+            const top = scopes.at(-1);
+            sequence = Boolean(top?.array && top.sequence);
+            fieldKey = top?.array ? top.fieldKey : "";
+          } else if (value === ":") {
+            pendingAnchor = null;
+            fieldKey = key;
+            sequence = Boolean(scopes.at(-1)?.sequence) || isRawSequenceField(key);
+          } else {
+            const quoted = /^["']/.test(value);
+            const props = quoted ? { anchor: null, tag: null, rest: value, prefixLength: 0 } : parseYamlNodeProps(value);
+            const anchor = props.anchor ?? pendingAnchor;
+            if (!quoted && !props.rest) {
+              if (props.anchor) pendingAnchor = props.anchor;
+              return token;
+            }
+            pendingAnchor = null;
+            const scalar = props.rest;
+            const decoded = quoted ? [...privacyYamlQuotedScalars(scalar)][0] : scalar;
+            key = decoded;
+            const leading = token.length - token.trimStart().length;
+            const scalarStart = offset + at + leading + props.prefixLength;
+            const range = { value: decoded, start: scalarStart, end: scalarStart + scalar.length };
+            if (anchor) anchors.set(anchor.slice(1), range);
+            const aliased = !quoted ? /^\*([^\s]+)$/.exec(scalar) : null;
             const target = aliased ? anchors.get(aliased[1]) : range;
-            const residues = sequence && target && !/^(?:true|false|null|~)$/i.test(scalar) && sequenceResidues(target.value);
-            if (residues) {
-              const summary = JSON.stringify(sequenceSummary(residues));
+            const withheld = sequence && target && !/^(?:true|false|null|~)$/i.test(scalar)
+              && markedSequenceSummary(target.value, fieldKey);
+            if (withheld) {
+              const summary = JSON.stringify(withheld);
               if (aliased && !target.withheld) edit(target.start, target.end, summary);
               target.withheld = true;
               edit(range.start, range.end, summary);
@@ -633,64 +865,120 @@ function withholdSequences(text) {
       const parents = [];
       const lines = [...body.text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)];
       for (let index = 0; index < lines.length; index++) {
-        const line = lines[index], prefix = /^[ \t]*(?:-[ \t]+)?/.exec(line[1])[0];
-        const indent = /^[ \t]*/.exec(prefix)[0].length, list = prefix.includes("-");
+        const line = lines[index];
+        const quote = /^(?:[ \t]*>[ \t]?)+/.exec(line[1])?.[0] ?? "";
+        const quoteDepth = (quote.match(/>/g) ?? []).length;
+        const prefix = quote + /^[ \t]*(?:-[ \t]+)?/.exec(line[1].slice(quote.length))[0];
+        const indent = /^[ \t]*/.exec(prefix.slice(quote.length))[0].length, list = prefix.includes("-");
         if (!line[1].trim()) continue;
         while (parents.length && (parents.at(-1).indent > indent || (parents.at(-1).indent === indent && !list))) parents.pop();
         const content = line[1].slice(prefix.length);
         const field = /^(("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#]+?)[ \t]*:[ \t]*)(.*)$/.exec(content);
         const key = field && (/^["']/.test(field[2]) ? [...privacyYamlQuotedScalars(field[2])][0] : field[2].trim());
-        const sequence = field ? isRawSequenceField(key) : parents.at(-1)?.sequence;
+        const fieldKey = field ? key : (parents.at(-1)?.fieldKey ?? "");
+        const sequence = parents.at(-1)?.sequence || (field && isRawSequenceField(key));
         let value = field ? field[3] : content;
-        if (field && !value.trim()) { parents.push({ indent, sequence }); continue; }
+        const leadingProps = parseYamlNodeProps(value);
+        const valueAfterProps = leadingProps.rest.replace(/[ \t]*#.*$/, "").trim();
+        if (field && !valueAfterProps) {
+          // An unsupported bare tag must not turn its spelling into a payload.
+          if (sequence && leadingProps.tag && !leadingProps.anchor) {
+            const start = line.index + prefix.length + field[1].length;
+            replace(start, start + value.length, JSON.stringify("[Sequence withheld]"));
+          }
+          parents.push({ indent, sequence, fieldKey });
+          continue;
+        }
         let start = line.index + prefix.length + (field?.[1].length ?? 0), end = line.index + line[1].length;
         let replacement;
-        if (/^["'[{]/.test(value)) {
+        if (/^["'[{]/.test(leadingProps.rest)) {
           let depth = 0;
-          for (const token of body.text.slice(start).matchAll(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|[\[\]{}]/g)) {
+          let complete = false;
+          const scanStart = start + leadingProps.prefixLength;
+          for (const token of body.text.slice(scanStart).matchAll(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|[\[\]{}]/g)) {
             if (token[0] === "[" || token[0] === "{") depth++;
             else if (token[0] === "]" || token[0] === "}") depth--;
-            if (!depth) { value = body.text.slice(start, start + token.index + token[0].length); end = start + value.length; break; }
+            if (!depth) {
+              end = scanStart + token.index + token[0].length;
+              value = body.text.slice(start, end);
+              complete = true;
+              break;
+            }
+          }
+          if (!complete && sequence) {
+            while (index + 1 < lines.length && /^[ \t]+/.test(lines[index + 1][1])) {
+              const next = lines[++index];
+              end = next.index + next[1].length;
+            }
+            replace(start, end, JSON.stringify("[Sequence withheld]"));
+            continue;
           }
         }
-        const block = /^(?:(?<anchor>&[^\s]+)[ \t]+)?[|>][\d+-]*[ \t]*$/.exec(value);
-        if (block && (sequence || block.groups.anchor)) {
-          const parts = [];
-          while (index + 1 < lines.length && (!lines[index + 1][1].trim() || /^[ \t]*/.exec(lines[index + 1][1])[0].length > indent)) {
-            const next = lines[++index]; parts.push(next[1]); end = next.index + next[1].length;
+        const block = /^[|>][\d+-]*[ \t]*(?:#.*)?$/.exec(leadingProps.rest);
+        const plainSequence = sequence && !block && !/^["'[{*]/.test(leadingProps.rest);
+        if ((block && (sequence || leadingProps.anchor)) || plainSequence) {
+          const parts = plainSequence ? [leadingProps.rest] : [];
+          const pendingBlank = [];
+          // Strip only the header's quote depth so blank ">" lines continue the scalar
+          // while an indented ">" marker still opens a FASTA header line.
+          while (index + 1 < lines.length) {
+            const next = lines[index + 1];
+            const part = stripBlockquotePrefix(next[1], quoteDepth);
+            if (part === null) {
+              if (pendingBlank.length) index = pendingBlank[0].index - 1;
+              break;
+            }
+            if (!part.trim()) {
+              pendingBlank.push({ part, index: index + 1 });
+              index++;
+              continue;
+            }
+            if (/^[ \t]*/.exec(part)[0].length <= prefix.length - quote.length) {
+              if (pendingBlank.length) index = pendingBlank[0].index - 1;
+              break;
+            }
+            if (pendingBlank.length) {
+              for (const blank of pendingBlank) parts.push(blank.part);
+              pendingBlank.length = 0;
+            }
+            index++; parts.push(part); end = next.index + next[1].length;
           }
-          const residues = sequenceResidues(parts.join("\n"));
-          const anchor = block.groups.anchor;
-          if (anchor) anchors.set(anchor.slice(1), { value: parts.join("\n"), start: start + value.search(/[|>]/), end, withheld: !!(sequence && residues) });
-          if (sequence && residues) replacement = (anchor ? anchor + " " : "") + JSON.stringify(sequenceSummary(residues));
-        } else replacement = withholdYamlSequenceValue(value, sequence, start);
+          if (pendingBlank.length) index = pendingBlank[0].index - 1;
+          const scalar = parts.join("\n");
+          const withheld = sequence && markedSequenceSummary(scalar, fieldKey);
+          const anchor = leadingProps.anchor;
+          if (anchor) {
+            anchors.set(anchor.slice(1), {
+              value: scalar,
+              start: start + leadingProps.prefixLength,
+              end,
+              withheld: !!withheld,
+            });
+          }
+          if (withheld) replacement = (anchor ? anchor + " " : "") + JSON.stringify(withheld);
+        } else replacement = withholdYamlSequenceValue(value, sequence, start, fieldKey);
         while (index + 1 < lines.length && lines[index + 1].index < end) index++;
         if (replacement != null && replacement !== value) replace(start, end, replacement);
       }
     }
-    for (const [start, replacement] of [...replacements].sort((a, b) => b[0] - a[0])) {
-      text = text.slice(0, start) + replacement.text + text.slice(replacement.end);
+    const ordered = [...replacements.entries()]
+      .map(([start, entry]) => ({ start, end: entry.end, text: entry.text }))
+      .sort((a, b) => a.start - b.start || b.end - a.end);
+    const disjoint = [];
+    let lastEnd = -1;
+    for (const entry of ordered) {
+      if (entry.start < lastEnd) continue;
+      disjoint.push(entry);
+      lastEnd = entry.end;
+    }
+    for (const entry of disjoint.reverse()) {
+      text = text.slice(0, entry.start) + entry.text + text.slice(entry.end);
     }
     return text;
   }
 
-  text = withholdYamlSequences(text);
-  // Explicit sequence fences are withheld even when the sequence is short.
-  text = text.replace(/^([ \t]*)(`{3,}|~{3,})(sequence|dna|rna|fasta|fastq)[^\r\n]*\r?\n([\s\S]*?)^\1\2[ \t]*$/gim, (block, indent, fence, language, contents) => {
-    const sequences = /^fasta$/i.test(language)
-      ? contents.split(/^>[^\r\n]*(?:\r?\n|$)/m).filter(part => part.trim())
-      : /^fastq$/i.test(language) ? contents.match(/^@[^\r\n]*\r?\n([^\r\n]+)\r?\n\+[^\r\n]*\r?\n[^\r\n]+/gm)?.map(record => record.split(/\r?\n/)[1]) ?? []
-      : [contents];
-    const residues = sequences.map(sequenceResidues);
-    return residues.length && residues.every(Boolean)
-      ? `${indent}${fence}${language}\n${residues.map(sequenceSummary).join("\n")}\n${indent}${fence}` : block;
-  });
-  // Protein fences often put the residues after a metadata separator.
-  text = text.replace(/^([ \t]*)(`{3,}|~{3,})(?:protein|peptide|amino[-_ ]?acids?)[^\r\n]*\r?\n([\s\S]*?)^\1\2[ \t]*$/gim, (block, indent, fence, contents) => {
-    const runs = [...contents.matchAll(/^(?:[A-Za-z*]+[ \t]*\r?\n?)+/gm)];
-    for (const run of runs.reverse()) contents = contents.slice(0, run.index) + sequenceSummary(run[0]) + "\n" + contents.slice(run.index + run[0].length);
-    return `${indent}${fence}protein\n${contents}${indent}${fence}`;
-  });
+  // Handle the report's explicitly marked copies before treating the body as YAML.
+  text = withholdYamlSequences(withholdSequenceFences(text));
   // Unlabelled DNA in prose or FASTA, including wrapped lines.
   // Keep the scanner's offsets while excluding header letters from residues.
   const scan = text.replace(/^(?:[ \t]*(?:>[ \t]?|[-+*][ \t]+))*[ \t]*(ORIGIN\b[^\r\n]*)$|^>[^\s\r\n][^\r\n]*$/gim, (line, origin) =>
@@ -709,23 +997,19 @@ export function sanitizeGBrainKnowledgeBody(body, privacy, includeSequences = tr
   let text = stripMarkdownComments(archiveProjection.text);
   const redactions = archiveProjection.needsReview ? ["Original GenBank archive needs review"] : [];
   text = redactCredentialUrls(text, () => redactions.push("URL credentials"));
-  text = text.replace(/^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)\n[\s\S]*?^[ \t]{0,3}\1[ \t]*$/gm, (block, fence, info) => {
-    const label = String(info).trim();
-    if (/(?:^|[-_])json\b/i.test(label)) {
-      redactions.push("JSON provenance block");
-      return "> [JSON provenance block omitted from the shared-memory projection.]";
-    }
-    if (/(?:^|\n)---\r?\n[\s\S]*?\bmolbio[-_]kind\s*:/i.test(block)) {
-      redactions.push("embedded note source block");
-      return "> [Embedded note source omitted from the shared-memory projection.]";
-    }
-    return block;
-  });
+  if (/`{3,}|~{3,}/.test(text)) for (const range of fencedCodeRanges(text).reverse()) {
+    const json = /(?:^|[-_])json\b/i.test(fenceLanguage(range.info));
+    if (!json && !/(?:^|\n)---\r?\n[\s\S]*?\bmolbio[-_]kind\s*:/i.test(range.unwrapped)) continue;
+    redactions.push(json ? "JSON provenance block" : "embedded note source block");
+    const label = json ? "JSON provenance block" : "Embedded note source";
+    const newline = text.slice(range.start, range.end).match(/(?:\r\n?|\n)$/)?.[0] ?? "";
+    text = text.slice(0, range.start) + "> [" + label + " omitted from the shared-memory projection.]" + newline + text.slice(range.end);
+  }
+  if (!includeSequences) text = withholdSequences(text);
   text = text.replace(SECRET_LINE, () => {
     redactions.push("credential-like line");
     return "> [Credential-like line omitted from the shared-memory projection.]";
   });
-  if (!includeSequences) text = withholdSequences(text);
   const scrubbed = scrubPrivateText(text, privacy);
   if (scrubbed !== text) redactions.push("private reference");
   text = scrubbed;
@@ -798,10 +1082,51 @@ export function gbrainRelationReferences(frontmatter) {
   ]);
 }
 
+// Once YAML has been decoded an alias is indistinguishable from a second
+// copy. Index marked scalar values before projecting *any* metadata, including
+// labels and mapping keys that may precede the sequence field in the note.
+function sequenceProperties(frontmatter, includeSequences) {
+  const fields = [], withheld = new Set(), seen = new Map();
+  const visit = (value, path, role) => {
+    if (typeof value === "string" && value.trim() && role !== "metadata") {
+      if (role === "restricted" || !includeSequences) withheld.add(value.trim());
+      if (role === "sequence") fields.push([path, value]);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const roles = seen.get(value) ?? new Set();
+    if (roles.has(role)) return;
+    roles.add(role);
+    seen.set(value, roles);
+    for (const [key, entry] of Object.entries(value)) {
+      if (SECRET_KEY.test(key)) continue;
+      // Keys inside a marked collection can themselves be payload, not field names.
+      const label = role !== "metadata" ? path : path ? path + "." + key : key;
+      const marked = isRawSequenceField(key);
+      const next = role === "restricted" || marked && /(?:trace|reads?|genbank|fastq)/i.test(key)
+        ? "restricted" : marked ? "sequence" : role;
+      visit(entry, label, next);
+    }
+  };
+  visit(frontmatter, "", "metadata");
+  const isWithheld = value => withheld.size > 0 && (withheld.has(value.trim())
+    || value.split(/[^\p{L}\p{N}_*-]+/u).some(token => token.length >= 6 && withheld.has(token)));
+  const label = value => {
+    if (isWithheld(value)) return "[Sequence withheld]";
+    if (includeSequences || value.length < 20 && !/[:\n\r]/.test(value)) return value;
+    return withholdSequences(value);
+  };
+  return { fields, isWithheld, label, includeSequences };
+}
+
 function projectRecord(record, context) {
   const omittedFields = [];
   const redactions = [];
   const metadata = {};
+  const sequences = record.sequences.includeSequences === context.includeSequences
+    ? record.sequences : sequenceProperties(record.frontmatter, context.includeSequences);
+  const title = sequences.label(record.title), kind = sequences.label(record.kind || "note");
+  const projectValue = (value, key) => sanitizeMetadataValue(value, redactions, context.privacy, key, context.includeSequences, sequences);
   const hasDirectMetadata = Object.keys(record.frontmatter).some(key => /^molbio[-_]verification[-_]/i.test(key));
   const rawDirectStatus = record.frontmatter["molbio-verification-status"];
   const directStatus = typeof rawDirectStatus === "string" ? rawDirectStatus.trim().toLowerCase() : null;
@@ -832,11 +1157,11 @@ function projectRecord(record, context) {
           ? record.frontmatter[key]
           : undefined
         : record.frontmatter[key];
-    const value = sanitizeMetadataValue(sourceValue, redactions, context.privacy, key, context.includeSequences);
+    const value = projectValue(sourceValue, key);
     if (value !== undefined && value !== "") {
       metadata[toSnakeCase(key)] = value;
       if (key === "molbio-verification-status" && savedReview) {
-        const saved = sanitizeMetadataValue(recognizedDirectStatus, redactions, context.privacy, key, context.includeSequences);
+        const saved = projectValue(recognizedDirectStatus, key);
         if (saved !== undefined && saved !== "") {
           metadata.molbio_saved_verification_status = saved;
           metadata.molbio_verification_standing = earlierPolicy ? "reviewed-earlier" : "evidence-unchecked";
@@ -847,7 +1172,7 @@ function projectRecord(record, context) {
   const location = record.frontmatter.location;
   if (location && typeof location === "object" && !Array.isArray(location)) {
     for (const key of ["freezer", "shelf", "box", "well"]) {
-      const value = sanitizeMetadataValue(location[key], redactions, context.privacy, key, context.includeSequences);
+      const value = projectValue(location[key], key);
       if (value !== undefined && value !== "") metadata[key] = value;
     }
   }
@@ -863,6 +1188,7 @@ function projectRecord(record, context) {
     const resolved = [];
     const textValues = new Map();
     for (const { key, ref } of refs) {
+      if (sequences.label(ref) !== ref) continue;
       if (isPrivateReference(ref, context.privacy) || isPrivateReference(record.resolvedReferences?.[ref], context.privacy)) {
         redactions.push("private relation");
         continue;
@@ -875,7 +1201,7 @@ function projectRecord(record, context) {
         }
       }
       else if (TEXT_OR_LINK_FIELDS.has(key) && !/^\[\[[\s\S]*\]\]$/.test(ref)) {
-        const value = sanitizeMetadataValue(ref, redactions, context.privacy, key, context.includeSequences);
+        const value = projectValue(ref, key);
         if (value) textValues.set(key, [...(textValues.get(key) ?? []), value]);
       }
       else if (relation.output !== "artifacts" || isMissingArtifactReference(ref, record.sourcePath, context.vaultFiles)) {
@@ -889,6 +1215,7 @@ function projectRecord(record, context) {
   }
   for (const [index, link] of (Array.isArray(record.frontmatter.links) ? record.frontmatter.links : []).entries()) {
     if (!link || typeof link !== "object" || !link.target) continue;
+    if (sequences.label(String(link.target)) !== String(link.target)) continue;
     if (isPrivateReference(String(link.target), context.privacy) || isPrivateReference(record.resolvedReferences?.[String(link.target)], context.privacy)) {
       redactions.push("private relation");
       continue;
@@ -921,7 +1248,7 @@ function projectRecord(record, context) {
     // Explicit allowlist: scan evidence and arbitrary metadata are not a sharing contract.
     const projected = {};
     for (const key of ["id", "kind", "type", "path", "url", "href", "filename", "name", "label", "mimeType", "sensitivity", "private"]) {
-      const value = sanitizeMetadataValue(artifact[key], redactions, context.privacy, key, context.includeSequences);
+      const value = projectValue(artifact[key], key);
       if (value !== undefined) projected[key] = value;
     }
     artifacts.push(projected);
@@ -938,13 +1265,13 @@ function projectRecord(record, context) {
   const rawFrontmatter = record.sourceText?.match(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/)?.[0]?.replace(/^\uFEFF/, "");
   const sourceHash = typeof record.sourceText === "string"
     ? stableTextHash(withholdSequences(scrubPrivateText(rawFrontmatter ?? "", context.privacy).replace(SECRET_LINE, "[credential withheld]")))
-    : firstString(record.frontmatter, ["source-hash", "sourceHash", "sequence-hash"])
+    : sequences.label(firstString(record.frontmatter, ["source-hash", "sourceHash", "sequence-hash"]))
       || stableTextHash(JSON.stringify(safeFingerprintValue(record.frontmatter, context.privacy)));
   const frontmatter = {
-    title: record.title,
+    title,
     type: record.pageType,
     molbio_id: id,
-    molbio_kind: record.kind || "note",
+    molbio_kind: kind,
     source_path: record.sourcePath,
     source_hash: sourceHash,
     projection_schema: MOLBIO_GBRAIN_SCHEMA_VERSION,
@@ -960,7 +1287,7 @@ function projectRecord(record, context) {
     ...Object.keys(frontmatter).sort().map((key) => `${key}: ${JSON.stringify(frontmatter[key])}`),
     "---",
     "",
-    `# ${record.title}`,
+    `# ${title}`,
     "",
     `> Derived from \`${record.sourcePath}\`. The MolBio vault remains the source of truth.`,
   ];
@@ -979,25 +1306,12 @@ function projectRecord(record, context) {
   if (context.profile === "knowledge") {
     const archiveProjection = projectGenBankArchives(record.body);
     const sanitized = sanitizeGBrainKnowledgeBody(remapBodyLinks(archiveProjection.text, record.sourcePath, context), context.privacy, context.includeSequences);
-    const sequenceFields = [];
-    const seen = new Set();
-    const collect = (value, path = "") => {
-      if (!value || typeof value !== "object" || seen.has(value)) return;
-      seen.add(value);
-      for (const [key, entry] of Object.entries(value)) {
-        const label = path ? `${path}.${key}` : key;
-        if (SECRET_KEY.test(key)) continue;
-        if (isRawSequenceField(key)) {
-          if (/(?:trace|reads?|genbank|fastq)/i.test(key)) continue;
-          for (const sequence of Array.isArray(entry) ? entry : [entry]) {
-            if (typeof sequence === "string" && sequence.trim()) sequenceFields.push([label, sequence]);
-            else collect(sequence, label);
-          }
-        } else collect(entry, label);
-      }
-    };
-    collect(record.frontmatter);
-    if (sequenceFields.length) lines.push("", "## Sequence properties", "", ...sequenceFields.map(([key, value]) => `- **${key}:** ${context.includeSequences ? value : sequenceSummary(value)}`));
+    if (sequences.fields.length) lines.push("", "## Sequence properties", "", ...sequences.fields.map(([key, value]) => {
+      const label = key.split(".").map(sequences.label).join(".");
+      const displayed = context.includeSequences && !sequences.isWithheld(value)
+        ? value : markedSequenceSummary(value, key) ?? "[Sequence withheld]";
+      return `- **${label}:** ${displayed}`;
+    }));
     if (archiveProjection.needsReview) redactions.push("Original GenBank archive needs review");
     redactions.push(...sanitized.redactions);
     if (sanitized.body) lines.push("", "## Shared note", "", sanitized.body);
@@ -1008,11 +1322,11 @@ function projectRecord(record, context) {
     relativePath: record.relativePath,
     slug: record.slug,
     pageType: record.pageType,
-    kind: record.kind || "note",
-    title: record.title,
+    kind,
+    title,
     markdown,
     contentHash: stableTextHash(markdown),
-    omittedFields: unique(omittedFields).sort(),
+    omittedFields: unique(omittedFields.map(sequences.label)).sort(),
     redactions: unique(redactions),
   };
 }
@@ -1180,9 +1494,10 @@ function remapBodyLinks(body, sourcePath, context) {
   return chunks.join("");
 }
 
-function sanitizeMetadataValue(value, redactions, privacy, key = "", includeSequences = false) {
+function sanitizeMetadataValue(value, redactions, privacy, key, includeSequences, sequences) {
   if (value == null) return undefined;
   if (typeof value === "string") {
+    if (sequences.isWithheld(value)) return "[Sequence withheld]";
     if (/(?:path|url|href|link|source|parent|sample|operation|artifact|note|molbio[-_]id)/i.test(key)
       && isPrivateReference(value, privacy)) {
       redactions.push("private reference");
@@ -1193,12 +1508,12 @@ function sanitizeMetadataValue(value, redactions, privacy, key = "", includeSequ
     return sanitized.body;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
-  if (Array.isArray(value)) return value.map((entry) => sanitizeMetadataValue(entry, redactions, privacy, key, includeSequences)).filter((entry) => entry !== undefined);
+  if (Array.isArray(value)) return value.map((entry) => sanitizeMetadataValue(entry, redactions, privacy, key, includeSequences, sequences)).filter((entry) => entry !== undefined);
   if (typeof value === "object") {
     const out = {};
     for (const [key, nested] of Object.entries(value)) {
-      if (SECRET_KEY.test(key) || isRawSequenceField(key)) continue;
-      const cleanValue = sanitizeMetadataValue(nested, redactions, privacy, key, includeSequences);
+      if (SECRET_KEY.test(key) || isRawSequenceField(key) || sequences.label(key) !== key) continue;
+      const cleanValue = sanitizeMetadataValue(nested, redactions, privacy, key, includeSequences, sequences);
       if (cleanValue !== undefined) out[key] = cleanValue;
     }
     return out;
@@ -1543,7 +1858,9 @@ function* buildTextMatcherSteps(values, progress) {
 }
 
 function isRawSequenceField(key) {
-  return SEQUENCE_KEY.test(key.replace(/([a-z])([A-Z])/g, "$1 $2")) && !/(?:hash|checksum)/i.test(key);
+  const words = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").replace(/[.]/g, " ");
+  return /^(?:dna|rna|seq|protein|peptide)$/i.test(words)
+    || SEQUENCE_KEY.test(words) && !/(?:hash|checksum)/i.test(key);
 }
 
 function normalizeVaultPath(value) {

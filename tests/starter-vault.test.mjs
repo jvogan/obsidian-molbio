@@ -52,7 +52,7 @@ function parsePuc19Fixture(source, label) {
 
   const features = new Map();
   const featurePattern =
-    /- \{ (?:id: "[^"]+", )?name: ([^,]+), start: (\d+), end: (\d+), strand: "?([+-])"?, type: "?([^," }]+)"? \}/g;
+    /- \{ (?:id: "[^"]+", )?name: ([^,]+), start: (\d+), end: (\d+), strand: "?([+-])"?, type: "?([^," }]+)"?(?:, uniprot: "[^"]+")? \}/g;
   for (const match of source.matchAll(featurePattern)) {
     features.set(match[1], {
       name: match[1],
@@ -112,6 +112,14 @@ const expectedFiles = [
   "MolBio Samples/08 - Origin of Replication MSA.md",
   "MolBio Samples/09 - Sample Cloning Overview.canvas",
   "MolBio Samples/10 - Sample Inventory.md",
+  "MolBio Samples/11 - pET28a-EGFP.md",
+  "MolBio Samples/12 - Fluorescent Protein MSA.md",
+  "MolBio Samples/13 - pUC19 M13rev Forward.ab1",
+  "MolBio Samples/13 - pUC19 MCS Sanger Review.md",
+  "MolBio Samples/13 - pUC19 lacZa Reverse.ab1",
+  "MolBio Samples/14 - Gibson Assembly Protocol.md",
+  "MolBio Samples/15 - Gibson 2009 Assembly Paper.md",
+  "MolBio Samples/16 - Sample Colony Screen Plate.csv",
 ];
 
 const files = listFiles();
@@ -183,6 +191,29 @@ ok(report.includes('molbio-operation: "restriction-digest"'), "digest sample use
 ok(report.includes("## Fragments") && report.includes("## Gel"), "digest sample renders fragments and gel preview");
 ok(report.includes("![[MolBio Samples/07 - Sample Digest Gel.png|560]]"), "digest sample embeds its gel PNG");
 ok(report.includes("```json"), "digest sample includes the structured report record");
+
+const assembled = readSample("MolBio Samples/11 - pET28a-EGFP.md");
+ok(assembled.includes("```plasmid") && assembled.includes('name: "pET-28a(+)-EGFP"'), "assembled sample has a pET-28a(+)-EGFP plasmid block");
+ok(assembled.includes('"assembly-parts"') && assembled.includes('"assembly-junctions"'), "assembled sample records parts and junctions");
+
+const fpMsa = readSample("MolBio Samples/12 - Fluorescent Protein MSA.md");
+ok(fpMsa.includes("```molbio-msa") && fpMsa.includes('alphabet: "protein"') && fpMsa.includes("```newick"), "fluorescent protein MSA includes protein alignment and comparison Newick tree");
+
+const sanger = readSample("MolBio Samples/13 - pUC19 MCS Sanger Review.md");
+ok(sanger.includes("```molbio-sanger-msa") && sanger.includes('blockId: "mbs_sample_puc19_sanger"'), "Sanger sample has a ready-to-review alignment block");
+for (const trace of ["MolBio Samples/13 - pUC19 M13rev Forward.ab1", "MolBio Samples/13 - pUC19 lacZa Reverse.ab1"]) {
+  const header = readFileSync(join(sampleRoot, trace)).subarray(0, 4).toString("ascii");
+  ok(header === "ABIF", `${trace} starts with ABIF magic`);
+}
+
+const protocol = readSample("MolBio Samples/14 - Gibson Assembly Protocol.md");
+ok(protocol.includes('molbio-research-kind: "protocol"') && protocol.includes('10.1038/nmeth.1318'), "protocol sample has canonical research kind and DOI");
+
+const article = readSample("MolBio Samples/15 - Gibson 2009 Assembly Paper.md");
+ok(article.includes('molbio-research-kind: "article"') && article.includes('10.1038/nmeth.1318'), "article sample has canonical research kind and DOI");
+
+const plateCsv = readSample("MolBio Samples/16 - Sample Colony Screen Plate.csv");
+ok(/^well,sampleId,inventoryId,constructPath,tracePath,status,barcode,notes\r?\n/.test(plateCsv), "plate map CSV uses the canonical header");
 
 // The installer, including where it writes Primers.md, is exercised by the sample DOM tests.
 const trackedPuc19 = parsePuc19Fixture(pUC19, "tracked pUC19 sample");

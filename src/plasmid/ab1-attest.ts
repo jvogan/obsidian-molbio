@@ -1,7 +1,12 @@
 /** Bounded, fail-closed ABIF inspection and sanitized trace transfer copies.
  * This is structural evidence, not a privacy approval or a biological parser.
  */
-import { inspectAb1AllocationClaims, readAb1DirectoryEntry } from "./ab1";
+import {
+  SYNTHETIC_AB1_COMMENT,
+  isSyntheticAb1CommentEntry,
+  inspectAb1AllocationClaims,
+  readAb1DirectoryEntry,
+} from "./ab1";
 import { sha256HexFromBytes } from "../notebook-checksum";
 
 export interface AbifTextField {
@@ -101,6 +106,7 @@ export function sanitizeAbifForTransfer(
 
   const required = new Set(["DATA:9", "DATA:10", "DATA:11", "DATA:12", "FWO_:1", "PBAS:2", "PLOC:2", "PCON:2"]);
   const kept: NonNullable<ReturnType<typeof readAb1DirectoryEntry>>[] = [];
+  let isSyntheticSource = false;
   const keys = new Set<string>();
   const spans = [{ start: 0, end: 128 }, { start: directoryOffset, end: directoryOffset + root.dataSize }];
   let allocation = 0;
@@ -115,6 +121,9 @@ export function sanitizeAbifForTransfer(
     if (!entry.isInline) {
       if (entry.dataOffset < 128 || entry.dataOffset > source.byteLength - entry.dataSize) return refuse(`ABIF data for ${key} is out of range.`);
       spans.push({ start: entry.dataOffset, end: entry.dataOffset + entry.dataSize });
+    }
+    if (key === "CMNT:1" && isSyntheticAb1CommentEntry(dv, entry)) {
+      isSyntheticSource = true;
     }
     if (!required.has(key)) continue;
     const rule = RULES.get(entry.tagName)!;
@@ -143,6 +152,15 @@ export function sanitizeAbifForTransfer(
   const records = kept.map((entry) => ({ ...entry, payload: source.subarray(entry.dataOffset, entry.dataOffset + entry.dataSize) }));
   records.push({ tagName: "SMPL", tagNum: 1, elemType: 18, elemSize: 1, numElems: namePayload.length,
     dataSize: namePayload.length, dataOffset: 0, isInline: namePayload.length <= 4, payload: namePayload });
+  if (isSyntheticSource) {
+    // Emit only a fixed canonical marker so synthetic provenance survives transfer without copying any source comment text.
+    const marker = new TextEncoder().encode(SYNTHETIC_AB1_COMMENT);
+    const markerPayload = new Uint8Array(marker.length + 1);
+    markerPayload[0] = marker.length;
+    markerPayload.set(marker, 1);
+    records.push({ tagName: "CMNT", tagNum: 1, elemType: 18, elemSize: 1, numElems: markerPayload.length,
+      dataSize: markerPayload.length, dataOffset: 0, isInline: false, payload: markerPayload });
+  }
   const directorySize = records.length * 28;
   const length = 128 + directorySize + records.reduce((sum, record) => sum + (record.dataSize > 4 ? record.dataSize : 0), 0);
   if (length > MAX_ABIF_ARTIFACT_BYTES) return refuse("Sanitized ABIF exceeds the 32 MiB byte limit.");

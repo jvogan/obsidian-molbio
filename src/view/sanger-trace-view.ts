@@ -295,6 +295,11 @@ export function savedVerificationText(
   const span = scope && scope.referenceStart > 0
     ? ` · reference ${sangerReviewedReferenceRange(scope)}`
     : "";
+  const reviewedSpanLabel = saved.reviewedSpanLabel
+    ?? (saved.reviewedSpan ? sangerReviewedSpanLabel(saved.reviewedSpan) : null);
+  const over = reviewedSpanLabel && (saved.status === "verified" || saved.status === "warning")
+    ? ` over ${reviewedSpanLabel}`
+    : "";
   const date = saved.verifiedAt ? ` · ${saved.verifiedAt.slice(0, 10)}` : "";
   const source = saved.traceFile === tracePath ? "this trace" : saved.traceSample ?? saved.traceFile ?? "another review";
   if (observed && (saved.status === "verified" || saved.status === "warning")) {
@@ -304,9 +309,9 @@ export function savedVerificationText(
       && reviewed.length === 2 && reviewed.some(item => item.kind === "binary" && item.path === tracePath && item.revision === observed.traceSource.revision)
       && reviewed.some(item => item.kind === "text" && item.path === observed.referenceSource.path)
       && saved.referenceFingerprint != null && saved.referenceFingerprint === directReviewReferenceFingerprint(observed.referenceBlock, saved.reviewedFeature);
-    if (!current) return `Reviewed earlier · saved ${saved.needsReview ? "verified" : saved.status} for ${source}${span}${date}. Saving replaces it.`;
+    if (!current) return `Reviewed earlier · saved ${saved.needsReview ? "verified" : saved.status}${over} for ${source}${span}${date}. Saving replaces it.`;
   }
-  return `Saved for ${source}: ${verificationLabel(saved)}${span}${date}. Saving replaces it.`;
+  return `Saved for ${source}: ${verificationLabel(saved)}${saved.needsReview ? "" : over}${span}${date}. Saving replaces it.`;
 }
 
 /**

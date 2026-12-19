@@ -35,18 +35,43 @@ import { viewAction } from "./view-action";
 import { App, TFile, setIcon } from "obsidian";
 import { notify } from "../util/notify";
 import { createFormDraft, type FormDraftStorage } from "../util/form-draft";
-import { readTabularFile, TABULAR_FILE_ACCEPT, worksheetColumnView, worksheetToCsvWithRows, type TabularWorkbook, type TabularWorksheet, type WorksheetCellError } from "../util/tabular-import";
 import {
+  readTabularFile as readTabularFileWithBudget,
+  TABULAR_FILE_ACCEPT,
+  worksheetColumnView,
+  worksheetToCsvWithRows,
+  type TabularFile,
+  type TabularImportBudget,
+  type TabularWorkbook,
+  type TabularWorksheet,
+  type WorksheetCellError,
+} from "../util/tabular-import";
+import {
+  addVaultLinkName,
+  applySavedImportMapping,
   autoDetectAndParse,
+  buildVaultLinkNameIndex,
   bulkImport,
   detectColumnMapping,
+  extractRowCustomProperties,
+  isPrivacyImportHeader,
   mergeImportColumnMapping,
+  parseCustomImportCell,
+  resolveCustomImportColumns,
+  sanitizeSavedInventoryImportMappings,
   validateRow,
+  MAX_CUSTOM_COLUMNS_PER_IMPORT,
+  MAX_IMPORT_MAPPING_NAME_LENGTH,
+  MAX_SAVED_IMPORT_MAPPINGS,
   type BulkImportReport,
+  type CustomImportColumnSpec,
+  type CustomImportValueType,
   type InventoryImportReview,
   type ImportColumnMapping,
   type ImportRow,
   type ParseResult,
+  type ResolvedCustomImportColumn,
+  type SavedInventoryImportMapping,
   canonicalInventoryFileName,
   allocateGeneratedImportIds,
   collectInventoryItemPaths,
@@ -59,6 +84,7 @@ import {
   type ImportedPlasmidReference,
   inventoryImportClearFields,
 } from "../notebook-inventory-import";
+import { paginateInventoryRows } from "./inventory-pagination";
 import type { PersistedModalPlugin } from "./persisted-modal-plugin";
 import {
   createActionButton,
@@ -71,7 +97,16 @@ import {
 import { MolBioModal } from "./molbio-modal";
 import { computeVaultRevision } from "../vault-revision";
 import { atomicProcessVaultText } from "../util/source-frontmatter";
-import { buildInventoryItemMarkdown, parseInventoryItemMarkdown, normalizeInventoryIdentity, type InventoryItem } from "../notebook-inventory";
+import {
+  buildInventoryItemMarkdown,
+  parseInventoryFrontmatterMarkdown,
+  parseInventoryItemMarkdown,
+  normalizeInventoryIdentity,
+  suggestInventoryCustomPropertyKey,
+  validateInventoryCustomPropertyKey,
+  type InventoryCustomPropertyValue,
+  type InventoryItem,
+} from "../notebook-inventory";
 import { createInventoryOperationId } from "../inventory-operation-journal";
 import { isUnlinkedPlasmidStock } from "../plasmid-inventory-link";
 import { inventoryBarcodeConflictMessage, inventoryImportConflictMessage, inventoryStockHoldsTube, refreshInventoryStockIndex, assertInventoryStockClaimsAvailable, InventoryStockConflictError } from "../inventory-stock-constraints";
@@ -89,6 +124,9 @@ import { inventoryBarcodeConflictMessage, inventoryImportConflictMessage, invent
  */
 export interface PersistedInventoryBulkImportState {
   mapping: Partial<ImportColumnMapping>;
+  mappingHeaders?: string[];
+  customColumns?: CustomImportColumnSpec[];
+  activePresetId?: string;
   version: 1;
   savedAt: number;
 }
@@ -96,7 +134,15 @@ export interface PersistedInventoryBulkImportState {
 export type InventoryBulkImportModalPlugin = PersistedModalPlugin<
   "inventoryBulkImportState",
   PersistedInventoryBulkImportState
->;
+> & {
+  settings: {
+    inventoryBulkImportState?: PersistedInventoryBulkImportState;
+    savedInventoryImportMappings?: SavedInventoryImportMapping[];
+  };
+  updateSettingsCollections?: (changes: {
+    savedInventoryImportMappings?: SavedInventoryImportMapping[];
+  }) => Promise<void>;
+};
 
 interface WorkbookSource {
   fileName: string;
@@ -172,6 +218,33 @@ const PLACEHOLDER_TEXT =
   "strain,DH5α,Research freezer,−80°C,Box 1,500,uL,\n" +
   "oligo,FW-primer-1,4°C fridge,Shelf B,Tube rack,100,uM,2026-12-31";
 
+const MAX_PERSISTED_PASTE_DRAFT_CHARS = 512_000;
+const DRAFT_CHECKPOINT_INTERVAL_MS = 1_000;
+const PREVIEW_YIELD_INTERVAL = 250;
+const PREVIEW_PAGE_SIZE = 200;
+const STAGE3_PAGE_SIZE = 100;
+const CUSTOM_MAPPING_SENTINEL = "__custom__";
+const CUSTOM_EXISTING_PREFIX = "__custom_existing__:";
+const BULK_IMPORT_TABULAR_BUDGET: TabularImportBudget = {
+  maxRows: 50_000,
+  maxCells: 1_000_000,
+  maxBytes: 16 * 1024 * 1024,
+};
+
+const CUSTOM_VALUE_TYPE_OPTIONS: ReadonlyArray<{ value: CustomImportValueType; label: string }> = [
+  { value: "text", label: "Text" },
+  { value: "number", label: "Number" },
+  { value: "boolean", label: "Boolean" },
+  { value: "date", label: "Date" },
+  { value: "list", label: "List" },
+];
+
+function readTabularFile(file: File): Promise<TabularFile> {
+  return readTabularFileWithBudget(file, BULK_IMPORT_TABULAR_BUDGET);
+}
+
+type PreviewStatusFilter = "all" | "ok" | "warn" | "conflict" | "error";
+
 type WizardStage = 1 | 2 | 3;
 
 interface PreviewRow {
@@ -201,6 +274,8 @@ interface PreviewRow {
   location: string;
   amount: string;
   expiry: string;
+  /** Parsed custom frontmatter property values for this row, if any custom columns are mapped. */
+  customValues?: Readonly<Record<string, InventoryCustomPropertyValue>>;
 }
 
 /** Whether a row's plasmid reference names exactly one plasmid note. */
@@ -251,6 +326,9 @@ export class InventoryBulkImportModal extends MolBioModal {
     text: string;
     preview: boolean;
     mappingOverride: Partial<ImportColumnMapping>;
+    mappingOverrideHeaders?: string[];
+    customColumns?: CustomImportColumnSpec[];
+    activePresetId?: string;
     source?: InventoryTableSource;
     unknownKindsAsOther?: boolean;
     batchId?: string;
@@ -291,8 +369,31 @@ export class InventoryBulkImportModal extends MolBioModal {
   private mapping: ImportColumnMapping = {};
   /** User-supplied override on top of `mapping`. */
   private mappingOverride: Partial<ImportColumnMapping> = {};
+  /** Headers active when `mappingOverride` was saved, so stale ignores never hide new columns. */
+  private mappingOverrideHeaders: string[] | null = null;
+  /** User-configured custom frontmatter column mappings. */
+  private customColumns: CustomImportColumnSpec[] = [];
+  /** Currently selected saved mapping preset ID, if any. */
+  private activePresetId: string | null = null;
+  /** Reusable mapping presets loaded from plugin settings. */
+  private savedMappings: SavedInventoryImportMapping[] = [];
+  /** Workspace event ref keeping presets synced across windows and bridge calls. */
+  private inventoryViewsChangedRef: unknown = null;
+  /** Live callback refreshing the open mapping overlay presets bar when presets change externally. */
+  private onSavedMappingsChanged: (() => void) | null = null;
+  /** Cached vault custom property keys discovered from existing inventory notes. */
+  private vaultCustomPropertyKeys: string[] | null = null;
   private unknownKindsAsOther = false;
   private previewRows: PreviewRow[] = [];
+  private previewPage = 1;
+  private previewStatusFilter: PreviewStatusFilter = "all";
+  private stage3VisibleLimits = {
+    created: STAGE3_PAGE_SIZE,
+    conflicts: STAGE3_PAGE_SIZE,
+    skipped: STAGE3_PAGE_SIZE,
+    errors: STAGE3_PAGE_SIZE,
+    warnings: STAGE3_PAGE_SIZE,
+  };
   private reviewedImport: InventoryImportReview | null = null;
   private previewGeneration = 0;
   /** Columns in the rendered preview table; detail rows span all of them. */
@@ -402,6 +503,11 @@ export class InventoryBulkImportModal extends MolBioModal {
     if (draft?.text) {
       this.setPasteText(draft.text, null, draft.source);
       this.mappingOverride = draft.mappingOverride ?? {};
+      this.mappingOverrideHeaders = Array.isArray(draft.mappingOverrideHeaders)
+        ? draft.mappingOverrideHeaders.filter((h): h is string => typeof h === "string")
+        : null;
+      this.customColumns = sanitizeCustomColumnList(draft.customColumns);
+      this.activePresetId = typeof draft.activePresetId === "string" && draft.activePresetId.trim() ? draft.activePresetId : null;
       this.unknownKindsAsOther = draft.unknownKindsAsOther === true;
       this.csvLoadedAt = draft.csvLoadedAt ?? draftMeta?.savedAt ?? null;
       this.importBatchId = draft.batchId
@@ -437,6 +543,22 @@ export class InventoryBulkImportModal extends MolBioModal {
       }).catch((error) => notify.error("Restore import preview", error));
     }
 
+    const workspaceEvents = this.app.workspace as unknown as {
+      on?: (name: string, cb: () => void) => unknown;
+    };
+    if (typeof workspaceEvents?.on === "function") {
+      this.inventoryViewsChangedRef = workspaceEvents.on("molbio:inventory-views-changed", () => {
+        if (!this.plugin) return;
+        this.savedMappings = sanitizeSavedInventoryImportMappings(
+          this.plugin.settings.savedInventoryImportMappings,
+        );
+        if (this.activePresetId && !this.savedMappings.some((item) => item.id === this.activePresetId)) {
+          this.activePresetId = null;
+        }
+        this.onSavedMappingsChanged?.();
+      });
+    }
+
     this.stageEscapeHandler = (ev) => {
       if (ev.key !== "Escape" || this.stage !== 2 || this.mappingOverlayEl) return;
       const modals = document.querySelectorAll(".modal-container");
@@ -447,21 +569,24 @@ export class InventoryBulkImportModal extends MolBioModal {
     };
     window.addEventListener("keydown", this.stageEscapeHandler, true);
 
-    // Mod+Enter advances on every stage.
+    // Mod+Enter advances on every stage unless the mapping overlay is open.
     this.scope.register(["Mod"], "Enter", (ev) => {
+      if (this.mappingOverlayEl) {
+        ev.preventDefault();
+        return false;
+      }
       ev.preventDefault();
       this.advance();
     });
 
-    // Esc on stage 2 returns to stage 1; otherwise let the modal close.
-    // Return `false` from the KeymapEventListener: Obsidian's
-    // `KeymapEventListener` is typed `(evt, ctx) => false | any` and returning
-    // `false` is what blocks the default modal-close behavior. (`ev.preventDefault()`
-    // alone is not enough — the modal's own Esc handler runs after the scope
-    // handler, closes the modal, and discards the user's paste.) We also call
-    // `stopPropagation()` defensively so any DOM-level Esc listener (e.g., the
-    // mapping overlay's) won't double-fire if it ever races.
+    // Esc closes the mapping overlay first, then returns from stage 2 to stage 1.
     this.scope.register([], "Escape", (ev) => {
+      if (this.mappingOverlayEl) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closeMappingOverlay();
+        return false;
+      }
       if (this.stage === 2) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -488,6 +613,12 @@ export class InventoryBulkImportModal extends MolBioModal {
     }
     if (this.stageEscapeHandler) window.removeEventListener("keydown", this.stageEscapeHandler, true);
     this.stageEscapeHandler = null;
+    if (this.inventoryViewsChangedRef !== null) {
+      const workspaceEvents = this.app.workspace as unknown as { offref?: (ref: unknown) => void };
+      workspaceEvents?.offref?.(this.inventoryViewsChangedRef);
+      this.inventoryViewsChangedRef = null;
+    }
+    this.onSavedMappingsChanged = null;
     this.invalidateModalSession();
     this.previewGeneration += 1;
     this.modalLifecycleGeneration += 1;
@@ -531,6 +662,9 @@ export class InventoryBulkImportModal extends MolBioModal {
     this.pasteGeneration += 1;
     this.approvedInput = null;
     this.parsed = null;
+    this.previewPage = 1;
+    this.previewStatusFilter = "all";
+    this.vaultCustomPropertyKeys = null;
     this.contentEl.empty();
     super.onClose();
   }
@@ -577,25 +711,39 @@ export class InventoryBulkImportModal extends MolBioModal {
       committedRowPaths: Readonly<Record<number, string>>;
       completedBacklinkRows: readonly number[];
     },
+    customColumns = this.customColumns,
+    activePresetId = this.activePresetId,
   ): void {
+    if (text.length > MAX_PERSISTED_PASTE_DRAFT_CHARS) {
+      this.clearBatchDraft();
+      return;
+    }
     const savedDraft = this.pasteDraft.load();
     if (progress && !savedDraft) return;
     if (savedDraft?.batchId && savedDraft.batchId !== batchId) return;
     if (this.pasteText.trim() && (this.pasteText !== text || (this.importBatchId && this.importBatchId !== batchId))) return;
-    this.pasteDraft.save({
-      version: 1,
-      text,
-      preview,
-      mappingOverride,
-      source: progress && savedDraft ? savedDraft.source : this.source,
-      unknownKindsAsOther: this.unknownKindsAsOther,
-      batchId: batchId || createInventoryOperationId("inventory-import"),
-      csvLoadedAt: csvLoadedAt ?? undefined,
-      rowIds: { ...(progress?.rowIds ?? this.importRowIds) },
-      committedRows: [...(progress?.committedRows ?? this.committedImportRows)].sort((a, b) => a - b),
-      committedRowPaths: { ...(progress?.committedRowPaths ?? this.committedImportRowPaths) },
-      completedBacklinkRows: [...(progress?.completedBacklinkRows ?? this.completedImportBacklinkRows)].sort((a, b) => a - b),
-    });
+    const cleanCustom = sanitizeCustomColumnList(customColumns);
+    try {
+      this.pasteDraft.save({
+        version: 1,
+        text,
+        preview,
+        mappingOverride,
+        ...(this.mappingOverrideHeaders ? { mappingOverrideHeaders: [...this.mappingOverrideHeaders] } : {}),
+        ...(cleanCustom.length > 0 ? { customColumns: cleanCustom } : {}),
+        ...(activePresetId ? { activePresetId } : {}),
+        source: progress && savedDraft ? savedDraft.source : this.source,
+        unknownKindsAsOther: this.unknownKindsAsOther,
+        batchId: batchId || createInventoryOperationId("inventory-import"),
+        csvLoadedAt: csvLoadedAt ?? undefined,
+        rowIds: { ...(progress?.rowIds ?? this.importRowIds) },
+        committedRows: [...(progress?.committedRows ?? this.committedImportRows)].sort((a, b) => a - b),
+        committedRowPaths: { ...(progress?.committedRowPaths ?? this.committedImportRowPaths) },
+        completedBacklinkRows: [...(progress?.completedBacklinkRows ?? this.completedImportBacklinkRows)].sort((a, b) => a - b),
+      });
+    } catch {
+      // Local storage quota errors are non-fatal for large imports.
+    }
   }
 
   // ──────────────────────────────────────────────────────────────────────
@@ -690,6 +838,7 @@ export class InventoryBulkImportModal extends MolBioModal {
   }
 
   private advance(): void {
+    if (this.mappingOverlayEl) return;
     if (this.stage === 1) {
       if (this.continueBtn && !this.continueBtn.disabled) {
         this.continueBtn.click();
@@ -1024,6 +1173,12 @@ export class InventoryBulkImportModal extends MolBioModal {
         detectColumnMapping(parsed.headers),
         this.applicableMappingOverride(parsed.headers),
       );
+      const activeCustom = resolveCustomImportColumns(
+        parsed.headers,
+        detected,
+        this.applicableCustomColumns(parsed.headers),
+      ).columns;
+      const customByHeader = new Map(activeCustom.map((spec) => [spec.header, spec]));
       const headerRow = this.headerPreviewEl.createDiv({
         cls: "molbio-bulk-import-header-row",
       });
@@ -1040,13 +1195,17 @@ export class InventoryBulkImportModal extends MolBioModal {
             [keyof ImportColumnMapping, string | undefined]
           >
         ).find(([, value]) => value === header)?.[0];
+        const customSpec = matchedField ? undefined : customByHeader.get(header);
+        const mappingState = matchedField ? "mapped" : customSpec ? "custom" : "unmapped";
         const chip = chips.createSpan({
-          cls: `molbio-bulk-import-header-chip ${matchedField ? "is-mapped" : "is-unmapped"}`,
+          cls: `molbio-bulk-import-header-chip ${matchedField ? "is-mapped" : customSpec ? "is-custom" : "is-unmapped"}`,
           attr: {
             "aria-label": matchedField
               ? `Header ${header} maps to ${matchedField}`
-              : header ? `Header ${header} unmapped — will be ignored` : `Column ${index + 1} has no header`,
-            "data-mapping-state": matchedField ? "mapped" : "unmapped",
+              : customSpec
+                ? `Header ${header} maps to custom property ${customSpec.propertyKey}`
+                : header ? `Header ${header} unmapped — will be ignored` : `Column ${index + 1} has no header`,
+            "data-mapping-state": mappingState,
           },
         });
         chip.createSpan({
@@ -1058,12 +1217,20 @@ export class InventoryBulkImportModal extends MolBioModal {
             cls: "molbio-bulk-import-header-chip-target",
             text: MAPPABLE_FIELDS.find(field => field.key === matchedField)?.label ?? matchedField,
           });
+        } else if (customSpec) {
+          chip.createSpan({
+            cls: "molbio-bulk-import-header-chip-target is-custom",
+            text: customSpec.propertyKey,
+          });
         } else {
           chip.createSpan({
             cls: "molbio-bulk-import-header-chip-ignored",
             text: " · ignored",
           });
         }
+      }
+      if (this.pasteText.length > MAX_PERSISTED_PASTE_DRAFT_CHARS && !this.source.problem && this.sourceStatusEl && !this.sourceStatusEl.textContent) {
+        this.sourceStatusEl.setText("Large table loaded — local draft autosave is paused for tables over 512 KB.");
       }
     }
 
@@ -1187,7 +1354,12 @@ export class InventoryBulkImportModal extends MolBioModal {
     if (!source.sheet) return;
     const includeHiddenColumns = source.includeHiddenColumns === true;
     const sheet = worksheetColumnView(source.sheet, includeHiddenColumns);
-    const { text, worksheetRows, cellErrors } = worksheetToCsvWithRows(sheet, source.headerRow, source.includeHiddenRows === true);
+    const { text, worksheetRows, cellErrors } = worksheetToCsvWithRows(
+      sheet,
+      source.headerRow,
+      source.includeHiddenRows === true,
+      BULK_IMPORT_TABULAR_BUDGET,
+    );
     const hiddenColumns = source.sheet.hiddenColumns?.length ?? 0;
     const previous = this.workbookSource;
     if (hiddenColumns && (previous?.sheet !== source.sheet || previous.headerRow !== source.headerRow
@@ -1205,6 +1377,14 @@ export class InventoryBulkImportModal extends MolBioModal {
       // same column. Excluding a duplicate header must not rebind an override.
       this.mappingOverride = Object.fromEntries(Object.entries(this.mappingOverride)
         .filter(([, header]) => header === "" || (header && visible.has(header) && !ambiguous.has(header))));
+      if (this.mappingOverrideHeaders) {
+        this.mappingOverrideHeaders = this.mappingOverrideHeaders.filter(
+          (header) => visible.has(header) && !ambiguous.has(header),
+        );
+      }
+      this.customColumns = this.customColumns.filter(
+        (spec) => visible.has(spec.header) && !ambiguous.has(spec.header),
+      );
     }
     const hiddenCount = source.sheet.rows.filter(row => row.hidden && row.rowNumber > (source.headerRow ?? 0)).length;
     const scope = [
@@ -1252,7 +1432,7 @@ export class InventoryBulkImportModal extends MolBioModal {
     const sheetField = sourceEl.createDiv({ cls: "molbio-bulk-import-source-field" });
     sheetField.createEl("label", { text: "Worksheet", attr: { for: sourceId + "-sheet" } });
     const select = sheetField.createEl("select", { attr: { name: "worksheet", id: sourceId + "-sheet" } });
-    select.title = source.fileName;
+    select.setAttribute("data-source-file", source.fileName);
     source.workbook.sheets.forEach((sheet, index) => {
       select.createEl("option", { text: sheet.hidden ? `${sheet.name} (hidden)` : sheet.name, value: String(index) });
     });
@@ -1370,13 +1550,63 @@ export class InventoryBulkImportModal extends MolBioModal {
 
   private applicableMappingOverride(headers: readonly string[]): Partial<ImportColumnMapping> {
     const headerSet = new Set(headers);
+    const detected = detectColumnMapping(headers);
+    const overrideHeaderSet = this.mappingOverrideHeaders ? new Set(this.mappingOverrideHeaders) : null;
     const filtered: Partial<ImportColumnMapping> = {};
     for (const [key, value] of Object.entries(this.mappingOverride ?? {}) as Array<[keyof ImportColumnMapping, string | undefined]>) {
-      if (value === "" || (typeof value === "string" && headerSet.has(value))) {
+      if (value === "") {
+        if (overrideHeaderSet) {
+          const detectedHeader = detected[key];
+          if (detectedHeader && overrideHeaderSet.has(detectedHeader)) {
+            filtered[key] = "";
+          }
+        } else {
+          filtered[key] = "";
+        }
+      } else if (typeof value === "string" && headerSet.has(value)) {
         filtered[key] = value;
       }
     }
     return filtered;
+  }
+
+  private applicableCustomColumns(headers: readonly string[]): CustomImportColumnSpec[] {
+    const headerSet = new Set(headers);
+    return sanitizeCustomColumnList(this.customColumns).filter((spec) => headerSet.has(spec.header));
+  }
+
+  private activeCustomColumns(): ResolvedCustomImportColumn[] {
+    if (!this.parsed) return [];
+    return resolveCustomImportColumns(
+      this.parsed.headers,
+      this.mapping,
+      this.applicableCustomColumns(this.parsed.headers),
+    ).columns;
+  }
+
+  private discoverVaultCustomPropertyKeys(): string[] {
+    if (this.vaultCustomPropertyKeys !== null) return this.vaultCustomPropertyKeys;
+    const counts = new Map<string, number>();
+    const files = this.app.vault?.getMarkdownFiles?.() ?? [];
+    for (const file of files) {
+      const fm = this.app.metadataCache?.getFileCache?.(file)?.frontmatter;
+      if (!fm || typeof fm !== "object") continue;
+      const kind = (fm as Record<string, unknown>)["molbio-kind"];
+      const isInv = typeof kind === "string"
+        ? kind.trim().toLowerCase() === "inventory"
+        : Array.isArray(kind) && kind.some((v) => typeof v === "string" && v.trim().toLowerCase() === "inventory");
+      if (!isInv) continue;
+      for (const key of Object.keys(fm)) {
+        if (validateInventoryCustomPropertyKey(key).ok) {
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+      }
+    }
+    this.vaultCustomPropertyKeys = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 50)
+      .map(([key]) => key);
+    return this.vaultCustomPropertyKeys;
   }
 
   private parsePasteText(): void {
@@ -1419,13 +1649,24 @@ export class InventoryBulkImportModal extends MolBioModal {
     if (!this.parsed) return false;
     this.csvLoadedAt ??= Date.now();
     const review: InventoryImportReview = { rows: [], constructs: [] };
+    const seenConstructPaths = new Set<string>();
     const parsed = this.parsed;
     const pasteGeneration = this.pasteGeneration;
+    const activeCustomColumns = this.activeCustomColumns();
     const importVault = this.app.vault as unknown as Parameters<typeof collectInventoryItemPaths>[0];
     const stockClaims = await refreshInventoryStockIndex(this.app.vault, undefined, undefined, true, false);
     const plannedRows = new Map<string, number>();
     const inventoryPaths = await collectInventoryItemPaths(importVault);
-    const generatedIds = new Map(allocateGeneratedImportIds(parsed.rows, this.mapping, this.csvLoadedAt ?? Date.now(), inventoryPaths, this.importBatchId, this.unknownKindsAsOther));
+    const existingLinkNames = buildVaultLinkNameIndex(importVault);
+    const generatedIds = new Map(allocateGeneratedImportIds(
+      parsed.rows,
+      this.mapping,
+      this.csvLoadedAt ?? Date.now(),
+      inventoryPaths,
+      this.importBatchId,
+      this.unknownKindsAsOther,
+      activeCustomColumns,
+    ));
     for (const [rowNumberText, id] of Object.entries(this.importRowIds)) {
       const rowNumber = Number(rowNumberText);
       if (Number.isInteger(rowNumber) && rowNumber > 0) generatedIds.set(rowNumber, id);
@@ -1434,193 +1675,249 @@ export class InventoryBulkImportModal extends MolBioModal {
     const plasmidReferences = this.mapping.plasmidPath ? await scanImportPlasmids(this.app) : [];
     const plasmidIndex = indexImportedPlasmidReferences(plasmidReferences);
     if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
-    this.previewRows = [];
-    const vault = (this.app as unknown as { vault?: { getAbstractFileByPath?: (p: string) => unknown } }).vault;
-    const seenTargetPaths = new Set<string>();
-    const seenIdentityKeys = new Set<string>();
-    const seenBarcodes = new Map<string, { id: string; path: string }>();
-    const ownBarcodes = new Map<string, string>();
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (!file.path.startsWith("Inventory/") || file.path.startsWith("Inventory/Operations/")) continue;
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-      if (typeof fm?.barcode !== "string" || !fm.barcode.trim() || !inventoryStockHoldsTube(fm)) continue;
-      const owner = String(fm.id ?? file.basename);
-      seenBarcodes.set(fm.barcode.trim().toLocaleLowerCase(), { id: owner, path: file.path });
-      ownBarcodes.set(normalizeInventoryIdentity(owner), fm.barcode.trim().toLocaleLowerCase());
-    }
-    for (const row of this.parsed.rows) {
-      if (this.committedImportRows.has(row.rowNumber)) {
-        if (this.hasPendingImportBacklink(row)) {
-          const pending = plasmidIndex.resolve(pickCell(row, this.mapping.plasmidPath));
-          const reference = pending.path ? plasmidIndex.byPath.get(pending.path) : undefined;
-          if (reference && !review.constructs.some(entry => entry.path === reference.path)) review.constructs.push({ ...reference });
-        }
-        continue;
+    const totalInputRows = parsed.rows.length;
+    const previewLoader = totalInputRows >= PREVIEW_YIELD_INTERVAL && this.rootEl
+      ? showLoadingOverlay(this.rootEl, { text: `Validating 0 of ${totalInputRows}…` })
+      : null;
+    try {
+      this.previewRows = [];
+      this.previewPage = 1;
+      const vault = (this.app as unknown as { vault?: { getAbstractFileByPath?: (p: string) => unknown } }).vault;
+      const seenTargetPaths = new Set<string>();
+      const seenIdentityKeys = new Set<string>();
+      const seenBarcodes = new Map<string, { id: string; path: string }>();
+      const ownBarcodes = new Map<string, string>();
+      for (const file of this.app.vault.getMarkdownFiles()) {
+        if (!file.path.startsWith("Inventory/") || file.path.startsWith("Inventory/Operations/")) continue;
+        const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+        if (typeof fm?.barcode !== "string" || !fm.barcode.trim() || !inventoryStockHoldsTube(fm)) continue;
+        const owner = String(fm.id ?? file.basename);
+        seenBarcodes.set(fm.barcode.trim().toLocaleLowerCase(), { id: owner, path: file.path });
+        ownBarcodes.set(normalizeInventoryIdentity(owner), fm.barcode.trim().toLocaleLowerCase());
       }
-      // Blank cells retain saved fields. Read the matching stock before
-      // validating cross-field policy rules, just as the importer does.
-      let existingItem: InventoryItem | undefined;
-      const existingPaths = inventoryPaths.get(normalizeInventoryIdentity(pickCell(row, this.mapping.id)));
-      let readError: string | undefined;
-      if (existingPaths?.length === 1) {
-        const file = this.app.vault.getAbstractFileByPath(existingPaths[0]);
-        if (file instanceof TFile) {
-          try {
-            const source = await (this.app.vault.read ?? this.app.vault.cachedRead).call(this.app.vault, file);
-            existingItem = parseInventoryItemMarkdown(source, file.path);
-          } catch (error) {
-            readError = `Cannot read ${file.path}: ${error instanceof Error ? error.message : String(error)}`;
+      for (let rowIndex = 0; rowIndex < parsed.rows.length; rowIndex++) {
+        if (rowIndex > 0 && rowIndex % PREVIEW_YIELD_INTERVAL === 0) {
+          const progressText = `Validating ${rowIndex} of ${totalInputRows}…`;
+          if (previewLoader) {
+            const labelEl = this.rootEl?.querySelector<HTMLElement>(".molbio-loading-text");
+            if (labelEl) labelEl.setText(progressText);
           }
+          if (this.stage === 1 && this.sourceStatusEl) {
+            this.sourceStatusEl.setText(progressText);
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
         }
-      }
-      if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
-      const errors = validateRow(row, this.mapping, this.unknownKindsAsOther, existingItem);
-      if (readError) errors.push({ rowNumber: row.rowNumber, field: "stock", message: readError });
-      let status: PreviewRow["status"] = errors.length > 0 ? "error" : "ok";
-      const errorMessages = errors.map((e) => importIssueText(e.field, e.message));
-      const candidate = status === "ok"
-        ? rowToInventoryItem(row, this.mapping, this.csvLoadedAt ?? Date.now(), generatedIds.get(row.rowNumber), this.unknownKindsAsOther, existingItem)
-        : null;
-      let existingTarget = false;
-      // The writer checks the plasmid link before barcodes and targets,
-      // so an unresolved row never claims either. Mirror that order here.
-      const plasmid = this.mapping.plasmidPath
-        ? resolvePreviewPlasmid(candidate?.plasmidPath ?? pickCell(row, this.mapping.plasmidPath), plasmidReferences, plasmidIndex)
-        : undefined;
-      if (status === "ok" && plasmid && plasmid.state !== "unique") {
-        status = "error";
-        errorMessages.push(
-          plasmid.message ?? (plasmid.state === "ambiguous"
-            ? `Plasmid "${plasmid.reference}" matches more than one plasmid note. Use the note's vault path.`
-            : `Plasmid "${plasmid.reference}" does not match a plasmid note. Use the note's vault path.`),
-        );
-      }
-
-      const itemKind = candidate?.kind === "other" && this.unknownKindsAsOther
-        ? "Other"
-        : candidate?.kind ?? pickCell(row, this.mapping.kind) ?? "—";
-      const itemName = pickCell(row, this.mapping.name) || "(no name)";
-      const rawId = pickCell(row, this.mapping.id);
-      const rawIdentity = candidate?.id ?? (rawId || "—");
-      const normalizedIdentity = normalizeInventoryIdentity(rawIdentity);
-      const barcode = candidate && inventoryStockHoldsTube(candidate) ? candidate.barcode?.trim().toLocaleLowerCase() : undefined;
-      if (status === "ok" && barcode) {
-        const owner = seenBarcodes.get(barcode);
-        // A stock that already holds this barcode keeps it, even when an older stock shares it.
-        if (owner && normalizeInventoryIdentity(owner.id) !== normalizedIdentity
-          && ownBarcodes.get(normalizedIdentity) !== barcode) {
-          status = "error";
-          errorMessages.push(inventoryBarcodeConflictMessage(candidate!.barcode, owner));
+        const row = parsed.rows[rowIndex];
+        if (this.committedImportRows.has(row.rowNumber)) {
+          if (this.hasPendingImportBacklink(row)) {
+            const pending = plasmidIndex.resolve(pickCell(row, this.mapping.plasmidPath));
+            const reference = pending.path ? plasmidIndex.byPath.get(pending.path) : undefined;
+            if (reference && !seenConstructPaths.has(reference.path)) {
+              seenConstructPaths.add(reference.path);
+              review.constructs.push({ ...reference });
+            }
+          }
+          continue;
         }
-      }
-
-      // peek vault for a pre-existing note at the expected path so
-      // the user sees "will collide" before pressing the irreversible CTA.
-      // when the existing file's mtime is newer than the
-      // CSV-load timestamp, escalate the status to "conflict" — the user
-      // hand-edited the note since loading the CSV, and the writer will
-      // skip the row instead of clobbering those edits.
-      let collisionMessage: string | undefined;
-      const itemId = rawIdentity === "—"
-        ? "—"
-        : canonicalInventoryFileName(rawIdentity);
-      const identityKey = rawIdentity === "—" ? "" : normalizedIdentity;
-      if (status === "ok" && identityKey) {
-        if (seenIdentityKeys.has(identityKey)) {
-          status = "warn";
-          collisionMessage =
-            "duplicates an earlier row's normalized identity — this row will be skipped by the importer";
-        }
-      }
-      let candidatePath: string | undefined;
-      if (status === "ok" && itemId !== "—" && candidate) {
-        const targetPath = resolveInventoryImportPath("Inventory", candidate, inventoryPaths, importVault, [], row.rowNumber, seenTargetPaths);
-        candidatePath = targetPath;
-        if (seenTargetPaths.has(normalizeInventoryIdentity(targetPath))) {
-          status = "warn";
-          collisionMessage =
-            "duplicates an earlier row's target " + targetPath + " after filename sanitization — this row will be skipped";
-        } else {
-          // Rejected rows must not reserve a target or barcode.
-          const existing = vault?.getAbstractFileByPath?.(targetPath);
-          if (existing) {
-            existingTarget = true;
-            const fileMtime = readPreviewFileMtime(existing);
-            const csvLoadedAt = this.csvLoadedAt;
-            if (
-              csvLoadedAt !== null
-              && fileMtime !== null
-              && fileMtime > csvLoadedAt
-            ) {
-              status = "conflict";
-              collisionMessage =
-                targetPath
-                + " was hand-edited after the CSV was loaded — re-importing would silently overwrite those edits. "
-                + "Default action: skip this row. Reload the CSV after reviewing the note, or rename the target note before importing.";
-            } else {
-              status = "warn";
-              collisionMessage =
-                "will collide with existing " + targetPath + " — re-import would be skipped without an overwrite flag";
+        // Blank cells retain saved fields. Read the matching stock before
+        // validating cross-field policy rules, just as the importer does.
+        let existingItem: InventoryItem | undefined;
+        let existingFrontmatter: Record<string, unknown> | null = null;
+        const existingPaths = inventoryPaths.get(normalizeInventoryIdentity(pickCell(row, this.mapping.id)));
+        let readError: string | undefined;
+        if (existingPaths?.length === 1) {
+          const existingPath = existingPaths[0];
+          const cached = stockClaims.get(existingPath);
+          if (cached?.item && typeof cached.source === "string") {
+            existingItem = cached.item;
+            if (activeCustomColumns.length > 0) {
+              try { existingFrontmatter = parseInventoryFrontmatterMarkdown(cached.source, existingPath); } catch { existingFrontmatter = null; }
+            }
+          } else {
+            const file = this.app.vault.getAbstractFileByPath(existingPath);
+            if (file instanceof TFile) {
+              try {
+                const source = await (this.app.vault.read ?? this.app.vault.cachedRead).call(this.app.vault, file);
+                existingItem = parseInventoryItemMarkdown(source, file.path);
+                if (activeCustomColumns.length > 0) {
+                  try { existingFrontmatter = parseInventoryFrontmatterMarkdown(source, file.path); } catch { existingFrontmatter = null; }
+                }
+              } catch (error) {
+                readError = `Cannot read ${file.path}: ${error instanceof Error ? error.message : String(error)}`;
+              }
             }
           }
         }
-      }
-
-      if (status === "ok" && candidate && candidatePath) {
-        const path = candidatePath;
-        candidate.path = path;
-        try {
-          assertInventoryStockClaimsAvailable(candidate, stockClaims);
-          stockClaims.set(path, { file: { path }, stamp: "preview", version: 0, item: candidate });
-          plannedRows.set(path, row.rowNumber);
-        } catch (error) {
+        if (generation !== this.previewGeneration || this.parsed !== parsed || pasteGeneration !== this.pasteGeneration) return false;
+        const errors = validateRow(row, this.mapping, this.unknownKindsAsOther, existingItem, [], activeCustomColumns);
+        if (readError) errors.push({ rowNumber: row.rowNumber, field: "stock", message: readError });
+        let status: PreviewRow["status"] = errors.length > 0 ? "error" : "ok";
+        const errorMessages = errors.map((e) => importIssueText(e.field, e.message));
+        const candidate = status === "ok"
+          ? rowToInventoryItem(row, this.mapping, this.csvLoadedAt ?? Date.now(), generatedIds.get(row.rowNumber), this.unknownKindsAsOther, existingItem, [], activeCustomColumns)
+          : null;
+        const extractedCustom = activeCustomColumns.length > 0
+          ? extractRowCustomProperties(row, activeCustomColumns).properties
+          : undefined;
+        const hasExtractedCustom = extractedCustom !== undefined && Object.keys(extractedCustom).length > 0;
+        let existingTarget = false;
+        // The writer checks the plasmid link before barcodes and targets,
+        // so an unresolved row never claims either. Mirror that order here.
+        const plasmid = this.mapping.plasmidPath
+          ? resolvePreviewPlasmid(candidate?.plasmidPath ?? pickCell(row, this.mapping.plasmidPath), plasmidReferences, plasmidIndex)
+          : undefined;
+        if (status === "ok" && plasmid && plasmid.state !== "unique") {
           status = "error";
-          const conflict = error instanceof InventoryStockConflictError ? error : undefined;
-          const earlier = conflict?.owner ? plannedRows.get(conflict.owner.path) : undefined;
-          errorMessages.push(earlier
-            ? conflict?.field === "well" ? `Well ${candidate.location.well} is already used by row ${earlier}.` : `Same as row ${earlier}. Remove one.`
-            : inventoryImportConflictMessage(error, candidate.location.well));
+          errorMessages.push(
+            plasmid.message ?? (plasmid.state === "ambiguous"
+              ? `Plasmid "${plasmid.reference}" matches more than one plasmid note. Use the note's vault path.`
+              : `Plasmid "${plasmid.reference}" does not match a plasmid note. Use the note's vault path.`),
+          );
         }
-      }
 
-      if (status === "ok") {
-        if (barcode && candidatePath) seenBarcodes.set(barcode, { id: rawIdentity, path: candidatePath });
-        if (identityKey) seenIdentityKeys.add(identityKey);
-        if (candidatePath) seenTargetPaths.add(normalizeInventoryIdentity(candidatePath));
-        if (candidate && candidatePath) {
-          const linked = plasmid?.path ? plasmidIndex.byPath.get(plasmid.path) : undefined;
-          if (linked && !review.constructs.some(reference => reference.path === linked.path)) review.constructs.push({ ...linked });
-          const reviewedItem = { ...candidate, path: candidatePath, ...(linked ? { plasmidPath: `[[${linked.path}]]` } : {}) };
-          review.rows.push({ rowNumber: row.rowNumber, id: candidate.id, path: candidatePath,
-            plannedContentHash: computeVaultRevision(buildInventoryItemMarkdown(reviewedItem, { preservePlasmidLink: true })) });
+        const itemKind = candidate?.kind === "other" && this.unknownKindsAsOther
+          ? "Other"
+          : candidate?.kind ?? pickCell(row, this.mapping.kind) ?? "—";
+        const itemName = pickCell(row, this.mapping.name) || "(no name)";
+        const rawId = pickCell(row, this.mapping.id);
+        const rawIdentity = candidate?.id ?? (rawId || "—");
+        const normalizedIdentity = normalizeInventoryIdentity(rawIdentity);
+        const barcode = candidate && inventoryStockHoldsTube(candidate) ? candidate.barcode?.trim().toLocaleLowerCase() : undefined;
+        if (status === "ok" && barcode) {
+          const owner = seenBarcodes.get(barcode);
+          // A stock that already holds this barcode keeps it, even when an older stock shares it.
+          if (owner && normalizeInventoryIdentity(owner.id) !== normalizedIdentity
+            && ownBarcodes.get(normalizedIdentity) !== barcode) {
+            status = "error";
+            errorMessages.push(inventoryBarcodeConflictMessage(candidate!.barcode, owner));
+          }
         }
-      }
-      const location = formatLocation(row, this.mapping);
-      const amount = formatAmount(row, this.mapping);
-      const expiry = pickCell(row, this.mapping.expiry) || "";
-      const clearFields = candidate && existingTarget
-        ? inventoryImportClearFields(row, this.mapping, existingItem)
-        : [];
 
-      this.previewRows.push({
-        row,
-        errors: collisionMessage ? [...errorMessages, collisionMessage] : errorMessages,
-        status,
-        itemId,
-        itemName,
-        itemKind,
-        ...(plasmid ? { plasmid } : {}),
-        unlinkedPlasmidStock: status === "ok" && !!candidate
-          && isUnlinkedPlasmidStock({ kind: candidate.kind, plasmidPath: plasmid?.path ?? candidate.plasmidPath }),
-        barcode: pickCell(row, this.mapping.barcode) || "",
-        location,
-        amount,
-        expiry,
-        clearFields,
-      });
+        // peek vault for a pre-existing note at the expected path so
+        // the user sees "will collide" before pressing the irreversible CTA.
+        // when the existing file's mtime is newer than the
+        // CSV-load timestamp, escalate the status to "conflict" — the user
+        // hand-edited the note since loading the CSV, and the writer will
+        // skip the row instead of clobbering those edits.
+        let collisionMessage: string | undefined;
+        const itemId = rawIdentity === "—"
+          ? "—"
+          : canonicalInventoryFileName(rawIdentity);
+        const identityKey = rawIdentity === "—" ? "" : normalizedIdentity;
+        if (status === "ok" && identityKey) {
+          if (seenIdentityKeys.has(identityKey)) {
+            status = "warn";
+            collisionMessage =
+              "duplicates an earlier row's normalized identity — this row will be skipped by the importer";
+          }
+        }
+        let candidatePath: string | undefined;
+        if (status === "ok" && itemId !== "—" && candidate) {
+          const targetPath = resolveInventoryImportPath("Inventory", candidate, inventoryPaths, importVault, [], row.rowNumber, seenTargetPaths, existingLinkNames);
+          candidatePath = targetPath;
+          if (seenTargetPaths.has(normalizeInventoryIdentity(targetPath))) {
+            status = "warn";
+            collisionMessage =
+              "duplicates an earlier row's target " + targetPath + " after filename sanitization — this row will be skipped";
+          } else {
+            // Rejected rows must not reserve a target or barcode.
+            const existing = vault?.getAbstractFileByPath?.(targetPath);
+            if (existing) {
+              existingTarget = true;
+              const fileMtime = readPreviewFileMtime(existing);
+              const csvLoadedAt = this.csvLoadedAt;
+              if (
+                csvLoadedAt !== null
+                && fileMtime !== null
+                && fileMtime > csvLoadedAt
+              ) {
+                status = "conflict";
+                collisionMessage =
+                  targetPath
+                  + " was hand-edited after the CSV was loaded — re-importing would silently overwrite those edits. "
+                  + "Default action: skip this row. Reload the CSV after reviewing the note, or rename the target note before importing.";
+              } else {
+                status = "warn";
+                collisionMessage =
+                  "will collide with existing " + targetPath + " — re-import would be skipped without an overwrite flag";
+              }
+            }
+          }
+        }
+
+        if (status === "ok" && candidate && candidatePath) {
+          const path = candidatePath;
+          candidate.path = path;
+          try {
+            assertInventoryStockClaimsAvailable(candidate, stockClaims);
+            stockClaims.set(path, { file: { path }, stamp: "preview", version: 0, item: candidate });
+            plannedRows.set(path, row.rowNumber);
+          } catch (error) {
+            status = "error";
+            const conflict = error instanceof InventoryStockConflictError ? error : undefined;
+            const earlier = conflict?.owner ? plannedRows.get(conflict.owner.path) : undefined;
+            errorMessages.push(earlier
+              ? conflict?.field === "well" ? `Well ${candidate.location.well} is already used by row ${earlier}.` : `Same as row ${earlier}. Remove one.`
+              : inventoryImportConflictMessage(error, candidate.location.well));
+          }
+        }
+
+        if (status === "ok") {
+          if (barcode && candidatePath) seenBarcodes.set(barcode, { id: rawIdentity, path: candidatePath });
+          if (identityKey) seenIdentityKeys.add(identityKey);
+          if (candidatePath) {
+            seenTargetPaths.add(normalizeInventoryIdentity(candidatePath));
+            addVaultLinkName(existingLinkNames, candidatePath);
+          }
+          if (candidate && candidatePath) {
+            const linked = plasmid?.path ? plasmidIndex.byPath.get(plasmid.path) : undefined;
+            if (linked && !seenConstructPaths.has(linked.path)) {
+              seenConstructPaths.add(linked.path);
+              review.constructs.push({ ...linked });
+            }
+            const reviewedItem = { ...candidate, path: candidatePath, ...(linked ? { plasmidPath: `[[${linked.path}]]` } : {}) };
+            review.rows.push({
+              rowNumber: row.rowNumber,
+              id: candidate.id,
+              path: candidatePath,
+              plannedContentHash: computeVaultRevision(buildInventoryItemMarkdown(reviewedItem, {
+                preservePlasmidLink: true,
+                ...(hasExtractedCustom ? { customProperties: extractedCustom } : {}),
+              })),
+            });
+          }
+        }
+        const location = formatLocation(row, this.mapping);
+        const amount = formatAmount(row, this.mapping);
+        const expiry = pickCell(row, this.mapping.expiry) || "";
+        const clearFields = candidate && existingTarget
+          ? inventoryImportClearFields(row, this.mapping, existingItem, activeCustomColumns, existingFrontmatter)
+          : [];
+
+        this.previewRows.push({
+          row,
+          errors: collisionMessage ? [...errorMessages, collisionMessage] : errorMessages,
+          status,
+          itemId,
+          itemName,
+          itemKind,
+          ...(plasmid ? { plasmid } : {}),
+          unlinkedPlasmidStock: status === "ok" && !!candidate
+            && isUnlinkedPlasmidStock({ kind: candidate.kind, plasmidPath: plasmid?.path ?? candidate.plasmidPath }),
+          barcode: pickCell(row, this.mapping.barcode) || "",
+          location,
+          amount,
+          expiry,
+          clearFields,
+          ...(hasExtractedCustom ? { customValues: extractedCustom } : {}),
+        });
+      }
+      this.reviewedImport = review;
+      return true;
+    } finally {
+      previewLoader?.hide();
     }
-    this.reviewedImport = review;
-    return true;
   }
 
   private renderStage2(): void {
@@ -1703,7 +2000,7 @@ export class InventoryBulkImportModal extends MolBioModal {
         "aria-label": "Adjust column mapping…: Adjust column mapping (rescue Excel pastes with non-standard headers)",
       },
     });
-    mappingLink.addEventListener("click", () => this.openMappingOverlay());
+    mappingLink.addEventListener("click", () => this.openMappingOverlay(undefined, mappingLink));
 
     const unknownKindLabel = mappingLinkRow.createEl("label", { cls: "molbio-bulk-import-unknown-kind" });
     const unknownKindCheckbox = unknownKindLabel.createEl("input", { type: "checkbox" });
@@ -1760,16 +2057,71 @@ export class InventoryBulkImportModal extends MolBioModal {
       // users land on the kind row and have to tab to find the name row
       // the banner just told them to map.
       fixLink.addEventListener("click", () =>
-        this.openMappingOverlay("name"),
+        this.openMappingOverlay("name", fixLink),
       );
     }
 
     // Preview table
+    // Status filter tabs appear on large previews or when validation errors exist.
+    const showFilterTabs = this.previewRows.length > PREVIEW_PAGE_SIZE || errorCount > 0;
+    if (!showFilterTabs && this.previewStatusFilter !== "all") {
+      this.previewStatusFilter = "all";
+    }
+    if (showFilterTabs) {
+      const tabs = wrap.createDiv({
+        cls: "molbio-bulk-import-filter-tabs",
+        attr: { role: "tablist", "aria-label": "Filter preview rows by status" },
+      });
+      const tabDefs: ReadonlyArray<{ id: PreviewStatusFilter; label: string; count: number }> = [
+        { id: "all", label: "All", count: total },
+        { id: "ok", label: "Ready", count: okCount },
+        { id: "warn", label: "Collisions", count: collideCount },
+        { id: "conflict", label: "Conflicts", count: conflictCount },
+        { id: "error", label: "Errors", count: errorCount },
+      ];
+      for (const tab of tabDefs) {
+        const active = this.previewStatusFilter === tab.id;
+        const tabBtn = tabs.createEl("button", {
+          cls: `molbio-bulk-import-filter-tab${active ? " is-active" : ""}`,
+          text: `${tab.label} (${tab.count})`,
+          attr: {
+            type: "button",
+            role: "tab",
+            "aria-selected": active ? "true" : "false",
+            "data-filter-tab": tab.id,
+          },
+        });
+        tabBtn.addEventListener("click", () => {
+          if (this.previewStatusFilter === tab.id) return;
+          this.previewStatusFilter = tab.id;
+          this.previewPage = 1;
+          this.renderActiveStage();
+          this.stageEl?.querySelector<HTMLButtonElement>(
+            `.molbio-bulk-import-filter-tab[data-filter-tab="${tab.id}"]`,
+          )?.focus({ preventScroll: true });
+        });
+      }
+      if (this.previewStatusFilter !== "all") {
+        wrap.createDiv({
+          cls: "molbio-bulk-import-filter-scope-note",
+          text: `Filter narrows the preview only — Import processes all ${okCount} valid ${okCount === 1 ? "row" : "rows"}.`,
+        });
+      }
+    }
+
+    const indexedPreviewRows = this.previewRows
+      .map((preview, index) => ({ preview, index }))
+      .filter(({ preview }) => this.previewStatusFilter === "all" || preview.status === this.previewStatusFilter);
+    const previewPage = paginateInventoryRows(indexedPreviewRows, this.previewPage, PREVIEW_PAGE_SIZE);
+    this.previewPage = previewPage.page;
+
+    const activeCustomColumns = this.activeCustomColumns();
+    const hasCustomCols = activeCustomColumns.length > 0;
     const tableScroll = wrap.createDiv({
-      cls: "molbio-bulk-import-preview-scroll",
+      cls: `molbio-bulk-import-preview-scroll${hasCustomCols ? " has-custom-cols" : ""}`,
     });
     const table = tableScroll.createEl("table", {
-      cls: "molbio-bulk-import-preview-table",
+      cls: `molbio-bulk-import-preview-table${hasCustomCols ? " has-custom-cols" : ""}`,
       attr: {
         "aria-label": "Bulk inventory import preview",
       },
@@ -1783,22 +2135,40 @@ export class InventoryBulkImportModal extends MolBioModal {
     // With a plasmid column mapped, each row shows whether it resolved.
     const showPlasmid = Boolean(this.mapping.plasmidPath);
     const showBarcode = Boolean(this.mapping.barcode);
-    const headers = ["#", "kind", "name", ...(showPlasmid ? ["plasmid"] : []), "id", ...(showBarcode ? ["barcode"] : []),
-      "location", "amount", "expiry", "status"];
+    const baseHeadersBeforeStatus = [
+      "#",
+      "kind",
+      "name",
+      ...(showPlasmid ? ["plasmid"] : []),
+      "id",
+      ...(showBarcode ? ["barcode"] : []),
+      "location",
+      "amount",
+      "expiry",
+    ];
+    const headers = [
+      ...baseHeadersBeforeStatus,
+      ...activeCustomColumns.map((spec) => spec.propertyKey),
+      "status",
+    ];
     this.previewColumnCount = headers.length;
     const headerIds: string[] = [];
-    const headerId = (name: string): string => headerIds[headers.indexOf(name)];
+    const headerId = (name: string): string => headerIds[baseHeadersBeforeStatus.indexOf(name)];
+    const statusHeaderId = () => headerIds[headers.length - 1];
+    const customHeaderId = (customIndex: number): string => headerIds[baseHeadersBeforeStatus.length + customIndex];
     for (const [headerIndex, h] of headers.entries()) {
-      const headerId = `molbio-bulk-import-preview-header-${headerIndex}`;
-      headerIds.push(headerId);
+      const id = `molbio-bulk-import-preview-header-${headerIndex}`;
+      headerIds.push(id);
+      const isCustomCol = headerIndex >= baseHeadersBeforeStatus.length && headerIndex < headers.length - 1;
       headerRow.createEl("th", {
         text: h === "#" && this.worksheetRows ? "Sheet row" : h,
-        attr: { id: headerId, scope: "col" },
+        ...(isCustomCol ? { cls: "molbio-bulk-import-preview-th-custom" } : {}),
+        attr: { id, scope: "col" },
       });
     }
 
     const tbody = table.createEl("tbody");
-    if (this.previewRows.length === 0) {
+    if (previewPage.rows.length === 0) {
       // Surface the Esc/Back affordance inline in the
       // empty state so users on stage 2 with 0 rows aren't stranded.
       const emptyTr = tbody.createEl("tr");
@@ -1808,15 +2178,17 @@ export class InventoryBulkImportModal extends MolBioModal {
       });
       emptyTd.createDiv({
         cls: "molbio-bulk-import-preview-empty-line",
-        text: backlinksOnly ? "The stock notes are saved. Finish their construct links." : "No rows to preview.",
+        text: this.previewRows.length > 0
+          ? "No rows match this status filter."
+          : backlinksOnly ? "The stock notes are saved. Finish their construct links." : "No rows to preview.",
       });
-      if (!backlinksOnly) emptyTd.createDiv({
+      if (!backlinksOnly && this.previewRows.length === 0) emptyTd.createDiv({
         cls: "molbio-bulk-import-preview-empty-hint",
         text: "Press Esc or click Back to adjust your paste.",
       });
     }
 
-    this.previewRows.forEach((preview, idx) => {
+    previewPage.rows.forEach(({ preview, index: idx }) => {
       const errorSummary =
         preview.errors.length > 0
           ? ` — ${preview.errors.length} validation ${preview.errors.length === 1 ? "error" : "errors"}`
@@ -1861,9 +2233,19 @@ export class InventoryBulkImportModal extends MolBioModal {
       tr.createEl("td", { text: preview.location, attr: { headers: headerId("location") } });
       tr.createEl("td", { text: preview.amount, attr: { headers: headerId("amount") } });
       tr.createEl("td", { text: preview.expiry, cls: "molbio-bulk-import-preview-cell-token", attr: { headers: headerId("expiry") } });
+      activeCustomColumns.forEach((spec, customIndex) => {
+        const customVal = preview.customValues && Object.prototype.hasOwnProperty.call(preview.customValues, spec.propertyKey)
+          ? preview.customValues[spec.propertyKey]
+          : undefined;
+        tr.createEl("td", {
+          text: customVal !== undefined ? formatCustomPreviewValue(customVal) : "",
+          cls: "molbio-bulk-import-preview-cell-custom",
+          attr: { headers: customHeaderId(customIndex) },
+        });
+      });
       const statusTd = tr.createEl("td", {
         cls: "molbio-bulk-import-preview-cell-status",
-        attr: { headers: headerId("status") },
+        attr: { headers: statusHeaderId() },
       });
       // the new "conflict" status reuses the "⚠" glyph
       // (warns the user) but with distinct screen-reader copy so AT
@@ -1913,6 +2295,56 @@ export class InventoryBulkImportModal extends MolBioModal {
         }
       });
     });
+
+    if (previewPage.totalPages > 1) {
+      const pager = wrap.createDiv({
+        cls: "molbio-bulk-import-pagination",
+        attr: { role: "navigation", "aria-label": "Preview table pages" },
+      });
+      pager.createSpan({
+        cls: "molbio-bulk-import-pagination-summary",
+        text: `Showing ${previewPage.startIndex + 1}–${previewPage.endIndex} of ${previewPage.totalRows} rows`,
+      });
+      const pagerControls = pager.createDiv({ cls: "molbio-bulk-import-pagination-controls" });
+      const prevBtn = pagerControls.createEl("button", {
+        text: "Previous",
+        cls: "molbio-bulk-import-cancel molbio-bulk-import-pagination-btn",
+        attr: { type: "button", "data-page-action": "prev" },
+      });
+      this.setDisabledReason(prevBtn, !previewPage.hasPrevious, "Already on the first page");
+      prevBtn.addEventListener("click", () => {
+        if (!previewPage.hasPrevious) return;
+        this.previewPage = previewPage.page - 1;
+        this.renderActiveStage();
+        const nextFocus = this.stageEl?.querySelector<HTMLButtonElement>(
+          '.molbio-bulk-import-pagination-btn[data-page-action="prev"]:not(:disabled)',
+        ) ?? this.stageEl?.querySelector<HTMLButtonElement>(
+          '.molbio-bulk-import-pagination-btn[data-page-action="next"]:not(:disabled)',
+        );
+        nextFocus?.focus({ preventScroll: true });
+      });
+      pagerControls.createSpan({
+        cls: "molbio-bulk-import-pagination-page",
+        text: `Page ${previewPage.page} of ${previewPage.totalPages}`,
+      });
+      const nextBtn = pagerControls.createEl("button", {
+        text: "Next",
+        cls: "molbio-bulk-import-cancel molbio-bulk-import-pagination-btn",
+        attr: { type: "button", "data-page-action": "next" },
+      });
+      this.setDisabledReason(nextBtn, !previewPage.hasNext, "Already on the last page");
+      nextBtn.addEventListener("click", () => {
+        if (!previewPage.hasNext) return;
+        this.previewPage = previewPage.page + 1;
+        this.renderActiveStage();
+        const nextFocus = this.stageEl?.querySelector<HTMLButtonElement>(
+          '.molbio-bulk-import-pagination-btn[data-page-action="next"]:not(:disabled)',
+        ) ?? this.stageEl?.querySelector<HTMLButtonElement>(
+          '.molbio-bulk-import-pagination-btn[data-page-action="prev"]:not(:disabled)',
+        );
+        nextFocus?.focus({ preventScroll: true });
+      });
+    }
 
     // Surface the previous import failure inline (above
     // the actions row) with Show details + Retry buttons. Obsidian's Notice
@@ -2114,6 +2546,34 @@ export class InventoryBulkImportModal extends MolBioModal {
       }
     }
 
+    const activeCustomColumns = this.activeCustomColumns();
+    if (activeCustomColumns.length > 0) {
+      detailWrap.createDiv({
+        cls: "molbio-bulk-import-preview-raw-label molbio-bulk-import-preview-custom-label",
+        text: "Custom frontmatter properties:",
+      });
+      const customTable = detailWrap.createEl("table", {
+        cls: "molbio-bulk-import-preview-raw-table molbio-bulk-import-preview-custom-table",
+      });
+      const customTbody = customTable.createEl("tbody");
+      for (const spec of activeCustomColumns) {
+        const tr = customTbody.createEl("tr");
+        const keyTd = tr.createEl("td", { cls: "molbio-bulk-import-preview-raw-key" });
+        keyTd.createSpan({ text: spec.propertyKey });
+        keyTd.createSpan({
+          cls: "molbio-bulk-import-preview-custom-type",
+          text: ` (${spec.type})`,
+        });
+        const val = preview.customValues && Object.prototype.hasOwnProperty.call(preview.customValues, spec.propertyKey)
+          ? preview.customValues[spec.propertyKey]
+          : undefined;
+        tr.createEl("td", {
+          text: val !== undefined ? formatCustomPreviewValue(val) : "—",
+          cls: "molbio-bulk-import-preview-raw-value",
+        });
+      }
+    }
+
     detailWrap.createDiv({
       cls: "molbio-bulk-import-preview-raw-label",
       text: "Raw cells:",
@@ -2131,9 +2591,27 @@ export class InventoryBulkImportModal extends MolBioModal {
       });
     }
 
-    // Insert the detail row immediately after the parent row.
+    // Insert the detail row immediately after the parent row, keeping both
+    // the parent row and detail heading visible below the sticky table header.
     rowEl.after(detail);
-    detail.scrollIntoView({ block: "nearest" });
+    const scrollEl = rowEl.closest<HTMLElement>(".molbio-bulk-import-preview-scroll");
+    const thead = rowEl.closest("table")?.querySelector("thead");
+    if (scrollEl && thead && scrollEl.clientHeight > 0) {
+      const headerHeight = thead.offsetHeight || 40;
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const detailRect = detail.getBoundingClientRect();
+      const visibleTop = scrollRect.top + headerHeight + 4;
+      if (rowRect.top < visibleTop) {
+        scrollEl.scrollTop -= visibleTop - rowRect.top;
+      } else if (detailRect.bottom > scrollRect.bottom) {
+        const maxShiftDown = Math.max(0, rowRect.top - visibleTop);
+        const needed = detailRect.bottom - scrollRect.bottom + 8;
+        scrollEl.scrollTop += Math.min(needed, maxShiftDown);
+      }
+    } else {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
   }
 
   // ──────────────────────────────────────────────────────────────────────
@@ -2150,6 +2628,7 @@ export class InventoryBulkImportModal extends MolBioModal {
    */
   private openMappingOverlay(
     initialFocusKey?: keyof ImportColumnMapping,
+    openerEl?: HTMLElement | null,
   ): void {
     if (this.mappingOverlayEl) {
       this.closeMappingOverlay();
@@ -2159,10 +2638,12 @@ export class InventoryBulkImportModal extends MolBioModal {
 
     // Capture the opener so focus returns there when the overlay closes
     // (a11y best practice for non-modal-Modal stacked dialogs).
-    const active = document.activeElement;
-    if (active instanceof HTMLElement) {
-      this.mappingOverlayOpenerEl = active;
-    }
+    const active = openerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    this.mappingOverlayOpenerEl = active;
+
+    // Make the underlying wizard inert and hidden from assistive tech while the overlay is open.
+    this.rootEl.inert = true;
+    this.rootEl.setAttribute("aria-hidden", "true");
 
     const overlay = this.contentEl.createDiv({
       cls: "molbio-bulk-import-mapping-overlay",
@@ -2179,20 +2660,598 @@ export class InventoryBulkImportModal extends MolBioModal {
     });
     card.createEl("p", {
       cls: "molbio-bulk-import-mapping-desc",
-      text: "Choose an inventory field for each source column. Leave columns you do not need set to Ignore.",
+      text: "Choose an inventory field or custom frontmatter property for each source column. Leave unused columns set to Ignore.",
+    });
+
+    const headers = this.parsed.headers;
+    const sampleRows = this.parsed.rows;
+    const detectedAutomatically = detectColumnMapping(headers);
+    const effective = mergeImportColumnMapping(detectedAutomatically, this.applicableMappingOverride(headers));
+    const resolvedInitialCustom = resolveCustomImportColumns(
+      headers,
+      effective,
+      this.applicableCustomColumns(headers),
+    ).columns;
+    const session = this.captureModalSession();
+
+    // Keep all overlay edits in local draft state until the user explicitly applies them.
+    const draftSelected = new Map<string, keyof ImportColumnMapping>();
+    for (const field of MAPPABLE_FIELDS) {
+      const header = effective[field.key];
+      if (header && headers.includes(header)) draftSelected.set(header, field.key);
+    }
+    const draftCustom = new Map<string, { propertyKey: string; type: CustomImportValueType }>();
+    for (const spec of resolvedInitialCustom) {
+      if (!draftSelected.has(spec.header)) {
+        draftCustom.set(spec.header, { propertyKey: spec.propertyKey, type: spec.type });
+      }
+    }
+    let draftActivePresetId: string | null = this.activePresetId && this.savedMappings.some((item) => item.id === this.activePresetId)
+      ? this.activePresetId
+      : null;
+    let draftSelectedPresetId: string | null = draftActivePresetId;
+    let draftPresetModified = false;
+    let draftResetToAuto = false;
+    let draftUnknownKinds = this.unknownKindsAsOther;
+    let draftPresetName = "";
+    if (draftSelectedPresetId) {
+      const existingPreset = this.savedMappings.find((item) => item.id === draftSelectedPresetId);
+      if (existingPreset) draftPresetName = existingPreset.name;
+    }
+
+    const buildDraftOverrides = (): Partial<ImportColumnMapping> => {
+      const overrides: Partial<ImportColumnMapping> = {};
+      for (const option of MAPPABLE_FIELDS) overrides[option.key] = "";
+      for (const [source, target] of draftSelected) overrides[target] = source;
+      for (const option of MAPPABLE_FIELDS) {
+        if (overrides[option.key] === "" && !detectedAutomatically[option.key]) {
+          delete overrides[option.key];
+        }
+      }
+      return overrides;
+    };
+
+    const buildDraftCustomColumns = (): CustomImportColumnSpec[] => {
+      const out: CustomImportColumnSpec[] = [];
+      for (const header of headers) {
+        const entry = draftCustom.get(header);
+        if (!entry) continue;
+        out.push({
+          header,
+          propertyKey: entry.propertyKey.trim(),
+          type: entry.type,
+        });
+      }
+      return out;
+    };
+
+    const takenCustomKeysLower = (excludeHeader?: string): Set<string> => {
+      const taken = new Set<string>();
+      for (const [hdr, entry] of draftCustom) {
+        if (hdr === excludeHeader) continue;
+        const lower = entry.propertyKey.trim().toLowerCase();
+        if (lower) taken.add(lower);
+      }
+      return taken;
+    };
+
+    let applyBtn: HTMLButtonElement | null = null;
+    let savePresetBtn: HTMLButtonElement | null = null;
+    let presetStatusEl: HTMLDivElement | null = null;
+    let presetSelectEl: HTMLSelectElement | null = null;
+    let matchBadgeEl: HTMLSpanElement | null = null;
+    let toolsStatusEl: HTMLDivElement | null = null;
+    let presetBusy = false;
+
+    const showToolsStatus = (message: string): void => {
+      if (!toolsStatusEl) return;
+      toolsStatusEl.setText(message);
+      toolsStatusEl.toggleClass("is-hidden", !message);
+    };
+
+    const updateSaveButtonLabel = (): void => {
+      if (!savePresetBtn) return;
+      const selectedPreset = draftSelectedPresetId
+        ? this.savedMappings.find((item) => item.id === draftSelectedPresetId) ?? null
+        : null;
+      const matchesSelected = Boolean(
+        selectedPreset && draftPresetName.trim().toLowerCase() === selectedPreset.name.toLowerCase(),
+      );
+      savePresetBtn.setText(matchesSelected ? "Update mapping" : "Save mapping");
+    };
+
+    const updatePresetSelectionIndicator = (): void => {
+      const selectedPreset = draftSelectedPresetId
+        ? this.savedMappings.find((item) => item.id === draftSelectedPresetId) ?? null
+        : null;
+      if (presetSelectEl) {
+        for (const opt of Array.from(presetSelectEl.options)) {
+          if (!opt.value) continue;
+          const preset = this.savedMappings.find((item) => item.id === opt.value);
+          if (!preset) continue;
+          opt.textContent = draftPresetModified && selectedPreset?.id === preset.id
+            ? `${preset.name} (Modified)`
+            : preset.name;
+        }
+      }
+      if (matchBadgeEl) {
+        if (!selectedPreset) {
+          matchBadgeEl.setText("");
+          matchBadgeEl.addClass("is-hidden");
+          matchBadgeEl.removeClass("is-modified");
+        } else if (draftPresetModified) {
+          matchBadgeEl.setText("Modified");
+          matchBadgeEl.removeClass("is-hidden");
+          matchBadgeEl.addClass("is-modified");
+        } else {
+          const applied = applySavedImportMapping(selectedPreset, headers);
+          const totalCols = applied.matchedHeaders.length + applied.unmatchedHeaders.length;
+          matchBadgeEl.setText(`${applied.matchedHeaders.length}/${totalCols} columns`);
+          matchBadgeEl.removeClass("is-hidden");
+          matchBadgeEl.removeClass("is-modified");
+        }
+      }
+      updateSaveButtonLabel();
+    };
+
+    const markDraftPresetModified = (): void => {
+      draftActivePresetId = null;
+      if (draftSelectedPresetId) {
+        draftPresetModified = true;
+        updatePresetSelectionIndicator();
+      }
+    };
+
+    interface CustomRowWidgets {
+      wrap: HTMLDivElement;
+      keyInput: HTMLInputElement | null;
+      typeSelect: HTMLSelectElement | null;
+      samplesEl: HTMLDivElement | null;
+      errorEl: HTMLDivElement | null;
+    }
+    const selects = new Map<string, HTMLSelectElement>();
+    const customWidgets = new Map<string, CustomRowWidgets>();
+
+    const updateSamplesForRow = (header: string): void => {
+      const widgets = customWidgets.get(header);
+      const entry = draftCustom.get(header);
+      if (!widgets?.samplesEl || !entry) return;
+      const samples: string[] = [];
+      for (const row of sampleRows) {
+        const cell = pickCell(row, header);
+        if (!cell) continue;
+        samples.push(cell);
+        if (samples.length >= 3) break;
+      }
+      widgets.samplesEl.empty();
+      if (samples.length === 0) {
+        widgets.samplesEl.createSpan({
+          cls: "molbio-bulk-import-custom-sample-empty",
+          text: "Samples: (all blank in loaded rows)",
+        });
+        return;
+      }
+      widgets.samplesEl.createSpan({
+        cls: "molbio-bulk-import-custom-sample-label",
+        text: "Samples: ",
+      });
+      samples.forEach((rawValue, idx) => {
+        const check = parseCustomImportCell(rawValue, {
+          header,
+          propertyKey: entry.propertyKey.trim() || "property",
+          type: entry.type,
+        }, idx + 2);
+        widgets.samplesEl?.createSpan({
+          cls: `molbio-bulk-import-custom-sample-val${check.ok ? "" : " is-invalid"}`,
+          text: check.ok && check.value !== undefined ? formatCustomPreviewValue(check.value) : `${rawValue} (invalid ${entry.type})`,
+        });
+      });
+    };
+
+    const validateAllCustomRows = (): { ok: boolean; firstError: string } => {
+      const counts = new Map<string, number>();
+      for (const entry of draftCustom.values()) {
+        const lower = entry.propertyKey.trim().toLowerCase();
+        if (lower) counts.set(lower, (counts.get(lower) ?? 0) + 1);
+      }
+      const overCap = draftCustom.size > MAX_CUSTOM_COLUMNS_PER_IMPORT;
+      let firstError = overCap
+        ? `At most ${MAX_CUSTOM_COLUMNS_PER_IMPORT} custom columns can be mapped per import.`
+        : "";
+      for (const [header, widgets] of customWidgets) {
+        const entry = draftCustom.get(header);
+        if (!entry || !widgets.errorEl || !widgets.keyInput) continue;
+        const keyRaw = entry.propertyKey.trim();
+        let rowError = "";
+        const check = validateInventoryCustomPropertyKey(keyRaw);
+        if (!check.ok) {
+          rowError = check.reason;
+        } else if ((counts.get(keyRaw.toLowerCase()) ?? 0) > 1) {
+          rowError = `Duplicate custom property key "${keyRaw}". Choose a unique key.`;
+        } else if (overCap) {
+          rowError = `Too many custom columns (limit ${MAX_CUSTOM_COLUMNS_PER_IMPORT}).`;
+        }
+        widgets.keyInput.toggleClass("is-invalid", Boolean(rowError));
+        widgets.errorEl.setText(rowError);
+        widgets.errorEl.toggleClass("is-hidden", !rowError);
+        if (rowError && !firstError) firstError = rowError;
+      }
+      const hasError = Boolean(firstError);
+      this.setDisabledReason(applyBtn, hasError, firstError || "");
+      if (!presetBusy) {
+        this.setDisabledReason(savePresetBtn, hasError, firstError || "");
+      }
+      return { ok: !hasError, firstError };
+    };
+
+    const syncRowCustomEditor = (header: string): void => {
+      const widgets = customWidgets.get(header);
+      if (!widgets) return;
+      const entry = draftCustom.get(header);
+      widgets.wrap.empty();
+      widgets.keyInput = null;
+      widgets.typeSelect = null;
+      widgets.samplesEl = null;
+      widgets.errorEl = null;
+      if (!entry) {
+        widgets.wrap.addClass("is-hidden");
+        return;
+      }
+      widgets.wrap.removeClass("is-hidden");
+      const controls = widgets.wrap.createDiv({ cls: "molbio-bulk-import-custom-controls" });
+      const keyInput = controls.createEl("input", {
+        type: "text",
+        cls: "molbio-bulk-import-custom-key",
+        attr: {
+          maxlength: "64",
+          placeholder: "property-key",
+          "aria-label": `Custom property key for ${header}`,
+        },
+      });
+      keyInput.value = entry.propertyKey;
+      const typeSelect = controls.createEl("select", {
+        cls: "molbio-bulk-import-custom-type",
+        attr: { "aria-label": `Value type for ${header}` },
+      });
+      for (const opt of CUSTOM_VALUE_TYPE_OPTIONS) {
+        typeSelect.createEl("option", { text: opt.label, attr: { value: opt.value } });
+      }
+      typeSelect.value = entry.type;
+      const samplesEl = widgets.wrap.createDiv({ cls: "molbio-bulk-import-custom-samples" });
+      const errorEl = widgets.wrap.createDiv({
+        cls: "molbio-bulk-import-custom-error is-hidden",
+        attr: { role: "alert" },
+      });
+      widgets.keyInput = keyInput;
+      widgets.typeSelect = typeSelect;
+      widgets.samplesEl = samplesEl;
+      widgets.errorEl = errorEl;
+
+      keyInput.addEventListener("input", () => {
+        const current = draftCustom.get(header);
+        if (!current) return;
+        current.propertyKey = keyInput.value;
+        draftResetToAuto = false;
+        markDraftPresetModified();
+        validateAllCustomRows();
+      });
+      typeSelect.addEventListener("change", () => {
+        const current = draftCustom.get(header);
+        if (!current) return;
+        current.type = typeSelect.value as CustomImportValueType;
+        draftResetToAuto = false;
+        markDraftPresetModified();
+        updateSamplesForRow(header);
+        validateAllCustomRows();
+      });
+      updateSamplesForRow(header);
+    };
+
+    const syncAllRowControls = (): void => {
+      for (const header of headers) {
+        const select = selects.get(header);
+        if (!select) continue;
+        if (draftSelected.has(header)) {
+          select.value = draftSelected.get(header) ?? "";
+        } else if (draftCustom.has(header)) {
+          select.value = CUSTOM_MAPPING_SENTINEL;
+        } else {
+          select.value = "";
+        }
+        syncRowCustomEditor(header);
+      }
+      validateAllCustomRows();
+    };
+
+    // Saved mappings bar (rendered only when a plugin settings store is available).
+    const presetsBar = this.plugin
+      ? card.createDiv({ cls: "molbio-bulk-import-presets-bar" })
+      : null;
+
+    const showPresetStatus = (message: string, isError = false): void => {
+      if (!presetStatusEl) return;
+      presetStatusEl.setText(message);
+      presetStatusEl.toggleClass("is-error", isError);
+      presetStatusEl.toggleClass("is-hidden", !message);
+    };
+
+    const renderPresetsBar = (): void => {
+      if (!presetsBar || !this.plugin) return;
+      presetsBar.empty();
+      savePresetBtn = null;
+      presetStatusEl = null;
+      presetSelectEl = null;
+      matchBadgeEl = null;
+
+      if (this.savedMappings.length > 0) {
+        const selectRow = presetsBar.createDiv({ cls: "molbio-bulk-import-presets-row" });
+        const presetSelect = selectRow.createEl("select", {
+          cls: "molbio-bulk-import-preset-select",
+          attr: { "aria-label": "Saved column mappings" },
+        });
+        presetSelectEl = presetSelect;
+        presetSelect.createEl("option", { text: "Saved mappings…", attr: { value: "" } });
+        for (const preset of this.savedMappings) {
+          presetSelect.createEl("option", { text: preset.name, attr: { value: preset.id } });
+        }
+        const selectedPreset = draftSelectedPresetId
+          ? this.savedMappings.find((item) => item.id === draftSelectedPresetId) ?? null
+          : null;
+        if (!selectedPreset) {
+          draftSelectedPresetId = null;
+          draftActivePresetId = null;
+          draftPresetModified = false;
+        }
+        presetSelect.value = selectedPreset ? selectedPreset.id : "";
+
+        const matchBadge = selectRow.createSpan({
+          cls: `molbio-bulk-import-preset-badge${selectedPreset ? "" : " is-hidden"}`,
+        });
+        matchBadgeEl = matchBadge;
+
+        const deleteBtn = selectRow.createEl("button", {
+          text: "Delete",
+          cls: "molbio-bulk-import-cancel molbio-bulk-import-preset-delete",
+          attr: { type: "button", "aria-label": "Delete selected saved mapping" },
+        });
+        this.setDisabledReason(deleteBtn, !selectedPreset, "Select a saved mapping to delete");
+
+        presetSelect.addEventListener("change", () => {
+          const picked = this.savedMappings.find((item) => item.id === presetSelect.value) ?? null;
+          draftActivePresetId = picked ? picked.id : null;
+          draftSelectedPresetId = picked ? picked.id : null;
+          draftPresetModified = false;
+          draftResetToAuto = false;
+          this.setDisabledReason(deleteBtn, !picked, "Select a saved mapping to delete");
+          if (!picked) {
+            updatePresetSelectionIndicator();
+            return;
+          }
+          draftPresetName = picked.name;
+          const nameInputEl = presetsBar.querySelector<HTMLInputElement>(".molbio-bulk-import-preset-name");
+          if (nameInputEl) nameInputEl.value = picked.name;
+          const applied = applySavedImportMapping(picked, headers);
+          const merged = mergeImportColumnMapping(detectedAutomatically, applied.mappingOverride);
+          draftSelected.clear();
+          for (const field of MAPPABLE_FIELDS) {
+            const header = merged[field.key];
+            if (header && headers.includes(header)) draftSelected.set(header, field.key);
+          }
+          draftCustom.clear();
+          for (const spec of applied.customColumns) {
+            if (!draftSelected.has(spec.header) && headers.includes(spec.header)) {
+              draftCustom.set(spec.header, {
+                propertyKey: spec.propertyKey,
+                type: spec.type ?? "text",
+              });
+            }
+          }
+          if (typeof picked.unknownKindsAsOther === "boolean") {
+            draftUnknownKinds = picked.unknownKindsAsOther;
+          }
+          syncAllRowControls();
+          updatePresetSelectionIndicator();
+          showPresetStatus("");
+          showToolsStatus("");
+        });
+
+        deleteBtn.addEventListener("click", () => {
+          const targetId = presetSelect.value;
+          if (!targetId || !this.plugin || presetBusy) return;
+          const nextSaved = this.savedMappings.filter((item) => item.id !== targetId);
+          presetBusy = true;
+          this.setDisabledReason(deleteBtn, true, "Deleting saved mapping…");
+          void this.persistSavedMappings(nextSaved).then(
+            () => {
+              presetBusy = false;
+              if (draftActivePresetId === targetId) draftActivePresetId = null;
+              if (draftSelectedPresetId === targetId) {
+                draftSelectedPresetId = null;
+                draftPresetModified = false;
+              }
+              if (this.activePresetId === targetId) this.activePresetId = null;
+              if (this.mappingOverlayEl && this.isModalSessionCurrent(session)) {
+                renderPresetsBar();
+                showPresetStatus("Deleted saved mapping.");
+                validateAllCustomRows();
+              }
+            },
+            (err) => {
+              presetBusy = false;
+              if (this.mappingOverlayEl && this.isModalSessionCurrent(session)) {
+                renderPresetsBar();
+                showPresetStatus(
+                  `Could not delete saved mapping: ${err instanceof Error ? err.message : String(err)}`,
+                  true,
+                );
+                validateAllCustomRows();
+              }
+              notify.error("Delete saved import mapping", err);
+            },
+          );
+        });
+      }
+
+      const saveRow = presetsBar.createDiv({ cls: "molbio-bulk-import-presets-save-row" });
+      const nameInput = saveRow.createEl("input", {
+        type: "text",
+        cls: "molbio-bulk-import-preset-name",
+        attr: {
+          maxlength: String(MAX_IMPORT_MAPPING_NAME_LENGTH),
+          placeholder: "Save mapping as…",
+          "aria-label": "Mapping name",
+        },
+      });
+      nameInput.value = draftPresetName;
+      nameInput.addEventListener("input", () => {
+        draftPresetName = nameInput.value;
+        updateSaveButtonLabel();
+      });
+      savePresetBtn = saveRow.createEl("button", {
+        text: "Save mapping",
+        cls: "molbio-bulk-import-cancel molbio-bulk-import-preset-save",
+        attr: { type: "button" },
+      });
+      presetStatusEl = presetsBar.createDiv({
+        cls: "molbio-bulk-import-preset-status is-hidden",
+        attr: { role: "alert" },
+      });
+      updatePresetSelectionIndicator();
+
+      savePresetBtn.addEventListener("click", () => {
+        if (!this.plugin || presetBusy) return;
+        const validation = validateAllCustomRows();
+        if (!validation.ok) {
+          showPresetStatus(validation.firstError, true);
+          return;
+        }
+        const trimmedName = nameInput.value.trim().slice(0, MAX_IMPORT_MAPPING_NAME_LENGTH);
+        if (!trimmedName) {
+          showPresetStatus("Enter a name before saving this column mapping.", true);
+          nameInput.focus();
+          return;
+        }
+        const existingIndex = this.savedMappings.findIndex(
+          (item) => item.name.toLowerCase() === trimmedName.toLowerCase(),
+        );
+        const existing = existingIndex >= 0 ? this.savedMappings[existingIndex] : null;
+        if (existing && existing.id !== draftSelectedPresetId) {
+          showPresetStatus(
+            `A saved mapping named "${existing.name}" already exists. Choose a different name, or select "${existing.name}" first to update it.`,
+            true,
+          );
+          nameInput.focus();
+          return;
+        }
+        if (existingIndex < 0 && this.savedMappings.length >= MAX_SAVED_IMPORT_MAPPINGS) {
+          showPresetStatus(`You can save at most ${MAX_SAVED_IMPORT_MAPPINGS} mappings. Delete one first.`, true);
+          return;
+        }
+        const nowMs = Date.now();
+        const customCols = buildDraftCustomColumns();
+        const nextRecord: SavedInventoryImportMapping = {
+          id: existing?.id ?? createInventoryOperationId("import-mapping"),
+          name: trimmedName,
+          mapping: buildDraftOverrides(),
+          ...(customCols.length > 0 ? { customColumns: customCols } : {}),
+          unknownKindsAsOther: draftUnknownKinds,
+          version: 1,
+          createdAt: existing?.createdAt ?? nowMs,
+          updatedAt: nowMs,
+        };
+        const updatedList = existingIndex >= 0
+          ? this.savedMappings.map((item, i) => (i === existingIndex ? nextRecord : item))
+          : [...this.savedMappings, nextRecord];
+        const sanitized = sanitizeSavedInventoryImportMappings(updatedList);
+        presetBusy = true;
+        this.setDisabledReason(savePresetBtn, true, "Saving mapping…");
+        void this.persistSavedMappings(sanitized).then(
+          () => {
+            presetBusy = false;
+            draftActivePresetId = nextRecord.id;
+            draftSelectedPresetId = nextRecord.id;
+            draftPresetModified = false;
+            draftPresetName = nextRecord.name;
+            if (this.mappingOverlayEl && this.isModalSessionCurrent(session)) {
+              renderPresetsBar();
+              showPresetStatus(existing ? `Updated "${nextRecord.name}".` : `Saved "${nextRecord.name}".`);
+              validateAllCustomRows();
+            }
+            this.announce(existing ? `Updated column mapping ${nextRecord.name}.` : `Saved column mapping ${nextRecord.name}.`);
+          },
+          (err) => {
+            presetBusy = false;
+            if (this.mappingOverlayEl && this.isModalSessionCurrent(session)) {
+              renderPresetsBar();
+              showPresetStatus(
+                `Could not save mapping: ${err instanceof Error ? err.message : String(err)}`,
+                true,
+              );
+              validateAllCustomRows();
+            }
+            notify.error("Save import mapping", err);
+          },
+        );
+      });
+    };
+
+    renderPresetsBar();
+    this.onSavedMappingsChanged = () => {
+      if (!this.mappingOverlayEl || presetBusy) return;
+      renderPresetsBar();
+      validateAllCustomRows();
+    };
+
+    const vaultKeys = this.discoverVaultCustomPropertyKeys();
+
+    const toolsRow = card.createDiv({ cls: "molbio-bulk-import-mapping-tools" });
+    const mapUnmappedBtn = toolsRow.createEl("button", {
+      text: "Map unmapped as custom",
+      cls: "molbio-bulk-import-cancel molbio-bulk-import-map-unmapped",
+      attr: { type: "button" },
+    });
+    toolsStatusEl = card.createDiv({
+      cls: "molbio-bulk-import-mapping-tools-status is-hidden",
+      attr: { role: "status", "aria-live": "polite" },
+    });
+    mapUnmappedBtn.addEventListener("click", () => {
+      const taken = takenCustomKeysLower();
+      let added = 0;
+      let skippedByCap = 0;
+      for (const header of headers) {
+        if (!header.trim() || isPrivacyImportHeader(header)) continue;
+        if (draftSelected.has(header) || draftCustom.has(header)) continue;
+        if (draftCustom.size >= MAX_CUSTOM_COLUMNS_PER_IMPORT) {
+          skippedByCap += 1;
+          continue;
+        }
+        const suggested = suggestCustomPropertyKeyPreferringVault(header, vaultKeys, taken);
+        taken.add(suggested.toLowerCase());
+        draftCustom.set(header, { propertyKey: suggested, type: "text" });
+        const sel = selects.get(header);
+        if (sel) sel.value = CUSTOM_MAPPING_SENTINEL;
+        syncRowCustomEditor(header);
+        added += 1;
+      }
+      if (added > 0) {
+        draftResetToAuto = false;
+        markDraftPresetModified();
+        validateAllCustomRows();
+      }
+      if (skippedByCap > 0) {
+        const notice = added > 0
+          ? `Mapped ${added} ${added === 1 ? "column" : "columns"} as custom; ${skippedByCap} ${skippedByCap === 1 ? "column remains" : "columns remain"} ignored due to the ${MAX_CUSTOM_COLUMNS_PER_IMPORT}-column limit.`
+          : `All ${MAX_CUSTOM_COLUMNS_PER_IMPORT} custom column slots are in use; ${skippedByCap} unmapped ${skippedByCap === 1 ? "column remains" : "columns remain"} ignored.`;
+        showToolsStatus(notice);
+        this.announce(notice);
+      } else if (added > 0) {
+        const notice = `Mapped ${added} unmapped ${added === 1 ? "column" : "columns"} as custom properties.`;
+        showToolsStatus(notice);
+        this.announce(notice);
+      }
     });
 
     const grid = card.createDiv({ cls: "molbio-bulk-import-mapping-grid" });
-
-    const headers = this.parsed.headers;
-    const detectedAutomatically = detectColumnMapping(headers);
-    const effective = mergeImportColumnMapping(detectedAutomatically, this.applicableMappingOverride(headers));
-    const selected = new Map<string, keyof ImportColumnMapping>();
-    for (const field of MAPPABLE_FIELDS) {
-      const header = effective[field.key];
-      if (header && headers.includes(header)) selected.set(header, field.key);
-    }
-    const selects = new Map<string, HTMLSelectElement>();
 
     for (const [index, header] of headers.entries()) {
       const row = grid.createDiv({ cls: "molbio-bulk-import-mapping-row" });
@@ -2216,24 +3275,71 @@ export class InventoryBulkImportModal extends MolBioModal {
           attr: { value: field.key },
         });
       }
-      select.value = selected.get(header) ?? "";
+      select.createEl("option", {
+        text: "Custom property…",
+        attr: { value: CUSTOM_MAPPING_SENTINEL },
+      });
+      if (vaultKeys.length > 0) {
+        const group = select.createEl("optgroup", { attr: { label: "Existing custom properties" } });
+        for (const existingKey of vaultKeys) {
+          group.createEl("option", {
+            text: existingKey,
+            attr: { value: `${CUSTOM_EXISTING_PREFIX}${existingKey}` },
+          });
+        }
+      }
+      const customWrap = row.createDiv({ cls: "molbio-bulk-import-custom-wrap is-hidden" });
+      customWidgets.set(header, {
+        wrap: customWrap,
+        keyInput: null,
+        typeSelect: null,
+        samplesEl: null,
+        errorEl: null,
+      });
+
+      if (draftSelected.has(header)) {
+        select.value = draftSelected.get(header) ?? "";
+      } else if (draftCustom.has(header)) {
+        select.value = CUSTOM_MAPPING_SENTINEL;
+        syncRowCustomEditor(header);
+      } else {
+        select.value = "";
+      }
       selects.set(header, select);
+
       select.addEventListener("change", () => {
-        const field = select.value as keyof ImportColumnMapping | "";
-        selected.delete(header);
+        const rawValue = select.value;
+        draftResetToAuto = false;
+        markDraftPresetModified();
+        if (rawValue === CUSTOM_MAPPING_SENTINEL || rawValue.startsWith(CUSTOM_EXISTING_PREFIX)) {
+          draftSelected.delete(header);
+          const chosenExisting = rawValue.startsWith(CUSTOM_EXISTING_PREFIX)
+            ? rawValue.slice(CUSTOM_EXISTING_PREFIX.length)
+            : null;
+          const prev = draftCustom.get(header);
+          const propertyKey = chosenExisting
+            ?? prev?.propertyKey
+            ?? suggestCustomPropertyKeyPreferringVault(header, vaultKeys, takenCustomKeysLower(header));
+          draftCustom.set(header, { propertyKey, type: prev?.type ?? "text" });
+          select.value = CUSTOM_MAPPING_SENTINEL;
+          syncRowCustomEditor(header);
+          validateAllCustomRows();
+          return;
+        }
+        const field = rawValue as keyof ImportColumnMapping | "";
+        draftSelected.delete(header);
+        draftCustom.delete(header);
+        syncRowCustomEditor(header);
         if (field) {
-          for (const [otherHeader, otherField] of selected) {
+          for (const [otherHeader, otherField] of draftSelected) {
             if (otherField !== field) continue;
-            selected.delete(otherHeader);
+            draftSelected.delete(otherHeader);
             const otherSelect = selects.get(otherHeader);
             if (otherSelect) otherSelect.value = "";
           }
-          selected.set(header, field);
+          draftSelected.set(header, field);
         }
-        const overrides: Partial<ImportColumnMapping> = {};
-        for (const option of MAPPABLE_FIELDS) overrides[option.key] = "";
-        for (const [source, target] of selected) overrides[target] = source;
-        this.mappingOverride = overrides;
+        validateAllCustomRows();
       });
     }
 
@@ -2243,23 +3349,54 @@ export class InventoryBulkImportModal extends MolBioModal {
       cls: "molbio-bulk-import-cancel",
       attr: { type: "button" },
     });
-    const session = this.captureModalSession();
-    resetBtn.addEventListener("click", viewAction("Reset column mapping", async () => {
-      this.mappingOverride = {};
-      this.closeMappingOverlay();
-      // Re-validate using auto-detected only.
-      this.parsePasteText();
-      if (await this.buildPreviewRows() && this.isModalSessionCurrent(session) && this.stage === 2) this.renderActiveStage();
-    }));
+    resetBtn.addEventListener("click", () => {
+      draftSelected.clear();
+      for (const field of MAPPABLE_FIELDS) {
+        const header = detectedAutomatically[field.key];
+        if (header && headers.includes(header)) draftSelected.set(header, field.key);
+      }
+      draftCustom.clear();
+      draftActivePresetId = null;
+      draftSelectedPresetId = null;
+      draftPresetModified = false;
+      draftResetToAuto = true;
+      syncAllRowControls();
+      renderPresetsBar();
+      showToolsStatus("Reset draft to auto-detected columns. Click Apply mapping to update the preview.");
+      this.announce("Reset column mapping draft to auto-detected columns.");
+    });
 
-    createActionButton(actions, {
+    const cancelOverlayBtn = actions.createEl("button", {
+      text: "Cancel",
+      cls: "molbio-bulk-import-cancel",
+      attr: { type: "button" },
+    });
+    cancelOverlayBtn.addEventListener("click", () => this.closeMappingOverlay());
+
+    applyBtn = createActionButton(actions, {
       text: "Apply mapping",
       cta: true,
       onClick: viewAction("Apply column mapping", async () => {
+        const validation = validateAllCustomRows();
+        if (!validation.ok) return;
+        if (draftResetToAuto) {
+          this.mappingOverride = {};
+          this.mappingOverrideHeaders = null;
+        } else {
+          this.mappingOverride = buildDraftOverrides();
+          this.mappingOverrideHeaders = [...headers];
+        }
+        this.customColumns = buildDraftCustomColumns();
+        this.activePresetId = draftActivePresetId;
+        this.unknownKindsAsOther = draftUnknownKinds;
+        this.saveImportDraft();
         this.closeMappingOverlay();
         // Re-merge: detected ∪ override.
         if (this.parsed) {
-          this.mapping = mergeImportColumnMapping(detectColumnMapping(this.parsed.headers), this.mappingOverride);
+          this.mapping = mergeImportColumnMapping(
+            detectColumnMapping(this.parsed.headers),
+            this.applicableMappingOverride(this.parsed.headers),
+          );
         }
         if (!await this.buildPreviewRows() || !this.isModalSessionCurrent(session) || this.stage !== 2) return;
         this.renderActiveStage();
@@ -2268,40 +3405,60 @@ export class InventoryBulkImportModal extends MolBioModal {
       }),
     });
 
-    // Click outside the card closes the overlay.
+    validateAllCustomRows();
+
+    // Click outside the card closes the overlay without committing draft edits.
     overlay.addEventListener("click", (ev) => {
       if (ev.target === overlay) this.closeMappingOverlay();
     });
-    // Esc closes the overlay (registered locally so it doesn't leave the
-    // wizard scope). Stored on the instance so closeMappingOverlay can
-    // tear it down cleanly even when the user clicks Apply / Reset.
+    // Esc closes the overlay, Tab / Shift+Tab wrap bidirectionally inside it,
+    // and Mod+Enter is blocked from triggering the underlying wizard stage.
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopImmediatePropagation();
         this.closeMappingOverlay();
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      if (ev.key === "Tab" && this.mappingOverlayEl) {
+        const focusables = getOverlayFocusables(this.mappingOverlayEl);
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (ev.shiftKey) {
+          if (!activeEl || activeEl === first || !this.mappingOverlayEl.contains(activeEl)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            last.focus();
+          }
+        } else if (!activeEl || activeEl === last || !this.mappingOverlayEl.contains(activeEl)) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          first.focus();
+        }
       }
     };
     this.mappingOverlayKeyHandler = onKey;
     window.addEventListener("keydown", onKey, true);
 
-    // Focusin guard. When focus drifts to anything
-    // outside the overlay card (e.g. user tabs past the last button
-    // and would otherwise land in the parent wizard) bounce it back to
-    // the first focusable in the card. Capture phase so we beat the
-    // browser's default focus dispatch.
+    // Focusin guard. When focus drifts to anything outside the overlay card
+    // bounce it back to the first enabled focusable inside the card.
     const focusGuard = (ev: FocusEvent) => {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (!target) return;
       if (!this.mappingOverlayEl) return;
       if (this.mappingOverlayEl.contains(target)) return;
-      // Focus left the overlay — pull it back. Prefer the previously
-      // focused select if available, else the first focusable in the
-      // card.
-      const focusables = this.mappingOverlayEl.querySelectorAll<HTMLElement>(
-        "select, button, [tabindex]:not([tabindex='-1'])",
-      );
-      const first = focusables.item(0) ?? this.mappingOverlayEl;
+      const focusables = getOverlayFocusables(this.mappingOverlayEl);
+      const first = focusables[0] ?? this.mappingOverlayEl;
       ev.stopPropagation();
       try { first.focus(); } catch { /* no-op */ }
     };
@@ -2311,16 +3468,16 @@ export class InventoryBulkImportModal extends MolBioModal {
     // Initial focus: caller can request a specific field (e.g. "name"
     // when arriving from the no-name-column banner).
     // When that target isn't mapped yet, prefer the first unmapped column's
-    // select, then fall back to the first select overall.
+    // select, then fall back to the first column select overall.
     let initialFocusEl: HTMLSelectElement | null = null;
     if (initialFocusKey) {
-      const source = [...selected].find(([, field]) => field === initialFocusKey)?.[0];
+      const source = [...draftSelected].find(([, field]) => field === initialFocusKey)?.[0];
       initialFocusEl = source
         ? selects.get(source) ?? null
         : Array.from(selects.values()).find((select) => !select.value) ?? null;
     }
     if (!initialFocusEl) {
-      initialFocusEl = card.querySelector<HTMLSelectElement>("select");
+      initialFocusEl = selects.get(headers[0]) ?? card.querySelector<HTMLSelectElement>(".molbio-bulk-import-mapping-select");
     }
     initialFocusEl?.focus();
   }
@@ -2336,17 +3493,25 @@ export class InventoryBulkImportModal extends MolBioModal {
       document.removeEventListener("focusin", this.mappingOverlayFocusGuard, true);
       this.mappingOverlayFocusGuard = null;
     }
+    this.onSavedMappingsChanged = null;
     const overlay = this.mappingOverlayEl;
     this.mappingOverlayEl = null;
     overlay?.remove();
+    if (this.rootEl) {
+      this.rootEl.inert = false;
+      this.rootEl.removeAttribute("aria-hidden");
+    }
     const opener = this.mappingOverlayOpenerEl;
     this.mappingOverlayOpenerEl = null;
     if (!restoreFocus) return;
     // Restore focus to the trigger element — without this, screen
     // reader users land at the top of the modal after dismissing.
-    if (opener && document.contains(opener)) {
+    const target = opener && opener.isConnected && document.contains(opener)
+      ? opener
+      : this.rootEl?.querySelector<HTMLElement>(".molbio-bulk-import-mapping-link") ?? null;
+    if (target) {
       try {
-        opener.focus();
+        target.focus();
       } catch {
         /* no-op */
       }
@@ -2358,6 +3523,7 @@ export class InventoryBulkImportModal extends MolBioModal {
   // ──────────────────────────────────────────────────────────────────────
 
   private async runImport(): Promise<void> {
+    if (this.mappingOverlayEl) return;
     const modalSession = this.captureModalSession();
     if (!this.isModalSessionCurrent(modalSession)) return;
     if (!this.parsed) return;
@@ -2442,32 +3608,52 @@ export class InventoryBulkImportModal extends MolBioModal {
       });
     }
 
+    let flushRunProgress: (() => void) | null = null;
     try {
       const importNow = this.csvLoadedAt ?? Date.now();
-      const importBatchId = this.importBatchId || createInventoryOperationId("inventory-import");
-      const approvedMapping = { ...this.mappingOverride };
+      if (!this.importBatchId) this.importBatchId = createInventoryOperationId("inventory-import");
+      const importBatchId = this.importBatchId;
+      const approvedMapping = this.applicableMappingOverride(this.parsed.headers);
+      const approvedCustomColumns = this.applicableCustomColumns(this.parsed.headers);
       const reviewedPlan = this.reviewedImport;
       if (!reviewedPlan) throw new Error("Preview the CSV again before importing.");
-      this.importRowIds = { ...this.importRowIds, ...Object.fromEntries(reviewedPlan.rows.map(entry => [entry.rowNumber, entry.id])) };
-      this.saveImportDraft(approved.text, true, approvedMapping, importBatchId, importNow);
+      for (const entry of reviewedPlan.rows) {
+        this.importRowIds[entry.rowNumber] = entry.id;
+      }
+      this.saveImportDraft(approved.text, true, approvedMapping, importBatchId, importNow, undefined, approvedCustomColumns);
       const runRowIds = { ...this.importRowIds };
       const completedBeforeRun = new Set(this.committedImportRows);
       const runCommittedRows = new Set(completedBeforeRun);
       const runCommittedRowPaths = { ...this.committedImportRowPaths };
       const runCompletedBacklinkRows = new Set(this.completedImportBacklinkRows);
-      const saveRunProgress = (): void => this.saveImportDraft(
-        approved.text,
-        true,
-        approvedMapping,
-        importBatchId,
-        importNow,
-        {
-          rowIds: runRowIds,
-          committedRows: [...runCommittedRows],
-          committedRowPaths: runCommittedRowPaths,
-          completedBacklinkRows: [...runCompletedBacklinkRows],
-        },
-      );
+      let lastProgressSaveAt = 0;
+      let progressDirty = false;
+      const saveRunProgress = (force = false): void => {
+        const nowMs = Date.now();
+        if (!force && nowMs - lastProgressSaveAt < DRAFT_CHECKPOINT_INTERVAL_MS) {
+          progressDirty = true;
+          return;
+        }
+        progressDirty = false;
+        lastProgressSaveAt = nowMs;
+        this.saveImportDraft(
+          approved.text,
+          true,
+          approvedMapping,
+          importBatchId,
+          importNow,
+          {
+            rowIds: runRowIds,
+            committedRows: [...runCommittedRows],
+            committedRowPaths: runCommittedRowPaths,
+            completedBacklinkRows: [...runCompletedBacklinkRows],
+          },
+          approvedCustomColumns,
+        );
+      };
+      flushRunProgress = () => {
+        if (progressDirty) saveRunProgress(true);
+      };
       // Thread the CSV-load timestamp + default
       // skip-on-conflict policy through to the engine so any file the
       // user hand-edited between CSV load and Import is skipped with a
@@ -2477,6 +3663,7 @@ export class InventoryBulkImportModal extends MolBioModal {
         reviewedPlan,
         worksheetErrors: this.source.errors,
         mapping: approvedMapping,
+        ...(approvedCustomColumns.length > 0 ? { customColumns: approvedCustomColumns } : {}),
         dryRun: false,
         signal,
         now: importNow,
@@ -2494,15 +3681,17 @@ export class InventoryBulkImportModal extends MolBioModal {
           runCommittedRows.add(entry.rowNumber);
           runCommittedRowPaths[entry.rowNumber] = entry.path;
           if (isCurrentRun()) {
-            this.importRowIds = { ...runRowIds };
-            this.committedImportRows = new Set(runCommittedRows);
-            this.committedImportRowPaths = { ...runCommittedRowPaths };
+            this.importRowIds[entry.rowNumber] = entry.id;
+            this.committedImportRows.add(entry.rowNumber);
+            this.committedImportRowPaths[entry.rowNumber] = entry.path;
           }
           saveRunProgress();
         },
         onBacklinkRowsCommitted: (rows) => {
           for (const rowNumber of rows) runCompletedBacklinkRows.add(rowNumber);
-          if (isCurrentRun()) this.completedImportBacklinkRows = new Set(runCompletedBacklinkRows);
+          if (isCurrentRun()) {
+            for (const rowNumber of rows) this.completedImportBacklinkRows.add(rowNumber);
+          }
           saveRunProgress();
         },
         csvLoadedAt: this.csvLoadedAt ?? undefined,
@@ -2515,6 +3704,13 @@ export class InventoryBulkImportModal extends MolBioModal {
       if (!isCurrentRun()) return;
       report.total = rowsRemaining.length;
       this.lastReport = report;
+      this.stage3VisibleLimits = {
+        created: STAGE3_PAGE_SIZE,
+        conflicts: STAGE3_PAGE_SIZE,
+        skipped: STAGE3_PAGE_SIZE,
+        errors: STAGE3_PAGE_SIZE,
+        warnings: STAGE3_PAGE_SIZE,
+      };
       this.goToStage(3);
     } catch (err) {
       if (!isCurrentRun()) return;
@@ -2538,6 +3734,7 @@ export class InventoryBulkImportModal extends MolBioModal {
       // actions row without forcing the user to click anywhere first.
       this.renderActiveStage();
     } finally {
+      flushRunProgress?.();
       cancelBtn?.remove();
       if (submittedStage) submittedStage.inert = false;
       loader.hide();
@@ -2653,7 +3850,8 @@ export class InventoryBulkImportModal extends MolBioModal {
       const list = section.createEl("ul", {
         cls: "molbio-bulk-import-result-list",
       });
-      for (const created of report.created) {
+      const visibleCreated = report.created.slice(0, this.stage3VisibleLimits.created);
+      for (const created of visibleCreated) {
         const isUndone = this.undonePaths.has(created.path);
         const li = list.createEl("li", {
           cls: isUndone
@@ -2692,6 +3890,7 @@ export class InventoryBulkImportModal extends MolBioModal {
           });
         }
       }
+      this.appendStage3ShowMore(section, report.created.length, "created");
     }
 
     // Conflicts list (file edited since CSV load). Surfaces
@@ -2723,7 +3922,7 @@ export class InventoryBulkImportModal extends MolBioModal {
       const list = details.createEl("ul", {
         cls: "molbio-bulk-import-result-list",
       });
-      for (const conflict of report.conflicts) {
+      for (const conflict of report.conflicts.slice(0, this.stage3VisibleLimits.conflicts)) {
         const li = list.createEl("li");
         li.createSpan({
           cls: "molbio-bulk-import-result-row-num",
@@ -2740,6 +3939,7 @@ export class InventoryBulkImportModal extends MolBioModal {
             : "overwritten (you confirmed the overwrite)"),
         });
       }
+      this.appendStage3ShowMore(details, report.conflicts.length, "conflicts");
     }
 
     // Skipped list (collapsed by default)
@@ -2760,7 +3960,7 @@ export class InventoryBulkImportModal extends MolBioModal {
       const list = details.createEl("ul", {
         cls: "molbio-bulk-import-result-list",
       });
-      for (const skip of visibleSkipped) {
+      for (const skip of visibleSkipped.slice(0, this.stage3VisibleLimits.skipped)) {
         const li = list.createEl("li");
         li.createSpan({
           cls: "molbio-bulk-import-result-row-num",
@@ -2771,6 +3971,7 @@ export class InventoryBulkImportModal extends MolBioModal {
           text: skip.reason,
         });
       }
+      this.appendStage3ShowMore(details, visibleSkipped.length, "skipped");
     }
 
     // Open refusals so every row reason is visible.
@@ -2789,7 +3990,7 @@ export class InventoryBulkImportModal extends MolBioModal {
         cls: "molbio-bulk-import-result-list",
       });
       details.open = true;
-      for (const err of report.errors) {
+      for (const err of report.errors.slice(0, this.stage3VisibleLimits.errors)) {
         const li = list.createEl("li");
         li.createSpan({
           cls: "molbio-bulk-import-result-row-num",
@@ -2800,6 +4001,7 @@ export class InventoryBulkImportModal extends MolBioModal {
           text: importIssueText(err.field, err.message),
         });
       }
+      this.appendStage3ShowMore(details, report.errors.length, "errors");
     }
 
 
@@ -2813,9 +4015,10 @@ export class InventoryBulkImportModal extends MolBioModal {
       });
       warnSummary.setText("Parser warnings (" + report.warnings.length + ")");
       const warnList = warnDetails.createEl("ul", { cls: "molbio-bulk-import-result-list" });
-      for (const w of report.warnings) {
+      for (const w of report.warnings.slice(0, this.stage3VisibleLimits.warnings)) {
         warnList.createEl("li", { text: this.describeSourceWarning(w), cls: "molbio-bulk-import-result-warn-msg" });
       }
+      this.appendStage3ShowMore(warnDetails, report.warnings.length, "warnings");
     }
 
     // Footer / actions
@@ -3046,6 +4249,16 @@ export class InventoryBulkImportModal extends MolBioModal {
             await this.app.fileManager.trashFile(file);
             if (!isCurrentRun()) return;
             this.undonePaths.add(created.path);
+            this.committedImportRows.delete(created.rowNumber);
+            delete this.committedImportRowPaths[created.rowNumber];
+            this.completedImportBacklinkRows.delete(created.rowNumber);
+            for (const [rowKey, committedPath] of Object.entries(this.committedImportRowPaths)) {
+              if (committedPath !== created.path) continue;
+              const rowNum = Number(rowKey);
+              this.committedImportRows.delete(rowNum);
+              delete this.committedImportRowPaths[rowNum];
+              this.completedImportBacklinkRows.delete(rowNum);
+            }
             undone += 1;
           } else {
             // Skip entries that were deleted, moved or removed from the index.
@@ -3069,6 +4282,9 @@ export class InventoryBulkImportModal extends MolBioModal {
 
       this.undoneCount = undone;
       this.undoState = "done";
+      if (undone > 0) {
+        this.clearBatchDraft();
+      }
 
       // Announce completion in the persistent live region so screen
       // readers can pick it up even after the Notice disappears.
@@ -3112,6 +4328,33 @@ export class InventoryBulkImportModal extends MolBioModal {
     }
   }
 
+  private appendStage3ShowMore(
+    container: HTMLElement,
+    totalCount: number,
+    bucket: keyof InventoryBulkImportModal["stage3VisibleLimits"],
+  ): void {
+    const shown = this.stage3VisibleLimits[bucket];
+    if (totalCount <= shown) return;
+    const remaining = totalCount - shown;
+    const footer = container.createDiv({ cls: "molbio-bulk-import-result-more-row" });
+    footer.createSpan({
+      cls: "molbio-bulk-import-result-more-count",
+      text: `Showing ${shown} of ${totalCount}`,
+    });
+    const moreBtn = footer.createEl("button", {
+      text: `Show ${STAGE3_PAGE_SIZE} more`,
+      cls: "molbio-bulk-import-cancel molbio-bulk-import-result-more",
+      attr: {
+        type: "button",
+        "aria-label": `Show next ${Math.min(STAGE3_PAGE_SIZE, remaining)} of ${remaining} remaining items`,
+      },
+    });
+    moreBtn.addEventListener("click", () => {
+      this.stage3VisibleLimits[bucket] += STAGE3_PAGE_SIZE;
+      this.renderActiveStage();
+    });
+  }
+
   private openCreatedNote(path: string): void {
     const session = this.captureModalSession();
     if (!this.isModalSessionCurrent(session)) return;
@@ -3134,20 +4377,70 @@ export class InventoryBulkImportModal extends MolBioModal {
   // Persistence
   // ──────────────────────────────────────────────────────────────────────
 
+  private async persistSavedMappings(nextMappings: SavedInventoryImportMapping[]): Promise<void> {
+    if (!this.plugin) return;
+    const sanitized = sanitizeSavedInventoryImportMappings(nextMappings);
+    if (typeof this.plugin.updateSettingsCollections === "function") {
+      await this.plugin.updateSettingsCollections({ savedInventoryImportMappings: sanitized });
+      this.savedMappings = sanitizeSavedInventoryImportMappings(
+        this.plugin.settings.savedInventoryImportMappings ?? sanitized,
+      );
+    } else {
+      const prevSaved = [...this.savedMappings];
+      const prevSettings = Array.isArray(this.plugin.settings.savedInventoryImportMappings)
+        ? [...this.plugin.settings.savedInventoryImportMappings]
+        : [];
+      this.plugin.settings.savedInventoryImportMappings = sanitized;
+      try {
+        await this.plugin.saveSettings();
+      } catch (err) {
+        this.savedMappings = prevSaved;
+        this.plugin.settings.savedInventoryImportMappings = prevSettings;
+        throw err;
+      }
+      this.savedMappings = sanitized;
+    }
+    (this.app.workspace as unknown as { trigger?: (name: string, ...data: unknown[]) => void } | undefined)
+      ?.trigger?.("molbio:inventory-views-changed");
+  }
+
   private restoreFromSettings(): void {
     if (!this.plugin) return;
+    this.savedMappings = sanitizeSavedInventoryImportMappings(
+      this.plugin.settings.savedInventoryImportMappings,
+    );
     const state = this.plugin.settings.inventoryBulkImportState;
     if (!state || state.version !== 1) return;
     if (state.mapping && typeof state.mapping === "object") {
-      this.mappingOverride = { ...state.mapping };
+      const restoredMapping: Partial<ImportColumnMapping> = { ...state.mapping };
+      if (Array.isArray(state.mappingHeaders)) {
+        this.mappingOverrideHeaders = state.mappingHeaders.filter((h): h is string => typeof h === "string");
+      } else {
+        this.mappingOverrideHeaders = null;
+        const emptyKeys = (Object.entries(restoredMapping) as Array<[keyof ImportColumnMapping, string | undefined]>)
+          .filter(([, value]) => value === "")
+          .map(([key]) => key);
+        if (emptyKeys.length >= 10) {
+          for (const key of emptyKeys) delete restoredMapping[key];
+        }
+      }
+      this.mappingOverride = restoredMapping;
     }
+    this.customColumns = sanitizeCustomColumnList(state.customColumns);
+    this.activePresetId = typeof state.activePresetId === "string" && state.activePresetId.trim()
+      ? state.activePresetId
+      : null;
   }
 
   private async persistToSettings(): Promise<void> {
     if (!this.plugin) return;
     try {
+      const cleanCustom = sanitizeCustomColumnList(this.customColumns);
       this.plugin.settings.inventoryBulkImportState = {
         mapping: { ...this.mappingOverride },
+        ...(this.mappingOverrideHeaders ? { mappingHeaders: [...this.mappingOverrideHeaders] } : {}),
+        ...(cleanCustom.length > 0 ? { customColumns: cleanCustom } : {}),
+        ...(this.activePresetId ? { activePresetId: this.activePresetId } : {}),
         version: 1,
         savedAt: Date.now(),
       };
@@ -3182,6 +4475,40 @@ function restoredImportBatchId(text: string, savedAt: number): string {
 // ────────────────────────────────────────────────────────────────────────────
 // Helpers (file-local)
 // ────────────────────────────────────────────────────────────────────────────
+
+function getOverlayFocusables(overlay: HTMLElement): HTMLElement[] {
+  const candidates = overlay.querySelectorAll<HTMLElement>(
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  );
+  return Array.from(candidates).filter(
+    (el) => !el.closest(".is-hidden, [hidden], [inert]") && !(el as HTMLButtonElement).disabled,
+  );
+}
+
+function normalizeCustomPropertyKeyForMatch(key: string): string {
+  return key.trim().toLowerCase().replace(/[_-]+/g, "-");
+}
+
+function suggestCustomPropertyKeyPreferringVault(
+  header: string,
+  vaultKeys: readonly string[],
+  takenLower: ReadonlySet<string>,
+): string {
+  const suggested = suggestInventoryCustomPropertyKey(header);
+  const normalizedSuggested = normalizeCustomPropertyKeyForMatch(suggested);
+  const rawTrimmedLower = header.trim().toLowerCase();
+  const exactMatch = vaultKeys.find(
+    (key) => key.toLowerCase() === rawTrimmedLower && !takenLower.has(key.toLowerCase()),
+  );
+  if (exactMatch) return exactMatch;
+  const normalizedMatch = vaultKeys.find(
+    (key) =>
+      normalizeCustomPropertyKeyForMatch(key) === normalizedSuggested
+      && !takenLower.has(key.toLowerCase()),
+  );
+  if (normalizedMatch) return normalizedMatch;
+  return suggestInventoryCustomPropertyKey(header, takenLower);
+}
 
 /** A resolved row shows the plasmid note it links to; an unresolved row
  *  shows its reference and why it will not import. */
@@ -3225,11 +4552,45 @@ function renderPreviewPlasmidCell(tr: HTMLElement, plasmid: PreviewPlasmid | und
 
 function pickCell(row: ImportRow, header: string | undefined): string {
   if (!header) return "";
+  if (!Object.prototype.hasOwnProperty.call(row.raw, header)) return "";
   const v = row.raw[header];
   return typeof v === "string" ? v.trim() : "";
 }
 
+function sanitizeCustomColumnList(raw: unknown): CustomImportColumnSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomImportColumnSpec[] = [];
+  const seenHeaders = new Set<string>();
+  const seenKeysLower = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= MAX_CUSTOM_COLUMNS_PER_IMPORT) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const spec = item as Record<string, unknown>;
+    const header = typeof spec.header === "string" ? spec.header : "";
+    if (!header.trim() || seenHeaders.has(header)) continue;
+    const keyCheck = validateInventoryCustomPropertyKey(spec.propertyKey);
+    if (!keyCheck.ok) continue;
+    const lowerKey = keyCheck.key.toLowerCase();
+    if (seenKeysLower.has(lowerKey)) continue;
+    const type = typeof spec.type === "string"
+      && CUSTOM_VALUE_TYPE_OPTIONS.some((opt) => opt.value === spec.type)
+      ? (spec.type as CustomImportValueType)
+      : undefined;
+    seenHeaders.add(header);
+    seenKeysLower.add(lowerKey);
+    out.push({ header, propertyKey: keyCheck.key, ...(type ? { type } : {}) });
+  }
+  return out;
+}
+
+function formatCustomPreviewValue(value: InventoryCustomPropertyValue): string {
+  if (Array.isArray(value)) return value.join(", ");
+  if (typeof value === "boolean") return value ? "true" : "false";
+  return String(value);
+}
+
 function inventoryClearFieldLabel(field: string): string {
+  if (field.startsWith("prop:")) return `custom property "${field.slice(5)}"`;
   const labels: Record<string, string> = {
     amount: "amount", concentration: "concentration", sequence: "sequence", expiry: "expiry",
     notes: "notes", vendor: "vendor", catalog: "catalog", lot: "lot", barcode: "barcode",

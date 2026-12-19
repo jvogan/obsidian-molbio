@@ -15,8 +15,14 @@ export const SAMPLE_DIGEST_GEL_FILENAME = "07 - Sample Digest Gel.png";
 export const SAMPLE_MSA_FILENAME = "08 - Origin of Replication MSA.md";
 export const SAMPLE_CLONING_FILENAME = "09 - Sample Cloning Overview.canvas";
 export const SAMPLE_INVENTORY_FILENAME = "10 - Sample Inventory.md";
+export const SAMPLE_ASSEMBLED_FILENAME = "11 - pET28a-EGFP.md";
+export const SAMPLE_FP_MSA_FILENAME = "12 - Fluorescent Protein MSA.md";
+export const SAMPLE_SANGER_MSA_FILENAME = "13 - pUC19 MCS Sanger Review.md";
+export const SAMPLE_PROTOCOL_FILENAME = "14 - Gibson Assembly Protocol.md";
+export const SAMPLE_ARTICLE_FILENAME = "15 - Gibson 2009 Assembly Paper.md";
+export const SAMPLE_PLATE_CSV_FILENAME = "16 - Sample Colony Screen Plate.csv";
 
-/** Numbered examples, including the Canvas but excluding the report's image. */
+/** Numbered examples, including the Canvas and Plate CSV but excluding binary report/trace assets. */
 export const SAMPLE_EXAMPLE_FILENAMES = [
   SAMPLE_PROJECT_FILENAME,
   SAMPLE_PET28A_FILENAME,
@@ -29,6 +35,12 @@ export const SAMPLE_EXAMPLE_FILENAMES = [
   SAMPLE_MSA_FILENAME,
   SAMPLE_CLONING_FILENAME,
   SAMPLE_INVENTORY_FILENAME,
+  SAMPLE_ASSEMBLED_FILENAME,
+  SAMPLE_FP_MSA_FILENAME,
+  SAMPLE_SANGER_MSA_FILENAME,
+  SAMPLE_PROTOCOL_FILENAME,
+  SAMPLE_ARTICLE_FILENAME,
+  SAMPLE_PLATE_CSV_FILENAME,
 ] as const;
 
 export interface SampleEntryInput {
@@ -138,6 +150,14 @@ export function buildSampleMsaNote(input: SampleMsaInput): string {
     "",
     "```molbio-msa",
     "title: pMB1 origin in pUC19, pBR322 and pET-28a(+)",
+    "alphabet: \"dna\"",
+    "newick: \"((pBR322:0.0000,'pET-28a(+)':0.0000):0.0008,pUC19:0.0008):0.0000;\"",
+    "treeMetadata:",
+    "  kind: \"guide\"",
+    "  method: \"UPGMA\"",
+    "  source: \"guide\"",
+    "  distanceMetric: \"pairwise-overlap-identity\"",
+    "  warnings: []",
     "alignedFasta: |",
     fasta,
     "```",

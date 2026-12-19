@@ -1176,11 +1176,11 @@ function buildSvgElement(opts: LinearMapRenderOptions, portable = false): SVGSVG
     }
     const shortened = displayName !== site.primerName;
     const labelWidth = primerNameWidth(displayName);
-    const label = named.right + PRIMER_LABEL_PAD + labelWidth <= width - 2
-      ? { x: named.right + PRIMER_LABEL_PAD, anchor: "start" as const,
-        left: named.right + PRIMER_LABEL_PAD, right: named.right + PRIMER_LABEL_PAD + labelWidth }
-      : { x: named.left - PRIMER_LABEL_PAD, anchor: "end" as const,
-        left: named.left - PRIMER_LABEL_PAD - labelWidth, right: named.left - PRIMER_LABEL_PAD };
+    const after = named.right + PRIMER_LABEL_PAD;
+    const before = named.left - PRIMER_LABEL_PAD;
+    const label = after + labelWidth <= width - 2
+      ? { x: after, anchor: "start" as const, left: after, right: after + labelWidth }
+      : { x: before, anchor: "end" as const, left: before - labelWidth, right: before };
     const boxes = parts.map((part) => part === named
       ? { left: Math.min(part.left, label.left), right: Math.max(part.right, label.right) }
       : { left: part.left, right: part.right });

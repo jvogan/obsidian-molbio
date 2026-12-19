@@ -11,7 +11,6 @@ molbio-source-note: "[[MolBio Samples/04 - GFP Coding Fragment.md]]"
 source_note: "[[MolBio Samples/04 - GFP Coding Fragment.md]]"
 molbio-parent-notes:
   - "[[MolBio Samples/04 - GFP Coding Fragment.md]]"
-molbio-length: 239
 source_feature_id: "mbf_sample_gfp_cds"
 source_feature_name: "EGFP CDS"
 source_range: "13..732"
@@ -21,6 +20,7 @@ molbio_id: "mbp_sample_gfp_protein"
 tags:
   - protein
   - molbio
+length: 239
 ---
 
 # EGFP protein sample
@@ -76,3 +76,18 @@ GACCACTACCAGCAGAACACCCCCATCGGCGACGGCCCCGTGCTGCTGCCCGACAACCAC
 TACCTGAGCACCCAGTCCGCCCTGAGCAAAGACCCCAACGAGAAGCGCGATCACATGGTC
 CTGCTGGAGTTCGTGACCGCCGCCGGGATCACTCTCGGCATGGACGAGCTGTACAAGTAA
 ```
+
+<!-- molbio:cloning-provenance:start -->
+%%
+## Cloning provenance
+
+```molbio-cloning
+{
+  "version": 1,
+  "metadata": {
+    "molbio-length": 239
+  }
+}
+```
+%%
+<!-- molbio:cloning-provenance:end -->

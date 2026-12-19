@@ -1,3 +1,4 @@
+import { hasInlinePrivateTagInMarkdown } from "../addons/gbrain/src/notebook-privacy.mjs";
 import { TeamInventoryAccessError, isTeamInventoryProtectedWrite, assertTeamInventoryWriteAllowed } from "./team-inventory-access";
 import { readExternalAlignerPreferences, writeExternalAlignerPreferences } from "./device-preferences";
 import { captureStandaloneExportPrivacy } from "./standalone-export-privacy";
@@ -55,6 +56,8 @@ import { createHash } from "crypto";
 import { TFile, parseYaml, type App, type EventRef } from "obsidian";
 import { dropPinsForRewrite, followPinsThroughEdits, followPinsThroughFeatureBlock } from "./view/translation-pin-sync";
 import type { PinDelta } from "./plasmid/translation-pins";
+import type { SavedInventoryView } from "./inventory-views";
+import type { SavedInventoryImportMapping } from "./notebook-inventory-import";
 import { DuplicateFeatureIdError } from "./plasmid/identity";
 import { isDefaultScopePath, vaultExportRoots } from "./vault-scope";
 import type { VaultScopeHost } from "./vault-scope";
@@ -189,7 +192,7 @@ import { listCodonUsageTables } from "./plasmid/codon-usage-tables";
 import { OperationSourceError } from "./operation-source-error";
 import { assertNotAgentLedgerPath, OperationRefusalError } from "./operation-refusal";
 import { InventoryStockConflictError, InventoryStockOwnershipError } from "./inventory-stock-constraints";
-import { InventoryWriteReadbackError } from "./notebook-inventory";
+import { INVENTORY_JOURNAL_FOLDER, INVENTORY_OPERATIONS_FOLDER, InventoryWriteReadbackError } from "./notebook-inventory";
 import { progressiveAlign, resolveMsaConfiguration, type MsaInput, runExternalAligner, type ExternalAlignerOptions, assertMsaSequenceBudgets, msaExportRows, buildMsaResultFromAligned, extractMsaRegion, type MsaResult } from "./plasmid/msa";
 import { prepareMsaInputs, applyMsaInputAdjustments, msaRowsWithReferenceFirst, type MsaSequenceInput } from "./plasmid/msa-input-preparation";
 import { msaNoReferenceOrder, msaBridgeRows, msaRowsFromRunOrder, type MsaComparison } from "./view/msa-result-overview";
@@ -369,10 +372,21 @@ type BridgeResponseMutationContext = {
     interrupted?: boolean;
   };
   targets?: Array<{ path: string; revision?: string }>;
+  targetByPath?: Map<string, { path: string; revision?: string }>;
   plannedTargets?: Array<{ path: string; revision?: string }>;
+  plannedTargetIndexes?: Map<string, number>;
+  parentPaths?: Set<string>;
+  textChangePaths?: Set<string>;
+  bulkPreviewFingerprint?: VaultRevision;
+  bulkCompactChanges?: boolean;
+  lastBulkLedgerCheckpointCount?: number;
   operation?: string;
   prepareText?: (path: string, source: string, next: string) => Promise<void>;
 };
+
+const AGENT_LEDGER_BULK_SUMMARY_THRESHOLD = 10;
+const AGENT_LEDGER_BULK_CHECKPOINT_INTERVAL = 500;
+const AGENT_LEDGER_BULK_SETTLE_TARGET_CAP = 500;
 
 const responseMutationContexts = new WeakMap<ServerResponse, BridgeResponseMutationContext>();
 
@@ -404,11 +418,14 @@ function markResponseMutationCommitted(
   mutation.didMutate = true;
   if (!path) return;
   mutation.targets ??= [];
-  const existing = mutation.targets.find((target) => target.path === path);
+  mutation.targetByPath ??= new Map(mutation.targets.map((target) => [target.path, target]));
+  const existing = mutation.targetByPath.get(path);
   if (existing) {
     if (revision) existing.revision = revision;
   } else {
-    mutation.targets.push({ path, ...(revision ? { revision } : {}) });
+    const entry = { path, ...(revision ? { revision } : {}) };
+    mutation.targetByPath.set(path, entry);
+    mutation.targets.push(entry);
   }
 }
 
@@ -471,6 +488,8 @@ type BridgeSettingsCollections = {
   savedEnzymeSets?: SavedRestrictionEnzymeSet[];
   customRestrictionEnzymes?: CustomRestrictionEnzymeDefinition[];
   moduleConfigs?: LocalModuleConfig[];
+  savedInventoryViews?: SavedInventoryView[];
+  savedInventoryImportMappings?: SavedInventoryImportMapping[];
 };
 
 type BridgeSettingsPlugin = {
@@ -1169,6 +1188,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 /** Private by its front matter or stored note metadata, as Share reads them; unreadable front matter counts as private. */
 function sourceIsPrivate(source: string): boolean {
+  if (hasInlinePrivateTagInMarkdown(source)) return true;
   const metadata = parseSourceFrontmatter(source);
   if (metadata.present && !metadata.frontmatter) return true;
   return isResearchFrontmatterPrivate(readCloningNoteMetadata(source, metadata.frontmatter));
@@ -1586,11 +1606,35 @@ function operationQueryInput(url: URL): Record<string, string | string[]> {
 // ────────────────────────────────────────────────────────────────────────────
 
 const DEFAULT_BRIDGE_BODY_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_INVENTORY_BULK_IMPORT_HTTP_BODY_BYTES = 18 * 1024 * 1024;
 const DEFAULT_BRIDGE_BODY_TIMEOUT_MS = 15_000;
 // Base64 expands by 4/3. Leave a small fixed allowance for the JSON wrapper so
 // POST /sanger/parse can actually carry a binary at the advertised AB1 cap.
 const SANGER_PARSE_BODY_MAX_BYTES =
   4 * Math.ceil(MAX_BRIDGE_SANGER_AB1_BYTES / 3) + 1_024;
+
+function maxBridgeBodyBytesForOperation(opName: string | undefined): number {
+  if (opName === "inventory_bulk_import" || opName === "inventory_bulk_import_dry_run") {
+    return MAX_INVENTORY_BULK_IMPORT_HTTP_BODY_BYTES;
+  }
+  return DEFAULT_BRIDGE_BODY_MAX_BYTES;
+}
+
+function maxBridgeBodyBytesForPath(path: string): number {
+  if (path === "/sanger/import") return SANGER_PARSE_BODY_MAX_BYTES + 8192;
+  if (path === "/sanger/parse") return SANGER_PARSE_BODY_MAX_BYTES;
+  if (path.startsWith("/operations/")) {
+    const rawOp = path.slice("/operations/".length);
+    if (!rawOp.includes("/")) {
+      try {
+        return maxBridgeBodyBytesForOperation(decodeURIComponent(rawOp));
+      } catch {
+        return DEFAULT_BRIDGE_BODY_MAX_BYTES;
+      }
+    }
+  }
+  return DEFAULT_BRIDGE_BODY_MAX_BYTES;
+}
 
 /** Read the full request body into a string under an explicit byte budget. */
 async function readBody(
@@ -2052,22 +2096,77 @@ export class HttpBridge {
 
   /** Persist the validated plan before crossing any route's write boundary. */
   private async prepareAgentWrite(res: ServerResponse | undefined, targets: Array<{ path: string; revision?: string }>, changes?: unknown): Promise<void> {
+    const mutation = res && responseMutationContexts.get(res);
     const root = getLocalModuleVaultRoot(this.app.vault.adapter);
-    for (const target of [...targets, { path: AGENT_LEDGER_PATH }, { path: agentLedgerMonthPath() }]) {
-      if (root && !isVaultProgramPath(target.path, root, true)) {
-        throw new OperationRefusalError(422, "UNSAFE_OUTPUT_PATH", `Output path "${target.path}" is not a safe vault-relative path: it or a folder in it links outside the vault.`);
+    if (root) {
+      for (const target of targets) {
+        if (!isVaultProgramPath(target.path, root, true)) {
+          throw new OperationRefusalError(422, "UNSAFE_OUTPUT_PATH", `Output path "${target.path}" is not a safe vault-relative path: it or a folder in it links outside the vault.`);
+        }
+      }
+      for (const ledgerPath of [AGENT_LEDGER_PATH, agentLedgerMonthPath()]) {
+        if (!isVaultProgramPath(ledgerPath, root, true)) {
+          throw new OperationRefusalError(422, "UNSAFE_OUTPUT_PATH", `Output path "${ledgerPath}" is not a safe vault-relative path: it or a folder in it links outside the vault.`);
+        }
       }
     }
-    const mutation = res && responseMutationContexts.get(res);
     if (!mutation) return;
     if (changes !== undefined) mutation.changes = changes;
     const expected = this.expectedRevisionForResponse(res);
-    if (!mutation.parents?.length && expected && targets.length === 1) mutation.parents = [{ path: targets[0].path, revision: expected }];
+    if (!mutation.parents?.length && expected && targets.length === 1) {
+      mutation.parents = [{ path: targets[0].path, revision: expected }];
+      (mutation.parentPaths ??= new Set()).add(targets[0].path);
+    }
     mutation.plannedTargets ??= [];
+    mutation.plannedTargetIndexes ??= new Map(mutation.plannedTargets.map((item, idx) => [item.path, idx]));
     for (const target of targets) {
-      const previous = mutation.plannedTargets.findIndex((item) => item.path === target.path);
-      if (previous < 0) mutation.plannedTargets.push(target);
-      else mutation.plannedTargets[previous] = target;
+      const previous = mutation.plannedTargetIndexes.get(target.path);
+      if (previous === undefined) {
+        mutation.plannedTargetIndexes.set(target.path, mutation.plannedTargets.length);
+        mutation.plannedTargets.push(target);
+      } else {
+        mutation.plannedTargets[previous] = target;
+      }
+    }
+    const isBulkBatch = mutation.operation === "inventory_bulk_import"
+      && mutation.plannedTargets.length > AGENT_LEDGER_BULK_SUMMARY_THRESHOLD;
+    if (isBulkBatch && mutation.pending) {
+      const latestTarget = targets[targets.length - 1] ?? mutation.plannedTargets[mutation.plannedTargets.length - 1];
+      const firstTarget = mutation.plannedTargets[0];
+      const shouldCheckpoint = mutation.lastBulkLedgerCheckpointCount === undefined
+        || mutation.plannedTargets.length - mutation.lastBulkLedgerCheckpointCount >= AGENT_LEDGER_BULK_CHECKPOINT_INTERVAL;
+      if (!shouldCheckpoint) return;
+      mutation.lastBulkLedgerCheckpointCount = mutation.plannedTargets.length;
+      const summaryTargets = firstTarget && latestTarget && firstTarget.path !== latestTarget.path
+        ? [firstTarget, latestTarget]
+        : (latestTarget ? [latestTarget] : []);
+      const compactChanges = {
+        batchSummary: {
+          compact: true,
+          plannedCount: mutation.plannedTargets.length,
+          plannedRevision: computeVaultRevision(JSON.stringify(mutation.plannedTargets)),
+          ...(mutation.bulkPreviewFingerprint ? { previewFingerprint: mutation.bulkPreviewFingerprint } : {}),
+          ...(firstTarget ? { firstPath: firstTarget.path } : {}),
+          ...(latestTarget ? { lastPath: latestTarget.path, ...(latestTarget.revision ? { lastRevision: latestTarget.revision } : {}) } : {}),
+        },
+      };
+      mutation.bulkCompactChanges = true;
+      mutation.changes = compactChanges;
+      const compactInput = {
+        actor: bridgeActorForResponse(res),
+        operation: mutation.operation!,
+        summary: mutation.summary ?? `${mutation.method} ${decodeURIComponent(mutation.path)}`,
+        parents: [],
+        targets: summaryTargets,
+        changes: compactChanges,
+      };
+      try {
+        await updatePendingAgentWrite(this.app, mutation.pending, compactInput);
+      } catch (error) {
+        notify.warn("Agent write was not started because its pending ledger record could not be saved. Check vault permissions and disk space.");
+        throw new BridgeHttpError(503, "AGENT_LEDGER_UNAVAILABLE", `The agent write was not started because its pending ledger record could not be saved: ${error instanceof Error ? error.message : "check vault permissions and disk space"}`);
+      }
+      return;
     }
     const input = { actor: bridgeActorForResponse(res), operation: mutation.operation!,
       summary: mutation.summary ?? `${mutation.method} ${decodeURIComponent(mutation.path)}`,
@@ -2087,23 +2186,52 @@ export class HttpBridge {
     if (!mutation) return;
     if (!mutation.summary && /^\/plasmids\/[^/]+\/features(?:\/|$)/.test(mutation.path))
       mutation.summary = `${mutation.method} feature in ${path}`;
-    if (source !== undefined && !mutation.plannedTargets?.some((target) => target.path === path)
-      && !mutation.parents?.some((parent) => parent.path === path)) (mutation.parents ??= []).push({ path, revision: computeVaultRevision(source) });
+    const plannedIndexes = mutation.plannedTargetIndexes;
+    const parentPaths = mutation.parentPaths ??= new Set((mutation.parents ?? []).map((parent) => parent.path));
+    if (source !== undefined && !plannedIndexes?.has(path) && !parentPaths.has(path)) {
+      parentPaths.add(path);
+      (mutation.parents ??= []).push({ path, revision: computeVaultRevision(source) });
+    }
+    const previous = mutation.changes as Record<string, unknown> | undefined;
+    const generic = !previous || Object.keys(previous).every((key) => ["textChanges", "mutations", "batchSummary"].includes(key));
+    const nextRevision = computeVaultRevision(next);
+    const nextPlannedCount = (mutation.plannedTargets?.length ?? 0) + (plannedIndexes?.has(path) ? 0 : 1);
+    if (generic && mutation.operation === "inventory_bulk_import" && (mutation.bulkCompactChanges || nextPlannedCount > AGENT_LEDGER_BULK_SUMMARY_THRESHOLD)) {
+      mutation.bulkCompactChanges = true;
+      await this.prepareAgentWrite(res, [{ path, revision: nextRevision }], {
+        batchSummary: {
+          compact: true,
+          plannedCount: nextPlannedCount,
+          firstPath: mutation.plannedTargets?.[0]?.path ?? path,
+          lastPath: path,
+          lastRevision: nextRevision,
+        },
+      });
+      return;
+    }
     let start = 0, end = source?.length ?? 0, nextEnd = next.length;
     if (source !== undefined) {
       while (start < end && start < nextEnd && source[start] === next[start]) start++;
       while (end > start && nextEnd > start && source[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
     }
     const redact = (text: string) => ({ length: text.length, sha256: computeVaultRevision(text) });
-    const privateText = sourceIsPrivate(source ?? next) || sourceIsPrivate(next);
+    // Recovery journals may contain full pre-edit notes, including private fields.
+    const privateText = path.startsWith(`${INVENTORY_JOURNAL_FOLDER}/`) || path.startsWith(`${INVENTORY_OPERATIONS_FOLDER}/`)
+      || (source !== undefined && sourceIsPrivate(source)) || sourceIsPrivate(next);
     const change = { path, offset: start, ...(privateText ? { private: true, removed: redact(source?.slice(start, end) ?? ""), inserted: redact(next.slice(start, nextEnd)) }
       : { removed: source?.slice(start, end) ?? "", inserted: next.slice(start, nextEnd) }) };
     // Route-specific biological changes are more useful than a Markdown splice.
-    const previous = mutation.changes as Record<string, unknown> | undefined;
-    const generic = !previous || Object.keys(previous).every((key) => ["textChanges", "mutations"].includes(key));
     const textChanges = (previous?.textChanges ?? []) as Array<{ path: string }>;
-    await this.prepareAgentWrite(res, [{ path, revision: computeVaultRevision(next) }], generic
-      ? { ...previous, textChanges: textChanges.some((item) => item.path === path) ? textChanges : [...textChanges, change] } : previous);
+    const textChangePaths = mutation.textChangePaths ??= new Set(textChanges.map((item) => item.path));
+    let nextChanges = previous;
+    if (generic) {
+      if (!textChangePaths.has(path)) {
+        textChangePaths.add(path);
+        textChanges.push(change);
+      }
+      nextChanges = { ...previous, textChanges };
+    }
+    await this.prepareAgentWrite(res, [{ path, revision: nextRevision }], nextChanges);
   }
 
   private reserveAgentUndo(res: ServerResponse, file: TFile): Promise<void> | undefined {
@@ -2255,7 +2383,9 @@ export class HttpBridge {
         await plugin.updateSettingsCollections(changes);
       } catch (error) {
         if ((error as { code?: string } | null)?.code !== "REVISION_CONFLICT") throw error;
-        if (response && !changes.moduleConfigs) this.assertRestrictionSettingsRevision(this.expectedRevisionForResponse(response));
+        if (response && (changes.savedEnzymeSets !== undefined || changes.customRestrictionEnzymes !== undefined)) {
+          this.assertRestrictionSettingsRevision(this.expectedRevisionForResponse(response));
+        }
         throw new BridgeHttpError(409, "REVISION_CONFLICT", "Settings changed while the request was pending. Read the current settings and retry.");
       }
       return;
@@ -2854,7 +2984,7 @@ export class HttpBridge {
 
     let body = "";
     if (method === "POST" || method === "PUT") {
-      body = await readBody(req);
+      body = await readBody(req, maxBridgeBodyBytesForPath(url.pathname));
       // The write-intent gate may already have cached this exact body.
       cachePreReadRequestBody(req, body);
     }
@@ -3206,7 +3336,7 @@ export class HttpBridge {
         return;
       }
       try {
-        const body = await readBody(req, path === "/sanger/import" ? SANGER_PARSE_BODY_MAX_BYTES + 8192 : DEFAULT_BRIDGE_BODY_MAX_BYTES);
+        const body = await readBody(req, maxBridgeBodyBytesForPath(path));
         cachePreReadRequestBody(req, body);
         try {
           operationInputForGate = JSON.parse(body);
@@ -3304,10 +3434,41 @@ export class HttpBridge {
         };
         // The pending plan precedes the write; settlement retains the exact committed revisions.
         try {
+          const dedupedParents: Array<{ path: string; revision: string }> = [];
+          const seenParentPaths = new Set<string>();
+          for (const parent of mutation.parents ?? []) {
+            if (seenParentPaths.has(parent.path)) continue;
+            seenParentPaths.add(parent.path);
+            dedupedParents.push(parent);
+          }
+          const settledTargets = mutation.bulkCompactChanges && targets.length > AGENT_LEDGER_BULK_SETTLE_TARGET_CAP
+            ? [...targets.slice(0, 50), ...targets.slice(-50)]
+            : targets;
+          const settledParents = mutation.bulkCompactChanges && dedupedParents.length > AGENT_LEDGER_BULK_SETTLE_TARGET_CAP
+            ? [...dedupedParents.slice(0, 50), ...dedupedParents.slice(-50)]
+            : dedupedParents;
+          const finalChanges = mutation.bulkCompactChanges
+            ? {
+                batchSummary: {
+                  compact: true,
+                  targetCount: targets.length,
+                  ...(mutation.bulkPreviewFingerprint ? { previewFingerprint: mutation.bulkPreviewFingerprint } : {}),
+                  parentCount: dedupedParents.length,
+                  ...(targets.length > settledTargets.length ? {
+                    targetsTruncated: true, targetsRevision: computeVaultRevision(JSON.stringify(targets)),
+                  } : {}),
+                  ...(dedupedParents.length > settledParents.length ? {
+                    parentsTruncated: true, parentsRevision: computeVaultRevision(JSON.stringify(dedupedParents)),
+                  } : {}),
+                  ...(targets[0] ? { firstPath: targets[0].path } : {}),
+                  ...(targets.length > 0 ? { lastPath: targets[targets.length - 1].path } : {}),
+                },
+              }
+            : mutation.changes;
           const completed = { actor: bridgeActorForResponse(res), operation,
             summary: mutation.summary ?? `${method} ${decodeURIComponent(path)}`,
-            parents: (mutation.parents ?? []).filter((p, index, all) => all.findIndex((other) => other.path === p.path) === index),
-            targets, ...(mutation.changes ? { changes: mutation.changes } : {}) };
+            parents: settledParents,
+            targets: settledTargets, ...(finalChanges ? { changes: finalChanges } : {}) };
           // A durable confirmation remains readable even if settlement stalls or fails.
           try { await updatePendingAgentWrite(this.app, mutation.pending, { ...completed, committed: true }); }
           catch { /* A later settlement can still succeed after a transient disk failure. */ }
@@ -9172,7 +9333,11 @@ export class HttpBridge {
             await cloningPrivacyOnCancellation(this.app, plan.sources.map(({ snapshot }) => snapshot))); }
           finally {
             const mutation = responseMutationContexts.get(res);
-            if (mutation) { mutation.didMutate = false; mutation.targets = []; }
+            if (mutation) {
+              mutation.didMutate = false;
+              mutation.targets = [];
+              mutation.targetByPath = undefined;
+            }
           }
         }
         const mutation = responseMutationContexts.get(res);
@@ -11225,7 +11390,7 @@ export class HttpBridge {
     let input: unknown = {};
     if (req.method === "POST") {
       let body: string;
-      try { body = await readBody(req); } catch (err) { sendBodyReadError(res, err); return; }
+      try { body = await readBody(req, maxBridgeBodyBytesForOperation(opName)); } catch (err) { sendBodyReadError(res, err); return; }
       try {
         input = JSON.parse(body);
       } catch {
@@ -11236,7 +11401,12 @@ export class HttpBridge {
       input = operationQueryInput(url ?? new URL(req.url ?? "/", "http://localhost"));
     }
 
-    const validationIssues = validateOperationInput(op.inputSchema, input);
+    const validationIssues = validateOperationInput(
+      op.inputSchema,
+      input,
+      "$",
+      op.validationMaxNodes ? { maxNodes: op.validationMaxNodes } : undefined,
+    );
     if (validationIssues.length > 0) {
       sendJson(res, 422, {
         error: `Operation "${opName}" input failed schema validation.`,
@@ -11279,7 +11449,20 @@ export class HttpBridge {
     try {
       const writeIntent = operationWriteIntent(op, input);
       const mutation = responseMutationContexts.get(res);
-      if (mutation && sourcePath && expectedRevision) (mutation.parents ??= []).push({ path: sourcePath, revision: expectedRevision });
+      if (mutation && op.name === "inventory_bulk_import") {
+        // Only the fingerprint belongs in history. The one-use token stays with the caller.
+        const receipt = (input as { previewReceipt?: { fingerprint?: unknown } } | null)?.previewReceipt;
+        if (typeof receipt?.fingerprint === "string") {
+          mutation.bulkPreviewFingerprint = normalizeVaultRevision(receipt.fingerprint) ?? undefined;
+        }
+      }
+      if (mutation && sourcePath && expectedRevision) {
+        const parentPaths = mutation.parentPaths ??= new Set((mutation.parents ?? []).map((parent) => parent.path));
+        if (!parentPaths.has(sourcePath)) {
+          parentPaths.add(sourcePath);
+          (mutation.parents ??= []).push({ path: sourcePath, revision: expectedRevision });
+        }
+      }
       const responseMutationContext = responseMutationContexts.get(res);
       let goldenGateOutput: { path: string; note: string } | undefined;
       const context: OperationExecutionContext = {
@@ -11296,11 +11479,34 @@ export class HttpBridge {
             res, {}, saved.sourceRevisions, (note) => { goldenGateOutput = { path, note }; }, saved.expectedOutput);
         },
         prepareMutation: async (plan: { method: string; path: string; source?: string; next?: string; revision?: string; parents?: Array<{ path: string; revision: string }> }) => {
-          if (mutation && plan.parents?.length) (mutation.parents ??= []).push(...plan.parents.filter((parent) => !mutation.parents!.some((item) => item.path === parent.path)));
+          if (mutation && plan.parents?.length) {
+            const parentPaths = mutation.parentPaths ??= new Set((mutation.parents ?? []).map((item) => item.path));
+            const targetParents = mutation.parents ??= [];
+            for (const parent of plan.parents) {
+              if (parentPaths.has(parent.path)) continue;
+              parentPaths.add(parent.path);
+              targetParents.push(parent);
+            }
+          }
           if (plan.next !== undefined) await this.prepareAgentTextWrite(res, plan.path, plan.source, plan.next);
           else {
-            const previous = mutation?.changes as { mutations?: unknown[] } | undefined;
-            await this.prepareAgentWrite(res, [{ path: plan.path, ...(plan.revision ? { revision: plan.revision } : {}) }], { ...previous, mutations: [...(previous?.mutations ?? []), { method: plan.method, path: plan.path }] });
+            const nextPlannedCount = (mutation?.plannedTargets?.length ?? 0) + (mutation?.plannedTargetIndexes?.has(plan.path) ? 0 : 1);
+            if (mutation?.operation === "inventory_bulk_import" && (mutation.bulkCompactChanges || nextPlannedCount > AGENT_LEDGER_BULK_SUMMARY_THRESHOLD)) {
+              mutation.bulkCompactChanges = true;
+              await this.prepareAgentWrite(res, [{ path: plan.path, ...(plan.revision ? { revision: plan.revision } : {}) }], {
+                batchSummary: {
+                  compact: true,
+                  plannedCount: nextPlannedCount,
+                  firstPath: mutation.plannedTargets?.[0]?.path ?? plan.path,
+                  lastPath: plan.path,
+                  ...(plan.revision ? { lastRevision: plan.revision } : {}),
+                },
+              });
+            } else {
+              const previous = mutation?.changes as { mutations?: unknown[] } | undefined;
+              const nextMutations = [...(previous?.mutations ?? []), { method: plan.method, path: plan.path }];
+              await this.prepareAgentWrite(res, [{ path: plan.path, ...(plan.revision ? { revision: plan.revision } : {}) }], { ...previous, mutations: nextMutations });
+            }
           }
         },
         reportMutationState: (state: {
@@ -11313,8 +11519,20 @@ export class HttpBridge {
           responseMutationContext.didMutate = state.didMutate;
           responseMutationContext.clientDisconnectedAfterCommit =
             state.clientDisconnectedAfterCommit;
-          if (state.targets?.length) responseMutationContext.targets = state.targets;
-          if (state.parents?.length) (responseMutationContext.parents ??= []).push(...state.parents);
+          if (state.targets?.length) {
+            responseMutationContext.targets = state.targets;
+            // Revision updates must target the objects in the new ledger snapshot.
+            responseMutationContext.targetByPath = undefined;
+          }
+          if (state.parents?.length) {
+            const parentPaths = responseMutationContext.parentPaths ??= new Set((responseMutationContext.parents ?? []).map((item) => item.path));
+            const targetParents = responseMutationContext.parents ??= [];
+            for (const parent of state.parents) {
+              if (parentPaths.has(parent.path)) continue;
+              parentPaths.add(parent.path);
+              targetParents.push(parent);
+            }
+          }
         },
         ...(expectedRevision && sourcePath
           ? {
@@ -11360,6 +11578,7 @@ export class HttpBridge {
         if (responseMutationContext) {
           responseMutationContext.didMutate = true;
           responseMutationContext.targets = err.targets;
+          responseMutationContext.targetByPath = undefined;
         }
         sendCommittedPostprocessingReceipt(res, err);
         return;
@@ -11417,7 +11636,10 @@ export class HttpBridge {
       if (err instanceof CreatedOutputPartialCommitError) {
         const mutation = responseMutationContexts.get(res);
         // A failed overwrite cannot claim ownership of an edited output.
-        if (opName === "golden_gate_create_construct" && mutation) mutation.targets = err.targets;
+        if (opName === "golden_gate_create_construct" && mutation) {
+          mutation.targets = err.targets;
+          mutation.targetByPath = undefined;
+        }
         this.sendPartialCloningCommit(res, err);
         return;
       }
@@ -11962,7 +12184,7 @@ export class HttpBridge {
           if (metadata.present && !metadata.frontmatter) {
             throw new BridgeHttpError(422, "SOURCE_PRIVACY_UNREADABLE", "Cannot read the source frontmatter privacy classification. Repair it and run the module again before saving.");
           }
-          isPrivate = isResearchFrontmatterPrivate(metadata.frontmatter ?? {});
+          isPrivate = hasInlinePrivateTagInMarkdown(source) || isResearchFrontmatterPrivate(metadata.frontmatter ?? {});
         }
         const note = buildOperationReportNote({
           operationName: "local-module",
