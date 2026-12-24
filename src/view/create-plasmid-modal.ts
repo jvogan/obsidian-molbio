@@ -409,7 +409,7 @@ export class CreatePlasmidModal extends MolBioModal {
     contentEl.addClass("molbio-create-plasmid-modal");
 
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint",
+      cls: this.onCreated ? "molbio-modal-hint molbio-create-plasmid-entry-link" : "molbio-modal-hint molbio-sr-only",
       text: this.onCreated ? "The new note will be linked to this entry." : "Save a new note.",
     });
 
@@ -495,6 +495,7 @@ export class CreatePlasmidModal extends MolBioModal {
     const topoSetting = new Setting(contentEl)
       .setName("Topology")
       .setDesc("Choose the topology of your DNA");
+    topoSetting.descEl?.classList.add("molbio-sr-only");
 
     topoSetting.addButton((btn) => {
       btn

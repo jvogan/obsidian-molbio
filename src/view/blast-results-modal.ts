@@ -1197,7 +1197,7 @@ export class BlastResultsModal extends MolBioModal {
     // value statement first, before the privacy disclosure, and keeps it
     // distinct from the body-text hints below it.
     const ledeEl = contentEl.createEl("p", {
-      cls: "molbio-blast-lede molbio-blast-lede-italic",
+      cls: "molbio-blast-lede molbio-blast-lede-italic molbio-sr-only",
     });
     ledeEl.createEl("em", {
       text: "Search NCBI for matching sequence records.",

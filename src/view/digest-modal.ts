@@ -91,7 +91,7 @@ import { DIGEST_GEL_PREVIEW_WELL, fitDigestGelPreview } from "../plasmid/digest-
 import { extractFirstPlasmidBlock } from "../vault-utils";
 import { parsePlasmidBlock } from "../plasmid/parse";
 import { buildDigestExportReportNote, digestResultKey, digestSmallFragmentWarning, type DigestReportArtifact } from "../plasmid/digest-report";
-import { digestMigrationY, positionDigestBands, replaceDigestLadder, GEL_LADDERS, AGAROSE_RANGES, digestResultFileStem, captureDigestOutput, createDigestResult, prepareDigestReportPrivacy, prepareDigestResultGel, rasterizeDigestGelSvg } from "./digest-result-save";
+import { digestMigrationY, positionDigestBands, replaceDigestLadder, setDigestLadderLabelHidden, GEL_LADDERS, AGAROSE_RANGES, digestResultFileStem, captureDigestOutput, createDigestResult, prepareDigestReportPrivacy, prepareDigestResultGel, rasterizeDigestGelSvg } from "./digest-result-save";
 import { sha256HexFromBytes } from "../notebook-checksum";
 import { readMolBioFrontmatterFromSource } from "../vault-metadata";
 import {
@@ -885,6 +885,18 @@ const DIGEST_COMMON_EMPTY_VERB: Record<"cutters" | "unique" | "multi" | "nocut",
 };
 function digestCommonEmptyText(filter: keyof typeof DIGEST_COMMON_EMPTY_VERB, search: string): string {
   return `No common enzyme${search ? ` matching ${search}` : ""} ${DIGEST_COMMON_EMPTY_VERB[filter]}.`;
+}
+
+/** Append text so that a size never breaks from its unit ("1.5 kb", "50 bp"); the text itself is unchanged. */
+function appendKeepingSizesWhole(el: HTMLElement, text: string): void {
+  let last = 0;
+  for (const match of text.matchAll(/\d[\d,.]*\s(?:bp|kb)\b/g)) {
+    const at = match.index ?? 0;
+    if (at > last) el.append(text.slice(last, at));
+    el.createSpan({ cls: "molbio-digest-gel-note-size", text: match[0] });
+    last = at + match[0].length;
+  }
+  if (last < text.length) el.append(text.slice(last));
 }
 
 export class DigestModal extends MolBioModal {
@@ -3492,11 +3504,8 @@ export class DigestModal extends MolBioModal {
       const box = boxes[index];
       // Every ladder label keeps 4 px clear of the one above it; one that cannot is hidden, never moved off its band.
       const hidden = box.top < previousBottom + 4 || box.bottom > bounds.bottom || box.left < bounds.left || box.right > bounds.right;
-      if (hidden) label.setAttribute("visibility", "hidden");
-      else {
-        label.removeAttribute("visibility");
-        previousBottom = box.bottom;
-      }
+      setDigestLadderLabelHidden(label, hidden);
+      if (!hidden) previousBottom = box.bottom;
     });
   }
 
@@ -4383,10 +4392,7 @@ export class DigestModal extends MolBioModal {
       if (gelLayout.omittedLabelCount > 0) {
         noteParts.push(`${gelLayout.omittedLabelCount.toLocaleString()} labels hidden to prevent overlap; all fragments are listed below.`);
       }
-      container.createDiv({
-        cls: "molbio-digest-gel-note",
-        text: noteParts.join(" "),
-      });
+      appendKeepingSizesWhole(container.createDiv({ cls: "molbio-digest-gel-note" }), noteParts.join(" "));
     }
   }
 

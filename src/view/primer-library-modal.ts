@@ -552,6 +552,8 @@ export class PrimerLibraryModal extends MolBioModal {
     });
 
     this.countEl = topBar.createSpan({ cls: "molbio-primer-library-count", attr: { "aria-live": "polite" } });
+    // Wide dialogs break the line here, so longer export names after a tick do not move the table.
+    topBar.createSpan({ cls: "molbio-primer-library-break", attr: { "aria-hidden": "true" } });
     const exportCsv = topBar.createEl("button", { text: "Export CSV", attr: { type: "button" } });
     const exportFasta = topBar.createEl("button", { text: "Export FASTA", attr: { type: "button" } });
     this.idtButtons = [];
@@ -1001,6 +1003,29 @@ export class PrimerLibraryModal extends MolBioModal {
     } else if (this.emptyTr) {
       this.emptyTr.style.display = visibleCount === 0 ? "" : "none";
     }
+    if (visibleCount === 0) this.describeEmptyRow(total);
+  }
+
+  /**
+   * The empty row is titled "No primers." either way. Its description, and data-empty-state, tell an empty
+   * library from a search or purpose filter that hides every primer.
+   */
+  private describeEmptyRow(total: number): void {
+    const desc = this.emptyTr?.querySelector(".molbio-modal-empty-state-desc");
+    if (!desc) return;
+    const typed = this.searchQuery.trim();
+    const query = typed.length > 40 ? `${typed.slice(0, 40)}…` : typed;
+    const purpose = this.purposeFilter === "all" ? "" : this.purposeFilter;
+    const filtered = total > 0 && (query !== "" || purpose !== "");
+    desc.closest(".molbio-modal-empty-state")?.setAttribute("data-empty-state", filtered ? "filtered" : "empty");
+    if (!filtered) {
+      desc.setText("Design primers from a selection or add one manually.");
+      return;
+    }
+    const none = !query ? `None have purpose "${purpose}"`
+      : `None${purpose ? ` with purpose "${purpose}"` : ""} match "${query}"`;
+    const undo = [query ? "clear the search" : "", purpose ? "choose All purposes" : ""].filter(Boolean).join(" and ");
+    desc.setText(`${none}. ${undo[0].toUpperCase()}${undo.slice(1)} to see ${total === 1 ? "the saved primer" : `all ${total} primers`}.`);
   }
 
   private onTableScroll(): void {
@@ -1192,6 +1217,8 @@ export class PrimerLibraryModal extends MolBioModal {
       setIcon(copyBtn, "copy");
       const copyLabelId = nextPrimerLibraryControlId("copy-label");
       copyBtn.setAttribute("aria-labelledby", copyLabelId);
+      // The same words, where Obsidian looks for a tooltip.
+      copyBtn.setAttribute("aria-label", `Copy sequence for ${primer.name}`);
       copyBtn.createSpan({
         cls: "molbio-sr-only",
         text: `Copy sequence for ${primer.name}`,

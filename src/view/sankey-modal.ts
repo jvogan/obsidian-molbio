@@ -53,12 +53,15 @@ import {
   type LaidOutNode,
   type LaidOutLink,
 } from "../notebook-sankey-layout";
-import { readActivityAsync, provenanceSidecarPath, PROVENANCE_FOLDER } from "./activity-log";
+import { readActivityAsync, provenanceSidecarPath, PROVENANCE_FOLDER, type ActivityEntry } from "./activity-log";
 import { getVaultNoteIndex, type VaultNoteIndexEntry } from "../vault-note-index";
 import { isLegacyProvenanceSidecarPath } from "../vault-scope";
 import {
+  activityEntryRecordsNoteOperation,
+  activityEntryRepeatsNoteOperation,
+  activityDateOnly,
   noteOperationFromFrontmatter,
-  noteOperationMatchesActivity,
+  notePropertyProvenanceEventFromFact,
 } from "../notebook-graph-note-events";
 import {
   modKeyGlyph,
@@ -128,6 +131,8 @@ const NODE_HALF = 6; // half the layout's node width
 /** A middle name stands this much further from its gap's edges, so a band that bends into the node above
  *  or below still passes LABEL_GAP from the name for some way either side of the column. */
 const NAME_SLACK = 8;
+/** The names now drawn in a gap smaller than their full room; the exported figure places them itself. */
+const tightNames = new WeakSet<SVGTextElement>();
 
 /** Room for labels outside the flow, in layout units: the widest name left of the
  *  first column and right of the last, and one line above each middle node. */
@@ -312,8 +317,10 @@ function sankeyBoxClear(layout: SankeyLayout, x0: number, x1: number, y0: number
  *  middle column's name: above its node in the gap, one or two lines, reaching from
  *  the node's centre each way as far as no band crosses it, at most to the next
  *  column (all the way to a first or last column, whose names stand outside; half
- *  way to a middle one); null when the gap has no clear room two lines wide. */
-export function sankeyLabelBox(layout: SankeyLayout, node: LaidOutNode, font: number) {
+ *  way to a middle one); null when the gap has no clear room two lines wide.
+ *  `tight` asks for one line in a gap too small for that: it still keeps LABEL_GAP
+ *  from every block, band and the column's head, and gives up NAME_SLACK. */
+export function sankeyLabelBox(layout: SankeyLayout, node: LaidOutNode, font: number, tight = false) {
   const side = sankeyLabelSide(layout, node);
   if (side === "above") {
     const col = node.column ?? 0, cx = layout.columnX[col], last = layout.columnX.length - 1;
@@ -321,18 +328,22 @@ export function sankeyLabelBox(layout: SankeyLayout, node: LaidOutNode, font: nu
       const d = Math.abs(cx - layout.columnX[n]);
       return (n === 0 || n === last ? d - NODE_HALF : d / 2) - LABEL_GAP;
     };
-    const floor = Math.max(0, ...layout.nodes.filter((n) => n.column === col && n.y < node.y).map((n) => n.y + n.height));
-    const y1 = node.y - LABEL_GAP - NAME_SLACK;
+    const head = tight ? SANKEY_PAD / 2 + (1.25 * font * HEAD_PX) / LABEL_PX : 0;
+    const floor = Math.max(head, ...layout.nodes.filter((n) => n.column === col && n.y < node.y).map((n) => n.y + n.height));
+    // A gap with the full room was already tried: there it is a band that is in the way.
+    if (tight && node.y - floor >= font + 2 * (LABEL_GAP + NAME_SLACK)) return null;
+    const slack = tight ? Math.max(0, Math.min(NAME_SLACK, node.y - floor - 2 * LABEL_GAP - font)) : NAME_SLACK;
+    const y1 = node.y - LABEL_GAP - slack;
     const step = Math.max(2, font / 3);
     let best: { x0: number; x1: number; y0: number; y1: number } | null = null;
-    for (const y0 of [y1 - 2.2 * font, y1 - font]) {
+    for (const y0 of tight ? [y1 - font] : [y1 - 2.2 * font, y1 - font]) {
       // The name keeps LABEL_GAP from the node above, from its own node and from every band.
       const top = y0 - LABEL_GAP, bottom = y1 + LABEL_GAP;
-      if (y0 < floor + LABEL_GAP + NAME_SLACK - 1e-6 || !sankeyBoxClear(layout, cx - 1, cx + 1, top, bottom)) continue;
+      if (y0 < floor + LABEL_GAP + (tight ? 0 : NAME_SLACK) - 1e-6 || !sankeyBoxClear(layout, cx - 1, cx + 1, top, bottom)) continue;
       let l = 1, r = 1;
       while (l + step <= reach(col - 1) && sankeyBoxClear(layout, cx - l - step - LABEL_GAP, cx - l, top, bottom)) l += step;
       while (r + step <= reach(col + 1) && sankeyBoxClear(layout, cx + r, cx + r + step + LABEL_GAP, top, bottom)) r += step;
-      if (l + r >= 2 * font && (!best || l + r > best.x1 - best.x0)) best = { x0: cx - l, x1: cx + r, y0, y1 };
+      if (l + r >= 2 * font && (!tight || Math.min(l, r) > 1) && (!best || l + r > best.x1 - best.x0)) best = { x0: cx - l, x1: cx + r, y0, y1 };
     }
     return best;
   }
@@ -554,62 +565,39 @@ export async function collectOperationEventsFromRegistry(
         sourceFrontmatterFromSource: parsedFm.present,
       });
       const fact = noteOperationFromFrontmatter(file.path, frontmatter, app);
-      const factOutputs = fact ? new Set(fact.outputs) : null;
-      let matchedCreationFact = false;
-      let matchedReportActivity = false;
+      // The timeline and the graph snapshot decide with the same builder
+      // whether the note's properties add an event of their own.
+      // An entry this view does not draw cannot stand for the note's event.
+      const notePropertyEvent = fact
+        ? notePropertyProvenanceEventFromFact(file, fact, frontmatter, entries.filter(drawsSankeyEntry))
+        : null;
+      // Activity that repeats the note's operation draws the note's flow. When
+      // only the product's own save records it (a save logs "pcr-product" for
+      // a note made by "simulate-pcr"), the earliest such save draws the flow.
+      const repeatsFact = (entry: ActivityEntry): boolean =>
+        Boolean(fact && activityEntryRepeatsNoteOperation(entry, fact, file));
+      let creationRecord: ActivityEntry | undefined;
+      if (fact && !notePropertyEvent && !entries.some(entry => drawsSankeyEntry(entry) && repeatsFact(entry))) {
+        for (const entry of entries) {
+          if (!drawsSankeyEntry(entry) || !activityEntryRecordsNoteOperation(entry, fact, file, frontmatter)) continue;
+          if (!creationRecord || parseTimestamp(entry.time) < parseTimestamp(creationRecord.time)) creationRecord = entry;
+        }
+      }
       for (const entry of entries) {
-        if (!entry || typeof entry !== "object") continue;
-        if (typeof entry.action !== "string" || entry.action.length === 0) continue;
-        const ts = parseTimestamp(entry.time);
-        if (!Number.isFinite(ts)) continue;
-        const operation = normalizeOperationName(entry.action);
-        // Skip housekeeping events that don't add Sankey value.
-        if (isHousekeepingAction(operation)) continue;
-        const iso = new Date(ts).toISOString();
+        if (!drawsSankeyEntry(entry)) continue;
+        // Use one operation for the displayed name, filter and deduplication.
+        // PCR saves already give the exact operation, while the property may include the template name.
+        const action = normalizeOperationName(entry.action);
+        const operation = entry === creationRecord && fact && action !== "pcr"
+          ? normalizeOperationName(fact.operation) : action;
+        const iso = new Date(parseTimestamp(entry.time)).toISOString();
         const md = entry.metadata;
         const outputNotePath = typeof md?.outputNotePath === "string" ? md.outputNotePath.trim() : "";
         const reportPath = typeof md?.reportPath === "string" ? md.reportPath.trim() : "";
         const fullOutputName = typeof md?.fullOutputName === "string" ? md.fullOutputName.trim() : "";
         const explicitOutput = outputNotePath || reportPath || fullOutputName;
-        const sameFactOperation = Boolean(
-          fact && sameSankeyFactOperation(entry.action, fact.operation),
-        );
         const conflictingReportPath = Boolean(reportPath && reportPath !== file.path);
-        const targetsCreatedNote = !conflictingReportPath && (
-          !explicitOutput
-          || outputNotePath === file.path
-          || (!outputNotePath && fullOutputName === file.basename)
-        );
-        const matchesFactOutput = (candidate: string): boolean =>
-          candidate === file.path || Boolean(factOutputs?.has(candidate));
-        const targetsReportNote = Boolean(
-          fact?.report
-          && (!reportPath || matchesFactOutput(reportPath))
-          && (!outputNotePath || matchesFactOutput(outputNotePath))
-          && (!fullOutputName || Boolean(reportPath) || Boolean(outputNotePath)
-            || fullOutputName === file.basename
-            || fact.outputs.some((out) => {
-              const base = out.split("/").pop() ?? out;
-              return out === fullOutputName || base === fullOutputName || base.replace(/\.md$/i, "") === fullOutputName;
-            })),
-        );
-        const matchesCreationFact = Boolean(
-          fact
-          && !fact.report
-          && sameFactOperation
-          && noteOperationMatchesActivity(fact, entry.time)
-          && targetsCreatedNote,
-        );
-        const matchesReportFact = Boolean(
-          fact
-          && fact.report
-          && sameFactOperation
-          && noteOperationMatchesActivity(fact, entry.time)
-          && targetsReportNote,
-        );
-        if (matchesCreationFact) matchedCreationFact = true;
-        if (matchesReportFact) matchedReportActivity = true;
-        const matchesFact = matchesCreationFact || matchesReportFact;
+        const matchesFact = repeatsFact(entry) || entry === creationRecord;
         const metadataParents = !matchesFact && !fact && Array.isArray(md?.parentPaths)
           ? [...new Set(
               md.parentPaths
@@ -639,8 +627,10 @@ export async function collectOperationEventsFromRegistry(
         const key = `${iso}|${operation}|${inputs.join(",")}|${outputs.join(",")}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
+        const entryDay = activityDateOnly(entry.time);
         events.push({
           timestamp: iso,
+          ...(entryDay ? { dateOnly: entryDay } : {}),
           operation,
           kind: kindForOperation(operation),
           inputs,
@@ -648,7 +638,7 @@ export async function collectOperationEventsFromRegistry(
           notePath: file.path,
         });
       }
-      if (fact && !matchedCreationFact && !matchedReportActivity) {
+      if (fact && notePropertyEvent) {
         events.push({
           timestamp: fact.timestamp,
           ...(fact.dateOnly ? { dateOnly: fact.dateOnly } : {}),
@@ -2017,7 +2007,14 @@ export class SankeyModal extends MolBioModal {
       : null;
 
     for (const [text, node] of this.nodeLabels) {
-      const box = sankeyLabelBox(layout, node, font);
+      let box = sankeyLabelBox(layout, node, font);
+      tightNames.delete(text);
+      if (!box) {
+        // The drawing can come out smaller than it was laid out for (a height limit), which leaves a gap a few
+        // units short of a name's full room: the name is drawn there while it stays clear of everything.
+        box = sankeyLabelBox(layout, node, font, true);
+        if (box) tightNames.add(text);
+      }
       const room = box ? box.x1 - box.x0 : 0;
       const name = labelForNode(node);
       const above = sankeyLabelSide(layout, node) === "above";
@@ -2169,12 +2166,16 @@ export class SankeyModal extends MolBioModal {
         background: ground,
         portableFonts: true,
       });
-      // The figure names every node: a name the screen leaves out for lack of a clear
-      // spot is drawn whole at its place (above a middle node, beside a side one).
+      // The figure names every node: a name the screen leaves out for lack of a clear spot, or
+      // fits into a tight gap, is drawn whole at its place (above a middle node, beside a side one).
       const forced = svg.ownerDocument.defaultView?.matchMedia?.("(forced-colors: active)").matches ?? false;
       const live = Array.from(svg.querySelectorAll<SVGTextElement>("text.molbio-sankey-node-label"));
       clonedSvg.querySelectorAll<SVGTextElement>("text.molbio-sankey-node-label").forEach((t, i) => {
         const node = this.nodeLabels.find(([text]) => text === live[i])?.[1];
+        if (node && tightNames.has(live[i])) {
+          t.textContent = "";
+          t.setAttribute("x", String(node.width / 2));
+        }
         if (node && !t.textContent) {
           t.textContent = labelForNode(node);
           const layout = this.currentLayout;
@@ -3030,17 +3031,6 @@ function listsArtifact(list: unknown, id: string): boolean {
   return Array.isArray(list) && list.some((v) => typeof v === "string" && v.trim() === id);
 }
 
-function sameSankeyFactOperation(entryAction: string, factOperation: string): boolean {
-  const a = entryAction.toLowerCase().trim().replace(/[\s_]+/g, "-");
-  const b = factOperation.toLowerCase().trim().replace(/[\s_]+/g, "-");
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const opA = normalizeOperationName(a);
-  const opB = normalizeOperationName(b);
-  if (opA !== opB) return false;
-  return a === opA || b === opB;
-}
-
 function normalizeOperationName(action: string): string {
   const s = action.toLowerCase().trim();
   if (s.startsWith("export-")) return "export";
@@ -3060,6 +3050,7 @@ function normalizeOperationName(action: string): string {
 function kindForOperation(operation: string): string {
   const op = normalizeOperationName(operation);
   if (op === "ligation" || op === "assembly" || op === "clone") return "cloning";
+  if (op === "gateway-reaction" || op === "gateway-bp" || op === "gateway-lr") return "cloning";
   if (op === "digest" || op === "pcr") return "analysis";
   if (op === "annotate" || op === "auto-annotate") return "annotate";
   if (op === "export") return "export";
@@ -3073,6 +3064,15 @@ function kindForOperation(operation: string): string {
  *  (chrome edits, renames, deletes, viewing). Keeps the Sankey tight. */
 function isHousekeepingAction(operation: string): boolean {
   return operation === "rename" || operation === "delete" || operation === "edit" || operation === "other";
+}
+
+/** True when an activity entry has an action and a time, and is not housekeeping
+ *  (housekeeping events don't add Sankey value). */
+function drawsSankeyEntry(entry: ActivityEntry): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  if (typeof entry.action !== "string" || entry.action.length === 0) return false;
+  if (!Number.isFinite(parseTimestamp(entry.time))) return false;
+  return !isHousekeepingAction(normalizeOperationName(entry.action));
 }
 
 function colorForKind(kind: string, cache?: Map<string, string>): string {

@@ -59,8 +59,11 @@ function privacyTagsContainPrivate(tags) {
   return typeof tags === "string" && tags.split(/[,\s]+/).some(privacyTagIsPrivate);
 }
 
-/** @param {unknown} value @returns {boolean} */
-function privacyValueIsPrivate(value) {
+/**
+ * A list that holds itself, as a YAML alias can make one, counts as private.
+ * @param {unknown} value @param {unknown[]} [open] the lists being read @returns {boolean}
+ */
+function privacyValueIsPrivate(value, open = []) {
   if (value === true) return true;
   if (value === false || value == null) return false;
   if (typeof value === "number") return value !== 0;
@@ -68,7 +71,7 @@ function privacyValueIsPrivate(value) {
     const clean = value.trim().toLowerCase();
     return Boolean(clean) && !["false", "0", "no", "none", "off", "public", "open", "unrestricted"].includes(clean);
   }
-  if (Array.isArray(value)) return value.some(privacyValueIsPrivate);
+  if (Array.isArray(value)) return open.includes(value) || value.some((entry) => privacyValueIsPrivate(entry, [...open, value]));
   return true;
 }
 

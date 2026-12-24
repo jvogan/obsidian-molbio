@@ -1526,7 +1526,17 @@ function buildSvgElement(opts: LinearMapRenderOptions, portable = false): SVGSVG
       ladderChips.push({ box: plan.chip, entries: items.flatMap((item, index) => shown.has(index) ? [] : item) });
     }
   }
-  if (ladderFailed) {
+  // A ladder that folds names gives way to a fan that names every cut at the normal height,
+  // when no fan name, at the width its letters are drawn, meets another name or its leader.
+  const fanNamesClear = (): boolean => {
+    const drawn = entries.map(({ site, id }) => {
+      const { x, y, leader } = fanPlacements.get(id)!;
+      return { strip: enzymeLabelStripWithWidth(x, y, site.enzyme.name.length * LADDER_CHAR_PX), leader };
+    });
+    return drawn.every((name) => drawn.every((other) => name === other
+      || (!linearEnzymeLabelsCollide(name.strip, other.strip) && !(other.leader && enzymeLeaderHitsLabel(other.leader, name.strip)))));
+  };
+  if (ladderFailed || (ladderChips.length > 0 && fanHiddenCount === 0 && extraTickLabelHeight === 0 && fanNamesClear())) {
     tickLabelPlacements = fanPlacements;
     ladderChips.length = 0;
   }

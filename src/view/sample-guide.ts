@@ -1,7 +1,7 @@
 import { type App, setIcon, TFile } from "obsidian";
 import {
   SAMPLE_CLONING_FILENAME, SAMPLE_DIGEST_FILENAME, SAMPLE_ENTRY_FILENAME, SAMPLE_EXAMPLE_FILENAMES,
-  SAMPLE_INVENTORY_FILENAME, SAMPLE_MSA_FILENAME, SAMPLE_PROJECT_FILENAME,
+  SAMPLE_INVENTORY_FILENAME, SAMPLE_MSA_FILENAME, SAMPLE_PET28A_FILENAME, SAMPLE_PROJECT_FILENAME,
 } from "../sample-notebook-notes";
 import { formatError, notify } from "../util/notify";
 import { renderModalFooter } from "./modal-footer-actions";
@@ -27,6 +27,7 @@ const groups = [
       { id: "msa", name: "Multiple sequence alignment (MSA)", icon: "align-start-horizontal", file: SAMPLE_MSA_FILENAME, detail: "View a saved alignment of three sequences." },
       { id: "map", name: "pUC19 map", icon: "circle-dot", file: null, detail: "Open the circular map." },
       { id: "report", name: "Digest report", icon: "file-chart-column", file: SAMPLE_DIGEST_FILENAME, detail: "See the report linked from the notebook entry." },
+      { id: "pet28a", name: "pET28a expression vector", icon: "dna", file: SAMPLE_PET28A_FILENAME, detail: "Open the sequence with its features and cloning sites." },
     ],
   },
 ] as const;
@@ -142,6 +143,7 @@ export class SampleGuideModal extends MolBioModal {
     this.closeNow();
     try {
       if (example.id === "map") await openMolecularWorkbenchFile(this.app, file, "map");
+      else if (example.id === "pet28a") await openMolecularWorkbenchFile(this.app, file, "sequence");
       else if (example.id === "msa") await requestMsaAlignmentTab(file);
       else if (example.id === "scheme" && newTab) await this.app.workspace.getLeaf("tab").openFile(file);
       else if (example.id === "scheme") await openReceiptFile(this.app, file, this.contentEl.ownerDocument);

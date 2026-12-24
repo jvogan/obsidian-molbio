@@ -1,4 +1,6 @@
-import { setIcon } from "obsidian";
+import * as Obsidian from "obsidian";
+import { setIcon, setTooltip } from "obsidian";
+import { clearObsidianTooltips } from "./tooltip-utils";
 import { setupAccessibleTablist, type AccessibleTablistController } from "./ui-utils";
 import {
   WORKBENCH_RIGHT_RAIL_TABS,
@@ -20,9 +22,21 @@ export interface MolecularWorkbenchRailShell {
   getActiveTab: () => WorkbenchRightRailTab;
   controller: AccessibleTablistController<WorkbenchRightRailTab>;
   everScrolled?: boolean;
+  /**
+   * Marks the Checks tab while something in the Checks panel needs a look: a
+   * `data-checks-attention` attribute (styles.css draws one small dot from it)
+   * and an `aria-description` saying how many. Zero removes both. The tab's name,
+   * text and icon do not change.
+   */
+  setChecksAttention: (count: number) => void;
 }
 
 let railLabelIdSeq = 0;
+
+/** The words a screen reader gets with the Checks tab's mark. */
+export function checksAttentionDescription(count: number): string {
+  return `${count} ${count === 1 ? "item" : "items"} to review`;
+}
 
 // Each tab's accessible name matches its visible label; compact CSS can hide
 // the label, so the name stays on the button.
@@ -111,6 +125,31 @@ export function renderMolecularWorkbenchRailShell(
     });
     setIcon(button.createSpan({ cls: "molbio-molecular-workbench-rail-tab-icon" }), definition.icon);
     button.createSpan({ cls: "molbio-molecular-workbench-rail-tab-label", text: definition.label });
+    // The collapsed strip shows icons only: name each tab beside it, toward the content.
+    // An open Inspector writes the names on the tabs, so styles.css turns the hover name off there.
+    setTooltip(button, definition.ariaLabel, { placement: "left" });
+    // The keyboard reaches a tab of the collapsed strip without hovering it: show
+    // the same name while it has focus, and take it away when focus moves on.
+    let focusTooltip = false;
+    button.addEventListener("focus", () => {
+      if (!button.matches(":focus-visible") || !button.closest(".molbio-molecular-workbench-rail.is-collapsed")) return;
+      const showTooltip = (Obsidian as Partial<typeof Obsidian>).displayTooltip;
+      if (typeof showTooltip !== "function") return;
+      showTooltip(button, definition.ariaLabel, { placement: "left" });
+      focusTooltip = true;
+    });
+    button.addEventListener("blur", () => {
+      if (!focusTooltip) return;
+      focusTooltip = false;
+      clearObsidianTooltips(button.ownerDocument);
+    });
+    // A name that appeared on focus goes away on Escape while focus stays on the tab.
+    // The key is not consumed, so whatever Escape did here before it still does.
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !focusTooltip) return;
+      focusTooltip = false;
+      clearObsidianTooltips(button.ownerDocument);
+    });
 
     const panel = body.createDiv({
       cls: "molbio-molecular-workbench-rail-panel",
@@ -158,5 +197,17 @@ export function renderMolecularWorkbenchRailShell(
     getActiveTab: () => activeTab,
     controller,
     everScrolled: false,
+    setChecksAttention: (count) => {
+      const checks = entries.find((entry) => entry.id === "checks")?.button;
+      if (!checks) return;
+      if (count > 0) {
+        const description = checksAttentionDescription(count);
+        if (checks.dataset.checksAttention !== "true") checks.dataset.checksAttention = "true";
+        if (checks.getAttribute("aria-description") !== description) checks.setAttribute("aria-description", description);
+      } else {
+        if (checks.dataset.checksAttention !== undefined) delete checks.dataset.checksAttention;
+        if (checks.hasAttribute("aria-description")) checks.removeAttribute("aria-description");
+      }
+    },
   };
 }

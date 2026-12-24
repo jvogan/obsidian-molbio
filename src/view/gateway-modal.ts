@@ -744,7 +744,7 @@ export class GatewayModal extends MolBioModal {
       cls: "molbio-ligation-step-title molbio-gateway-step-title",
     });
     panel.createEl("p", {
-      cls: "molbio-modal-hint molbio-gateway-step-hint",
+      cls: "molbio-modal-hint molbio-gateway-step-hint molbio-sr-only",
       text: "BP reaction: attB insert (attB1…attB2 around the gene of interest) + donor vector, such as pDONR221 (attP1…attP2) → entry clone.",
     });
 
@@ -937,7 +937,7 @@ export class GatewayModal extends MolBioModal {
       cls: "molbio-ligation-step-title molbio-gateway-step-title",
     });
     panel.createEl("p", {
-      cls: "molbio-modal-hint molbio-gateway-step-hint",
+      cls: "molbio-modal-hint molbio-gateway-step-hint molbio-sr-only",
       text: "LR reaction: entry clone (attL1…attL2) + destination vector (attR1…attR2) → expression clone.",
     });
 

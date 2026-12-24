@@ -114,6 +114,9 @@ const LIBRARY_ACTION_COLUMN_LABEL = "Open";
 /** `data-col` of the action column; the sort columns use their SortKey. */
 const LIBRARY_ACTION_COLUMN_KEY = "open";
 
+/** Columns in the order they fold away. The first is shown as folded whenever any other is. */
+const LIBRARY_FOLD_ORDER: readonly SortKey[] = ["uniqueCutters", "gc", "features", "added", "topology", "verification"];
+
 const LIBRARY_SKELETON_COLUMNS: readonly { key: string; label: string; width?: string }[] = [
   ...LIBRARY_COLUMNS.map((column) => ({ key: column.key, label: column.label, width: column.width })),
   { key: LIBRARY_ACTION_COLUMN_KEY, label: LIBRARY_ACTION_COLUMN_LABEL, width: "64px" },
@@ -1488,6 +1491,18 @@ export class PlasmidLibraryModal extends MolBioModal {
     // mid-modal between the search box and the table); a modal's primary
     // action belongs with the title — it lives in the header row (see `buildUI`).
 
+    // Columns fold as the pane narrows (styles.css); this line names the ones not shown.
+    const folded = rightEl.createDiv({ cls: "molbio-library-folded-columns", text: "Widen the pane to see " });
+    const foldedSort = folded.createEl("button", {
+      cls: "molbio-library-folded-sort",
+      attr: { type: "button" },
+    });
+    folded.prepend(foldedSort);
+    for (const [index, key] of LIBRARY_FOLD_ORDER.entries()) {
+      const label = LIBRARY_COLUMNS.find((column) => column.key === key)?.label ?? "";
+      folded.createSpan({ text: index ? `, ${label}` : label, attr: { "data-folded": key } });
+    }
+
     // Table
     this.tableWrap = rightEl.createDiv({ cls: "molbio-library-table-wrap" });
     const tableWrap = this.tableWrap;
@@ -1505,6 +1520,13 @@ export class PlasmidLibraryModal extends MolBioModal {
     // it doesn't map to a SortKey; rendered below after the sort columns so
     // it always sits in the rightmost slot.
     const updateSortIndicators = () => {
+      const sorted = headers.find((column) => column.key === this.sortKey);
+      if (sorted) {
+        const ascending = this.sortDir === "asc";
+        foldedSort.dataset.sortColumn = sorted.key;
+        foldedSort.setText(`Sorted by ${sorted.label} ${ascending ? "↑" : "↓"}`);
+        foldedSort.setAttribute("aria-label", `Sorted by ${sorted.label} ${ascending ? "ascending" : "descending"}. Reverse sort`);
+      }
       for (const { key, th } of headerCells) {
         th.removeClass("molbio-sorted-asc");
         th.removeClass("molbio-sorted-desc");
@@ -1517,6 +1539,14 @@ export class PlasmidLibraryModal extends MolBioModal {
       }
     };
 
+    const sortBy = (key: SortKey) => {
+      this.sortDir = this.sortKey === key && this.sortDir === "asc" ? "desc" : "asc";
+      this.sortKey = key;
+      this.applyFilter();
+      this.renderTable();
+      updateSortIndicators();
+    };
+    foldedSort.addEventListener("click", () => sortBy(this.sortKey));
     for (const h of headers) {
       const th = headerRow.createEl("th", {
         cls: h.numeric ? "molbio-library-th molbio-library-th--num" : "molbio-library-th",
@@ -1555,17 +1585,7 @@ export class PlasmidLibraryModal extends MolBioModal {
       sortBtn.createSpan({ cls: "molbio-library-th-arrow", attr: { "aria-hidden": "true" } });
       // The whole header cell sorts; the button is its keyboard target and
       // its clicks bubble here. The select-all box stops its own clicks.
-      th.addEventListener("click", () => {
-        if (this.sortKey === h.key) {
-          this.sortDir = this.sortDir === "asc" ? "desc" : "asc";
-        } else {
-          this.sortKey = h.key;
-          this.sortDir = "asc";
-        }
-        this.applyFilter();
-        this.renderTable();
-        updateSortIndicators();
-      });
+      th.addEventListener("click", () => sortBy(h.key));
       headerCells.push({ key: h.key, th });
     }
     // Trailing "Open" action column header. Surfaces a visible "Open"

@@ -31,14 +31,14 @@ to check a saved publication or recover an interrupted write.
 
 ## Search pages in GBrain
 
-For local keyword search, download `molbio-gbrain-0.1.7.zip` from the
-[MolBio release](https://github.com/jvogan/obsidian-molbio/releases/tag/0.1.7)
+For local keyword search, download `molbio-gbrain-0.1.8.zip` from the
+[MolBio release](https://github.com/jvogan/obsidian-molbio/releases/tag/0.1.8)
 and extract it outside the vault, or use the same version of the public source.
 The plugin ZIP and the add-on ZIP are separate. From the folder containing
 `addons/`, use Node.js 26.15.1 or later and npm.
 
 ```sh
-npm ci --prefix addons/gbrain
+npm ci --prefix addons/gbrain --ignore-scripts
 node addons/gbrain/bin/molbio-gbrain.mjs verify --output "/absolute/path/to/pages"
 ```
 

@@ -965,7 +965,10 @@ export class MolBioHomeView extends ItemView {
           nameRun.appendText(",");
           const openedHere = this.host.settings?.homeRecentPaths?.includes(planningFile.path);
           const fromRecent = openedHere ? " the plasmid you opened last." : " from your recent files.";
-          context.appendText(workflowPlasmid?.opened ? fromRecent : " your most recently edited plasmid.");
+          context.createSpan({
+            cls: "molbio-home-start-context-reason",
+            text: workflowPlasmid?.opened ? fromRecent : " your most recently edited plasmid.",
+          });
           planButton.setAttribute("aria-label", `Build a construct from ${planningName}`);
         } else {
           const reason = counts.plasmid > 0

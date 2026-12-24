@@ -86,6 +86,26 @@ export interface CanvasRowSearchHighlight {
   endCol: number;
   /** If true, this is the "active" (primary) match. */
   active: boolean;
+  /** The hit began on an earlier row, or goes on to a later one: that end is not its own. */
+  continuesBefore?: boolean;
+  continuesAfter?: boolean;
+  /** The whole hit's first and last base (range offsets), given for a hit that covers more than this row. */
+  hitStart?: number;
+  hitEnd?: number;
+}
+
+/**
+ * True when the selection is exactly the bases of this hit. On a row that a longer hit only passes through,
+ * the row's own columns cannot tell, so the hit's whole range decides. A selection or a hit that crosses the
+ * origin ends in the wrap-tail, which starts at base 0.
+ */
+export function isSearchHitSelected(
+  hit: CanvasRowSearchHighlight,
+  rowOffset: number,
+  selection: { selLo: number; selHi: number; selTailLo?: number; selTailHi?: number },
+): boolean {
+  return selection.selLo === (hit.hitStart ?? rowOffset + hit.startCol)
+    && (selection.selTailLo === 0 ? selection.selTailHi : selection.selHi) === (hit.hitEnd ?? rowOffset + hit.endCol);
 }
 
 /**
@@ -100,6 +120,16 @@ export interface CanvasRowPalette {
   gcHigh: string;
   gcMid: string;
   gcLow: string;
+  /**
+   * Second-strand letters (neutral glyphs only), from --molbio-seq-complement-color,
+   * the variable the DOM complement letters read. Unset: the top strand's colour.
+   */
+  complementColor?: string;
+  /**
+   * Row start number, from --molbio-seq-position-color, the variable the DOM row
+   * numbers read. Unset: the top strand's colour.
+   */
+  positionColor?: string;
 }
 
 /**
@@ -116,6 +146,8 @@ export interface CanvasRowPaintOptions {
    * and then read back `canvas.dataset.charWidth` after the call.
    */
   charWidth: number;
+  /** Print the last base's number after it, where the row has room: no ruler number marks it. */
+  endNumber?: boolean;
 
   /**
    * Total CSS pixel height of the row canvas.  Should match the CSS height of
@@ -301,9 +333,12 @@ export function resolveCanvasRowPalette(
   for (const [base, varName] of Object.entries(BASE_CSS_VARS)) {
     baseColors[base] = readScopedVar(varName, fallback[base] || "#888888");
   }
+  const textColor = readScopedVar("--text-normal", "#cccccc");
   return {
     baseColors,
-    textColor: readScopedVar("--text-normal", "#cccccc"),
+    textColor,
+    complementColor: readScopedVar("--molbio-seq-complement-color", textColor),
+    positionColor: readScopedVar("--molbio-seq-position-color", textColor),
     selectionColor: readScopedVar("--molbio-selection-bg", "rgba(100,149,237,0.35)"),
     searchMatchColor: readScopedVar("--molbio-search-match-bg", "rgba(255,200,0,0.35)"),
     searchActiveColor: readScopedVar("--molbio-search-active-bg", "rgba(255,120,0,0.55)"),
@@ -334,6 +369,23 @@ export interface PreparedCanvasRow {
   paint(): number;
 }
 
+/** Columns the number after the last base takes: a gap, then up to five digits. */
+const END_NUMBER_CHARS = 6;
+
+/**
+ * The canvas's CSS width: the row-number prefix and the bases, plus the last
+ * base's number when that is asked for and the row has room.
+ */
+export function canvasRowCssWidth(
+  row: Pick<LinearRow, "bases" | "endBase">, charWidth: number, availableCssWidth: number, endNumber = false,
+): number {
+  const columns = PREFIX_CHARS + row.bases.length;
+  const bases = Math.ceil(columns * charWidth);
+  if (!endNumber) return bases;
+  const numbered = Math.ceil((columns + Math.max(END_NUMBER_CHARS, 1 + String(row.endBase).length)) * charWidth);
+  return numbered <= availableCssWidth ? numbered : bases;
+}
+
 /**
  * Read row colors and font metrics without writing row styles. For a frame,
  * prepare all rows, allocate all backing stores, set all fonts, size all
@@ -360,6 +412,8 @@ export function prepareCanvasRow(
     searchMatchColor,
     searchActiveColor,
   } = palette;
+  const complementColor = palette.complementColor ?? textColor;
+  const positionColor = palette.positionColor ?? textColor;
 
   // ── 2. Acquire canvas context ───────────────────────────────────────────────
   const ctx = canvas.getContext("2d");
@@ -396,7 +450,7 @@ export function prepareCanvasRow(
   if (charWidth <= 0) charWidth = measureRowPitch(canvas, opts.font);
   if (!Number.isFinite(charWidth) || charWidth <= 0) charWidth = 8;
   const contentCssWidth = Math.ceil((PREFIX_CHARS + row.bases.length) * charWidth);
-  const cssWidth = contentCssWidth > 0 ? contentCssWidth : availableCssWidth;
+  const cssWidth = contentCssWidth > 0 ? canvasRowCssWidth(row, charWidth, availableCssWidth, opts.endNumber) : availableCssWidth;
 
   const physW = Math.round(cssWidth * dpr);
   const physH = Math.round(cssHeight * dpr);
@@ -470,6 +524,23 @@ export function prepareCanvasRow(
       // ── 7. Clear ─────────────────────────────────────────────────────────────────
       ctx.clearRect(0, 0, cssWidth, cssHeight);
 
+      // ── 7b. Find hits that touch ─────────────────────────────────────────────────
+      // 3 at a column where one hit ends and the next begins with no other hit
+      // running across. Each stops a whole device pixel short of it, so the two do not
+      // read as one block, nor does one of them with a selection over the other.
+      const joins = opts.searchHighlights.length > 1 ? new Uint8Array(row.bases.length + 1) : null;
+      if (joins) {
+        for (const hl of opts.searchHighlights) {
+          joins[hl.startCol] |= 1;
+          joins[hl.endCol + 1] |= 2;
+          for (let col = hl.startCol + 1; col <= hl.endCol; col++) joins[col] |= 4;
+        }
+      }
+      const edgeWide = Math.max(1, Math.floor(1.5 * dpr));
+      // Left edge, in device pixels, of the current hit's line centred before `col`.
+      const edgeLeft = (col: number): number =>
+        Math.min(Math.round((PREFIX_CHARS + col) * charWidth * dpr - edgeWide / 2), physW - edgeWide);
+
       // ── 8. Paint helper (used for both strands) ─────────────────────────────────
       const paintStrand = (
         seq: string,
@@ -509,31 +580,69 @@ export function prepareCanvasRow(
           ctx.fillRect(selX, yLine, selW, singleLineHeight);
         };
         // ── 8b. Draw search-highlight rects behind either displayed strand ──────
+        // Hits inside a selection keep their wash under it. Only a hit that is itself
+        // the whole selection (a Find step selects the current one) shows the selection
+        // wash alone, as a DOM row does.
+        // Second-strand letters that are on a hit (washed or selected) or selected are
+        // painted in the top strand's colour (8d), as DOM rows draw them; being on a hit
+        // is kept apart from painting its wash.
+        const strandRowEnd = rowRangeOffset + seq.length - 1;
+        const selCols = (lo: number, hi: number): [number, number] | null =>
+          lo < 0 || hi < 0 || rowRangeOffset > hi || strandRowEnd < lo
+            ? null
+            : [Math.max(rowRangeOffset, lo) - rowRangeOffset, Math.min(strandRowEnd, hi) - rowRangeOffset];
+        const selA = selCols(opts.selLo, opts.selHi);
+        const selB = selCols(opts.selTailLo ?? -1, opts.selTailHi ?? -1);
+        const marksFullText = isComplement && opts.neutralBaseGlyphs;
+        let onHit: Uint8Array | null = null;
         if (opts.searchHighlights.length > 0) {
+          if (marksFullText) onHit = new Uint8Array(seq.length);
+          const fillCols = (startCol: number, endCol: number): void => {
+            let left = (PREFIX_CHARS + startCol) * charWidth;
+            let right = (PREFIX_CHARS + endCol + 1) * charWidth;
+            if (joins?.[startCol] === 3) left = (Math.ceil(left * dpr) + 1) / dpr;
+            if (joins?.[endCol + 1] === 3) right = (Math.floor(right * dpr) - 1) / dpr;
+            ctx.fillRect(left, yLine, right - left, singleLineHeight);
+          };
           for (const hl of opts.searchHighlights) {
-            const hlX = (PREFIX_CHARS + hl.startCol) * charWidth;
-            const hlW = (hl.endCol - hl.startCol + 1) * charWidth;
-            ctx.fillStyle = hl.active ? searchActiveColor : searchMatchColor;
-            ctx.fillRect(hlX, yLine, hlW, singleLineHeight);
+            if (!isSearchHitSelected(hl, rowRangeOffset, opts)) {
+              ctx.fillStyle = hl.active ? searchActiveColor : searchMatchColor;
+              fillCols(hl.startCol, hl.endCol);
+            }
+            onHit?.fill(1, Math.max(0, hl.startCol), Math.min(seq.length, hl.endCol + 1));
           }
         }
         drawSelRect(opts.selLo, opts.selHi);
         // Secondary wrap-tail segment of an origin-spanning selection.
         drawSelRect(opts.selTailLo ?? -1, opts.selTailHi ?? -1);
 
+        // ── 8b·2. Edge the current Find hit ─────────────────────────────────────
+        // Its own two ends, in the text colour: its wash differs from the other
+        // hits' in hue alone.
+        for (const hl of opts.searchHighlights) {
+          if (!hl.active) continue;
+          ctx.fillStyle = textColor;
+          if (!hl.continuesBefore) ctx.fillRect(edgeLeft(hl.startCol) / dpr, yLine, edgeWide / dpr, singleLineHeight);
+          if (!hl.continuesAfter) ctx.fillRect(edgeLeft(hl.endCol + 1) / dpr, yLine, edgeWide / dpr, singleLineHeight);
+        }
+
         // ── 8c. Draw position-number prefix ─────────────────────────────────────
         let lastFillStyle = "";
         if (!isComplement) {
-          ctx.fillStyle = textColor;
-          lastFillStyle = textColor;
+          ctx.fillStyle = positionColor;
+          lastFillStyle = positionColor;
           ctx.textAlign = "right";
           ctx.fillText(String(row.startBase), POSITION_NUMBER_CHARS * charWidth, lineY);
           ctx.textAlign = "left";
+          if (cssWidth > contentCssWidth) {
+            ctx.fillText(String(row.endBase), (PREFIX_CHARS + seq.length + 1) * charWidth, lineY);
+          }
         }
 
         // ── 8d. Draw base characters ─────────────────────────────────────────────
         // Minimize ctx.fillStyle changes while keeping exact per-column x coordinates.
         if (opts.neutralBaseGlyphs) {
+          const strandColor = isComplement ? complementColor : textColor;
           for (let col = 0; col < seq.length; col++) {
             const code = seq.charCodeAt(col);
             const isCanonical =
@@ -541,7 +650,15 @@ export function prepareCanvasRow(
               || code === 84 || code === 116
               || code === 71 || code === 103
               || code === 67 || code === 99;
-            const color = isCanonical ? textColor : (baseColors[seq[col].toUpperCase()] ?? textColor);
+            const fullText = marksFullText && (
+              (onHit !== null && onHit[col] === 1)
+              || (selA !== null && col >= selA[0] && col <= selA[1])
+              || (selB !== null && col >= selB[0] && col <= selB[1])
+            );
+            // An ambiguity code takes the same colour as a canonical letter; N keeps its own.
+            const color = isCanonical
+              ? (fullText ? textColor : strandColor)
+              : (baseColors[seq[col].toUpperCase()] ?? (fullText ? textColor : strandColor));
             if (color !== lastFillStyle) {
               ctx.fillStyle = color;
               lastFillStyle = color;
@@ -604,14 +721,14 @@ export function prepareCanvasRow(
       // ── 11. Paint GC rail ─────────────────────────────────────────────
       // Only paints when opts.showGcTrack is true, gcCellValues is provided, and
       // gcTrackY is a valid number. The color logic mirrors gcFracToColor() in
-      // linear-render.ts. Keep this as a quiet analysis rail, not a full heatmap.
+      // linear-render.ts, and the cells are painted at full strength, so the band is the same
+      // colours as the legend and as the DOM rows' cells.
       if (opts.showGcTrack && opts.gcCellValues && opts.gcTrackY != null) {
         const gcValues = opts.gcCellValues;
         const numCells = gcValues.length;
         if (numCells > 0) {
           const gcH = opts.gcTrackHeight ?? 6;
           const gcY = opts.gcTrackY + 2;  // +2px for margin-top matching DOM .molbio-seq-gc-track
-          ctx.globalAlpha = 0.32;
           let runStart = 0;
           let runColor = gcBucketColor(gcValues[0], palette);
           for (let i = 1; i <= numCells; i++) {
@@ -622,7 +739,6 @@ export function prepareCanvasRow(
             runStart = i;
             runColor = nextColor;
           }
-          ctx.globalAlpha = 1;
         }
       }
 

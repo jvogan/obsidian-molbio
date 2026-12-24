@@ -26,7 +26,7 @@ Your Obsidian vault is a plain folder, so a team shares projects and inventory b
 
 ## Install
 
-**MolBio 0.1.7 is an alpha release.** Try it in a new vault first. It requires Obsidian desktop 1.12.7 or later.
+**MolBio 0.1.8 is an alpha release.** Try it in a new vault first. It requires Obsidian desktop 1.12.7 or later.
 
 ### From Obsidian Community plugins
 
@@ -44,14 +44,14 @@ Other options include [manual installation](#manual-install), [an AI agent](#ask
 
 To install from the release zip, which also holds an offline copy of the reference data and the optional [MCP server](#working-with-ai-agents):
 
-1. Download `obsidian-molbio-0.1.7.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
+1. Download `obsidian-molbio-0.1.8.zip` from the [MolBio releases page](https://github.com/jvogan/obsidian-molbio/releases).
 2. Extract the zip file. It contains two folders: `molbio/` (the plugin, licenses, CRISPR reference indexes, and *E. coli* regulatory data) and `mcp-server/` (the optional MCP server).
 3. Open your vault folder and find its `.obsidian/` folder. If you cannot see it, show hidden files: in Finder, press Command-Shift-Period; in Windows 11 File Explorer, select **View → Show → Hidden items**. If `.obsidian/` has no `plugins/` folder, create one.
 4. Copy the `molbio/` folder into `<vault>/.obsidian/plugins/`. If you plan to use `mcp-server/` later, keep it outside your vault.
 5. In Obsidian, open **Settings → Community plugins**. If **Restricted mode** is on, turn it off. Click **Reload plugins** (or restart Obsidian), and enable **MolBio**.
 6. Close Settings, and continue with [Quick start](#quick-start).
 
-**Optional GBrain add-on.** The plugin can [write Team memory pages](docs/team-memory-gbrain-notion.md) on its own. To search them in a local GBrain index, download `molbio-gbrain-0.1.7.zip` separately from the [same release](https://github.com/jvogan/obsidian-molbio/releases), or use the matching source checkout. Keep it outside the vault. The [GBrain setup guide](addons/gbrain/README.md) covers dependencies, page review and indexing.
+**Optional GBrain add-on.** The plugin can [write Team memory pages](docs/team-memory-gbrain-notion.md) on its own. To search them in a local GBrain index, download `molbio-gbrain-0.1.8.zip` separately from the [same release](https://github.com/jvogan/obsidian-molbio/releases), or use the matching source checkout. Keep it outside the vault. The [GBrain setup guide](addons/gbrain/README.md) covers dependencies, page review and indexing.
 
 You can also copy only `main.js`, `manifest.json`, and `styles.css` from the release into `<vault>/.obsidian/plugins/molbio/`. With those three files alone (as with agent, BRAT, and Community plugins installs), nothing downloads on startup. The first time you run a CRISPR off-target search or an Operon neighborhood fetch without a readable, verified local copy, MolBio downloads the needed file (`ecoli-k12.fmi`, `scerevisiae-s288c.fmi`, `lambda-phage.fmi`, or `ecoli-k12-starter.json`) from the matching GitHub release into `assets/` inside the plugin folder. MolBio checks each file's byte size and SHA-256 before keeping it.
 
@@ -72,7 +72,7 @@ After your agent copies the files, open **Settings → Community plugins** in Ob
 If you are an AI agent installing MolBio from the latest GitHub release, follow these steps in sequence:
 
 1. Confirm the user's vault folder. An Obsidian vault is a folder that contains a `.obsidian/` subfolder. If the given path does not contain `.obsidian/`, ask the user for the vault path and stop.
-2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.7`). Release tags use bare version numbers with no `v` prefix.
+2. Download `https://github.com/jvogan/obsidian-molbio/releases/latest/download/manifest.json` (following HTTP redirects) to a temporary folder outside the vault and read its `version` string (for example, `0.1.8`). Release tags use bare version numbers with no `v` prefix.
 3. Replace `<version>` with that version string and download four files from `https://github.com/jvogan/obsidian-molbio/releases/download/<version>/` (following HTTP redirects) into the same temporary folder: `main.js`, `manifest.json`, `styles.css`, and `obsidian-molbio-<version>-checksums.txt`.
 4. Check `main.js`, `manifest.json`, and `styles.css` against `obsidian-molbio-<version>-checksums.txt`:
    1. Ignore blank lines and lines starting with `#`. Each remaining line has three fields separated by two spaces: `<64-hex SHA-256>  <path>  <bytes>`. Use the three lines whose `<path>` is `main.js`, `manifest.json`, or `styles.css`, and ignore the lines for other release files. Do not pass the checksums file straight to `sha256sum -c`, because it includes the byte-size column.
@@ -417,7 +417,7 @@ To support ongoing development, you can sponsor Jacob Vogan on [GitHub Sponsors]
 
 MolBio is free under the MIT License. Citing it is a request, not a license condition. If MolBio helps your research, please cite it using the metadata in [CITATION.cff](CITATION.cff) or the GitHub **Cite this repository** button:
 
-> Vogan, J. (2026). *MolBio* (Version 0.1.7) [Computer software]. https://github.com/jvogan/obsidian-molbio
+> Vogan, J. (2026). *MolBio* (Version 0.1.8) [Computer software]. https://github.com/jvogan/obsidian-molbio
 
 ## Third-party notices
 

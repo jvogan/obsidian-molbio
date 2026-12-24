@@ -732,7 +732,7 @@ export class CloningGraphModal extends MolBioModal {
     opts: CloningGraphModalOptions,
     options: { hubEmbed?: boolean; hubContainer?: HTMLElement } = {},
   ) {
-    super(app, { title: `Cloning graph - ${opts.targetBasename}` });
+    super(app, { title: `Cloning graph — ${opts.targetBasename}` });
     this.cloneOpts = opts;
     this.hubEmbed = options.hubEmbed === true;
     this.hubHost = options.hubContainer ?? null;

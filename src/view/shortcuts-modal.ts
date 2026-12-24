@@ -388,6 +388,8 @@ interface RowEntry {
  */
 interface SectionEntry {
   el: HTMLElement;
+  /** The group heading; while a search is active it carries the number of matching rows. */
+  title: HTMLElement;
   /** Indices into the rowEntries array. */
   rowIndices: number[];
 }
@@ -748,7 +750,7 @@ export class ShortcutsModal extends MolBioModal {
         }
       }
 
-      this.sectionEntries.push({ el: section, rowIndices });
+      this.sectionEntries.push({ el: section, title: titleEl, rowIndices });
     }
 
     // Pre-build the empty-state container: hidden by default, shown by
@@ -804,6 +806,9 @@ export class ShortcutsModal extends MolBioModal {
       // hidden during a search, since it can't match.
       const sectionShown = q ? perSectionVisible > 0 : true;
       section.el.style.display = sectionShown ? "" : "none";
+      // While searching, each group heading says how many of its rows match.
+      if (q && section.rowIndices.length > 0) section.title.setAttribute("data-match-count", String(perSectionVisible));
+      else section.title.removeAttribute("data-match-count");
     }
 
     // Empty-state + hint visibility.

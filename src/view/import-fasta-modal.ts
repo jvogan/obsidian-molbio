@@ -35,6 +35,7 @@ import {
   formatSequenceImportWarnings,
 } from "../plasmid/workbench-note";
 import { setButtonDisabledReason, renderFilePickerTrigger } from "./ui-utils";
+import { showDisabledReason } from "./disabled-reason-line";
 import { withBusyButton, writeVaultTextWithCollisionPromptBuilt } from "./modal-utils";
 import { importNotePath, ensureGeneratedOutputFolder } from "../vault-names";
 import { plasmidAliasFrontmatter } from "./plasmid-note-aliases";
@@ -149,6 +150,13 @@ export class ImportFastaModal extends MolBioModal {
     this.parserClient = opts.parserClient;
     this.topology = opts.initialTopology ?? DEFAULT_FASTA_IMPORT_TOPOLOGY;
     this.topologyExplicit = opts.initialTopology !== undefined;
+  }
+
+  open(): void {
+    super.open();
+    // Obsidian focuses its first control after onOpen, which here is the file
+    // chooser: Enter would open a system dialog. Finish on the paste field.
+    this.contentEl.querySelector<HTMLTextAreaElement>("textarea")?.focus({ preventScroll: true });
   }
 
   onOpen(): void {
@@ -311,6 +319,7 @@ export class ImportFastaModal extends MolBioModal {
         );
       });
     actionSetting.settingEl.addClass("molbio-import-primary-actions");
+    if (this.createBtn && actionSetting.infoEl) showDisabledReason(this.createBtn, actionSetting.infoEl);
     this.dockFooterToFrame(footer);
 
     // Cmd/Ctrl+Enter to submit from anywhere.

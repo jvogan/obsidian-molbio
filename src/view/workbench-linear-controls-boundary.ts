@@ -23,9 +23,12 @@
  * what its own children measure: with `align-content: flex-start` the flex
  * lines pack at the top of the contained box, so the natural border-box
  * height is the lowest in-flow child's bottom edge plus the stack's own
- * bottom padding. A ResizeObserver on the stack (width → wrapping) and on
- * every direct child (composition) re-measures; a MutationObserver picks up
- * children attached after mount. A label change that leaves every child's
+ * bottom padding. A one-row stack (`flex-wrap: nowrap`) ignores
+ * `align-content`: its line fills the pinned box and the children are centred
+ * in it, so there the height is the tallest child's instead. A ResizeObserver
+ * on the stack (width → wrapping) and on every direct child (composition)
+ * re-measures; a MutationObserver picks up children attached after mount. A
+ * label change that leaves every child's
  * size alone never fires either observer, so the rows below are untouched;
  * one that changes the natural height re-pins before paint (observer
  * callbacks run after layout and before paint), so nothing clips or jumps.
@@ -54,17 +57,32 @@ export function pinnedControlsStackHeight(naturalHeight: number): number | null 
   return Math.ceil(naturalHeight);
 }
 
+/** Width of a border side that is drawn. Non-drawing border styles have no
+ *  physical width, even when a computed style implementation retains the
+ *  specified (or initial) width. */
+function drawnBorderWidth(style: string, width: string): number {
+  return style === "none" || style === "hidden" ? 0 : (parseFloat(width) || 0);
+}
+
 /**
- * Natural border-box height of `stack` from its in-flow children's bottom
- * edges (out-of-flow and hidden children are ignored), independent of any
- * pinned height because the lines pack at the top. `null` when nothing is
- * laid out (hidden leaf).
+ * Natural border-box height of `stack` from its in-flow children (out-of-flow
+ * and hidden children are ignored), independent of any pinned height. Wrapped
+ * lines pack at the top, so the lowest bottom edge gives it. In a one-row
+ * stack the children are centred in the pinned box, so their edges move with
+ * the pin and only the tallest child gives it: from the edges, each
+ * measurement would take off half of the excess and pin again. `null` when
+ * nothing is laid out (hidden leaf).
  */
 export function naturalControlsStackHeight(stack: HTMLElement): number | null {
   const view = stack.ownerDocument?.defaultView;
   if (!view || typeof view.getComputedStyle !== "function") return null;
+  const stackStyle = view.getComputedStyle(stack);
+  const oneRow = stackStyle.display === "flex"
+    && stackStyle.flexWrap === "nowrap"
+    && !stackStyle.flexDirection.startsWith("column");
   const top = stack.getBoundingClientRect().top;
   let bottom = top;
+  let tallest = 0;
   let laidOut = false;
   for (const child of Array.from(stack.children)) {
     if (!(child instanceof view.HTMLElement)) continue;
@@ -73,16 +91,17 @@ export function naturalControlsStackHeight(stack: HTMLElement): number | null {
     const rect = child.getBoundingClientRect();
     if (!(rect.width > 0 || rect.height > 0)) continue;
     laidOut = true;
-    bottom = Math.max(bottom, rect.bottom + (parseFloat(style.marginBottom) || 0));
+    const marginBottom = parseFloat(style.marginBottom) || 0;
+    if (oneRow) tallest = Math.max(tallest, (parseFloat(style.marginTop) || 0) + rect.height + marginBottom);
+    else bottom = Math.max(bottom, rect.bottom + marginBottom);
   }
   if (!laidOut) return null;
-  const stackStyle = view.getComputedStyle(stack);
-  // Non-drawing border styles have no physical width, even when a computed
-  // style implementation retains the specified (or initial) width.
-  const border = stackStyle.borderBottomStyle === "none" || stackStyle.borderBottomStyle === "hidden"
-    ? 0 : (parseFloat(stackStyle.borderBottomWidth) || 0);
-  const trailing = (parseFloat(stackStyle.paddingBottom) || 0) + border;
-  return pinnedControlsStackHeight(bottom - top + trailing);
+  const trailing = (parseFloat(stackStyle.paddingBottom) || 0)
+    + drawnBorderWidth(stackStyle.borderBottomStyle, stackStyle.borderBottomWidth);
+  if (!oneRow) return pinnedControlsStackHeight(bottom - top + trailing);
+  const leading = (parseFloat(stackStyle.paddingTop) || 0)
+    + drawnBorderWidth(stackStyle.borderTopStyle, stackStyle.borderTopWidth);
+  return pinnedControlsStackHeight(leading + tallest + trailing);
 }
 
 /**

@@ -114,7 +114,8 @@ export class DesignReviewPacketModal extends MolBioModal {
       const preview = await buildReviewNote(this.reader, selected);
       if (!current()) return;
       this.showPreview(preview);
-      this.statusEl.setText(`${preview.manifest.records.length} exact source revisions. Sources are checked again before writing.`);
+      const revisions = preview.manifest.records.length;
+      this.statusEl.setText(`${revisions} exact source revision${revisions === 1 ? "" : "s"}. Sources are checked again before writing.`);
     } catch (error) {
       if (!current()) return;
       this.previewEl.empty();

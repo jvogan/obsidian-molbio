@@ -1014,6 +1014,17 @@ export function formatProvenanceEventTime(
   }
 }
 
+/** The event's local day for a chart's label ("Nov 20"), with the year when it is not this one. */
+export function formatProvenanceEventDay(
+  event: Pick<ProvenanceEvent, "timestamp" | "dateOnly">,
+  now = Date.now(),
+): string {
+  const d = new Date(effectiveProvenanceTimestamp(event));
+  if (Number.isNaN(d.getTime())) return "?";
+  const thisYear = d.getFullYear() === new Date(now).getFullYear();
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(thisYear ? {} : { year: "numeric" }) });
+}
+
 /**
  * Relative-time label for a provenance event. Date-only events compare whole
  * local calendar days so an un-timed day never renders a fabricated hour offset.

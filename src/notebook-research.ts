@@ -1365,9 +1365,7 @@ function safeFileName(title: string): string {
  * exported RO-Crate identifier. */
 function portableCrateBaseId(value: string | undefined): string {
   const raw = cleanText(value ?? "").replace(/\\/g, "/");
-  // A caller-provided absolute/URL base is not portable package metadata;
-  // discard it instead of turning `/Users/alice/...` into a leaked relative
-  // path under the crate.
+  // Reject absolute paths and URLs before normalization can expose local folder names.
   const clean = /^\/+/.test(raw) || /^[A-Za-z]:\//.test(raw) || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
     ? ""
     : portablePath(raw);

@@ -299,7 +299,7 @@ export class CodonOptimizeModal extends MolBioModal {
     contentEl.addClass("molbio-codon-modal-reserve");
 
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint molbio-modal-workflow-cue",
+      cls: "molbio-modal-hint molbio-modal-workflow-cue molbio-sr-only",
       text: "Rewrite a CDS using codons preferred by your expression host (E. coli, yeast, etc.) — same protein, faster expression.",
     });
 
@@ -345,7 +345,7 @@ export class CodonOptimizeModal extends MolBioModal {
     contentEl.addClass("molbio-codon-modal");
     contentEl.addClass("molbio-codon-modal-reserve");
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint molbio-modal-workflow-cue",
+      cls: "molbio-modal-hint molbio-modal-workflow-cue molbio-sr-only",
       text: "Rewrite a CDS using codons preferred by your expression host (E. coli, yeast, etc.) — same protein, faster expression.",
     });
     this.applyLaunchSelection();
@@ -1130,7 +1130,7 @@ export class CodonOptimizeModal extends MolBioModal {
     const deltaSign = caiDelta >= 0 ? "+" : "";
     caiEl.createEl("p", {
       cls: `molbio-codon-cai-delta ${caiDelta >= 0 ? "is-positive" : "is-negative"}`,
-      text: `Change: ${deltaSign}${(caiDelta * 100).toFixed(1)}%`,
+      text: `Change: ${deltaSign}${caiDelta.toFixed(3)}`,
     });
 
     // Codons changed.
@@ -1442,6 +1442,18 @@ export class CodonOptimizeModal extends MolBioModal {
         text: "Could not compute per-codon CAI.",
       });
       return;
+    }
+
+    // The key to the three colours, with the cuts the cells below are binned by.
+    const legend = parent.createDiv({ cls: "molbio-codon-cai-legend" });
+    for (const [binClass, label] of [
+      ["is-high", "High: CAI 0.75 and above"],
+      ["is-mid", "Medium: 0.40 to 0.75"],
+      ["is-low", "Low: below 0.40"],
+    ]) {
+      const item = legend.createSpan({ cls: "molbio-codon-cai-legend-item" });
+      item.createSpan({ cls: `molbio-codon-cai-swatch ${binClass}`, attr: { "aria-hidden": "true" } });
+      item.createSpan({ text: label });
     }
 
     const maxCells = 600;

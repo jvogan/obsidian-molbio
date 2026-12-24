@@ -370,6 +370,7 @@ export class CreateFeatureFromSelectionModal extends MolBioModal {
 
   private showValidationError(message: string, input?: HTMLInputElement): void {
     setInlineStatus(this.statusEl, message, { error: true });
+    this.formHandle?.markBadCoordinates();
     input?.setAttribute("aria-invalid", "true");
     input?.setAttribute("aria-describedby", this.statusId);
     input?.focus();

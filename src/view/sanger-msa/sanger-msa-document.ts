@@ -525,6 +525,12 @@ function indexedTemplate(entry: IndexedSequence, revision?: SangerSourceRevision
   };
 }
 
+/** A second record at the same address prevents resolution even if its bases differ. */
+function hasUniqueReferenceIdentity(entry: IndexedSequence, entries: readonly IndexedSequence[]): boolean {
+  return !entry.ambiguousRecordIdentity && !entries.some((other) => other !== entry && other.source === entry.source
+    && other.blockId === entry.blockId && other.recordIndex === entry.recordIndex);
+}
+
 /**
  * The reviewed-reference fingerprint of each sequence this note supplies,
  * resolved as resolveTemplateReference resolves it. A saved review is about
@@ -534,9 +540,7 @@ export function sangerReferenceFingerprints(source: string, path: string, review
   const entries = parseNoteForSequences(source, path);
   const fingerprints = new Set<string>();
   for (const entry of entries) {
-    // A shared identity cannot be resolved, so it supports no review.
-    if (entry.ambiguousRecordIdentity || entries.some((other) => other !== entry && other.source === entry.source
-      && other.blockId === entry.blockId && other.recordIndex === entry.recordIndex)) continue;
+    if (!hasUniqueReferenceIdentity(entry, entries)) continue;
     const template = indexedTemplate(entry);
     if ((reviewedDoc?.reviewSnapshot?.reviewedFeature || reviewedDoc?.reviewSnapshot?.reviewedSpanLabel) &&
         JSON.stringify(sangerReviewedFeatureMaterial(template, reviewedDoc.reviewSnapshot))
@@ -544,6 +548,19 @@ export function sangerReferenceFingerprints(source: string, path: string, review
     fingerprints.add(computeSangerReviewedReferenceFingerprint(template));
   }
   return fingerprints;
+}
+
+/**
+ * The annotations of the one sequence in this note with the given
+ * reviewed-reference fingerprint, or null when it cannot be uniquely resolved.
+ * A save compares them, so prose around the block may change under it but a
+ * moved feature may not.
+ */
+export function sangerReviewedReferenceAnnotations(source: string, path: string, fingerprint: string): string | null {
+  const entries = parseNoteForSequences(source, path);
+  const matches = entries.filter(entry => computeSangerReviewedReferenceFingerprint(indexedTemplate(entry)) === fingerprint);
+  if (matches.length !== 1 || !hasUniqueReferenceIdentity(matches[0], entries)) return null;
+  return JSON.stringify(indexedTemplate(matches[0]).features);
 }
 
 export async function resolveTemplateReference(reference: SangerTemplateReference, app: App, sourceContents?: SourceContents): Promise<TemplateResult> {

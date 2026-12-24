@@ -23,7 +23,7 @@ export function mountSchemeSequence(
   visual: SchemeVisual,
   name: string,
   sequence: string,
-  features: readonly Pick<Feature, "name" | "start" | "end">[],
+  features: readonly (Pick<Feature, "name" | "start" | "end"> & { color?: string })[],
   linked: boolean,
   options?: SchemeSequenceOptions,
 ): MountedSchemeSequence | undefined {
@@ -37,6 +37,11 @@ export function mountSchemeSequence(
     return el;
   };
   const sorted = options?.preserveOrder ? [...features] : [...features].sort((a, b) => a.start - b.start);
+  // Features keep the colour they carry (the one they have on the map), not one chosen by position in this sorted list.
+  const colorize = (el: HTMLElement, sortedIndex: number) => {
+    const color = options?.preserveOrder ? undefined : sorted[sortedIndex].color;
+    if (color) el.style.setProperty("--scheme-color", color);
+  };
   const spans: Interval[] = [];
   const names = new Set<string>(), repeated = new Set<string>();
   for (const feature of sorted) {
@@ -150,6 +155,7 @@ export function mountSchemeSequence(
         el.type = "button";
         el.dataset.feature = String(i);
         el.dataset.tint = String(i % 8);
+        colorize(el, i);
         el.setAttribute("aria-pressed", String(i === selected));
         el.addEventListener("click", () => {
           choose(i, true);
@@ -203,6 +209,7 @@ export function mountSchemeSequence(
         const hit = matches.find(s => s.index === selected) ?? matches[0];
         if (hit) {
           part.dataset.tint = String(hit.index % 8);
+          colorize(part, hit.index);
           part.classList.toggle("is-current", hit.index === selected);
           part.addEventListener("click", () => {
             if (doc.getSelection()?.isCollapsed === false) return;

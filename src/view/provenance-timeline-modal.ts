@@ -22,6 +22,7 @@ import {
   computeEpisodeChainDepthWithIndex,
   effectiveProvenanceTimestamp,
   EPISODE_CHAIN_DEPTH_WARN,
+  formatProvenanceEventDay,
   formatProvenanceEventRelativeTime,
   formatProvenanceEventTime,
   layoutDeepChainLabels,
@@ -34,6 +35,7 @@ import {
 import { setupAccessibleTablist, showLoadingOverlay, type AccessibleTablistController } from "./ui-utils";
 import { MolBioModal } from "./molbio-modal";
 import { setSvgAccessibleLabel } from "../util/svg-accessible-label";
+import { middleTruncate } from "../notebook-graph-live";
 import { notify } from "../util/notify";
 import type { PersistedModalPlugin } from "./persisted-modal-plugin";
 
@@ -61,6 +63,18 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const LANE_GAP = 64;
 const LANE_PAD_X = 36;
+/** Longest event label drawn beside a dot, and the clear space kept before the next lane. */
+const NODE_LABEL_MAX_CHARS = 18;
+const NODE_LABEL_CHAR_WIDTH = 6.2;
+const NODE_LABEL_LANE_CLEARANCE = 16;
+// Beside each dot: the kind and its day on one line, the note's name on the next.
+const NODE_LABEL_X = 14;
+const NODE_LABEL_PX = 12; // the labels' --molbio-fs-2xs
+const NODE_DAY_GAP = 8;
+const NODE_NOTE_Y = 19;
+const NODE_NOTE_MAX_WIDTH = 190;
+/** Two events on one lane stand at least this far apart, so the two lines never meet the next dot. */
+const NODE_BLOCK_HEIGHT = 34;
 const ROW_MIN = 40; // minimum vertical pixels per event
 const ROW_PAD_TOP = 32;
 const ROW_PAD_BOTTOM = 32;
@@ -169,12 +183,20 @@ interface LayoutNode {
   x: number;
   y: number;
   color: string;
+  /** The event's day, and where it starts after the kind. */
+  day: string;
+  dayX: number;
+  /** The note's name, and the part of it the lane has room for. */
+  note: string;
+  noteShown: string;
 }
 
 interface RenderedLayout {
   nodes: LayoutNode[];
   width: number;
   height: number;
+  /** Distance between neighbouring lanes, wide enough for the longest label drawn beside a dot. */
+  laneGap: number;
 }
 
 export class ProvenanceTimelineModal extends MolBioModal {
@@ -1122,7 +1144,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       return;
     }
 
-    const layout = computeLayout(timeline);
+    const layout = computeLayout(timeline, Math.max(0, wrap.clientWidth - 16), labelMeasurer(wrap));
     const svg = this.buildSvg(layout, timeline);
     wrap.appendChild(svg);
   }
@@ -1162,7 +1184,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
     const laneGroup = document.createElementNS(SVG_NS, "g");
     laneGroup.setAttribute("class", "molbio-prov-timeline-lanes");
     for (let i = 0; i < timeline.laneCount; i++) {
-      const x = laneX(i);
+      const x = laneX(i, layout.laneGap);
       const line = document.createElementNS(SVG_NS, "line");
       line.setAttribute("class", "molbio-prov-timeline-lane");
       line.setAttribute("x1", x.toFixed(2));
@@ -1279,6 +1301,11 @@ export class ProvenanceTimelineModal extends MolBioModal {
     // Nodes — keyboard-focusable circles + invisible click overlays.
     const nodeGroup = document.createElementNS(SVG_NS, "g");
     nodeGroup.setAttribute("class", "molbio-prov-timeline-nodes");
+    // Each event's day and note, in a layer of their own: an event's group holds its dot and its kind, and names
+    // the time and the note's path in its label. Hidden from a screen reader, which reads that label.
+    const metaGroup = document.createElementNS(SVG_NS, "g");
+    metaGroup.setAttribute("class", "molbio-prov-timeline-node-metas");
+    metaGroup.setAttribute("aria-hidden", "true");
     for (const layoutNode of layout.nodes) {
       const g = document.createElementNS(SVG_NS, "g");
       g.setAttribute("class", "molbio-prov-timeline-node");
@@ -1324,10 +1351,29 @@ export class ProvenanceTimelineModal extends MolBioModal {
       // Inline kind label tucked to the right of the dot.
       const text = document.createElementNS(SVG_NS, "text");
       text.setAttribute("class", "molbio-prov-timeline-node-label");
-      text.setAttribute("x", String(NODE_RADIUS + 6));
+      text.setAttribute("x", String(NODE_LABEL_X));
       text.setAttribute("y", "4");
-      text.textContent = truncate(layoutNode.node.event.kind, 18);
+      text.textContent = truncate(layoutNode.node.event.kind, NODE_LABEL_MAX_CHARS);
       g.appendChild(text);
+      // Its day beside the kind and its note's name below; the detail panel has the full time and path.
+      const meta = document.createElementNS(SVG_NS, "g");
+      meta.setAttribute("class", "molbio-prov-timeline-node-meta");
+      meta.setAttribute("data-for-event-id", layoutNode.node.event.id);
+      meta.setAttribute("transform", g.getAttribute("transform")!);
+      const day = document.createElementNS(SVG_NS, "text");
+      day.setAttribute("class", "molbio-prov-timeline-node-day");
+      day.setAttribute("x", layoutNode.dayX.toFixed(2));
+      day.setAttribute("y", "4");
+      day.textContent = layoutNode.day;
+      meta.appendChild(day);
+      const note = document.createElementNS(SVG_NS, "text");
+      note.setAttribute("class", "molbio-prov-timeline-node-note");
+      note.setAttribute("x", String(NODE_LABEL_X));
+      note.setAttribute("y", String(NODE_NOTE_Y));
+      note.setAttribute("data-full-text", layoutNode.note);
+      note.textContent = layoutNode.noteShown;
+      meta.appendChild(note);
+      metaGroup.appendChild(meta);
 
       // Hover/click handlers.
       g.addEventListener("mouseenter", () => this.showDetail(layoutNode.node));
@@ -1347,6 +1393,7 @@ export class ProvenanceTimelineModal extends MolBioModal {
       nodeGroup.appendChild(g);
     }
     svg.appendChild(nodeGroup);
+    svg.appendChild(metaGroup);
 
     return svg;
   }
@@ -1698,24 +1745,71 @@ export class ProvenanceTimelineModal extends MolBioModal {
 // Layout helpers (pure)
 // ────────────────────────────────────────────────────────────────────────────
 
-function computeLayout(timeline: ProvenanceTimeline): RenderedLayout {
-  if (timeline.nodes.length === 0) {
-    return { nodes: [], width: SVG_MIN_W, height: SVG_MIN_H };
+/** A label's width in the drawing's units. */
+type MeasureLabel = (text: string) => number;
+
+/** Measures a label in the drawing's type; an average letter where there is no canvas. */
+function labelMeasurer(host: HTMLElement): MeasureLabel {
+  let ctx: CanvasRenderingContext2D | null = null;
+  try {
+    ctx = document.createElement("canvas").getContext("2d");
+    if (ctx) ctx.font = `${NODE_LABEL_PX}px ${getComputedStyle(host).fontFamily || "sans-serif"}`;
+  } catch {
+    ctx = null;
   }
+  const widths = new Map<string, number>();
+  return (text) => {
+    let width = widths.get(text);
+    if (width === undefined) {
+      width = ctx?.measureText(text).width ?? text.length * NODE_LABEL_CHAR_WIDTH;
+      widths.set(text, width);
+    }
+    return width;
+  };
+}
+
+/** `room` is the width the card has for the drawing (0 when unknown). */
+function computeLayout(timeline: ProvenanceTimeline, room: number, measure: MeasureLabel): RenderedLayout {
+  if (timeline.nodes.length === 0) {
+    return { nodes: [], width: SVG_MIN_W, height: SVG_MIN_H, laneGap: LANE_GAP };
+  }
+  const labels = timeline.nodes.map(({ event }) => {
+    const day = formatProvenanceEventDay(event);
+    const note = (event.notePath.split("/").pop() || event.notePath).replace(/\.md$/i, "");
+    const dayX = NODE_LABEL_X + measure(truncate(event.kind, NODE_LABEL_MAX_CHARS)) + NODE_DAY_GAP;
+    return { day, dayX, note };
+  });
+  // Lanes are as wide as the kind and day need. They widen for the notes' names while the drawing still fits the card.
+  const longest = (widths: number[]): number => Math.ceil(widths.reduce((max, w) => Math.max(max, w), 0)) + NODE_LABEL_LANE_CLEARANCE;
+  const least = Math.max(laneGapFor(timeline), longest(labels.map((l) => l.dayX + measure(l.day))));
+  const wanted = longest(labels.map((l) => NODE_LABEL_X + Math.min(NODE_NOTE_MAX_WIDTH, measure(l.note))));
+  const tsList = timeline.nodes.map((n) => effectiveProvenanceTimestamp(n.event));
+  const tsMin = Math.min(...tsList);
+  const tsMax = Math.max(...tsList);
+  // Right of the last lane the date axis's labels ("Dec 2026") keep their own room.
+  const axisLabel = tsMax > tsMin ? measure(new Date(tsMax).toLocaleDateString(undefined, { month: "short", year: "numeric" })) : 0;
+  const padRight = Math.max(LANE_PAD_X, Math.ceil(axisLabel));
+  const fits = room > 0 ? Math.floor((room - LANE_PAD_X - padRight) / Math.max(1, timeline.laneCount)) : wanted;
+  const laneGap = Math.max(least, Math.min(wanted, fits));
+  const noteRoom = laneGap - NODE_LABEL_X - NODE_LABEL_LANE_CLEARANCE;
+  const cut = (note: string): string => {
+    let shown = note;
+    for (let max = Math.min(note.length, Math.ceil((note.length * noteRoom) / measure(note))); measure(shown) > noteRoom && max > 0; max--) {
+      shown = middleTruncate(note, max);
+    }
+    return shown;
+  };
 
   // Y axis: timestamp range → pixels. Linear interpolation between min/max
   // so dense bursts compress and quiet weeks remain visible without huge
   // gaps. Each event guarantees a minimum row height for legibility.
-  const tsList = timeline.nodes.map((n) => effectiveProvenanceTimestamp(n.event));
-  const tsMin = Math.min(...tsList);
-  const tsMax = Math.max(...tsList);
   const range = Math.max(1, tsMax - tsMin);
   const nMinRows = Math.max(2, timeline.nodes.length);
   const innerHeight = Math.max(SVG_MIN_H - ROW_PAD_TOP - ROW_PAD_BOTTOM, ROW_MIN * (nMinRows - 1));
   const height = innerHeight + ROW_PAD_TOP + ROW_PAD_BOTTOM;
   const width = Math.max(
     SVG_MIN_W,
-    LANE_PAD_X + Math.max(1, timeline.laneCount) * LANE_GAP + LANE_PAD_X,
+    LANE_PAD_X + Math.max(1, timeline.laneCount) * laneGap + padRight,
   );
 
   // Track per-lane "last y" so equal-timestamp events on different lanes do
@@ -1723,32 +1817,47 @@ function computeLayout(timeline: ProvenanceTimeline): RenderedLayout {
   const lastYByLane = new Map<number, number>();
   const kindColors = new Map<string, string>();
 
-  const nodes: LayoutNode[] = timeline.nodes.map((node) => {
+  const nodes: LayoutNode[] = timeline.nodes.map((node, i) => {
     const t = effectiveProvenanceTimestamp(node.event);
     const fraction = range > 0 ? (t - tsMin) / range : 0;
     let y = ROW_PAD_TOP + fraction * innerHeight;
     const last = lastYByLane.get(node.lane);
-    if (last != null && y - last < ROW_MIN * 0.6) {
-      y = last + ROW_MIN * 0.6;
+    if (last != null && y - last < NODE_BLOCK_HEIGHT) {
+      y = last + NODE_BLOCK_HEIGHT;
     }
     lastYByLane.set(node.lane, y);
-    const x = laneX(node.lane);
+    const x = laneX(node.lane, laneGap);
     return {
       node,
       x,
       y,
       color: colorForKind(node.event.kind, kindColors),
+      ...labels[i],
+      noteShown: cut(labels[i].note),
     };
   });
 
   // Re-emit width/height to cover events that overflow due to nudges.
   const maxY = nodes.reduce((acc, n) => Math.max(acc, n.y), 0);
   const finalHeight = Math.max(height, maxY + ROW_PAD_BOTTOM);
-  return { nodes, width, height: finalHeight };
+  return { nodes, width, height: finalHeight, laneGap };
 }
 
-function laneX(lane: number): number {
-  return LANE_PAD_X + lane * LANE_GAP;
+/**
+ * A label sits to the right of its dot, so neighbouring lanes must be further apart than
+ * the longest label is wide, or events at the same time print their names over each other.
+ */
+function laneGapFor(timeline: ProvenanceTimeline): number {
+  const longest = timeline.nodes.reduce(
+    (max, node) => Math.max(max, Math.min(node.event.kind.length, NODE_LABEL_MAX_CHARS)),
+    0,
+  );
+  const needed = NODE_LABEL_X + longest * NODE_LABEL_CHAR_WIDTH + NODE_LABEL_LANE_CLEARANCE;
+  return Math.max(LANE_GAP, Math.ceil(needed));
+}
+
+function laneX(lane: number, laneGap: number): number {
+  return LANE_PAD_X + lane * laneGap;
 }
 
 function buildEdgePath(parent: LayoutNode, child: LayoutNode): string {

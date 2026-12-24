@@ -61,6 +61,7 @@ export const DIGEST_GEL_EXPORT_COLORS = {
   well: "#4a505c",
   band: "#f5f5f5",
   ladderBand: "#c4c4c4",
+  laneTitle: "#555555",
   leader: "#6b6b6b",
 } as const;
 
@@ -194,8 +195,8 @@ export function buildDigestGelExportSvg(input: DigestGelExportInput): DigestGelE
   text("subtitle", fitText(subtitle, SUBTITLE_SIZE, WIDTH - 2 * MARGIN), MARGIN, 62, SUBTITLE_SIZE, colors.secondaryText);
 
   // Lane titles sit above the gel; nothing is drawn between them.
-  text("lane-label", "Ladder", LADDER_X + LADDER_WIDTH / 2, LANE_LABEL_Y, LABEL_SIZE, colors.text, "middle", true);
-  text("lane-label", "Digest", SAMPLE_X + SAMPLE_WIDTH / 2, LANE_LABEL_Y, LABEL_SIZE, colors.text, "middle", true);
+  text("lane-label", "Ladder", LADDER_X + LADDER_WIDTH / 2, LANE_LABEL_Y, LABEL_SIZE, colors.laneTitle, "middle");
+  text("lane-label", "Digest", SAMPLE_X + SAMPLE_WIDTH / 2, LANE_LABEL_Y, LABEL_SIZE, colors.laneTitle, "middle");
 
   parts.push(`<rect x="${PANEL_X}" y="${PANEL_Y}" width="${PANEL_WIDTH}" height="${PANEL_HEIGHT}" rx="6" fill="${colors.gel}"/>`);
   parts.push(`<rect x="${LADDER_X}" y="${PANEL_Y + 8}" width="${LADDER_WIDTH}" height="6" rx="1" fill="${colors.well}"/>`);

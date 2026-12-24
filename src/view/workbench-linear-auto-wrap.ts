@@ -2,10 +2,10 @@
  * Geometry model for Workbench sequence row wrapping.
  *
  * A rendered base row contains more than its bases: the shared linear renderer
- * reserves a 6ch coordinate gutter on the left and another 6ch end-coordinate
- * gutter on the right. The surrounding Workbench root, wrapper, and scroll
- * viewport also consume a small fixed pixel allowance. Keeping this model pure
- * makes responsive wrapping testable without mounting Obsidian.
+ * reserves a 6ch coordinate gutter on the left, and one space and the end
+ * number's digits on the right. The surrounding Workbench root, wrapper, and
+ * scroll viewport also consume a small fixed pixel allowance. Keeping this
+ * model pure makes responsive wrapping testable without mounting Obsidian.
  */
 
 export const WORKBENCH_LINEAR_AUTO_WRAP_OPTIONS = [40, 60, 90, 120, 150, 180] as const;
@@ -28,7 +28,7 @@ export interface WorkbenchLinearAutoWrapMetrics {
   monospacePitchRatio?: number;
   /** Root padding, borders, and rounding safety outside the fixed columns. */
   horizontalChromePx?: number;
-  /** Fixed coordinate columns outside the bases (6ch left + 6ch right). */
+  /** Fixed coordinate columns outside the bases (6ch left, and a space and the end number's digits right). */
   fixedColumns?: number;
   /** Smallest performance-safe responsive row. */
   minWrap?: number;
@@ -42,11 +42,26 @@ export interface WorkbenchLinearAutoWrapMetrics {
 const DEFAULT_SEQUENCE_FONT_SIZE_PX = 12;
 const DEFAULT_MONOSPACE_PITCH_RATIO = 0.62;
 // `.molbio-seq-root--workbench` contributes 20px of horizontal padding and
-// `.molbio-seq-container` contributes 2px. Add 2px of rounding safety. The
-// coordinate gutters themselves are already represented by `fixedColumns`;
-// counting them here again makes medium panes drop an otherwise fitting tier.
-const DEFAULT_HORIZONTAL_CHROME_PX = 24;
+// `.molbio-seq-container` contributes 2px. The coordinate gutters themselves
+// are already represented by `fixedColumns`; counting them here again makes
+// medium panes drop an otherwise fitting tier. A measured letter width needs
+// only half a pixel more, because the viewport's width is read in whole pixels;
+// an estimated one keeps 2px of rounding safety.
+const MEASURED_HORIZONTAL_CHROME_PX = 22.5;
+const ESTIMATED_HORIZONTAL_CHROME_PX = 24;
 const DEFAULT_FIXED_COLUMNS = 12;
+
+/**
+ * Columns a text row needs beside its bases: six before them, then one space
+ * and the digits of the longest end number. Its box is five digits wide: a
+ * shorter number leaves empty columns that need no room of their own, and a
+ * longer one runs past the box and would be cut at the row's edge without it.
+ */
+export function workbenchTextRowFixedColumns(sequenceLength: number | null | undefined): number {
+  const length = finitePositive(sequenceLength ?? undefined);
+  if (length === null) return DEFAULT_FIXED_COLUMNS;
+  return 7 + String(Math.trunc(length)).length;
+}
 
 /**
  * Choose the largest quantized row width whose complete visual row fits.
@@ -75,7 +90,8 @@ export function resolveWorkbenchLinearAutoWrap(
   const baseFontSize = finitePositive(metrics.baseFontSizePx) ?? DEFAULT_SEQUENCE_FONT_SIZE_PX;
   const pitchRatio = finitePositive(metrics.monospacePitchRatio) ?? DEFAULT_MONOSPACE_PITCH_RATIO;
   const basePitch = measuredPitch ?? baseFontSize * zoom * pitchRatio;
-  const horizontalChrome = finiteNonNegative(metrics.horizontalChromePx) ?? DEFAULT_HORIZONTAL_CHROME_PX;
+  const horizontalChrome = finiteNonNegative(metrics.horizontalChromePx)
+    ?? (measuredPitch === null ? ESTIMATED_HORIZONTAL_CHROME_PX : MEASURED_HORIZONTAL_CHROME_PX);
   const fixedColumns = finiteNonNegative(metrics.fixedColumns) ?? DEFAULT_FIXED_COLUMNS;
   const availableBaseColumns = Math.floor((viewportWidth - horizontalChrome) / basePitch - fixedColumns);
   const bounded = Math.max(minWrap, Math.min(maxWrap, availableBaseColumns));

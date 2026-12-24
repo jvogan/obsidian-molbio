@@ -47,7 +47,16 @@ export function replaceDigestLadder(svg: SVGSVGElement, ladderBand: SVGRectEleme
   const markers = GEL_LADDERS[ladder].filter(bp => bp >= layout.scale.scaleMin && bp <= layout.scale.scaleMax);
   const group = doc.createElementNS(svgNS, "g");
   setSvgAccessibleLabel(group, ladder + " ladder (bp)", group);
+  // On screen only (the dialog marks its panel): a short tick joins each labelled size to its band. The tick is a
+  // line, not a rect, so the group's rects stay one per marker, the same set the saved image draws. It sits just
+  // before its label, which is how setDigestLadderLabelHidden finds it.
+  const panel = svg.querySelector(".molbio-digest-gel-bg");
+  const panelX = Number(panel?.getAttribute("x") ?? 0);
   const markerY = (bp: number) => mapY(digestGelBpToY(bp, layout.scale, layout.config));
+  // A size label's middle sits on its band (and its tick): the baseline drops 0.35 of the
+  // font size, as in the exported gel and the dialog's first drawing.
+  const labelSize = Number(ladderLabel.getAttribute("font-size"));
+  const labelDrop = labelSize > 0 ? labelSize * 0.35 : 4;
   // Give the standard reference sizes first choice of space before labelling intermediate bands.
   const positions: number[] = [];
   const labelled = new Set<number>();
@@ -64,8 +73,20 @@ export function replaceDigestLadder(svg: SVGSVGElement, ladderBand: SVGRectEleme
     band.setAttribute("y", String(y - Number(band.getAttribute("height")) / 2));
     group.appendChild(band);
     if (labelled.has(bp)) {
+      if (panel) {
+        const tick = doc.createElementNS(svgNS, "line");
+        tick.setAttribute("class", "molbio-digest-gel-tick");
+        tick.setAttribute("x1", String(panelX - 6));
+        tick.setAttribute("x2", String(panelX - 1));
+        tick.setAttribute("y1", String(y));
+        tick.setAttribute("y2", String(y));
+        tick.setAttribute("stroke", "currentColor");
+        tick.setAttribute("stroke-width", "1");
+        tick.setAttribute("aria-hidden", "true");
+        group.appendChild(tick);
+      }
       const label = ladderLabel.cloneNode(false) as SVGTextElement;
-      label.setAttribute("y", String(y + 4));
+      label.setAttribute("y", String(Number((y + labelDrop).toFixed(2))));
       label.textContent = bp >= 1000 ? `${bp / 1000} kb` : `${bp} bp`;
       group.appendChild(label);
     }
@@ -76,6 +97,15 @@ export function replaceDigestLadder(svg: SVGSVGElement, ladderBand: SVGRectEleme
   const desc = svg.querySelector("desc");
   if (desc?.textContent) desc.textContent = desc.textContent.replace(/log-scale ladder \([^)]*\)/,
     `${ladder} ladder (${markers.join(", ")} bp)`);
+}
+
+/** Hide or show a ladder size label together with the tick drawn just before it, so no tick outlives its label. */
+export function setDigestLadderLabelHidden(label: SVGTextElement, hidden: boolean): void {
+  const tick = label.previousElementSibling;
+  for (const node of tick?.classList.contains("molbio-digest-gel-tick") ? [tick, label] : [label]) {
+    if (hidden) node.setAttribute("visibility", "hidden");
+    else node.removeAttribute("visibility");
+  }
 }
 
 export interface DigestResultSaveSnapshot {

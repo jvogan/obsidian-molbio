@@ -126,8 +126,7 @@ function validClosedRecord(value: unknown): value is ClosedRecord {
   return typeof record?.teamId === "string" && typeof record.authorityId === "string" && typeof record.teamName === "string"
     && typeof record.closedAt === "string" && /^\d{4}-\d{2}-\d{2}/.test(record.closedAt);
 }
-/** The mount point a recorded vault folder depends on: /Volumes/<name> on macOS; /media/<user>/<name>,
- * /run/media/<user>/<name> or /mnt/<name> on Linux; a Windows drive root or a UNC share. */
+/** Resolve the volume, mount point, Windows drive or UNC share that holds a recorded vault folder. */
 function mountRoot(path: string): string | null {
   const match = path.match(/^\/Volumes\/[^/]+/)
     ?? path.match(/^\/(?:run\/)?media\/[^/]+\/[^/]+/)

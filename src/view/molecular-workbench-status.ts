@@ -664,5 +664,26 @@ export function patchWorkbenchStatusChipElement(el: HTMLElement, chip: Workbench
   const labelEl = el.querySelector<HTMLElement>(":scope > .molbio-molecular-workbench-status-chip-label");
   if (labelEl && labelEl.textContent !== chip.label) labelEl.textContent = chip.label;
   const valueEl = el.querySelector<HTMLElement>(":scope > .molbio-molecular-workbench-status-chip-value");
-  if (valueEl && valueEl.textContent !== chip.value) valueEl.textContent = chip.value;
+  if (valueEl && valueEl.textContent !== chip.value) setWorkbenchStatusChipValue(valueEl, chip);
+}
+
+/**
+ * Writes a chip's value. A note path keeps its folders and its name in separate
+ * spans, so a long path gives way in the middle: the folders shorten first, the
+ * note's name last.
+ */
+export function setWorkbenchStatusChipValue(valueEl: HTMLElement, chip: WorkbenchStatusChip): void {
+  const nameAt = chip.id === "path" ? chip.value.lastIndexOf("/") + 1 : 0;
+  if (nameAt > 0 && nameAt < chip.value.length) {
+    const doc = valueEl.ownerDocument;
+    const folder = doc.createElement("span");
+    folder.className = "molbio-molecular-workbench-status-path-folder";
+    folder.textContent = chip.value.slice(0, nameAt);
+    const name = doc.createElement("span");
+    name.className = "molbio-molecular-workbench-status-path-name";
+    name.textContent = chip.value.slice(nameAt);
+    valueEl.replaceChildren(folder, name);
+  } else {
+    valueEl.textContent = chip.value;
+  }
 }

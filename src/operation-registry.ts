@@ -499,6 +499,8 @@ interface OperationMutationGuard {
   inspect?: (method: string, args: unknown[]) => Promise<void>;
   prepare?: (method: string, args: unknown[]) => Promise<void>;
   blockWrites: boolean;
+  /** Runs just before a forward write is handed to the vault. */
+  attempt?: (method: string, args: unknown[]) => void;
   markMutation?: (label: string, method: string, args: unknown[], result: unknown) => void | Promise<void>;
 }
 
@@ -509,6 +511,46 @@ interface OperationMutationState {
   targetByPath: Map<string, OperationMutationTarget>;
   parentPaths: Set<string>;
   reportedParentCount: number;
+  /** Every path a forward write was handed to the vault for, even one that then
+   *  failed: the write may have reached the disk, and a rollback must undo it. */
+  forwardPaths: Set<string>;
+  /** True once the operation returned or threw. */
+  settled: boolean;
+}
+
+/** Where an inventory rollback sets aside a note its import created. */
+const ROLLBACK_SET_ASIDE_FOLDER = "Inventory/.recovery";
+
+/**
+ * Hold a write through the rollback vault to what a rollback does, while its
+ * operation runs: restore or set aside a note this run wrote, make the folder
+ * set-aside notes go to, and remove an empty folder this run made. A rollback
+ * also calls `process` on notes its import never reached and leaves them as
+ * they are, so an unchanged result passes there.
+ */
+function limitToRollback(method: string, args: unknown[], state: OperationMutationState): void {
+  const refuse = (what: string): never => {
+    throw new Error(`The rollback vault only undoes its import's own writes; it refused ${what}.`);
+  };
+  if (state.settled) refuse(`${method} after the import finished`);
+  const path = typeof args[0] === "string" ? args[0] : (args[0] as { path?: string } | null)?.path ?? "";
+  const wrote = state.forwardPaths.has(path);
+  if (method === "process" && typeof args[1] === "function") {
+    if (wrote) return;
+    const transform = args[1] as (current: string) => string;
+    args[1] = (current: string) => {
+      const next = transform(current);
+      if (next !== current) refuse(`a change to ${path}`);
+      return next;
+    };
+    return;
+  }
+  const destination = typeof args[1] === "string" ? args[1] : "";
+  if (method === "renameIfRevision" && wrote && destination.startsWith(`${ROLLBACK_SET_ASIDE_FOLDER}/`)
+    && !destination.split("/").includes("..")) return;
+  if (method === "createFolder" && `${ROLLBACK_SET_ASIDE_FOLDER}/`.startsWith(`${path}/`)) return;
+  if (method === "delete" && wrote && (args[0] as { children?: unknown[] }).children?.length === 0) return;
+  refuse(`${method} of ${path}`);
 }
 
 function mutationPathFromCall(method: string, args: unknown[], result: unknown): string | undefined {
@@ -572,6 +614,7 @@ function guardedObject(
           // operation was preparing that same folder. Keep folder creation idempotent.
           if (method === "createFolder" && args[0] === "MolBio" && guard.prepare
             && (rawTarget as { getAbstractFileByPath?: (path: string) => unknown }).getAbstractFileByPath?.("MolBio")) return;
+          guard.attempt?.(method, args);
           const result = await Reflect.apply(value, rawTarget, args);
           // A successful guarded mutation is the transport-level
           // confirmation that this invocation actually changed (or asked
@@ -633,6 +676,7 @@ function appWithWriteGuard(
       for (const [index, path] of paths.entries()) {
         assertNotAgentLedgerPath(path, "Path", index === 0 && /^(?:createFolder|mkdir)$/.test(method) ? "create-folder" : "write");
       }
+      if (phase === "inventory-rollback") limitToRollback(method, args, mutationState);
       // A file this operation already wrote is its own output, not a parent.
       const path = paths[0];
       if (path && !mutationState.parentPaths.has(path) && !mutationState.targetByPath.has(path)) {
@@ -665,6 +709,10 @@ function appWithWriteGuard(
       mutationState.reportedParentCount = mutationState.parents.length;
       await context.prepareMutation!({ method, path, source, next, revision, ...(newParents ? { parents: newParents } : {}) });
     } : undefined,
+    attempt: phase === "forward" ? (method, args) => {
+      const path = mutationPathFromCall(method, args, undefined);
+      if (path) mutationState.forwardPaths.add(path);
+    } : undefined,
     markMutation: async (_label, method, args, result) => {
       mutationState.didMutate = true;
       const path = mutationPathFromCall(method, args, result);
@@ -692,8 +740,15 @@ function appWithWriteGuard(
   readVault = rawVault;
 
   const rawAdapter = (rawVault as Record<string, unknown>)["adapter"];
+  // A rollback writes through the vault only.
+  const adapterGuard: OperationMutationGuard = phase === "forward" ? guard : {
+    ...guard,
+    inspect: async (method) => {
+      throw new Error(`The rollback vault only undoes its import's own writes; it refused vault adapter ${method}.`);
+    },
+  };
   const guardedAdapter = rawAdapter && typeof rawAdapter === "object"
-    ? guardedObject(rawAdapter, "vault adapter", GUARDED_ADAPTER_WRITE_METHODS, guard)
+    ? guardedObject(rawAdapter, "vault adapter", GUARDED_ADAPTER_WRITE_METHODS, adapterGuard)
     : rawAdapter;
   const guardedVault = guardedObject(
     rawVault,
@@ -703,7 +758,9 @@ function appWithWriteGuard(
     new Map<string, unknown>([["adapter", guardedAdapter], [String(Symbol.for("molbio.atomic-text-write-guard")), {
       beforeWrite: async (file: { path: string }, source: string, next: string) => {
         if (guard.blockWrites) throw new OperationPreviewWriteError("vault.process");
-        await guard.inspect?.("process", [file]);
+        const change: unknown[] = [file, () => next];
+        await guard.inspect?.("process", change);
+        (change[1] as (current: string) => string)(source);
         await guard.beforeWrite?.();
         const newParents = mutationState.reportedParentCount < mutationState.parents.length
           ? mutationState.parents.slice(mutationState.reportedParentCount)
@@ -711,6 +768,7 @@ function appWithWriteGuard(
         mutationState.reportedParentCount = mutationState.parents.length;
         await context?.prepareMutation?.({ method: "process", path: file.path, source, next, ...(newParents ? { parents: newParents } : {}) });
         await guard.beforeWrite?.();
+        guard.attempt?.("process", [file]);
       },
       afterWrite: async (file: { path: string }, next: string) => {
         mutationState.didMutate = true;
@@ -1196,6 +1254,8 @@ export function registerOperation<TInput, TResult>(
         targetByPath: new Map(),
         parentPaths: new Set(),
         reportedParentCount: 0,
+        forwardPaths: new Set(),
+        settled: false,
       };
       try {
         assertOperationNotAborted(context?.signal);
@@ -1209,10 +1269,12 @@ export function registerOperation<TInput, TResult>(
             // Only the importer can request this facade, and only after a guarded
             // write. Keep source checks, protected paths and ledger accounting
             // active even if the client disconnects midway through recovery.
+            // Because it outlives the disconnect, it only undoes this run's
+            // writes, and only while the run lasts (see limitToRollback).
             inventoryRollbackVault: op.name === "inventory_bulk_import" && context.signal
               && (context.writeIntent ?? operationWriteIntent(op, input)) === "write"
               ? () => {
-                if (!mutationState.didMutate) return undefined;
+                if (!mutationState.didMutate || mutationState.settled) return undefined;
                 const recovery = appWithWriteGuard(app, context, mutationState, "inventory-rollback");
                 return (recovery as { vault?: unknown })?.vault;
               }
@@ -1224,10 +1286,16 @@ export function registerOperation<TInput, TResult>(
               mutationState.targetByPath.clear();
               mutationState.parentPaths.clear();
               mutationState.reportedParentCount = 0;
+              mutationState.forwardPaths.clear();
             },
           }
           : undefined;
-        const result = await op.execute(input, guardedApp, executionContext);
+        let result: TResult;
+        try {
+          result = await op.execute(input, guardedApp, executionContext);
+        } finally {
+          mutationState.settled = true;
+        }
         const clientDisconnectedAfterCommit =
           mutationState.didMutate && context?.signal?.aborted === true;
         context?.reportMutationState?.({

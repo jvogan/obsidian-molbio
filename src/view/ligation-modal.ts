@@ -920,7 +920,7 @@ export class LigationModal extends MolBioModal {
     this.insertEnzymesSeededFromBackbone = false;
     // Step indicator bar.
     const stepsBar = parent.createDiv({ cls: "molbio-wizard-steps" });
-    parent.createEl("p", { cls: "molbio-batch-hint", text: "Join one backbone and one insert to make a circular construct." });
+    parent.createEl("p", { cls: "molbio-batch-hint molbio-sr-only", text: "Join one backbone and one insert to make a circular construct." });
     const stepLabels = ["Backbone", "Insert", "Construct"];
     this.stepEls = stepLabels.map((label, i) =>
       stepsBar.createEl("button", {

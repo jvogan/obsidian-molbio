@@ -41,6 +41,7 @@
 
 import { observeAction } from "../view/observe-action";
 import { safeErrorMessage } from "../util/safe-error";
+import { isMacOS } from "../util/platform";
 import { featureDisplayKey, resolveDisplayedFeatureIndex } from "./feature-display-identity";
 import type { LinearLayout, LinearRow, FeatureSegment, LinearRestrictionSite, OrfSegment, RowPrimerBindingSite, RowBookmark } from "./linear-layout";
 import { layoutFeatureSegments } from "./linear-layout";
@@ -64,7 +65,7 @@ import {
 import { emitFasta } from "./fasta-export";
 import { tmNearestNeighbor } from "./primer";
 import type { Feature } from "./types";
-import { colorVarForType } from "./colors";
+import { colorVarForFeature, colorVarForType, ownColorAsStrongAsType } from "./colors";
 import { hashPinnedDna, MAX_PINS_PER_FILE, resolvePinnedCds, type StoredFileTranslationPins, type StoredTranslationPin } from "./translation-pins";
 
 /**
@@ -107,7 +108,9 @@ import {
   canvasContextAvailable,
   type CanvasRowPaintOptions,
   type CanvasRowPalette,
+  canvasRowCssWidth,
   type CanvasRowSearchHighlight,
+  isSearchHitSelected,
 } from "./canvas-row-renderer";
 import { rowSelectionPaintSignature } from "./selection-paint";
 
@@ -1141,6 +1144,10 @@ function sameRowSearchHighlights(a: RowSearchHighlight[], b: RowSearchHighlight[
       a[i].startCol !== b[i].startCol
       || a[i].endCol !== b[i].endCol
       || a[i].active !== b[i].active
+      || !a[i].continuesBefore !== !b[i].continuesBefore
+      || !a[i].continuesAfter !== !b[i].continuesAfter
+      || a[i].hitStart !== b[i].hitStart
+      || a[i].hitEnd !== b[i].hitEnd
     ) {
       return false;
     }
@@ -1239,12 +1246,63 @@ const RESTRICT_LABEL_LANE_GAP_CH = 1.5;
 
 const RESTRICT_TYPE_IIS_OFFSET_LEADER_MIN_COLS = 6;
 
-function estimateRestrictionLabelWidthCh(enzymeName: string): number {
+/**
+ * Workbench enzyme names are set in the rows' monospace face at the interface's small
+ * size and never smaller, however far the row is zoomed out: the floor is the 11 px
+ * feature names use (styles.css gives `.molbio-seq-restrict-name` the same clamp). In one face a name
+ * letter is exactly `namePx / rowPx` base columns wide, so the packer reserves that
+ * and keeps a fixed clearance between names in one lane. The constants above stay
+ * for the codeblock, whose names are not in the monospace face.
+ */
+export const WORKBENCH_RESTRICT_NAME_MIN_PX = 11;
+export const WORKBENCH_RESTRICT_NAME_MAX_PX = 11;
+export const WORKBENCH_RESTRICT_NAME_ROW_RATIO = 0.92;
+const WORKBENCH_RESTRICT_LABEL_CLEARANCE_CH = 0.75;
+/** Advance of one monospace letter, in em: the base cell and the enzyme name share the face. */
+const WORKBENCH_MONO_CELL_EM = 0.62;
+const SEQUENCE_MONO_FALLBACK_FAMILY = '"SF Mono", Menlo, monospace';
+let monospaceCellMeasure: { family: string; em: number } | null = null;
+
+/**
+ * Advance of one base cell as a share of the sequence font size, measured in the
+ * face the rows use (`--font-monospace`) once per family. Faces differ (about 0.55 em
+ * to 0.62 em), and names are fitted to bars in pixels, so a guessed pitch lets a
+ * name that "fits" spill into the CSS ellipsis. Falls back to 0.62 em without a canvas.
+ */
+export function monospaceCellEm(): number {
+  if (typeof document === "undefined" || !document.body || typeof getComputedStyle !== "function") return WORKBENCH_MONO_CELL_EM;
+  const family = getComputedStyle(document.body).getPropertyValue("--font-monospace").trim() || SEQUENCE_MONO_FALLBACK_FAMILY;
+  if (!monospaceCellMeasure || monospaceCellMeasure.family !== family) {
+    let em = WORKBENCH_MONO_CELL_EM;
+    let context: CanvasRenderingContext2D | null = null;
+    try { context = document.createElement("canvas").getContext("2d"); } catch { context = null; }
+    if (context) {
+      context.font = `100px ${family}, ${SEQUENCE_MONO_FALLBACK_FAMILY}`;
+      const measured = context.measureText("ACGT".repeat(25)).width / 100 / 100;
+      if (Number.isFinite(measured) && measured >= 0.4 && measured <= 0.9) em = measured;
+    }
+    monospaceCellMeasure = { family, em };
+  }
+  return monospaceCellMeasure.em;
+}
+
+/**
+ * Width of one Workbench enzyme-name letter in base columns for a base cell
+ * `cellPx` wide: the name size over the row size, since both share the face.
+ * Without a cell width the rows are at the default 12 px.
+ */
+export function workbenchRestrictLabelColsPerChar(cellPx: number | undefined): number {
+  const rowPx = typeof cellPx === "number" && Number.isFinite(cellPx) && cellPx > 0 ? cellPx / monospaceCellEm() : 12;
+  const namePx = Math.min(WORKBENCH_RESTRICT_NAME_MAX_PX, Math.max(WORKBENCH_RESTRICT_NAME_MIN_PX, rowPx * WORKBENCH_RESTRICT_NAME_ROW_RATIO));
+  return namePx / rowPx;
+}
+
+function estimateRestrictionLabelWidthCh(enzymeName: string, colsPerChar: number): number {
   // The small cut caret may visually overhang neighboring
   // labels; lane packing should primarily reserve the enzyme-name footprint.
   return Math.max(
     RESTRICT_LABEL_CARET_WIDTH_CH,
-    enzymeName.length * RESTRICT_LABEL_WIDTH_CH_PER_CHAR + RESTRICT_LABEL_WIDTH_PAD_CH,
+    enzymeName.length * colsPerChar + RESTRICT_LABEL_WIDTH_PAD_CH,
   );
 }
 
@@ -1816,6 +1874,12 @@ interface RowSearchHighlight {
   startCol: number;
   endCol: number;
   active: boolean;
+  /** The hit began on an earlier row, or goes on to a later one. */
+  continuesBefore?: boolean;
+  continuesAfter?: boolean;
+  /** The whole hit's first and last base, for a hit that covers more than this row. */
+  hitStart?: number;
+  hitEnd?: number;
 }
 
 export type ContextTarget =
@@ -1989,6 +2053,14 @@ interface LinearRenderMetrics {
   restrictTrackHeightEm: number;
   restrictLabelLaneStepEm: number;
   restrictLabelBaseBottomEm: number;
+  /** Width of one enzyme-name letter in base columns, which the lane packer reserves per letter. */
+  restrictLabelColsPerChar: number;
+  /** Clear columns the lane packer keeps between two names that share a lane. */
+  restrictLabelLaneGapCh: number;
+  /** Width of one base cell in CSS px, when feature names are fitted to bars by width. */
+  featureNameCellPx: number | null;
+  /** Font feature names are measured in, resolved once per render pass; null counts characters instead. */
+  featureNameFont: string | null;
   rowPlaceholderSeedPx: number;
 }
 
@@ -2147,6 +2219,19 @@ export interface RenderLinearOptions<EditResult extends void | Promise<void> = v
    * Used by the view layer to persist heights across rerenders.
    */
   onRowHeightCacheUpdate?: (cache: number[]) => void;
+  /**
+   * A row's enzyme names and cut marks were built or rebuilt (the row came into
+   * view, the enzyme set changed, or a settled zoom repacked the names). They are
+   * new elements, so a host that marks the selected site marks them again here.
+   */
+  onRestrictionRowBuilt?: (rowEl: HTMLElement) => void;
+  /**
+   * The id of the selected cut site, if any. A row built as it scrolls into view
+   * gives that site's name a lane before the rest, as a rebuilt row does.
+   */
+  selectedRestrictionSiteId?: () => string | null | undefined;
+  /** When the selection is a cut site, its enzyme and the digest that starts from it. */
+  selectedSiteDigest?: () => { enzyme: string; open: () => void } | null;
 
   /**
    * Selection state from a previous render. When provided, the selection
@@ -2248,6 +2333,13 @@ export interface RenderLinearOptions<EditResult extends void | Promise<void> = v
    * this to opt into tighter leaf-owned chrome without changing layout math.
    */
   surface?: "codeblock" | "workbench";
+  /**
+   * Width of one base cell in CSS px. When set, a feature name is fitted to its
+   * bar by its measured width in the interface face (see `featureNameWidthPx`)
+   * instead of by character count, so a name is shortened only when it would
+   * not fit.
+   */
+  featureNameCellPx?: number;
 
   /**
    * Visual density preset for row-local chrome.
@@ -2284,6 +2376,22 @@ export interface ChipPartialRefreshCallbacks {
    * data-active-tracks directly, but painted canvas strands/rails need a redraw.
    */
   refreshGcCanvasRows: (options?: { visibleOnly?: boolean }) => void;
+  /**
+   * Fit feature names and pack enzyme names again for a new base-cell width (after
+   * a zoom settles or the font size changes) or after fonts finish loading. Rows
+   * built later use the same metrics. Returns whether enzyme tracks were rebuilt.
+   */
+  refreshFeatureNameMetrics: (featureNameCellPx?: number) => boolean;
+  /**
+   * Rebuild the enzyme track of the built row that holds `el`, so a site selected
+   * while folded into "+N more" gets its own lane at once. Returns whether a row
+   * was rebuilt.
+   */
+  rebuildRestrictionRowOf?: (el: Element) => boolean;
+}
+
+function validFeatureNameCellPx(cellPx: number | undefined): number | null {
+  return typeof cellPx === "number" && Number.isFinite(cellPx) && cellPx > 0 ? cellPx : null;
 }
 
 function resolveLinearRenderMetrics(renderOpts: RenderLinearOptions): LinearRenderMetrics {
@@ -2295,6 +2403,10 @@ function resolveLinearRenderMetrics(renderOpts: RenderLinearOptions): LinearRend
       restrictTrackHeightEm: WORKBENCH_RESTRICT_TRACK_HEIGHT_EM,
       restrictLabelLaneStepEm: WORKBENCH_RESTRICT_LABEL_LANE_STEP_EM,
       restrictLabelBaseBottomEm: WORKBENCH_RESTRICT_LABEL_BASE_BOTTOM_EM,
+      restrictLabelColsPerChar: workbenchRestrictLabelColsPerChar(renderOpts.featureNameCellPx),
+      restrictLabelLaneGapCh: WORKBENCH_RESTRICT_LABEL_CLEARANCE_CH,
+      featureNameCellPx: validFeatureNameCellPx(renderOpts.featureNameCellPx),
+      featureNameFont: null,
       rowPlaceholderSeedPx: WORKBENCH_ROW_PLACEHOLDER_SEED_PX,
     };
   }
@@ -2305,6 +2417,10 @@ function resolveLinearRenderMetrics(renderOpts: RenderLinearOptions): LinearRend
     restrictTrackHeightEm: RESTRICT_TRACK_HEIGHT_EM,
     restrictLabelLaneStepEm: RESTRICT_LABEL_LANE_STEP_EM,
     restrictLabelBaseBottomEm: RESTRICT_LABEL_BASE_BOTTOM_EM,
+    restrictLabelColsPerChar: RESTRICT_LABEL_WIDTH_CH_PER_CHAR,
+    restrictLabelLaneGapCh: RESTRICT_LABEL_LANE_GAP_CH,
+    featureNameCellPx: validFeatureNameCellPx(renderOpts.featureNameCellPx),
+    featureNameFont: null,
     rowPlaceholderSeedPx: ROW_PLACEHOLDER_SEED_PX,
   };
 }
@@ -2345,6 +2461,23 @@ export function renderLinearSequence(
     onDeleteFeature: options.onDeleteFeature && sequenceAction("Delete feature", options.onDeleteFeature),
     onResizeFeature: options.onResizeFeature && sequenceAction("Resize feature", options.onResizeFeature),
   };
+
+  // Read styles before the old rows go: a style read while the pane is empty lays
+  // it out with no height, and the browser then moves the reader back to base 1.
+  const metrics = resolveLinearRenderMetrics(renderOpts);
+  // Names are measured in the face the look gives them here; resolved once for this pass.
+  if (metrics.featureNameCellPx !== null) metrics.featureNameFont = resolveFeatureNameFont(container);
+  // A menu that loses the keyboard lays the pane out too, so this pane's old Sequence
+  // track picker lets go of it here; the new one takes it once it is in the sheet.
+  // Another pane's picker keeps the keyboard.
+  let releasedTrackSelect: HTMLElement | null = null;
+  if (renderOpts.actionPanelState?.restoreFocusToTrackSelect) {
+    const active = container.ownerDocument.activeElement as HTMLElement | null;
+    if (active?.matches(".molbio-seq-translation-track-select") && (renderOpts.actionBarHost ?? container).contains(active)) {
+      active.blur();
+      releasedTrackSelect = active;
+    }
+  }
 
   // Clear previous content.
   while (container.firstChild) {
@@ -2440,6 +2573,8 @@ export function renderLinearSequence(
     empty.className = "molbio-seq-empty";
     empty.textContent = "No sequence to display.";
     root.appendChild(empty);
+    // No new picker follows: a picker its host kept has the keyboard again.
+    if (releasedTrackSelect?.isConnected) releasedTrackSelect.focus({ preventScroll: true });
     return () => {};
   }
 
@@ -2488,7 +2623,6 @@ export function renderLinearSequence(
         plasmidSeq.slice(0, layout.rangeEnd)
       ).toUpperCase()
     : plasmidSeq.slice(layout.rangeStart - 1, layout.rangeEnd).toUpperCase();
-  const metrics = resolveLinearRenderMetrics(renderOpts);
   const rowInteractionCache: Array<RowInteractionCache | null> = new Array(layout.rows.length).fill(null);
   const protectedSelectionRows = new Set<HTMLElement>();
   const protectSelectionRow = (rowEl: HTMLElement): void => {
@@ -3714,7 +3848,16 @@ export function renderLinearSequence(
       nextTail?.lo ?? -1,
       nextTail?.hi ?? -1,
     );
-    if (prevSignature === nextSignature && !forceBasePaint) return;
+    if (prevSignature === nextSignature && !forceBasePaint) {
+      // The columns covered here stay the same, but a hit that goes on to another row shows its wash again (or
+      // drops it) when the selection stops (or starts) being exactly that hit.
+      const hits = cache?.repaintRow ? cache.searchHighlights ?? [] : [];
+      const selectedHit = (selLo: number, selHi: number, tail: typeof nextTail): number =>
+        hits.findIndex((hit) => hit.hitStart !== undefined
+          && isSearchHitSelected(hit, row.rangeOffset, { selLo, selHi, selTailLo: tail?.lo, selTailHi: tail?.hi }));
+      if (hits.length === 0
+        || selectedHit(prevLo, prevHi, prevTail) === selectedHit(nextLo, nextHi, nextTail)) return;
+    }
 
     // delegate to repaintRow if this is a canvas row.
     if (cache?.repaintRow) {
@@ -4404,6 +4547,12 @@ export function renderLinearSequence(
         if (accepted) renderOpts.onDeleteFeature(feature, yamlIndex);
       });
     }
+    // Last, so that a selected cut site leaves every other item in its place.
+    const siteDigest = selected ? renderOpts.selectedSiteDigest?.() : null;
+    if (siteDigest) {
+      menu.addItem((item) => item.setSection("Cut site").setTitle("Cut site").setIsLabel(true));
+      add("Cut site", `Digest with ${siteDigest.enzyme}…`, true, siteDigest.open);
+    }
     // In the Workbench, Escape closes this menu only, and the menu never covers the status bar.
     const inWorkbench = renderOpts.surface === "workbench";
     if (inWorkbench) trackWorkbenchMenu(menu, target === null ? actionBarNodes.moreBtn : root.ownerDocument.activeElement);
@@ -4573,18 +4722,6 @@ export function renderLinearSequence(
   }
 
   updateActionBar();
-  if (sharedActionPanelState?.restoreFocusToTrackSelect) {
-    sharedActionPanelState.restoreFocusToTrackSelect = false;
-    const ownerDoc = actionBar.ownerDocument;
-    const active = ownerDoc.activeElement;
-    if (
-      !actionBarNodes.translationSheet.hidden
-      && !actionBarNodes.translationTrackWrap.hidden
-      && (!active || active === ownerDoc.body || active === ownerDoc.documentElement || actionBar.contains(active))
-    ) {
-      actionBarNodes.translationTrackSelect.focus({ preventScroll: true });
-    }
-  }
 
   // ── Forward declarations for virtualization helpers ───────────────────────
   // These are assigned once the virtualization block runs below. Event handlers
@@ -4951,6 +5088,7 @@ export function renderLinearSequence(
     reapplySearchHighlights(idx);
     reapplySelectionHighlights(idx);
     syncSelectedFeatureBoxes(rendered.rowEl);
+    if (layout.options.restriction !== undefined) renderOpts.onRestrictionRowBuilt?.(rendered.rowEl);
     if (hoveredFeatureYamlIndex != null) {
       const hoverBands = computeHoverBandsForRow(idx, hoveredFeatureYamlIndex);
       if (hoverBands.length > 0) applyHoverBandsToRow(idx, hoverBands);
@@ -5131,9 +5269,7 @@ export function renderLinearSequence(
    * Expose a hook so the search bar can update stored highlight state. After
    * calling this, newly materialized rows pick up the latest highlights.
    */
-  interface IndexedRowSearchHit {
-    startCol: number;
-    endCol: number;
+  interface IndexedRowSearchHit extends Omit<RowSearchHighlight, "active"> {
     hitIndex: number;
   }
   let indexedSearchAllRanges: readonly SearchRange[] | null = null;
@@ -5164,11 +5300,9 @@ export function renderLinearSequence(
     const inactive: RowSearchHighlight[] = [];
     const active: RowSearchHighlight[] = [];
     for (const entry of entries) {
-      if (entry.hitIndex === activeIndex) {
-        active.push({ startCol: entry.startCol, endCol: entry.endCol, active: true });
-      } else {
-        inactive.push({ startCol: entry.startCol, endCol: entry.endCol, active: false });
-      }
+      const { hitIndex, ...hit } = entry;
+      const isActive = hitIndex === activeIndex;
+      (isActive ? active : inactive).push({ ...hit, active: isActive });
     }
     return active.length > 0 ? [...inactive, ...active] : inactive;
   };
@@ -5189,13 +5323,16 @@ export function renderLinearSequence(
     const detail = custom.detail ?? { matchRanges: [], activeRange: null };
 
     const nextIndex = new Map<number, IndexedRowSearchHit[]>();
-    const addIndexedRange = (range: SearchRange, hitIndex: number): void => {
+    const addIndexedRange = (
+      range: SearchRange, hitIndex: number, afterOrigin = false, beforeOrigin = false, whole?: SearchRange,
+    ): void => {
       if (layout.totalBases <= 0) return;
       const boundedStart = Math.max(0, Math.min(layout.totalBases - 1, range.start));
       const boundedEnd = Math.max(0, Math.min(layout.totalBases - 1, range.end));
+      const hit = whole ?? { start: boundedStart, end: boundedEnd };
       if (boundedEnd < boundedStart) {
-        addIndexedRange({ start: boundedStart, end: layout.totalBases - 1 }, hitIndex);
-        addIndexedRange({ start: 0, end: boundedEnd }, hitIndex);
+        addIndexedRange({ start: boundedStart, end: layout.totalBases - 1 }, hitIndex, false, true, hit);
+        addIndexedRange({ start: 0, end: boundedEnd }, hitIndex, true, false, hit);
         return;
       }
       const startRowIdx = rowIndexForOffset(boundedStart);
@@ -5209,10 +5346,15 @@ export function renderLinearSequence(
           bucket = [];
           nextIndex.set(i, bucket);
         }
+        const continuesBefore = afterOrigin || boundedStart < rowStart;
+        const continuesAfter = beforeOrigin || boundedEnd > rowStart + row.bases.length - 1;
         bucket.push({
           startCol: Math.max(0, boundedStart - rowStart),
           endCol: Math.min(row.bases.length - 1, boundedEnd - rowStart),
           hitIndex,
+          continuesBefore,
+          continuesAfter,
+          ...(continuesBefore || continuesAfter ? { hitStart: hit.start, hitEnd: hit.end } : {}),
         });
       }
     };
@@ -5250,7 +5392,7 @@ export function renderLinearSequence(
         ?? null;
       indexedSearchAllRanges = null;
       indexedSearchActiveIndex = matchRanges.length;
-      matchRanges.forEach(addIndexedRange);
+      matchRanges.forEach((range, index) => addIndexedRange(range, index));
       if (activeRange) addIndexedRange(activeRange, indexedSearchActiveIndex);
     }
     indexedSearchByRow = nextIndex;
@@ -5368,10 +5510,12 @@ export function renderLinearSequence(
           clickScrollRestorer,
         },
         canvasPool,  // pass pool (empty on first render; populated by virtualizeRow later)
+        metrics,
       );
       container.appendChild(rendered.rowEl);
       container.classList.add("is-laid-out");
       rowInteractionCache[rowIdx] = rendered.cache;
+      if (layout.options.restriction !== undefined) renderOpts.onRestrictionRowBuilt?.(rendered.rowEl);
       refreshSelectionTranslationTrackRow(rowIdx);
       // Kick off per-row height measurement for each initially-materialized row.
       recordRowHeight(rowIdx, container);
@@ -5380,6 +5524,21 @@ export function renderLinearSequence(
       container.appendChild(buildPlaceholder(rowIdx));
     }
     root.appendChild(container);
+  }
+
+  // Only now that the rows are in: moving the focus lays the page out, and a pane
+  // still without rows would be scrolled back to base 1.
+  if (sharedActionPanelState?.restoreFocusToTrackSelect) {
+    sharedActionPanelState.restoreFocusToTrackSelect = false;
+    const ownerDoc = actionBar.ownerDocument;
+    const active = ownerDoc.activeElement;
+    if (
+      !actionBarNodes.translationSheet.hidden
+      && !actionBarNodes.translationTrackWrap.hidden
+      && (!active || active === ownerDoc.body || active === ownerDoc.documentElement || actionBar.contains(active))
+    ) {
+      actionBarNodes.translationTrackSelect.focus({ preventScroll: true });
+    }
   }
 
   if (selState.startOffset >= 0 && selState.endOffset >= 0) {
@@ -6682,7 +6841,7 @@ export function renderLinearSequence(
   // Prevent browser native focus-scrolling on primary-button clicks of
   // interactive annotation hotspots while preserving focus state and clicks.
   const onRootHotspotMouseDown = (event: MouseEvent): void => {
-    if (event.button !== 0 || event.defaultPrevented) return;
+    if (event.button !== 0 || isMacContextMenuPress(event) || event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
     const hotspot = target?.closest<HTMLElement>(
       ".molbio-seq-feature-hotspot, .molbio-seq-primer-hotspot, .molbio-seq-restrict-label",
@@ -6691,6 +6850,9 @@ export function renderLinearSequence(
     event.preventDefault();
     if (hotspot.classList.contains("molbio-seq-restrict-label")) {
       hotspot.dataset.restrictPointerFocus = "true";
+    } else {
+      // Focus given by a press draws no ring (the selection shows it); focus moved by the keyboard does.
+      hotspot.dataset.pointerFocus = "true";
     }
     hotspot.focus({ preventScroll: true });
   };
@@ -6835,6 +6997,9 @@ export function renderLinearSequence(
   root.setAttribute("aria-describedby", srHelpId);
 
   let rootPointerInside = false;
+  // A press on the bases focuses the root from script, which the browser reports as
+  // :focus-visible. Focus that a press brings draws no ring; the next plain key press does.
+  let rootFocusFromPointer = false;
 
   function setRootKeyboardLabel(): void {
     if (rootPointerInside) {
@@ -6858,6 +7023,8 @@ export function renderLinearSequence(
   };
   const isRootFocusVisible = (): boolean => {
     if (!root.classList.contains("molbio-seq-root--workbench")) return false;
+    // High contrast keeps every focus ring, press or not.
+    if (rootFocusFromPointer && !root.ownerDocument.body?.classList.contains("molbio-high-contrast")) return false;
     try {
       return root.ownerDocument.activeElement === root && root.matches(":focus-visible");
     } catch {
@@ -6874,11 +7041,55 @@ export function renderLinearSequence(
     syncRootFocusVisibleClass(event.target !== root);
   };
   const onRootFocusOut = (event: FocusEvent): void => {
+    if (event.target instanceof HTMLElement && event.target.dataset.pointerFocus) delete event.target.dataset.pointerFocus;
     if (renderDisposed) return;
+    // Focus leaving the sequence ends the press that brought it; focus that comes back
+    // later from the keyboard shows its ring.
+    const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (!next || !root.contains(next)) endPointerFocus();
     if (event.target === root) syncRootFocusVisibleClass(true);
   };
   root.addEventListener("focusin", onRootFocusIn);
   root.addEventListener("focusout", onRootFocusOut);
+  // A press that never moved focus into the sequence (a resize handle, a press that
+  // ends outside) leaves no blur to end it; the next plain key anywhere does, so Tab
+  // into the sequence shows its ring. The document listener lives only while a press
+  // is pending.
+  let pointerFocusKeyDocument: Document | null = null;
+  const endPointerFocus = (): void => {
+    rootFocusFromPointer = false;
+    pointerFocusKeyDocument?.removeEventListener("keydown", onDocumentFocusKeyDown, true);
+    pointerFocusKeyDocument = null;
+  };
+  const onDocumentFocusKeyDown = (event: KeyboardEvent): void => {
+    if (event.target instanceof Node && root.contains(event.target)) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === "Shift" || event.key === "Meta" || event.key === "Control" || event.key === "Alt") return;
+    endPointerFocus();
+  };
+  const onRootFocusPointerDown = (): void => {
+    rootFocusFromPointer = true;
+    if (!pointerFocusKeyDocument && !renderDisposed) {
+      pointerFocusKeyDocument = root.ownerDocument;
+      pointerFocusKeyDocument.addEventListener("keydown", onDocumentFocusKeyDown, true);
+    }
+    // A press on an already focused root brings no new focus event, so the ring a key
+    // press drew earlier goes now.
+    if (!renderDisposed) syncRootFocusVisibleClass();
+  };
+  const onRootFocusKeyDown = (event: KeyboardEvent): void => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === "Shift" || event.key === "Meta" || event.key === "Control" || event.key === "Alt") return;
+    if (event.target instanceof HTMLElement) {
+      if (event.target.dataset.pointerFocus) delete event.target.dataset.pointerFocus;
+      if (event.target.dataset.restrictPointerFocus) delete event.target.dataset.restrictPointerFocus;
+    }
+    if (!rootFocusFromPointer) return;
+    endPointerFocus();
+    if (!renderDisposed) syncRootFocusVisibleClass();
+  };
+  root.addEventListener("pointerdown", onRootFocusPointerDown, true);
+  root.addEventListener("keydown", onRootFocusKeyDown, true);
 
   root.addEventListener("focus", () => {
     requestAnimationFrame(() => {
@@ -6892,6 +7103,7 @@ export function renderLinearSequence(
     });
   });
   const onRootBlur = (): void => {
+    endPointerFocus();
     clearRootHoverLabel();
     syncRootFocusVisibleClass(true);
   };
@@ -7374,56 +7586,65 @@ export function renderLinearSequence(
         layout.rows[i].restrictionSites = newLayout.rows[i].restrictionSites;
       }
 
-      vrm.forEachMaterialized((idx) => {
-        const cache = rowInteractionCache[idx];
-        if (!cache) return;
-        const rowEl = cache.rowEl;
-        const rowContainer = rowContainers[idx] ?? rowEl.parentElement ?? rowEl;
-        // Remove old restriction track.
-        rowEl.querySelectorAll<HTMLElement>(".molbio-seq-restrict-track").forEach((el) => {
-          disposeRestrictionTrack(el);
-          el.remove();
-        });
-        cache.restrictTrackEl = null;
-
-        const row = layout.rows[idx];
-        if (!row) {
-          recordRowHeight(idx, rowContainer);
-          return;
-        }
-        const numCols = row.bases.length;
-        const existingCanvas = rowEl.querySelector<HTMLCanvasElement>(".molbio-seq-canvas");
-
-        const isActive = restriction !== undefined &&
-          (Array.isArray(restriction)
-            ? restriction.length > 0
-            : true);
-        if (!isActive) {
-          removeRestrictionCutMarks(rowEl, restrictionCutIndex);
-          if (cache.restrictionMarks) cache.restrictionMarks.length = 0;
-          recordRowHeight(idx, rowContainer);
-          return;
-        }
-
-        const rowMarks: HTMLElement[] = [];
-        refreshRestrictionCutMarks(rowEl, row, existingCanvas ?? undefined, restrictionCutIndex, rowMarks);
-        cache.restrictionMarks = rowMarks;
-        const restrictTrack = buildRestrictTrack(row.restrictionSites, numCols, metrics, existingCanvas ?? undefined, reserveRestrictionTrack);
-        cache.restrictTrackEl = restrictTrack;
-        if (!restrictTrack) {
-          recordRowHeight(idx, rowContainer);
-          return;
-        }
-
-        // Insert directly above the bases, as a full row build does, so enzyme
-        // labels stay on the top strand after partial chip refreshes.
-        const anchor = rowEl.querySelector(":scope > .molbio-seq-bases-wrapper")
-          ?? rowEl.querySelector(":scope > .molbio-seq-bases-line");
-        rowEl.insertBefore(restrictTrack, anchor);
-        if (existingCanvas) scheduleCanvasOverlayRealignment(existingCanvas, rowEl);
-        recordRowHeight(idx, rowContainer);
-      });
+      vrm.forEachMaterialized(rebuildMaterializedRestrictionTrack);
       return true;
+    }
+
+    /** Rebuild one built row's enzyme track from the mounted layout and metrics. */
+    function rebuildMaterializedRestrictionTrack(idx: number): void {
+      const { restriction, reserveRestrictionTrack } = layout.options;
+      const cache = rowInteractionCache[idx];
+      if (!cache) return;
+      const rowEl = cache.rowEl;
+      const rowContainer = rowContainers[idx] ?? rowEl.parentElement ?? rowEl;
+      // The host's selection counts as a fresh row's does, so a site selected
+      // while its name was not drawn is not folded when the names arrive.
+      const prioritySiteIds = restrictPrioritySiteIds(rowEl, renderOpts.selectedRestrictionSiteId?.());
+      // Remove old restriction track.
+      rowEl.querySelectorAll<HTMLElement>(".molbio-seq-restrict-track").forEach((el) => {
+        disposeRestrictionTrack(el);
+        el.remove();
+      });
+      cache.restrictTrackEl = null;
+
+      const row = layout.rows[idx];
+      if (!row) {
+        recordRowHeight(idx, rowContainer);
+        return;
+      }
+      const numCols = row.bases.length;
+      const existingCanvas = rowEl.querySelector<HTMLCanvasElement>(".molbio-seq-canvas");
+
+      const isActive = restriction !== undefined &&
+        (Array.isArray(restriction)
+          ? restriction.length > 0
+          : true);
+      if (!isActive) {
+        removeRestrictionCutMarks(rowEl, restrictionCutIndex);
+        if (cache.restrictionMarks) cache.restrictionMarks.length = 0;
+        recordRowHeight(idx, rowContainer);
+        return;
+      }
+
+      const rowMarks: HTMLElement[] = [];
+      refreshRestrictionCutMarks(rowEl, row, existingCanvas ?? undefined, restrictionCutIndex, rowMarks);
+      cache.restrictionMarks = rowMarks;
+      const restrictTrack = buildRestrictTrack(row.restrictionSites, numCols, metrics, existingCanvas ?? undefined, reserveRestrictionTrack, prioritySiteIds);
+      cache.restrictTrackEl = restrictTrack;
+      if (!restrictTrack) {
+        if (rowMarks.length) renderOpts.onRestrictionRowBuilt?.(rowEl);
+        recordRowHeight(idx, rowContainer);
+        return;
+      }
+
+      // Insert directly above the bases, as a full row build does, so enzyme
+      // labels stay on the top strand after partial chip refreshes.
+      const anchor = rowEl.querySelector(":scope > .molbio-seq-bases-wrapper")
+        ?? rowEl.querySelector(":scope > .molbio-seq-bases-line");
+      rowEl.insertBefore(restrictTrack, anchor);
+      renderOpts.onRestrictionRowBuilt?.(rowEl);
+      if (existingCanvas) scheduleCanvasOverlayRealignment(existingCanvas, rowEl);
+      recordRowHeight(idx, rowContainer);
     }
 
     /** Re-render the independent ORF row (translation off, or CDS mode). */
@@ -7590,7 +7811,91 @@ export function renderLinearSequence(
       }
     }
 
+    /**
+     * New base-cell width or fonts: fit feature names again in place, and repack
+     * enzyme names only when the width reserved for them no longer suits the new
+     * letter size: too narrow (names would touch), or wider than the default
+     * letter size needs (extra lanes). Zooming in above the default size never
+     * repacks. Runs once per settled zoom, never per zoom step. Returns whether
+     * enzyme tracks were rebuilt, so the host can mark its selected site again.
+     */
+    function refreshFeatureNameMetrics(featureNameCellPx?: number): boolean {
+      if (renderDisposed) return false;
+      const cellPx = featureNameCellPx === undefined ? metrics.featureNameCellPx : validFeatureNameCellPx(featureNameCellPx);
+      const font = cellPx === null ? null : resolveFeatureNameFont(container);
+      const isWorkbench = renderOpts.density === "workbench" || renderOpts.surface === "workbench";
+      const packed = metrics.restrictLabelColsPerChar;
+      let colsPerChar = packed;
+      if (isWorkbench) {
+        const needed = workbenchRestrictLabelColsPerChar(cellPx ?? undefined);
+        const roomiest = Math.max(needed, workbenchRestrictLabelColsPerChar(undefined));
+        colsPerChar = Math.min(Math.max(packed, needed), roomiest);
+      }
+      const lanesChanged = Math.abs(colsPerChar - packed) > 1e-9;
+      metrics.featureNameCellPx = cellPx;
+      metrics.featureNameFont = font;
+      metrics.restrictLabelColsPerChar = colsPerChar;
+      let rebuilt = false;
+      vrm.forEachMaterialized((idx) => {
+        const cache = rowInteractionCache[idx];
+        if (!cache) return;
+        refitFeatureLabels(cache.rowEl, metrics);
+        if (!lanesChanged) return;
+        rebuildRestrictionTrackKeepingFocus(idx);
+        rebuilt = true;
+      });
+      return rebuilt;
+    }
+
+    /**
+     * Rebuild one row's enzyme track. A focused enzyme name keeps focus; a name that
+     * now sits in the row's "+N more" chip hands focus to that chip. Focus on the
+     * chip or in its open list stays on the rebuilt chip, or on the row's first name
+     * when nothing is folded any more.
+     */
+    function rebuildRestrictionTrackKeepingFocus(idx: number): void {
+      const cache = rowInteractionCache[idx];
+      if (!cache) return;
+      const active = cache.rowEl.ownerDocument.activeElement;
+      const focusInRow = active instanceof HTMLElement && cache.rowEl.contains(active);
+      const focusedSiteId = focusInRow
+        ? active.closest<HTMLElement>(".molbio-seq-restrict-label, .molbio-seq-restrict-overflow-option")?.dataset.restrictId
+        : undefined;
+      const focusInOverflow = focusInRow
+        && active.closest(".molbio-seq-restrict-overflow, .molbio-seq-restrict-overflow-popover") !== null;
+      rebuildMaterializedRestrictionTrack(idx);
+      if (focusedSiteId || focusInOverflow) {
+        const track = rowInteractionCache[idx]?.restrictTrackEl;
+        const target = focusedSiteId
+          ? track?.querySelector<HTMLElement>(`.molbio-seq-restrict-label[data-restrict-id="${cssEscape(focusedSiteId)}"]`)
+          : undefined;
+        const chip = track?.querySelector<HTMLElement>(":scope > .molbio-seq-restrict-overflow");
+        const shown = target && target.style.display !== "none"
+          ? target
+          : chip ?? (focusInOverflow
+            ? Array.from(track?.querySelectorAll<HTMLElement>(".molbio-seq-restrict-label[data-restrict-id]") ?? []).find((label) => label.style.display !== "none")
+            : undefined);
+        shown?.focus({ preventScroll: true });
+      }
+    }
+
+    /**
+     * Rebuild the enzyme track of the built row that holds `el`, so a site just
+     * selected from the row's "+N more" list gets its own lane. Returns whether a
+     * row was rebuilt.
+     */
+    function rebuildRestrictionRowOf(el: Element): boolean {
+      if (renderDisposed) return false;
+      const rowContainer = el.closest<HTMLElement>(".molbio-seq-row-container");
+      const idx = rowContainer ? Number(rowContainer.dataset.rowIdx) : Number.NaN;
+      if (!Number.isInteger(idx) || !rowInteractionCache[idx]?.rowEl.contains(el)) return false;
+      rebuildRestrictionTrackKeepingFocus(idx);
+      return true;
+    }
+
     renderOpts.onChipPartialRefreshReady({
+      refreshFeatureNameMetrics,
+      rebuildRestrictionRowOf,
       refreshTranslation,
       refreshRestriction,
       refreshOrfs,
@@ -7711,6 +8016,9 @@ export function renderLinearSequence(
     root.removeEventListener("mousedown", onRootHotspotMouseDown);
     root.removeEventListener("focusin", onRootFocusIn);
     root.removeEventListener("focusout", onRootFocusOut);
+    root.removeEventListener("pointerdown", onRootFocusPointerDown, true);
+    root.removeEventListener("keydown", onRootFocusKeyDown, true);
+    endPointerFocus();
     root.removeEventListener("blur", onRootBlur);
     syncRootFocusVisibleClass(true);
     root.removeEventListener("pointermove", clearRootHoverLabel);
@@ -7888,6 +8196,8 @@ function buildCanvasRow(
   canvasPool?: HTMLCanvasElement[],
   vHooks?: VirtualizationHooks,
   rowMarks?: HTMLElement[],
+  /** Print the last base's number after it (the last row, when no ruler number marks that base). */
+  endNumber = false,
 ): CanvasRowBuildResult {
   // Base line container — same class as the DOM renderer so CSS rules apply.
   const baseLine = document.createElement("div");
@@ -7974,6 +8284,10 @@ function buildCanvasRow(
       startCol: h.startCol,
       endCol: h.endCol,
       active: h.active,
+      continuesBefore: h.continuesBefore,
+      continuesAfter: h.continuesAfter,
+      hitStart: h.hitStart,
+      hitEnd: h.hitEnd,
     }));
     const hoverBands: CanvasRowSearchHighlight[] = (liveRepaintPatch.hoverBands ?? []).map(h => ({
       startCol: h.startCol,
@@ -8023,6 +8337,7 @@ function buildCanvasRow(
     return {
       cssWidth: measuredCanvasCssWidth,
       charWidth: 0,      // 0 = measure from font
+      endNumber,
       lineHeight,
       font,
       complementVisible: complementIsVisible,
@@ -8096,7 +8411,7 @@ function buildCanvasRow(
             painted = true;
             repaintPending = false;
             lastPaintedCssWidth = Number.isFinite(lastAlignedCharWidth) && lastAlignedCharWidth > 0
-              ? Math.ceil((CANVAS_BASE_PREFIX_CHARS + row.bases.length) * lastAlignedCharWidth)
+              ? canvasRowCssWidth(row, lastAlignedCharWidth, opts.cssWidth, endNumber)
               : (Number.parseFloat(canvas.style.width) || 0);
             lastPaintedDpr = window.devicePixelRatio || 1;
             stopIntersect?.();
@@ -8135,7 +8450,7 @@ function buildCanvasRow(
   const measure = (cssWidth: number): void => {
     measuredCanvasCssWidth = cssWidth;
     const requiredContentWidth = Number.isFinite(lastAlignedCharWidth) && lastAlignedCharWidth > 0
-      ? Math.ceil((CANVAS_BASE_PREFIX_CHARS + row.bases.length) * lastAlignedCharWidth)
+      ? canvasRowCssWidth(row, lastAlignedCharWidth, cssWidth, endNumber)
       : 0;
     const currentDpr = window.devicePixelRatio || 1;
     if (
@@ -8332,6 +8647,8 @@ function renderRow(
         canvasPool,
         vHooks,
         rowMarks,
+        row === layout.rows[layout.rows.length - 1]
+          && (row.startBase + row.bases.length - 1) % computeRulerInterval(layout.options.wrap) !== 0,
       );
 
       // synthetic SequenceSelectionLane for canvas rows.
@@ -8352,7 +8669,7 @@ function renderRow(
           (Array.isArray(layout.options.restriction)
             ? layout.options.restriction.length > 0
             : true)
-        ? buildRestrictTrack(row.restrictionSites, numCols, metrics, canvasResult.canvasEl, layout.options.reserveRestrictionTrack)
+        ? buildRestrictTrack(row.restrictionSites, numCols, metrics, canvasResult.canvasEl, layout.options.reserveRestrictionTrack, selectedRestrictionPriority(renderOpts))
         : null;
 
       const primerTrack = row.primerBindingSites && row.primerBindingSites.length > 0
@@ -8537,7 +8854,7 @@ function renderRow(
       (Array.isArray(layout.options.restriction)
         ? layout.options.restriction.length > 0
         : true)
-    ? buildRestrictTrack(row.restrictionSites, numCols, metrics, undefined, layout.options.reserveRestrictionTrack)
+    ? buildRestrictTrack(row.restrictionSites, numCols, metrics, undefined, layout.options.reserveRestrictionTrack, selectedRestrictionPriority(renderOpts))
     : null;
 
   // ── Primer binding site track ────────────────────────────────────────────
@@ -8913,12 +9230,66 @@ export function restrictionHoverManagerRegistrationCount(doc: Document): number 
 /** The row of a cutter-name click while its selection event runs; the pane keeps its place if that row's bases are in view. */
 const siteClickRows = new WeakMap<Element, HTMLElement>();
 
+/** A control-click on macOS: the system opens the context menu for it, as for a secondary press. */
+function isMacContextMenuPress(event: MouseEvent): boolean {
+  return event.ctrlKey && isMacOS();
+}
+
+/**
+ * Mark each entry of a "+N more" list whose site is selected (`is-selected`,
+ * `aria-current`, as the entries are menu items), and each chip whose list holds
+ * one (`holds-selected-site`, and a description a screen reader reads).
+ * Returns the entries that have just become selected.
+ */
+export function markFoldedRestrictionSelection(
+  host: ParentNode,
+  isSelected: (entry: HTMLElement) => boolean,
+): HTMLElement[] {
+  const newlySelected: HTMLElement[] = [];
+  host.querySelectorAll<HTMLElement>(".molbio-seq-restrict-overflow-option").forEach((entry) => {
+    const selected = isSelected(entry);
+    if (selected && !entry.classList.contains("is-selected")) newlySelected.push(entry);
+    entry.classList.toggle("is-selected", selected);
+    if (selected) entry.setAttribute("aria-current", "true");
+    else entry.removeAttribute("aria-current");
+  });
+  host.querySelectorAll<HTMLElement>(".molbio-seq-restrict-overflow").forEach((chip) => {
+    const holds = chip.parentElement?.querySelector(".molbio-seq-restrict-overflow-option.is-selected") != null;
+    chip.classList.toggle("holds-selected-site", holds);
+    if (holds) chip.setAttribute("aria-description", "Contains the selected site");
+    else chip.removeAttribute("aria-description");
+  });
+  return newlySelected;
+}
+
+/** The host's selected cut site, for a row built fresh. */
+function selectedRestrictionPriority(renderOpts: RenderLinearOptions<void>): Set<string> | undefined {
+  const id = renderOpts.selectedRestrictionSiteId?.();
+  return id ? new Set([id]) : undefined;
+}
+
+/** The sites in a row's enzyme track that are selected or hold focus, by id, plus the host's selected site. */
+function restrictPrioritySiteIds(rowEl: HTMLElement, selectedSiteId?: string | null): Set<string> | undefined {
+  const ids = new Set<string>();
+  if (selectedSiteId) ids.add(selectedSiteId);
+  rowEl.querySelectorAll<HTMLElement>(
+    ".molbio-seq-restrict-label.is-selected[data-restrict-id], .molbio-seq-restrict-overflow-option.is-selected[data-restrict-id]",
+  ).forEach((el) => ids.add(el.dataset.restrictId!));
+  const active = rowEl.ownerDocument.activeElement;
+  if (active instanceof HTMLElement && rowEl.contains(active)) {
+    const id = active.closest<HTMLElement>(".molbio-seq-restrict-label[data-restrict-id], .molbio-seq-restrict-overflow-option[data-restrict-id]")?.dataset.restrictId;
+    if (id) ids.add(id);
+  }
+  return ids.size > 0 ? ids : undefined;
+}
+
 function buildRestrictTrack(
   sites: LinearRestrictionSite[],
   numCols: number,
   metrics: LinearRenderMetrics = resolveLinearRenderMetrics({}),
   canvasEl?: HTMLCanvasElement,
   reserveEmpty = false,
+  prioritySiteIds?: ReadonlySet<string>,
 ): HTMLElement | null {
   const labelSites = sites.filter((site) => site.showLabel);
   if (labelSites.length === 0 && !reserveEmpty) return null;
@@ -9072,11 +9443,14 @@ function buildRestrictTrack(
     syncAtPoint: syncRestrictionHoverAtPoint,
     clear: clearDelegatedRestrictionHover,
   });
+  /** Document listeners of a press on a name that has not ended yet; dropped with the track. */
+  const pendingPressListeners = new Set<() => void>();
   restrictionTrackDisposers.set(track, () => {
     deferredCharWidthDispose?.();
     deferredCharWidthDispose = null;
     documentHoverHandle?.unregister();
     documentHoverHandle = null;
+    for (const stopListening of [...pendingPressListeners]) stopListening();
     restrictionTrackDisposers.delete(track);
   });
 
@@ -9210,8 +9584,28 @@ function buildRestrictTrack(
       ev.stopPropagation();
       dispatchSite();
     });
-    label.addEventListener("pointerdown", () => {
+    label.addEventListener("pointerdown", (event) => {
+      // Only a primary press marks the name: a context-menu press can swallow
+      // the pointerup that would clear the mark and its document listeners. A
+      // synthetic press that carries no button counts as primary. On macOS a
+      // control-click opens the context menu too.
+      if ((typeof event.button === "number" && event.button !== 0) || isMacContextMenuPress(event)) return;
       label.dataset.restrictPointerFocus = "true";
+      // A press that ends without focusing the name (a cancelled press) must not
+      // leave the mark, or a later Tab onto it draws no ring.
+      const doc = label.ownerDocument;
+      const stopListening = (): void => {
+        doc.removeEventListener("pointerup", settle, true);
+        doc.removeEventListener("pointercancel", settle, true);
+        pendingPressListeners.delete(stopListening);
+      };
+      const settle = (): void => {
+        stopListening();
+        if (doc.activeElement !== label) delete label.dataset.restrictPointerFocus;
+      };
+      doc.addEventListener("pointerup", settle, true);
+      doc.addEventListener("pointercancel", settle, true);
+      pendingPressListeners.add(stopListening);
     });
     // Keep one enter/leave pair on the label itself for non-bubbling synthetic
     // events and assistive test drivers. Descendant pointer traffic is handled
@@ -9240,7 +9634,7 @@ function buildRestrictTrack(
     });
     track.appendChild(label);
 
-    const widthCh = estimateRestrictionLabelWidthCh(site.enzyme);
+    const widthCh = estimateRestrictionLabelWidthCh(site.enzyme, metrics.restrictLabelColsPerChar);
     // leftCols is the column-based sort key for collision avoidance (in ch units).
     labelInfos.push({
       label,
@@ -9267,8 +9661,8 @@ function buildRestrictTrack(
   };
   const laneOverlapsReservedStack = (lane: number, left: number, right: number): boolean =>
     (stackedIntervalsByLane[lane] ?? []).some((reserved) =>
-      left < reserved.right + RESTRICT_LABEL_LANE_GAP_CH
-      && right + RESTRICT_LABEL_LANE_GAP_CH > reserved.left,
+      left < reserved.right + metrics.restrictLabelLaneGapCh
+      && right + metrics.restrictLabelLaneGapCh > reserved.left,
     );
   const reserveStackLane = (lane: number, left: number, right: number): void => {
     while (stackedIntervalsByLane.length <= lane) stackedIntervalsByLane.push([]);
@@ -9280,9 +9674,33 @@ function buildRestrictTrack(
     reserveStackLane(normalizedStackLane(info.label), labelLeftEdge(info), labelRightEdge(info));
   }
 
+  // The selected site and the focused one get a lane before the rest are packed, so a
+  // dense set folds other names into "+N more" rather than the one in use. Their boxes
+  // are reserved like a stack's, which the left-to-right pass below steps around.
+  const prePlaced = new Set<typeof labelInfos[number]>();
+  let prePlacedLanes = 0;
+  if (prioritySiteIds && prioritySiteIds.size > 0) {
+    for (const info of labelInfos) {
+      if (!prioritySiteIds.has(info.site.id) || info.label.dataset.restrictStacked === "true") continue;
+      const left = labelLeftEdge(info);
+      const right = labelRightEdge(info);
+      for (let lane = 0; lane < MAX_RESTRICT_LANES; lane++) {
+        if (laneOverlapsReservedStack(lane, left, right)) continue;
+        reserveStackLane(lane, left, right);
+        prePlaced.add(info);
+        prePlacedLanes = Math.max(prePlacedLanes, lane + 1);
+        if (lane > 0) {
+          info.label.style.bottom = `${(metrics.restrictLabelBaseBottomEm + lane * metrics.restrictLabelLaneStepEm).toFixed(2)}em`;
+        }
+        break;
+      }
+    }
+  }
+
   let collapsedCount = 0;
   const collapsedInfos: typeof labelInfos = [];
   for (const info of labelInfos) {
+    if (prePlaced.has(info)) continue;
     // stacked labels (same column) skip the lane-stagger —
     // they're stacked vertically by the fixed bottom offset written above.
     // Letting the lane logic touch them would clobber that stable placement.
@@ -9303,7 +9721,7 @@ function buildRestrictTrack(
     const laneSearchLimit = Math.max(laneRight.length + 1, stackedIntervalsByLane.length + 1, MAX_RESTRICT_LANES + 1);
     for (let candidate = 0; candidate < laneSearchLimit; candidate++) {
       const clearsPreviousLabels = laneRight[candidate] === undefined ||
-        laneRight[candidate] + RESTRICT_LABEL_LANE_GAP_CH <= labelLeft;
+        laneRight[candidate] + metrics.restrictLabelLaneGapCh <= labelLeft;
       if (clearsPreviousLabels && !laneOverlapsReservedStack(candidate, labelLeft, labelRight)) {
         lane = candidate;
         break;
@@ -9369,6 +9787,7 @@ function buildRestrictTrack(
       option.setAttribute("role", "menuitem");
       option.dataset.restrictId = info.site.id;
       option.dataset.restrictEnzyme = info.site.enzyme;
+      option.dataset.restrictPosition = String(info.site.position);
       option.textContent = `${info.site.enzyme} · ${info.site.position} bp`;
       setPassiveSequenceLabel(option, info.siteLabel, { srOnly: true });
       option.addEventListener("click", (ev) => {
@@ -9421,7 +9840,8 @@ function buildRestrictTrack(
   }
 
   // Adjust track height to fit only the visible lanes (plus overflow row if needed).
-  const visibleLanes = Math.min(laneRight.length, MAX_RESTRICT_LANES) + (collapsedCount > 0 ? 1 : 0);
+  // Names placed ahead of the rest count too, so the track is tall enough for their lanes.
+  const visibleLanes = Math.min(Math.max(laneRight.length, prePlacedLanes), MAX_RESTRICT_LANES) + (collapsedCount > 0 ? 1 : 0);
   // if any column has stacked labels, reserve enough vertical
   // space for the tallest fixed-offset stack.
   let maxStackDepth = 0;
@@ -9918,6 +10338,17 @@ function stampRestrictionCutBridge(
 ): void {
   const topColumn = site.topCutColumn;
   const bottomColumn = site.bottomCutColumn;
+  const onlyColumn = topColumn == null ? bottomColumn : bottomColumn == null ? topColumn : null;
+  if (onlyColumn != null && site.overhangKind !== "blunt" && site.topCutPosition !== site.bottomCutPosition) {
+    // The row ends inside the step: the line runs from this cut to the row end where the step goes on.
+    const fraction = restrictionCutFractionNumber(site, onlyColumn, visualSpan);
+    const runsRight = (site.overhangKind === "5prime") === (strand === "top");
+    const width = runsRight ? 100 - fraction : fraction;
+    mark.dataset.restrictBridgeLine = width > 0 ? "true" : "false";
+    mark.style.setProperty("--molbio-restrict-cut-bridge-left", `${formatPercentNumber(runsRight ? fraction : 0)}%`);
+    mark.style.setProperty("--molbio-restrict-cut-bridge-width", `${formatPercentNumber(width)}%`);
+    return;
+  }
   if (strand !== "top" || topColumn == null || bottomColumn == null) {
     mark.dataset.restrictBridgeLine = "false";
     mark.style.removeProperty("--molbio-restrict-cut-bridge-left");
@@ -10192,6 +10623,9 @@ function buildRulerRow(
     const tick = document.createElement("span");
     tick.className = "molbio-seq-ruler-tick";
     tick.textContent = String(((tickAbs - 1) % recordLength) + 1);
+    // Marks the tick over a DOM row's last base, whose position the row's end number prints too.
+    // A canvas row paints no end number for that base.
+    if (!canvasEl && col === row.bases.length - 1) tick.dataset.rowEnd = "true";
     const tickLeftCols = PREFIX_CHARS + col;
     if (canvasEl) {
       applyCanvasOverlayPosition(tick, tickLeftCols, 0, canvasEl);
@@ -10267,6 +10701,9 @@ function buildRulerRow(
 // ────────────────────────────────────────────────────────────────────────────
 // Color utilities
 // ────────────────────────────────────────────────────────────────────────────
+
+/** Share of a feature's colour on its bars in the rows. */
+const FEATURE_BAND_FILL_ALPHA = 0.45;
 
 /**
  * Convert a `#RRGGBB` or `#RGB` hex color string to an `rgba(R,G,B,alpha)` string.
@@ -10366,13 +10803,18 @@ function textColorForBg(color: string): {
 function truncateFeatureLabel(
   name: string,
   segCols: number,
+  fitsBar?: (text: string) => boolean,
+  fitsClip?: (text: string) => boolean,
 ): { display: string; isTruncated: boolean; suggestHide: boolean } {
   // Interior pad: chevron eats ~0.5ch, arrow/border ~1ch, breathing room ~1ch.
   // Net usable budget ≈ segCols - 2.  When the bar is very small (segCols < 5)
   // CSS already hides the label, so this helper is invoked only when there's
   // meaningful room to render at least a word.
   const budget = Math.max(3, segCols - 2);
-  if (name.length <= budget) return { display: name, isTruncated: false, suggestHide: false };
+  // A caller that knows the name's real width passes `fitsBar`; otherwise one
+  // character is taken to be one base cell wide.
+  const fits = fitsBar ?? ((text: string) => text.length <= budget);
+  if (fits(name)) return { display: name, isTruncated: false, suggestHide: false };
   // A name that ends in a parenthesis keeps its first letter, so "6xHis (N-terminal)"
   // and "6xHis (C-terminal)" read "6xHis…(N)" and "6xHis…(C)" instead of both "6xHis…".
   const paren = /^(.*\S)\s+\(\s*([^\s)])[^)]*\)$/.exec(name);
@@ -10380,7 +10822,7 @@ function truncateFeatureLabel(
     const head = paren[1].split(/\s+/);
     for (let n = head.length; n >= 1; n--) {
       const candidate = `${head.slice(0, n).join(" ")}…(${paren[2]})`;
-      if (candidate.length <= budget) return { display: candidate, isTruncated: true, suggestHide: false };
+      if (fits(candidate)) return { display: candidate, isTruncated: true, suggestHide: false };
     }
   }
   const words = name.split(/\s+/).filter((w) => w.length > 0);
@@ -10391,6 +10833,9 @@ function truncateFeatureLabel(
     // best we can do without hyphenation rules.  Suggest hiding when the
     // word is so much longer than the budget that the visible prefix
     // ("Stack…") reads as broken UI noise rather than informative.
+    // A word the bar's clip box is known to hold (`fitsClip`) shows whole, so it
+    // is neither hidden nor marked as shortened.
+    if (fitsClip?.(name)) return { display: name, isTruncated: false, suggestHide: false };
     return { display: name, isTruncated: true, suggestHide: words[0].length > budget + 2 };
   }
   // Try progressively shorter word-prefixes (n=words.length-1, …, 1).
@@ -10398,21 +10843,294 @@ function truncateFeatureLabel(
   // character counts as 1 character (rendered ~1ch wide).
   for (let n = words.length - 1; n >= 1; n--) {
     const candidate = words.slice(0, n).join(" ") + "…";
-    if (candidate.length <= budget) return { display: candidate, isTruncated: true, suggestHide: false };
+    if (fits(candidate)) return { display: candidate, isTruncated: true, suggestHide: false };
   }
   // Even the first word + "…" overflows — hiding is cleaner than letting
   // CSS mid-clip the first word into noise ("Stack..."). The colored bar
   // still communicates "feature present"; the tooltip carries the name.
-  return { display: words[0] + "…", isTruncated: true, suggestHide: true };
+  // A measured first word that misses by a few pixels only ("lac…" on a bar with
+  // cells for all four characters) still shows, and CSS cuts what is over.
+  return { display: words[0] + "…", isTruncated: true, suggestHide: words[0].length + 1 > budget };
 }
 
 /** The label for a bar `segCols` wide; hidden when fewer than three characters fit (a lone "M<" is noise; the name stays in the tooltip). */
 export function truncateFeatureLabelAtWordBoundary(
   name: string,
   segCols: number,
+  fitsBar?: (text: string) => boolean,
+  fitsClip?: (text: string) => boolean,
 ): { display: string; isTruncated: boolean; suggestHide: boolean } {
-  const label = truncateFeatureLabel(name, segCols);
+  const label = truncateFeatureLabel(name, segCols, fitsBar, fitsClip);
   return segCols - 2 < 3 ? { ...label, suggestHide: true } : label;
+}
+
+/** The face feature names are set in on a Workbench bar (styles.css gives `.molbio-seq-feature-label-text` the same). */
+const FEATURE_NAME_FONT_PX = 11;
+const FEATURE_NAME_FONT_WEIGHT = 600;
+/** Space a bar keeps clear of its name: the arrow head or chevron on one side and a little air on the other. */
+const FEATURE_NAME_BAR_PAD_PX = 16;
+
+/**
+ * Text whose width is the sum of its letters' widths: Latin, Greek and Cyrillic
+ * letters without combining marks, with common punctuation and symbols. Anything
+ * else (combining marks, joined scripts, emoji sequences) is measured whole.
+ */
+const FEATURE_NAME_PER_LETTER_TEXT = /^[\u0020-\u024F\u0370-\u03FF\u0400-\u0482\u048A-\u04FF\u2010-\u205E\u2070-\u209F\u20A0-\u20C0\u2190-\u21FF]*$/;
+const FEATURE_NAME_WHOLE_WIDTH_LIMIT = 4096;
+
+interface FeatureNameMeasureCache {
+  context: CanvasRenderingContext2D | null;
+  advances: Map<string, number>;
+  wholeWidths: Map<string, number>;
+}
+
+/** Measured widths per document and per font: fonts load per document, and one face can be measured only in its own. */
+const featureNameMeasureCaches = new WeakMap<Document, Map<string, FeatureNameMeasureCache>>();
+const fontLoadWatchedDocuments = new WeakSet<Document>();
+
+type DocumentWithFonts = Document & { fonts?: FontFaceSet };
+
+/** Forgets measurements made in `doc` whenever one of its fonts finishes loading, so a fallback face's widths do not outlive it. */
+function watchDocumentFontLoads(doc: Document): void {
+  if (fontLoadWatchedDocuments.has(doc)) return;
+  fontLoadWatchedDocuments.add(doc);
+  const fonts = (doc as DocumentWithFonts).fonts;
+  if (!fonts || typeof fonts.addEventListener !== "function") return;
+  fonts.addEventListener("loadingdone", () => {
+    featureNameMeasureCaches.delete(doc);
+    monospaceCellMeasure = null;
+  });
+}
+
+/**
+ * The font a Workbench feature name is drawn in under `host`, read from the look's
+ * tokens once per render pass (styles.css gives `.molbio-seq-feature-label-text`
+ * the same face, size and weight, with no letter spacing). Null when names cannot
+ * be measured exactly: no computed style, or the face has not finished loading.
+ */
+export function resolveFeatureNameFont(host: Element | null | undefined): string | null {
+  const doc = host?.ownerDocument;
+  const view = doc?.defaultView;
+  if (!host || !doc || !view || typeof view.getComputedStyle !== "function") return null;
+  let style: CSSStyleDeclaration;
+  try { style = view.getComputedStyle(host); } catch { return null; }
+  const family = style.getPropertyValue("--molbio-look-font").trim()
+    || style.getPropertyValue("--font-interface").trim()
+    || "sans-serif";
+  const sizePx = Number.parseFloat(style.getPropertyValue("--molbio-look-text-small"));
+  const weight = style.getPropertyValue("--molbio-look-weight-strong").trim();
+  const font = `${weight || FEATURE_NAME_FONT_WEIGHT} ${Number.isFinite(sizePx) && sizePx > 0 ? sizePx : FEATURE_NAME_FONT_PX}px ${family}`;
+  watchDocumentFontLoads(doc);
+  const fonts = (doc as DocumentWithFonts).fonts;
+  try {
+    if (fonts && typeof fonts.check === "function" && !fonts.check(font)) return null;
+  } catch {
+    return null;
+  }
+  return font;
+}
+
+function featureNameMeasureCache(doc: Document, font: string): FeatureNameMeasureCache {
+  let byFont = featureNameMeasureCaches.get(doc);
+  if (!byFont) {
+    byFont = new Map();
+    featureNameMeasureCaches.set(doc, byFont);
+  }
+  let cache = byFont.get(font);
+  if (!cache) {
+    let context: CanvasRenderingContext2D | null = null;
+    try { context = doc.createElement("canvas").getContext("2d"); } catch { context = null; }
+    if (context) context.font = font;
+    cache = { context, advances: new Map(), wholeWidths: new Map() };
+    byFont.set(font, cache);
+  }
+  return cache;
+}
+
+/**
+ * Width of `text` in px when drawn in `font` (from `resolveFeatureNameFont`) in
+ * `doc`, or null when it cannot be measured (no canvas). Plain Latin, Greek and
+ * Cyrillic names add per-letter advances measured once per font (no kerning, so a
+ * little wide, never narrow), which keeps typing free of text measurement; other
+ * text is measured as a whole shaped string and cached.
+ */
+export function featureNameWidthPx(text: string, font: string, doc: Document): number | null {
+  const cache = featureNameMeasureCache(doc, font);
+  const context = cache.context;
+  if (!context) return null;
+  if (FEATURE_NAME_PER_LETTER_TEXT.test(text)) {
+    let width = 0;
+    for (const ch of text) {
+      let advance = cache.advances.get(ch);
+      if (advance === undefined) {
+        const measured = context.measureText(ch).width;
+        if (typeof measured !== "number" || !Number.isFinite(measured) || measured < 0) return null;
+        advance = measured;
+        cache.advances.set(ch, advance);
+      }
+      width += advance;
+    }
+    return width;
+  }
+  let width = cache.wholeWidths.get(text);
+  if (width === undefined) {
+    const measured = context.measureText(text).width;
+    if (typeof measured !== "number" || !Number.isFinite(measured) || measured < 0) return null;
+    if (cache.wholeWidths.size >= FEATURE_NAME_WHOLE_WIDTH_LIMIT) cache.wholeWidths.clear();
+    width = measured;
+    cache.wholeWidths.set(text, width);
+  }
+  return width;
+}
+
+/**
+ * The fitting test for a name on a bar `nameCols` base cells wide, or undefined
+ * to count one character per cell (the estimate used whenever a name cannot be
+ * measured exactly, which can only shorten a name more than needed).
+ */
+function featureNameFitTest(
+  nameCols: number,
+  metrics: LinearRenderMetrics,
+  doc: Document,
+): ((text: string) => boolean) | undefined {
+  const cellPx = metrics.featureNameCellPx;
+  const font = metrics.featureNameFont;
+  if (typeof cellPx !== "number" || !(cellPx > 0) || !font) return undefined;
+  const roomPx = nameCols * cellPx - FEATURE_NAME_BAR_PAD_PX;
+  if (featureNameWidthPx("", font, doc) === null) return undefined;
+  return (text) => {
+    const width = featureNameWidthPx(text, font, doc);
+    return width === null ? text.length <= Math.max(3, nameCols - 2) : width <= roomPx;
+  };
+}
+
+/** What sits at one end of a Workbench feature bar; it decides how far the bar keeps its name from that end. */
+export type FeatureNameBarEnd = "plain" | "marker" | "arrows" | "head";
+
+/** The bar's own font size (styles.css sets the bar at `max(12px, var(--molbio-fs-2xs))`); a pentagon head is 0.83 em of it. */
+const FEATURE_BAR_EM_PX = 12;
+/** styles.css keeps a Workbench bar's name box at least this wide. */
+const FEATURE_BAR_MIN_WIDTH_PX = 24;
+
+/** styles.css pads a plain end of a Workbench bar 4 px, and 5 px on a bar with its own colour. */
+export const FEATURE_BAR_PLAIN_PAD_PX = 4;
+export const FEATURE_BAR_CUSTOM_COLOR_PLAIN_PAD_PX = 5;
+
+/**
+ * The width of the box a Workbench bar clips its name to, from the bar's padding
+ * in styles.css: `plainPadPx` at a plain end, 9 px beside a row-seam marker, 8 px
+ * left of a reverse arrow cluster, and at a pentagon end the head, the smaller of
+ * 0.83 em and 30% of the bar. The name box is at least 24 px wide, but a head at
+ * the right end is cut at the bar's own width, so a narrower bar ends its room
+ * there. The font size is the smallest the bar is given, so a larger font can
+ * only leave less room than this, never more.
+ */
+export function featureNameClipRoomPx(
+  segCols: number,
+  cellPx: number,
+  left: FeatureNameBarEnd,
+  right: FeatureNameBarEnd,
+  plainPadPx: number = FEATURE_BAR_PLAIN_PAD_PX,
+): number {
+  const barPx = segCols * cellPx;
+  const head = Math.min(0.83 * FEATURE_BAR_EM_PX, 0.3 * barPx);
+  const pad = (end: FeatureNameBarEnd): number =>
+    end === "head" ? head : end === "marker" ? 9 : end === "arrows" ? 8 : plainPadPx;
+  const boxPx = right === "head" ? barPx : Math.max(barPx, FEATURE_BAR_MIN_WIDTH_PX);
+  return boxPx - pad(left) - pad(right);
+}
+
+/**
+ * Whether a name shows whole in its bar's clip box, or undefined when the name
+ * cannot be measured. A one-word name that fails it is cut with an ellipsis.
+ */
+function featureNameClipTest(
+  fit: FeatureLabelFit,
+  metrics: LinearRenderMetrics,
+  doc: Document,
+): ((text: string) => boolean) | undefined {
+  const cellPx = metrics.featureNameCellPx;
+  const font = metrics.featureNameFont;
+  if (typeof cellPx !== "number" || !(cellPx > 0) || !font || !fit.ends) return undefined;
+  const roomPx = featureNameClipRoomPx(fit.segCols, cellPx, fit.ends[0], fit.ends[1], fit.plainPadPx);
+  return (text) => {
+    const width = featureNameWidthPx(text, font, doc);
+    return width === null ? text.length <= Math.max(3, fit.nameCols - 2) + 2 : width <= roomPx;
+  };
+}
+
+/** What a feature bar's name is fitted to, kept so the name can be fitted again when the zoom or fonts change. */
+interface FeatureLabelFit {
+  name: string;
+  nameCols: number;
+  segCols: number;
+  /** What sits at the bar's left and right ends (Workbench bars only). */
+  ends?: [FeatureNameBarEnd, FeatureNameBarEnd];
+  /** The padding styles.css gives the bar's plain ends. */
+  plainPadPx?: number;
+  /** The range chip's text when the bar is wide enough for one beside a visible name. */
+  rangeText?: string;
+}
+
+const featureLabelFits = new WeakMap<HTMLElement, FeatureLabelFit>();
+
+/**
+ * Shortens a bar's name at word boundaries until it fits and marks the bar when
+ * the name is shortened or hidden. Hidden when the segment is below ~3 columns,
+ * where no glyph reads, or when the visible result would be a mangled "Stack…";
+ * the coloured bar still says "feature present" and the tooltip and annotations
+ * recover the full name. Returns whether the name is hidden.
+ */
+function applyFeatureLabelFit(
+  hotspot: HTMLElement,
+  box: HTMLElement,
+  labelSpan: HTMLElement,
+  fit: FeatureLabelFit,
+  metrics: LinearRenderMetrics,
+): boolean {
+  const fitsBar = featureNameFitTest(fit.nameCols, metrics, hotspot.ownerDocument);
+  const { display, isTruncated, suggestHide } = truncateFeatureLabelAtWordBoundary(
+    fit.name,
+    fit.nameCols,
+    fitsBar,
+    fitsBar && featureNameClipTest(fit, metrics, hotspot.ownerDocument),
+  );
+  if (labelSpan.textContent !== display) labelSpan.textContent = display;
+  // The span's box runs from cap height to baseline (styles.css), so lowering it by the ink's middle less half a
+  // cap height (0.36 em) centres the name's glyphs, dots and descenders included, on the bar.
+  labelSpan.style.translate = `0 ${+(nameInkCentreDyEm(display, true) - 0.36).toFixed(3)}em`;
+  if (isTruncated) hotspot.dataset.featureLabelTruncated = "word";
+  else delete hotspot.dataset.featureLabelTruncated;
+  const labelHidden = fit.segCols < 3 || suggestHide;
+  if (labelHidden) {
+    hotspot.dataset.featureLabelHidden = "true";
+    box.dataset.featureLabelHidden = "true";
+  } else {
+    delete hotspot.dataset.featureLabelHidden;
+    delete box.dataset.featureLabelHidden;
+  }
+  return labelHidden;
+}
+
+/** Fits every bar name in a built row again with the current metrics (after a zoom, font size or font load). */
+function refitFeatureLabels(rowEl: HTMLElement, metrics: LinearRenderMetrics): void {
+  rowEl.querySelectorAll<HTMLElement>(".molbio-seq-feature-hotspot").forEach((hotspot) => {
+    const fit = featureLabelFits.get(hotspot);
+    const labelSpan = hotspot.querySelector<HTMLElement>(":scope > .molbio-seq-feature-label-text");
+    const box = hotspot.parentElement;
+    if (!fit || !labelSpan || !box) return;
+    const labelHidden = applyFeatureLabelFit(hotspot, box, labelSpan, fit, metrics);
+    const chip = hotspot.querySelector<HTMLElement>(":scope > .molbio-seq-feature-range-chip");
+    if (labelHidden) {
+      chip?.remove();
+    } else if (fit.rangeText && !chip) {
+      const rangeChip = hotspot.ownerDocument.createElement("span");
+      rangeChip.className = "molbio-seq-feature-range-chip";
+      rangeChip.textContent = fit.rangeText;
+      rangeChip.setAttribute("aria-hidden", "true");
+      hotspot.appendChild(rangeChip);
+    }
+  });
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -10848,7 +11566,7 @@ function buildFeatureTrack(
       box.classList.add("molbio-seq-feature-box--track");
       let bandFill: string;
       if (seg.colorOverride) {
-        bandFill = hexToRgba(seg.colorOverride, 0.45);
+        bandFill = hexToRgba(seg.colorOverride, FEATURE_BAND_FILL_ALPHA);
       } else {
         bandFill = `color-mix(in srgb, var(${seg.colorVar}, #aaa) 45%, transparent)`;
       }
@@ -11099,40 +11817,34 @@ function buildFeatureTrack(
       // drop trailing words and append "…" until the result fits.  CSS
       // text-overflow:ellipsis still acts as a final safety net for
       // single-word names that overflow.
-      const { display, isTruncated, suggestHide } = truncateFeatureLabelAtWordBoundary(
-        feature.name,
-        segCols - continuationMarkerEdges.length,
-      );
       // Wrap the label in its own span so we can append a
       // sibling range-chip ("start..end") shown on each
       // feature bar.  Without the wrapper the chip would steal the
       // ellipsis fall-through from text-overflow on the hotspot.
       const labelSpan = document.createElement("span");
       labelSpan.className = "molbio-seq-feature-label-text";
-      labelSpan.textContent = display;
-      // The span's box runs from cap height to baseline (styles.css), so lowering it by the ink's middle less half a
-      // cap height (0.36 em) centres the name's glyphs, dots and descenders included, on the bar.
-      labelSpan.style.translate = `0 ${+(nameInkCentreDyEm(display, true) - 0.36).toFixed(3)}em`;
       hotspot.appendChild(labelSpan);
-      if (isTruncated) {
-        hotspot.dataset.featureLabelTruncated = "word";
-      }
       // The full name lives on `data-feature-full-name` so the CSS-truncation
       // never loses the original text — JS callers can read it back for
       // tooltips, copy-to-clipboard, etc., even when CSS clipped the visible
       // characters.  Mirrored on the box for the same reason.
       hotspot.dataset.featureFullName = feature.name;
       box.dataset.featureFullName = feature.name;
-      // Hide labels when either (a) the segment is below ~3ch where no
-      // glyph reads, OR (b) the truncation helper signals the visible result
-      // would be a mangled "Stack..." that reads as broken UI.  In both
-      // cases the colored bar still indicates "feature present" and the
-      // tooltip / annotations panel recover the full name on hover or click.
-      const labelHidden = segCols < 3 || suggestHide;
-      if (labelHidden) {
-        hotspot.dataset.featureLabelHidden = "true";
-        box.dataset.featureLabelHidden = "true";
-      }
+      // The ends decide the bar's padding in styles.css, and so the box its name is clipped to.
+      const chevronEnd = box.dataset.featureShapeChevron;
+      const reverseArrowsLeft = feature.strand === -1 && box.dataset.featureArrowDensity !== "0"
+        && (segmentRole === "complete" || segmentRole === "starts here");
+      const ends: [FeatureNameBarEnd, FeatureNameBarEnd] = [
+        chevronEnd === "left" ? "head" : continuationMarkerEdges.includes("left") ? "marker" : reverseArrowsLeft ? "arrows" : "plain",
+        chevronEnd === "right" ? "head" : continuationMarkerEdges.includes("right") ? "marker" : "plain",
+      ];
+      // A bar with its own colour gets a text colour from it below, and with it wider plain ends.
+      const plainPadPx = seg.colorOverride && textColorForBg(seg.colorOverride)
+        ? FEATURE_BAR_CUSTOM_COLOR_PLAIN_PAD_PX
+        : FEATURE_BAR_PLAIN_PAD_PX;
+      const fit: FeatureLabelFit = { name: feature.name, nameCols: segCols - continuationMarkerEdges.length, segCols, ends, plainPadPx };
+      featureLabelFits.set(hotspot, fit);
+      const labelHidden = applyFeatureLabelFit(hotspot, box, labelSpan, fit, metrics);
       // Inline coord range chip.  Show the
       // feature's "start..end" coordinates on the bar itself so users can
       // read positions at a glance without expanding the annotations panel.
@@ -11143,6 +11855,7 @@ function buildFeatureTrack(
       // the FULL feature range (start..end), not the segment range, so
       // both halves of a wraparound feature read the same coords.
       const rangeChipMinCols = 14;
+      if (segCols >= rangeChipMinCols && seg.isStart) fit.rangeText = `${feature.start}..${feature.end}`;
       // Show the in-band coordinate chip only on the feature's start row
       // (seg.isStart) so multi-row wrapped features do not repeat coordinates on
       // every row; single-row features have isStart=true and keep their chip.
@@ -13273,27 +13986,30 @@ export function buildMiniMap(layout: LinearLayout, opts: MiniMapOptions): HTMLEl
     ctx.lineTo(w, midY);
     ctx.stroke();
 
-    // Feature boxes.
+    // Feature boxes: each feature in its own colour (one colour per feature in every view), solid. They are a
+    // few pixels tall and carry no name, so the bars' light wash would leave them too pale to find.
     const featureH = Math.max(4, Math.floor(h * 0.3));
     const featureY = midY - Math.floor(featureH / 2);
     const isMono = document.body?.classList.contains("molbio-theme-mono") ?? false;
-    for (const feature of layout.plasmid.features) {
-      if (!layout.plasmid.sequence) continue;
+    const isDark = document.body?.classList.contains("theme-dark") ?? false;
+    layout.plasmid.features.forEach((feature, yamlIndex) => {
+      if (!layout.plasmid.sequence) return;
       const intervals = minimapFeatureOffsetIntervals(feature, layout);
-      if (intervals.length === 0) continue;
+      if (intervals.length === 0) return;
 
       const typeFill = style.getPropertyValue(colorVarForType(feature.type)).trim();
-      ctx.fillStyle =
-        !isMono && feature.color
-          ? feature.color
-          : typeFill || style.getPropertyValue("--text-muted").trim() || "#888";
+      const fill = isMono
+        ? typeFill
+        : feature.color
+          || ownColorAsStrongAsType(style.getPropertyValue(colorVarForFeature(yamlIndex)).trim(), typeFill, isDark);
+      ctx.fillStyle = fill || style.getPropertyValue("--text-muted").trim() || "#888";
       for (const [lo, hi] of intervals) {
         const x1 = Math.round((lo / totalBases) * w);
         const x2 = Math.round(((hi + 1) / totalBases) * w);
         const fw = Math.max(1, x2 - x1);
         ctx.fillRect(x1, featureY, fw, featureH);
       }
-    }
+    });
 
     // Update viewport rectangle + selection marker (both are fraction-based
     // overlays that must reposition when the canvas width changes on resize).

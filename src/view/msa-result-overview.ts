@@ -135,7 +135,18 @@ export function createMsaActionMenu(
     syncListeners();
     if (restoreFocus) summary.focus({ preventScroll: true });
   };
-  details.addEventListener("toggle", syncListeners);
+  // In the alignment dialog the menu opens upward inside the scrolling body, which would cut
+  // off its first items, so it takes the room above its button and scrolls inside that.
+  const fitAboveButton = (): void => {
+    const body = details.open ? details.closest(".molbio-msa-form-body") : null;
+    if (!body) return;
+    const room = details.getBoundingClientRect().top - body.getBoundingClientRect().top - 8;
+    panel.style.maxHeight = `${Math.max(0, room)}px`;
+  };
+  details.addEventListener("toggle", () => {
+    syncListeners();
+    fitAboveButton();
+  });
   details.addEventListener("focusout", event => {
     if (!details.contains(event.relatedTarget as Node | null)) close();
   });

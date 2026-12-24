@@ -692,6 +692,45 @@ export function mutateSourceFrontmatter(
   return validateSourceFrontmatterMutation(`${bom}---${newline}${rendered}${newline}---${newline}${bodySource}`, frontmatter);
 }
 
+/**
+ * {@link mutateSourceFrontmatter} for a mapping the serializer would restyle:
+ * one written as `{…}`, anchored, or with a merge key. Only the text of the
+ * changed string values is replaced. Throws when any other change is asked for.
+ */
+export function patchSourceFrontmatterStrings(
+  source: string,
+  mutator: (frontmatter: Record<string, unknown>) => void,
+): string {
+  const match = /^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?\r?\n)---[ \t]*(?:\r?\n|$)/.exec(source);
+  const document = match && parseDocument(match[2], { version: "1.2", uniqueKeys: true, stringKeys: true, logLevel: "silent" });
+  if (!document || document.errors.length > 0 || !isMap(document.contents)) {
+    throw new Error("Cannot update malformed YAML frontmatter.");
+  }
+  const before = document.toJS({ maxAliasCount: 50 }) as Record<string, unknown>;
+  const frontmatter = document.toJS({ maxAliasCount: 50 }) as Record<string, unknown>;
+  mutator(frontmatter);
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const visit = (node: unknown, from: unknown, to: unknown): void => {
+    // An alias follows the value it names; the check at the end confirms it.
+    if (stableFrontmatterValue(from) === stableFrontmatterValue(to) || isAlias(node)) return;
+    if (isMap(node) && to && typeof to === "object") {
+      for (const { key, value } of node.items) {
+        const name = isScalar(key) ? String(key.value) : "";
+        visit(value, (from as Record<string, unknown>)[name], (to as Record<string, unknown>)[name]);
+      }
+    } else if (isSeq(node) && Array.isArray(to)) {
+      node.items.forEach((item, index) => visit(item, (from as unknown[])[index], to[index]));
+    } else if (isScalar(node) && typeof to === "string" && node.range && !node.tag
+      && ["PLAIN", "QUOTE_SINGLE", "QUOTE_DOUBLE"].includes(node.type ?? "")) {
+      edits.push({ start: match![1].length + node.range[0], end: match![1].length + node.range[1], text: JSON.stringify(to) });
+    }
+  };
+  visit(document.contents, before, frontmatter);
+  let next = source;
+  for (const { start, end, text } of edits.sort((a, b) => b.start - a.start)) next = next.slice(0, start) + text + next.slice(end);
+  return validateSourceFrontmatterMutation(next, frontmatter);
+}
+
 /** Reparse the emitted mapping independently of the edited CST/ranges. */
 function validateSourceFrontmatterMutation(source: string, expected: Record<string, unknown>): string {
   const parsed = parseSourceFrontmatter(source);

@@ -21,6 +21,7 @@
 
 import { viewAction } from "./view-action";
 import { featureDisplayKey, resolveDisplayedFeatureIndex } from "../plasmid/feature-display-identity";
+import { colorVarForFeature } from "../plasmid/colors";
 import { App, MarkdownPostProcessorContext, MarkdownRenderChild, Menu, parseYaml, setIcon, TFile, type Events } from "obsidian";
 import { MOLBIO_PALETTE_CHANGE_EVENT } from "../molbio-theme";
 import { embedOf } from "./plasmid-embed-figure";
@@ -3103,7 +3104,8 @@ export function attachSearchBar(
   seqContainer: HTMLElement,
   initialRangeSeq: string,
   onHighlightsChanged?: (payload: { matchRanges: SearchRange[]; activeRange: SearchRange | null }) => void,
-  options: { circular?: boolean; getLayout?: () => LinearLayout | null } = {},
+  /** `onStatusChange` runs after a search or a step has written the status text. */
+  options: { circular?: boolean; getLayout?: () => LinearLayout | null; onStatusChange?: () => void } = {},
 ): { setRangeSeq: (seq: string, circular?: boolean) => void } {
   let circular = options.circular ?? false;
   /** Mutable ref updated by callers after each re-render. */
@@ -3469,6 +3471,7 @@ export function attachSearchBar(
     } else {
       runSearchLiteral(query, follow, keepMatch);
     }
+    options.onStatusChange?.();
   }
 
   const debouncedSearch = rafDebounce((query: string, follow: boolean) => {
@@ -3485,6 +3488,7 @@ export function attachSearchBar(
     followActive();
     applyHighlights();
     updateCountLabel();
+    options.onStatusChange?.();
   }
 
   function applyHighlights(): void {
@@ -4417,6 +4421,16 @@ function buildFeatureLegend(
 // ────────────────────────────────────────────────────────────────────────────
 
 /**
+ * The colour of an annotation row's swatch: the colour of the feature's own bar. That is its
+ * explicit colour, else the per-feature hue the sequence rows and the maps pick from the
+ * feature's position in the source list.
+ */
+function annotationSwatchColor(explicit: string | undefined, yamlIndex: number | undefined): string {
+  if (explicit) return explicit;
+  return yamlIndex === undefined ? "" : `var(${colorVarForFeature(yamlIndex)}, var(--color-base-40))`;
+}
+
+/**
  * Build the collapsible annotation sidebar panel once.
  *
  * Append `el` once, call `update()` for feature changes, and call `destroy()`
@@ -5040,7 +5054,7 @@ export function buildAnnotationPanel(
       swatchTd.className = "molbio-seq-annotations-swatch-cell";
       const swatch = document.createElement("span");
       swatch.className = "molbio-seq-annotations-swatch";
-      if (f.color) swatch.style.background = f.color;
+      if (f.color || yamlIndex !== undefined) swatch.style.background = annotationSwatchColor(f.color, yamlIndex);
       swatchTd.appendChild(swatch);
       tr.appendChild(swatchTd);
 
@@ -5447,6 +5461,29 @@ export function attachJumpInput(
   datalist.id = datalistId;
   wrapper.appendChild(datalist);
 
+  // Why the last entry was refused, hung under the field so the toolbar keeps its size.
+  const reason = document.createElement("span");
+  reason.className = "molbio-seq-jump-reason";
+  reason.id = `${datalistId}-reason`;
+  reason.hidden = true;
+  wrapper.appendChild(reason);
+  const refuse = (message: string): void => {
+    notify.warn(message);
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", reason.id);
+    reason.textContent = message;
+    reason.hidden = false;
+  };
+  const accept = (): void => {
+    if (reason.hidden) return;
+    input.removeAttribute("aria-invalid");
+    input.removeAttribute("aria-describedby");
+    reason.textContent = "";
+    reason.hidden = true;
+  };
+  input.addEventListener("input", accept);
+  input.addEventListener("blur", accept);
+
   host.appendChild(wrapper);
 
   // ── Toggle mode ───────────────────────────────────────────────────────────
@@ -5482,12 +5519,14 @@ export function attachJumpInput(
   }
 
   modeBtn.addEventListener("click", () => {
+    accept();
     mode = mode === "position" ? "annotation" : "position";
     applyMode();
   });
 
   // ── Keyboard handler ──────────────────────────────────────────────────────
   input.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Escape") accept();
     // Escape clears input in annotation mode.
     if (e.key === "Escape" && mode === "annotation") {
       input.value = "";
@@ -5497,6 +5536,7 @@ export function attachJumpInput(
 
     if (e.key !== "Enter") return;
     e.preventDefault();
+    accept();
 
     if (mode === "position") {
       // ── Position mode: existing numeric jump ──────────────────────────────
@@ -5511,7 +5551,7 @@ export function attachJumpInput(
       const offsetOf = (position: number): number =>
         position >= first && position <= (wraps ? activePlasmid.length : last) ? position - first
           : wraps && position >= 1 && position <= last ? position + activePlasmid.length - first : -1;
-      const outside = (): void => { notify.warn(`"${value}" is outside ${first.toLocaleString("en-US")}..${last.toLocaleString("en-US")}.`); };
+      const outside = (): void => { refuse(`"${value}" is outside ${first.toLocaleString("en-US")}..${last.toLocaleString("en-US")}.`); };
       // A range such as 233..284 or 233-284 selects those bases; on a circle,
       // a start after the end crosses the origin.
       const range = /^(\d+)\s*(?:\.\.|-)\s*(\d+)$/.exec(value);
@@ -5534,7 +5574,7 @@ export function attachJumpInput(
         return;
       }
       if (!/^[+-]?\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
-        notify.warn(`"${value}" is not a position. Enter a base number or a range such as 233..284.`);
+        refuse(`"${value}" is not a position. Enter a base number or a range such as 233..284.`);
         return;
       }
       let pos = Number(value);

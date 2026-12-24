@@ -298,6 +298,7 @@ import {
 } from "./inventory-filters";
 import {
   deleteSavedInventoryView,
+  MAX_SAVED_INVENTORY_VIEWS,
   renameSavedInventoryView,
   sanitizeSavedInventoryViews,
   upsertSavedInventoryView,
@@ -1067,7 +1068,8 @@ async function persistInventorySettingsCollection(
   }
 }
 
-function isInventoryPrivacyValuePrivate(value: unknown): boolean {
+/** `open` holds the lists being read: one that holds itself, as a YAML alias can make one, counts as private. */
+function isInventoryPrivacyValuePrivate(value: unknown, open: readonly unknown[] = []): boolean {
   if (value === true) return true;
   if (value === false || value == null) return false;
   if (typeof value === "number") return value !== 0;
@@ -1075,7 +1077,7 @@ function isInventoryPrivacyValuePrivate(value: unknown): boolean {
     const clean = value.trim().toLowerCase();
     return Boolean(clean) && !["false", "0", "no", "none", "off", "public", "open", "unrestricted", "team", "shared"].includes(clean);
   }
-  if (Array.isArray(value)) return value.some(isInventoryPrivacyValuePrivate);
+  if (Array.isArray(value)) return open.includes(value) || value.some((entry) => isInventoryPrivacyValuePrivate(entry, [...open, value]));
   return true;
 }
 
@@ -1114,6 +1116,444 @@ function isInventoryNotePrivateFrontmatter(
   return false;
 }
 
+/**
+ * Read explicit privacy markers from frontmatter that YAML could not parse.
+ * Every `key: value` line, at any indent, inside a flow mapping or after a
+ * list dash, becomes a one-field mapping (list items and flow lists become its
+ * values) and goes through `isInventoryNotePrivateFrontmatter`, so both paths
+ * accept the same markers. Any line that reads as private counts, even when
+ * another line says otherwise. The lines are read as written, with trailing
+ * comments removed, and with flow lists joined across lines; a private
+ * reading under any of the three counts. Then each privacy key is read where
+ * it sits, with its value on the same or the following lines; a private value,
+ * or one that cannot be read with confidence, counts as private.
+ *
+ * Three readers run and any one of them saying private wins: the first reader
+ * this check shipped with, kept as it was so the result can never be public
+ * where it used to be private; the key reader above; and a word scan that
+ * needs no parsing at all.
+ */
+export function isUnparsedInventoryFrontmatterPrivate(source: string): boolean {
+  const raw = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)(?:\r?\n---[ \t]*(?:\r?\n|$)|$)/.exec(source)?.[1] ?? source;
+  if (unparsedFrontmatterFirstReaderIsPrivate(source)) return true;
+  // The first reader already read these lines as written, and read them
+  // without comments wherever both ways of finding a comment agree.
+  const lines = raw.split(/\r\n?|\n/);
+  const uncommented = lines.map(stripUnparsedYamlComment);
+  const sameAsFirst = uncommented.every((line, i) => line === stripUnparsedYamlCommentAtFirstQuote(lines[i]));
+  return (!sameAsFirst && (unparsedFrontmatterLinesArePrivate(uncommented)
+      || unparsedFrontmatterLinesArePrivate(joinUnparsedFlowLists(uncommented))))
+    || unparsedFrontmatterPrivacyValuesArePrivate(uncommented)
+    || unparsedFrontmatterNamesPrivacyWord(raw);
+}
+
+/**
+ * The first reader of malformed frontmatter, unchanged: explicit marker lines,
+ * read as written, without comments and with flow lists joined, plus tag
+ * values whose shape it does not handle.
+ */
+function unparsedFrontmatterFirstReaderIsPrivate(source: string): boolean {
+  const raw = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)(?:\r?\n---[ \t]*(?:\r?\n|$)|$)/.exec(source)?.[1] ?? source;
+  const lines = raw.split(/\r\n?|\n/);
+  const uncommented = lines.map(stripUnparsedYamlCommentAtFirstQuote);
+  return unparsedFrontmatterLinesArePrivate(lines)
+    || unparsedFrontmatterLinesArePrivate(uncommented)
+    || unparsedFrontmatterLinesArePrivate(joinUnparsedFlowLists(uncommented))
+    || unparsedFrontmatterTagsAreUnreadable(uncommented);
+}
+
+/** Drop a YAML comment: a `#` at the start or after a space, outside quotes. */
+function stripUnparsedYamlCommentAtFirstQuote(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === "\"" || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line;
+}
+
+/**
+ * Whether any `tags` or `tag` value in unparsed, uncommented frontmatter lines
+ * has a shape this reader does not handle: an unclosed or nested flow list, a
+ * block scalar, an anchor or YAML tag, a nested structure under a list item, or
+ * a plain value continued on the next line.
+ */
+function unparsedFrontmatterTagsAreUnreadable(lines: string[]): boolean {
+  // One scalar: quoted with no escapes, or plain with no indicator in front,
+  // no quote, bracket or brace anywhere, and no `: ` inside.
+  const plain = (text: string): boolean => {
+    const clean = text.trim();
+    const quoted = /^"([^"\\]*)"$|^'([^']*)'$/.exec(clean);
+    if (quoted) return !/[[\]{}]/.test(quoted[1] ?? quoted[2] ?? "");
+    return !/^[&*!|>%@`?]|[[\]{}"']|:(\s|$)/.test(clean);
+  };
+  const flowList = (text: string): boolean => {
+    const clean = text.trim();
+    if (!clean.startsWith("[") || !clean.endsWith("]")) return false;
+    return clean.slice(1, -1).split(",").every(plain);
+  };
+  const indent = (text: string): number => /^\s*/.exec(text)?.[0].length ?? 0;
+  const keyPattern = /(^|[\s{,])(["']?)tags?\2\s*:(?=\s|$)/gi;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const match of line.matchAll(keyPattern)) {
+      const keyColumn = (match.index ?? 0) + match[1].length;
+      const head = line.slice(0, keyColumn);
+      let rest = line.slice((match.index ?? 0) + match[0].length).trim();
+      if (!/^\s*(?:-\s+)*$/.test(head)) {
+        // Inside a flow mapping: the value runs to the next `,` or `}` at depth 0.
+        let depth = 0;
+        let end = rest.length;
+        for (let k = 0; k < rest.length; k++) {
+          if (rest[k] === "[" || rest[k] === "{") depth++;
+          else if (rest[k] === "]" || rest[k] === "}") {
+            if (depth === 0) { end = k; break; }
+            depth--;
+          } else if (rest[k] === "," && depth === 0) { end = k; break; }
+        }
+        const inner = rest.slice(0, end);
+        if (depth !== 0 || !(inner.trim().startsWith("[") ? flowList(inner) : plain(inner))) return true;
+        continue;
+      }
+      if (rest.startsWith("[")) {
+        let depth = unparsedBracketDepth(rest);
+        for (let j = i + 1; depth > 0 && j < lines.length; j++) {
+          rest += ` ${lines[j].trim()}`;
+          depth += unparsedBracketDepth(lines[j]);
+        }
+        if (!flowList(rest)) return true;
+        continue;
+      }
+      if (rest && !plain(rest)) return true;
+      // A list under an empty value, or a plain value, ends at the first line
+      // back at the key's indent; anything else nested deeper is unreadable.
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j];
+        if (!next.trim()) continue;
+        const item = /^(\s*)-\s+(.*)$/.exec(next);
+        if (!rest && item && item[1].length >= keyColumn) {
+          if (!plain(item[2])) return true;
+          continue;
+        }
+        if (indent(next) <= keyColumn && !(item && item[1].length >= keyColumn)) break;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Words that name privacy in frontmatter: every privacy key, joined or split
+ * at its separators, and every tag or value word that marks a note private.
+ * `tags` and `visibility` are left out because public notes use them too.
+ */
+const UNPARSED_FRONTMATTER_PRIVACY_WORDS: ReadonlySet<string> = new Set([
+  "private", "privacy", "confidential", "confidentiality", "sensitivity", "sensitive",
+  "nda", "hold", "secret", "restricted", "internal",
+  "isprivate", "molbioprivate", "molbioisprivate", "molbioprivacy", "privacystatus",
+  "molbioprivacystatus", "researchsensitivity", "molbiosensitivity",
+]);
+
+/**
+ * The last check, with no parsing: after escapes are decoded and line
+ * continuations joined, any privacy word anywhere in the frontmatter, as a
+ * whole word in any letter case, keeps the note private.
+ */
+function unparsedFrontmatterNamesPrivacyWord(raw: string): boolean {
+  const decoded = raw
+    .replace(/\\\r?\n[ \t]*/g, "")
+    .replace(/\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))/g, (_match, x?: string, u?: string, long?: string) => {
+      const code = Number.parseInt(x ?? u ?? long ?? "", 16);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase();
+  return decoded.split(/[^a-z0-9]+/).some((word) => UNPARSED_FRONTMATTER_PRIVACY_WORDS.has(word));
+}
+
+function unparsedFrontmatterLinesArePrivate(lines: string[]): boolean {
+  const unquote = (text: string): string => text.trim().replace(/^["']+|(?<!["'])["']+$/g, "").trim();
+  const value = (text: string): unknown => {
+    const clean = text.trim();
+    if (/^\[/.test(clean)) {
+      return clean.replace(/^\[|\][^\]]*$/g, "").split(",").map(unquote).filter(Boolean);
+    }
+    return clean ? unquote(clean) : null;
+  };
+  const fields: Array<{ key: string; inline: unknown; items: string[] }> = [];
+  let current: { key: string; inline: unknown; items: string[] } | null = null;
+  for (const line of lines) {
+    const item = /^\s*-\s+(?!\s)(.*)$/.exec(line)?.[1];
+    if (item !== undefined && current && current.inline === null) current.items.push(unquote(item));
+    const candidates = [line, ...(item !== undefined ? [item] : []), ...line.split(/[{},]/)];
+    let lineField: { key: string; inline: unknown; items: string[] } | null = null;
+    for (const candidate of candidates) {
+      // `unquote` and `value` trim, so the pattern need not: trimming here
+      // makes one long run of blanks take seconds.
+      const match = /^\s*(?:-\s+)?([^:#\s][^:]*):([^]*)$/.exec(candidate);
+      if (!match || /[\u2028\u2029]/.test(match[2].trim())) continue;
+      const field = { key: unquote(match[1]), inline: value(match[2]), items: [] as string[] };
+      fields.push(field);
+      lineField ??= field;
+    }
+    if (lineField && item === undefined) current = lineField;
+  }
+  return fields.some((field) => isInventoryNotePrivateFrontmatter({
+    [field.key]: field.items.length ? field.items : field.inline,
+  }));
+}
+
+/**
+ * Whether a quote at `index` opens a quoted scalar: only at the start of a
+ * node, that is at the start of a line or after `[`, `{` or `,` with optional
+ * blanks, or after a `:`, `?` or `-` indicator and a blank (or right after the
+ * `:` of a quoted key, as JSON writes it). An apostrophe inside a plain value,
+ * even after a space (`in '26`) or a colon (`1:'26`), does not.
+ */
+const unparsedQuoteOpensAt = (text: string, index: number): boolean => {
+  let k = index - 1;
+  while (k >= 0 && (text[k] === " " || text[k] === "\t")) k--;
+  if (k < 0 || text[k] === "\n" || "[{,".includes(text[k])) return true;
+  if (!":?-".includes(text[k])) return false;
+  return k < index - 1 || (text[k] === ":" && (text[k - 1] === "\"" || text[k - 1] === "'"));
+};
+
+/**
+ * Drop a YAML comment: a `#` at the start or after a space, outside quotes.
+ * Inside double quotes a backslash escapes the next character; inside single
+ * quotes a doubled quote stands for one.
+ */
+function stripUnparsedYamlComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === "\"" && ch === "\\") i++;
+      else if (ch === quote) {
+        if (quote === "'" && line[i + 1] === "'") i++;
+        else quote = "";
+      }
+    } else if ((ch === "\"" || ch === "'") && unparsedQuoteOpensAt(line, i)) {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line;
+}
+
+const unparsedBracketDepth = (text: string): number => (text.match(/\[/g)?.length ?? 0) - (text.match(/\]/g)?.length ?? 0);
+
+/** Join a line that opens more `[` than it closes with the lines that close them. */
+function joinUnparsedFlowLists(lines: string[]): string[] {
+  const joined: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    let depth = unparsedBracketDepth(line);
+    while (depth > 0 && i + 1 < lines.length) {
+      i++;
+      line += ` ${lines[i].trim()}`;
+      depth += unparsedBracketDepth(lines[i]);
+    }
+    joined.push(line);
+  }
+  return joined;
+}
+
+/**
+ * Whether unparsed, uncommented frontmatter lines give a privacy key a private
+ * value, or a value this reader does not handle. A privacy key is `tags`,
+ * `tag`, or any key `isInventoryNotePrivateFrontmatter` reads as a privacy
+ * setting. A key counts wherever YAML could read one: at the start of a line
+ * (after list dashes), or after `{`, `[` or `,` inside a flow collection, even
+ * one opened on an earlier line; a quoted key may have no space after its
+ * colon, as JSON writes it. Its value may continue on later lines: a flow
+ * collection until it closes, a block list, or a plain value on deeper lines.
+ * Any complex key (`? key`) counts as private, and so does an unclosed or
+ * nested flow collection, a block scalar, an anchor or YAML tag, an escaped or
+ * unclosed quote, or a nested structure under a privacy key.
+ */
+function unparsedFrontmatterPrivacyValuesArePrivate(lines: string[]): boolean {
+  if (lines.some((line) => /^\s*(?:-\s+)*\?(?:\s|$)/.test(line))) return true;
+  // One scalar: quoted with no escapes, or plain with no indicator in front,
+  // no quote, bracket or brace anywhere, and no `: ` inside.
+  const plain = (text: string): boolean => {
+    const clean = text.trim();
+    const quoted = /^"([^"\\]*)"$|^'([^']*)'$/.exec(clean);
+    if (quoted) return !/[[\]{}]/.test(quoted[1] ?? quoted[2] ?? "");
+    return !/^[&*!|>%@`?]|[[\]{}"']|:(\s|$)/.test(clean);
+  };
+  const unquote = (text: string): string => text.trim().replace(/^["']+|["']+$/g, "").trim();
+  const unreadable = Symbol("unreadable");
+  const scalar = (text: string): unknown => {
+    const clean = text.trim();
+    if (!clean) return null;
+    if (clean.startsWith("[") && clean.endsWith("]")) {
+      const entries = clean.slice(1, -1).split(",");
+      return entries.every(plain) ? entries.map(unquote).filter(Boolean) : unreadable;
+    }
+    return plain(clean) ? unquote(clean) : unreadable;
+  };
+  const isPrivacyKey = (key: string): boolean => /^tags?$/i.test(key.trim()) || isInventoryNotePrivateFrontmatter({ [key]: true });
+
+  // Find every privacy key, carrying open flow collections from line to line.
+  // A key whose quoted name cannot be read is kept with a null name.
+  const keys: Array<{ line: number; column: number; key: string | null; at: number; inFlow: boolean }> = [];
+  const lineOffsets: number[] = [];
+  const stack: string[] = [];
+  let offset = 0;
+  // A complex key or an alias in key position anywhere, or a double-quoted
+  // scalar continued on the next line with a backslash, cannot be read.
+  let unreadableKey = false;
+  for (const [index, line] of lines.entries()) {
+    lineOffsets.push(offset);
+    const readKey = (from: number, inFlow: boolean): void => {
+      const rest = line.slice(from);
+      if (/^[ \t]*\?(?:[ \t]|$)/.test(rest) || /^[ \t]*\*[^\s,[\]{}]+[ \t]*:/.test(rest)) {
+        unreadableKey = true;
+        return;
+      }
+      // A YAML tag or an anchor in front of a key leaves the key as it is. A
+      // verbatim tag (`!<tag:yaml.org,2002:str>`) may hold commas and colons.
+      const properties = /^[ \t]*(?:(?:!<[^>\r\n]*>|[!&][^\s,[\]{}]*)[ \t]+)*/.exec(rest)?.[0].length ?? 0;
+      const named = rest.slice(properties);
+      const quoted = /^[ \t]*(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')[ \t]*:/.exec(named);
+      const bare = quoted ? null : /^[ \t]*([^\s"'{}[\],:#&*!|>%@`?-](?:[^{}[\],:#]*?[^\s{}[\],:#])?)[ \t]*:(?=[\s,\]}]|$)/.exec(named);
+      const found = quoted ?? bare;
+      if (!found) return;
+      const keyEnd = properties + found[0].length;
+      let key: string | null = bare ? bare[1] : quoted?.[2]?.replace(/''/g, "'") ?? null;
+      if (quoted?.[1] !== undefined) {
+        try {
+          key = JSON.parse(`"${quoted[1]}"`) as string;
+        } catch {
+          key = null;
+        }
+      }
+      if (key !== null && !isPrivacyKey(key)) return;
+      const column = from + (/^[ \t]*/.exec(rest)?.[0].length ?? 0);
+      keys.push({ line: index, column, key, at: offset + from + keyEnd, inFlow });
+    };
+    const start = /^\s*(?:-\s+)*/.exec(line)?.[0].length ?? 0;
+    readKey(start, false);
+    if (stack.length) readKey(start, true);
+    let quote = "";
+    for (let k = start; k < line.length; k++) {
+      const ch = line[k];
+      if (quote) {
+        if (quote === "\"" && ch === "\\") k++;
+        else if (ch === quote) {
+          if (quote === "'" && line[k + 1] === "'") k++;
+          else quote = "";
+        }
+      } else if ((ch === "\"" || ch === "'") && unparsedQuoteOpensAt(line, k)) {
+        quote = ch;
+      } else if ((ch === "\"" || ch === "'") && stack.length && /(?:^|[\s,[{:])(?:!<[^>\r\n]*>|[!&][^\s,[\]{}]*)[ \t]+$/.test(line.slice(0, k))) {
+        // A tag or an anchor in front of a quoted value inside a flow
+        // collection: where that value ends is not read here.
+        unreadableKey = true;
+      } else if (ch === "[" || ch === "{") {
+        stack.push(ch);
+        readKey(k + 1, true);
+      } else if (ch === "]" || ch === "}") {
+        stack.pop();
+      } else if (ch === "," && stack.length) {
+        readKey(k + 1, true);
+      }
+    }
+    if (quote === "\"" && line.endsWith("\\")) unreadableKey = true;
+    // A quoted value left open at the end of a line inside a flow collection
+    // would carry on to the next line, which this reader does not follow.
+    if (quote && stack.length) unreadableKey = true;
+    offset += line.length + 1;
+  }
+  if (unreadableKey) return true;
+
+  const text = lines.join("\n");
+  // The end of a value in a flow collection (the next `,`, `]` or `}` outside
+  // quotes and nested collections), or just past the collection that starts
+  // at `from`; -1 when the text ends first.
+  const flowEnd = (from: number, entry: boolean): number => {
+    let depth = 0;
+    let quote = "";
+    for (let k = from; k < text.length; k++) {
+      const ch = text[k];
+      if (ch === "\n") {
+        quote = "";
+      } else if (quote) {
+        if (quote === "\"" && ch === "\\") k++;
+        else if (ch === quote) {
+          if (quote === "'" && text[k + 1] === "'") k++;
+          else quote = "";
+        }
+      } else if ((ch === "\"" || ch === "'") && unparsedQuoteOpensAt(text, k)) {
+        quote = ch;
+      } else if (ch === "[" || ch === "{") {
+        depth++;
+      } else if (ch === "]" || ch === "}") {
+        if (depth === 0) return entry ? k : -1;
+        depth--;
+        if (depth === 0 && !entry) return k + 1;
+      } else if (ch === "," && depth === 0 && entry) {
+        return k;
+      }
+    }
+    return -1;
+  };
+  const indent = (text: string): number => /^\s*/.exec(text)?.[0].length ?? 0;
+  // A block value: a plain value on the key's line, a list under an empty
+  // value, or a plain value on deeper lines under an empty value. It ends at
+  // the first line back at the key's indent; anything else is unreadable.
+  const blockValue = (index: number, column: number, rest: string): unknown => {
+    if (rest && !plain(rest)) return unreadable;
+    const items: string[] = [];
+    const continued: string[] = [];
+    for (let j = index + 1; j < lines.length; j++) {
+      const next = lines[j];
+      if (!next.trim()) continue;
+      const item = /^(\s*)-\s+(.*)$/.exec(next);
+      if (!rest && !continued.length && item && item[1].length >= column) {
+        if (!plain(item[2])) return unreadable;
+        items.push(unquote(item[2]));
+        continue;
+      }
+      if (indent(next) <= column && !(item && item[1].length >= column)) break;
+      if (rest || items.length || !plain(next)) return unreadable;
+      continued.push(next.trim());
+    }
+    if (items.length) return items;
+    if (continued.length) return unquote(continued.join(" "));
+    return rest ? unquote(rest) : null;
+  };
+
+  for (const { line, column, key, at, inFlow } of keys) {
+    if (key === null) return true;
+    let value: unknown;
+    const rest = text.slice(at, lineOffsets[line] + lines[line].length).trim();
+    if (inFlow) {
+      const end = flowEnd(at, true);
+      value = end < 0 ? unreadable : scalar(text.slice(at, end).replace(/\s*\n\s*/g, " "));
+    } else if (/^[[{]/.test(rest)) {
+      const open = text.indexOf(rest[0], at);
+      const end = flowEnd(open, false);
+      const lineEnd = end < 0 ? -1 : text.indexOf("\n", end);
+      const after = end < 0 ? "" : text.slice(end, lineEnd < 0 ? text.length : lineEnd);
+      value = end < 0 || after.trim() ? unreadable : scalar(text.slice(open, end).replace(/\s*\n\s*/g, " "));
+    } else {
+      value = blockValue(line, column, rest);
+    }
+    if (value === unreadable || isInventoryNotePrivateFrontmatter({ [key]: value })) return true;
+  }
+  return false;
+}
+
 function hasPrivateCachedInlineTags(app: App | undefined, file: TFile | null | undefined): boolean {
   if (!app || !file) return false;
   const cachedTags = app.metadataCache?.getFileCache?.(file)?.tags;
@@ -1129,6 +1569,15 @@ function hasPrivateCachedInlineTags(app: App | undefined, file: TFile | null | u
   return false;
 }
 
+/**
+ * Whether a stock note's owner must be withheld. With `protectUnverified`, as
+ * bridge and MCP calls pass it, a note whose privacy cannot be verified
+ * (unreadable bytes, malformed frontmatter, or a failing metadata cache)
+ * counts as private. Direct in-plugin calls may name such a note so it can be
+ * repaired, unless a privacy marker can still be read: parsed or cached
+ * frontmatter, an inline private tag in the current text, or an explicit
+ * marker line in frontmatter that YAML could not parse.
+ */
 function isStockPathPrivateInIndex(
   app: App | undefined,
   stockIndex: InventoryStockIndex | undefined,
@@ -1140,7 +1589,9 @@ function isStockPathPrivateInIndex(
   const source = currentSource ?? entry?.source;
   if (typeof source === "string") {
     const captured = parseSourceFrontmatter(source);
-    if (captured.present && !captured.frontmatter) return true;
+    if (captured.present && !captured.frontmatter) {
+      if (protectUnverified || isUnparsedInventoryFrontmatterPrivate(source)) return true;
+    }
     if (captured.frontmatter && isInventoryNotePrivateFrontmatter(captured.frontmatter)) return true;
     if (hasInlinePrivateTagInMarkdown(source)) return true;
   } else if (protectUnverified && entry?.unreadable) {
@@ -1707,6 +2158,38 @@ function validateOperationSortKey(raw: unknown): InventoryTableSortKey | undefin
     }
   }
   throw new OperationRefusalError(422, "INVALID_INPUT", `sortKey "${raw}" is invalid or reserved.`);
+}
+
+/**
+ * Put a saved view or import mapping, already checked against the entries the
+ * caller can see, back into the full stored list. Entries the caller cannot
+ * see keep their place and count toward the cap. Names and ids stay unique
+ * across every entry, so a save that would take a hidden entry's name or id is
+ * refused with the same answer as a save whose own contents reference private
+ * material. The refusal never says that a hidden entry exists or what it holds,
+ * and a hidden entry is never overwritten.
+ */
+function mergeVisibleSavedSettingsEntry<T extends { id: string; name: string }>(
+  stored: readonly T[],
+  isVisible: (entry: T) => boolean,
+  saved: T,
+  maxEntries: number,
+  capMessage: string,
+  hiddenRefusal: () => OperationRefusalError,
+): { entries: T[]; created: boolean } {
+  const hidden = stored.filter((entry) => !isVisible(entry));
+  const created = !stored.some((entry) => entry.id === saved.id && isVisible(entry));
+  if (created && stored.length >= maxEntries) {
+    throw new OperationRefusalError(422, "INVALID_INPUT", capMessage);
+  }
+  const nameKey = saved.name.toLowerCase();
+  if (!isVisible(saved) || hidden.some((entry) => entry.id === saved.id || entry.name.toLowerCase() === nameKey)) {
+    throw hiddenRefusal();
+  }
+  return {
+    entries: created ? [...stored, saved] : stored.map((entry) => (entry.id === saved.id ? saved : entry)),
+    created,
+  };
 }
 
 function upsertSavedInventoryImportMapping(
@@ -9161,27 +9644,33 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
 
           const target = req.target === "import-mapping" ? "import-mapping" : "view";
           const { visibleView, visibleMapping } = await inventorySettingsPrivacy(app);
+          // Each save is judged against the entries this caller can list, so
+          // a duplicate-name refusal only ever names a visible entry.
           if (target === "import-mapping") {
             if (!req.importMapping || typeof req.importMapping !== "object" || Array.isArray(req.importMapping)) {
               throw new OperationRefusalError(422, "INVALID_INPUT", "importMapping is required when target is 'import-mapping'.");
             }
-            const upserted = upsertSavedInventoryImportMapping(currentMappings, req.importMapping);
-            if (currentMappings.some((entry) => entry.id === upserted.importMapping.id && !visibleMapping(entry))
-              || !visibleMapping(upserted.importMapping)) {
-              throw new OperationRefusalError(404, "IMPORT_MAPPING_NOT_FOUND", "Saved import mapping was not found.");
-            }
+            const upserted = upsertSavedInventoryImportMapping(currentMappings.filter(visibleMapping), req.importMapping);
+            const merged = mergeVisibleSavedSettingsEntry(
+              currentMappings,
+              visibleMapping,
+              upserted.importMapping,
+              MAX_SAVED_IMPORT_MAPPINGS,
+              `You can save at most ${MAX_SAVED_IMPORT_MAPPINGS} inventory import mappings.`,
+              () => new OperationRefusalError(404, "IMPORT_MAPPING_NOT_FOUND", "Saved import mapping was not found."),
+            );
             const nextRevision = await persistInventorySettingsCollection(
               app,
               plugin,
-              { savedInventoryImportMappings: upserted.mappings },
+              { savedInventoryImportMappings: merged.entries },
               expectedRevision,
             );
             return {
               target: "import-mapping" as const,
               importMapping: upserted.importMapping,
-              importMappings: upserted.mappings.filter(visibleMapping),
+              importMappings: merged.entries.filter(visibleMapping),
               settingsRevision: nextRevision,
-              created: upserted.created,
+              created: merged.created,
             };
           }
 
@@ -9194,22 +9683,20 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
             throw new OperationRefusalError(422, "INVALID_INPUT", "view.name is required.");
           }
 
-          let nextViews: SavedInventoryView[];
+          const notFound = () => new OperationRefusalError(404, "VIEW_NOT_FOUND", "Saved inventory view was not found.");
+          const visibleViews = currentViews.filter(visibleView);
           let savedView: SavedInventoryView;
-          let created = false;
           if (req.renameOnly === true) {
             const viewId = typeof viewInput.id === "string" ? viewInput.id.trim() : "";
             if (!viewId) {
               throw new OperationRefusalError(422, "INVALID_INPUT", "view.id is required when renameOnly is true.");
             }
+            // A hidden id answers exactly like an id that does not exist.
+            if (!visibleViews.some((entry) => entry.id === viewId)) throw notFound();
             try {
-              const renamed = renameSavedInventoryView(currentViews, viewId, name);
-              nextViews = renamed.views;
-              savedView = renamed.view;
+              savedView = renameSavedInventoryView(visibleViews, viewId, name).view;
             } catch (error) {
-              const msg = error instanceof Error ? error.message : String(error);
-              const status = /was not found/i.test(msg) ? 404 : 422;
-              throw new OperationRefusalError(status, status === 404 ? "VIEW_NOT_FOUND" : "INVALID_INPUT", msg);
+              throw new OperationRefusalError(422, "INVALID_INPUT", error instanceof Error ? error.message : String(error));
             }
           } else {
             const validatedFilters = viewInput.filters !== undefined
@@ -9217,12 +9704,8 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
               : [];
             const validatedSortKey = validateOperationSortKey(viewInput.sortKey) ?? "name";
             const requestedId = typeof viewInput.id === "string" && viewInput.id.trim() ? viewInput.id.trim() : undefined;
-            const existed = requestedId !== undefined
-              ? currentViews.some((entry) => entry.id === requestedId)
-              : currentViews.some((entry) => entry.name.toLowerCase() === name.toLowerCase());
-            created = !existed;
             try {
-              const upserted = upsertSavedInventoryView(currentViews, {
+              const upserted = upsertSavedInventoryView(visibleViews, {
                 ...(requestedId ? { id: requestedId } : {}),
                 name,
                 search: typeof viewInput.search === "string" ? viewInput.search : "",
@@ -9237,29 +9720,32 @@ export function getBuiltInOperationImplementation(name: string): Pick<Registerab
                   ? { columnConfig: viewInput.columnConfig as InventoryKindColumnConfig }
                   : {}),
               });
-              nextViews = upserted.views;
               savedView = upserted.view;
             } catch (error) {
               throw new OperationRefusalError(422, "INVALID_INPUT", error instanceof Error ? error.message : String(error));
             }
           }
 
-          if (currentViews.some((entry) => entry.id === savedView.id && !visibleView(entry))
-            || !visibleView(savedView)) {
-            throw new OperationRefusalError(404, "VIEW_NOT_FOUND", "Saved inventory view was not found.");
-          }
+          const merged = mergeVisibleSavedSettingsEntry(
+            currentViews,
+            visibleView,
+            savedView,
+            MAX_SAVED_INVENTORY_VIEWS,
+            `You can save at most ${MAX_SAVED_INVENTORY_VIEWS} inventory views.`,
+            notFound,
+          );
           const nextRevision = await persistInventorySettingsCollection(
             app,
             plugin,
-            { savedInventoryViews: nextViews },
+            { savedInventoryViews: merged.entries },
             expectedRevision,
           );
           return {
             target: "view" as const,
             view: savedView,
-            views: nextViews.filter(visibleView),
+            views: merged.entries.filter(visibleView),
             settingsRevision: nextRevision,
-            created,
+            created: merged.created,
           };
         },
         summarize: ({ result }) => {

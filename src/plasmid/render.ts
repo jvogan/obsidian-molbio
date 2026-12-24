@@ -2405,8 +2405,11 @@ function insideRingBoxes(layout: LayoutResult, u: number): TitleBox[] {
  * reserved line is clear of the ring numbers and names drawn inside the ring (it narrows its lines to find room).
  * When no two-line form is clear, one line ends in an ellipsis at its end, the width the layout reserved: never a
  * cut in the middle, and never a name over a number.
+ *
+ * In a very small ring the second line can be the ellipsis alone. The name `drawn` is one cut line there; the search
+ * for the ring's size still compares the two-line form, so the size it picks does not depend on this.
  */
-export function screenCenterRows(layout: LayoutResult, u: number): string[] {
+export function screenCenterRows(layout: LayoutResult, u: number, drawn = false): string[] {
   const { name, cx, cy } = layout.center;
   // The solver reserves the width of the single-line title (`formatCenterName`, at most 32 characters), so no row
   // exceeds it and cleared numbers/names stay clear of every row. If a row cannot fit that width, fall back to the
@@ -2428,7 +2431,7 @@ export function screenCenterRows(layout: LayoutResult, u: number): string[] {
   });
   for (const share of [1, 0.85, 0.7]) {
     const narrower = share === 1 ? rows : centerNameLines(name, reserved * share);
-    if (narrower.length === 2 && within(narrower) && clear(narrower)) return narrower;
+    if (narrower.length === 2 && !(drawn && narrower[1] === "…") && within(narrower) && clear(narrower)) return narrower;
   }
   return [fitMapText(centerNameLines(name, Infinity)[0], reserved, 15)];
 }
@@ -2442,7 +2445,7 @@ function renderCenter(svg: SVGSVGElement, layout: LayoutResult, screenText: bool
   setAttrs(nameEl, { x: cx, y: cy - 6 * u });
   if (screenText) {
     // A name that does not fit one line takes a second above the length; the last line keeps the single-line baseline.
-    const lines = screenCenterRows(layout, u);
+    const lines = screenCenterRows(layout, u, true);
     if (lines.length === 1) nameEl.textContent = lines[0];
     else lines.forEach((line, index) => {
       const row = svgEl("tspan", svg.ownerDocument);

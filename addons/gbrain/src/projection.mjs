@@ -21,7 +21,7 @@ import { htmlReference } from "./html-entity-table.mjs";
 
 import { MOLBIO_ID_FIELDS as IDENTITY_FIELDS, readMolBioId } from "./molbio-identity.mjs";
 
-import { hasInlinePrivateTagInMarkdown, isResearchFrontmatterPrivate } from "./notebook-privacy.mjs";
+import { hasInlinePrivateTagInMarkdown, isResearchFrontmatterPrivate, normalizeResearchFrontmatterKey, RESEARCH_PRIVACY_FRONTMATTER_KEYS } from "./notebook-privacy.mjs";
 import { NOTE_REFERENCE_FIELDS } from "./note-reference-fields.mjs";
 import { NOTE_REFERENCE_ADVICE } from "./note-reference-advice.mjs";
 
@@ -35,6 +35,9 @@ export const GBRAIN_PROJECTION_PROFILES = ["coordination", "knowledge"];
 
 /** Why a page is skipped when text from a private note is still in it. */
 export const PRIVATE_CONTENT_SKIP_REASON = "it repeats text from a private note";
+
+/** Why a note is skipped when its page cannot be built, so nothing in it was checked. */
+export const UNREADABLE_NOTE_SKIP_REASON = "a line in it could not be checked for sequences";
 
 const ROUTES = new Map([
   ["plasmid", ["molbio/constructs", "molbio-construct"]],
@@ -129,11 +132,12 @@ function isPrivateRecord(record) {
  */
 export function withGBrainPublicSequenceWhitelist(records, builtInSequences = CURATED_PUBLIC_SEQUENCES, scopePaths = records.map(record => record.sourcePath)) {
   const included = new Set(scopePaths.map(path => path.toLocaleLowerCase("en-US")));
-  const privateRecords = records.filter(record => !isAgentLedgerPath(record.sourcePath) && isPrivateRecord(record));
+  const sources = records.map(record => ({ ...record, frontmatter: withoutLoops(record.frontmatter) }));
+  const privateRecords = sources.filter(record => !isAgentLedgerPath(record.sourcePath) && isPrivateRecord(record));
   const runs = privateRecords.flatMap((record, sourceIndex) => privateSourceBiologicalSequenceRuns(record.sourceText ?? record.body,
     record.unreadableFrontmatter ? null : record.frontmatter).map(run => ({ ...run, sourceIndex })));
   const index = createPublicSequenceIndex(builtInSequences, runs, privateRecords.map(record => record.sourceText ?? record.body));
-  const notes = records.filter(record => !isAgentLedgerPath(record.sourcePath) && !isPrivateRecord(record)
+  const notes = sources.filter(record => !isAgentLedgerPath(record.sourcePath) && !isPrivateRecord(record)
     && !record.managedExport && !isManagedExportPath(record.sourcePath)
     && !included.has(record.sourcePath.toLocaleLowerCase("en-US"))).map(publicSequenceSource);
   for (const note of publicSequenceSourcesByPath(notes).values()) addPublicSequenceNote(index, note);
@@ -220,6 +224,16 @@ function* projectionSteps(records, options) {
     registerPrivateReference(record, privacy);
     return false;
   };
+  // The sequence reader fails on some lines, such as one that opens with a
+  // quoted phrase holding a colon. Text it could not check is never shared:
+  // that note is left out and named, and the other notes keep their pages.
+  const readOrLeaveOut = (record, read) => {
+    try {
+      return read();
+    } catch {
+      return skipPrivate(record, UNREADABLE_NOTE_SKIP_REASON);
+    }
+  };
   const candidates = [];
   for (const record of normalized) {
     const include = (() => {
@@ -277,13 +291,14 @@ function* projectionSteps(records, options) {
     const [directory, pageType] = routeForKind(record.kind);
     const preferredId = readMolBioId(record.frontmatter)
       || basenameWithoutExtension(record.sourcePath);
-    const sequences = sequenceProperties(record.frontmatter, includeSequences);
-    // Replacing an identifier would silently change the identity and all
-    // incoming links. Omit the page before it can become a link destination.
-    if (sequences.label(preferredId) !== preferredId) {
-      skipPrivate(record, "its identifier contains withheld sequence data");
-      continue;
-    }
+    const sequences = readOrLeaveOut(record, () => {
+      const properties = sequenceProperties(record.frontmatter, includeSequences);
+      // Replacing an identifier would silently change the identity and all
+      // incoming links. Omit the page before it can become a link destination.
+      return properties.label(preferredId) === preferredId ? properties
+        : skipPrivate(record, "its identifier contains withheld sequence data");
+    });
+    if (!sequences) continue;
     const baseSlug = slugify(preferredId) || slugify(basenameWithoutExtension(record.sourcePath)) || "record";
     const basePath = `${directory}/${baseSlug}.md`;
     const seen = pathCounts.get(basePath) ?? 0;
@@ -301,14 +316,15 @@ function* projectionSteps(records, options) {
 
   const resolver = buildResolver(planned);
   let pages = [];
+  let shared = [];
   for (const record of planned) {
-    const written = projectRecord(record, { profile, visibility, resolver, warnings, privacy, vaultFiles, includeSequences });
-    // Decide on the page with sequences in place: withholding a quoted private
-    // sequence must not turn a skipped note into a published one.
-    const page = profile === "knowledge" && !includeSequences
-      ? projectRecord(record, { profile, visibility, resolver, warnings: [], privacy, vaultFiles, includeSequences: true })
-      : written;
-    const keep = (() => {
+    const written = readOrLeaveOut(record, () => projectRecord(record, { profile, visibility, resolver, warnings, privacy, vaultFiles, includeSequences }));
+    const keep = written && readOrLeaveOut(record, () => {
+      // Decide on the page with sequences in place: withholding a quoted private
+      // sequence must not turn a skipped note into a published one.
+      const page = profile === "knowledge" && !includeSequences
+        ? projectRecord(record, { profile, visibility, resolver, warnings: [], privacy, vaultFiles, includeSequences: true })
+        : written;
       if (hasPublicFragmentEvidence(page.markdown) || hasPublicFragmentEvidence(written.markdown)) {
         const reason = "it contains internal fragment evidence";
         skipped.push({ sourcePath: page.sourcePath, reason });
@@ -342,19 +358,27 @@ function* projectionSteps(records, options) {
         }));
       if (!found && !writtenCopy && !archiveQuote && !identityCopy && !yamlCopy) return true;
       return skipPrivate(record);
-    })();
-    if (keep) pages.push(written);
+    });
+    if (keep) {
+      pages.push(written);
+      shared.push(record);
+    }
     yield { completed: ++completed, total };
   }
   // The final privacy scan can withhold a previously planned page. Never leave
   // links to that page in the survivors, including pages rendered before it.
-  if (pages.length !== planned.length) {
-    const kept = new Set(pages.map((page) => page.sourcePath));
-    const remaining = planned.filter((record) => kept.has(record.sourcePath));
-    const finalResolver = buildResolver(remaining);
+  // A changed link can make a line unreadable, which withholds one more page.
+  for (let drawn = planned; shared.length !== drawn.length;) {
+    drawn = shared;
+    const finalResolver = buildResolver(drawn);
     pages = [];
-    for (const record of remaining) {
-      pages.push(projectRecord(record, { profile, visibility, resolver: finalResolver, warnings, privacy, vaultFiles, includeSequences }));
+    shared = [];
+    for (const record of drawn) {
+      const page = readOrLeaveOut(record, () => projectRecord(record, { profile, visibility, resolver: finalResolver, warnings, privacy, vaultFiles, includeSequences }));
+      if (page) {
+        pages.push(page);
+        shared.push(record);
+      }
       yield { completed: ++completed, total };
     }
   }
@@ -709,6 +733,112 @@ function fenceLanguage(info) {
     .replace(/^(protein|peptide|dna|rna)[-_]?sequence$/i, "$1").toLowerCase();
 }
 
+// A plural or suffixed label such as "sequences", "dna-oligo", "rna_guide",
+// "fasta-protein" or "sequences-primers" can mark a sequence block of its base
+// kind. The same shapes also name commands and documents ("rna-seq",
+// "sequence-diagram", "dna-protocol"), so such a block is published only when
+// it clearly holds no sequence; anything else is withheld as under the base
+// label. A base label with only separators ("dna-", "sequence_") is the base.
+const SUFFIXED_SEQUENCE_FENCE = /^(sequence|dna|rna|fasta|fastq|protein|peptide)(?:s|s?[-_.].+)$/;
+const SEPARATED_SEQUENCE_FENCE = /^(sequence|dna|rna|fasta|fastq|protein|peptide)[-_.]+$/;
+// Residue letters are the IUPAC amino-acid and nucleotide codes except J and
+// O, which standard residues do not use. Six residues make a sequence token,
+// the length this file uses to match a withheld value inside other text.
+const SUFFIXED_FENCE_MINIMUM = 6;
+const SUFFIXED_FENCE_UPPER = "A-IK-NP-Z";
+const SUFFIXED_FENCE_RESIDUES = SUFFIXED_FENCE_UPPER + SUFFIXED_FENCE_UPPER.toLowerCase();
+const SUFFIXED_FENCE_RESIDUE_ROW = new RegExp(`^[\\s${SUFFIXED_FENCE_RESIDUES}*.~-]*[${SUFFIXED_FENCE_RESIDUES}][\\s${SUFFIXED_FENCE_RESIDUES}*.~-]*$`);
+const SUFFIXED_FENCE_RESIDUE_WORD = new RegExp(`^[${SUFFIXED_FENCE_RESIDUES}]+$`);
+const SUFFIXED_FENCE_PROTEIN_WORD = new RegExp(`^[${SUFFIXED_FENCE_UPPER}]{${SUFFIXED_FENCE_MINIMUM},}$`);
+const SUFFIXED_FENCE_RESIDUE_RUN_ROW = new RegExp(`^[${SUFFIXED_FENCE_RESIDUES}]{${SUFFIXED_FENCE_MINIMUM},}$`);
+// A row label that names a sequence: "peptide:", "tag:", "F1:", "helix1 =".
+const SUFFIXED_FENCE_SEQUENCE_LABEL_ROW = /^(?:peptide|protein|seq|sequence|primer|oligo|fwd|rev|forward|reverse|f|r|insert|tag|linker|guide|sgrna|grna|probe|site|adapter|sbjct|epitope|motif|helix)s?[-_ ]?\d*\s*[:=]\s*(\S.*)$/i;
+
+function sequenceFenceLanguage(info) {
+  const label = fenceLanguage(info);
+  const bare = SEPARATED_SEQUENCE_FENCE.exec(label)?.[1];
+  if (bare) return { language: bare, suffixed: false };
+  const base = SUFFIXED_SEQUENCE_FENCE.exec(label)?.[1];
+  return { language: base ?? label, suffixed: base !== undefined };
+}
+
+// A suffixed block may hold sequence unless no line has a residue run. Each
+// line first loses 5'/3' ends, numbering and gap marks between residues.
+// - A row of letters after a FASTA header (">" or ";") is sequence at any
+//   length, J and O included, and the header's own text is scanned like any
+//   other line.
+// - A row of only residues, spaces and gap marks with 12 or more residues, or
+//   a row that is one run of six or more residues in any case, is sequence.
+// - Otherwise the line and all its residue-only words joined are scanned for
+//   a DNA or RNA run of six or more, an upper-case word of six or more
+//   residues, or a longer run with a protein shape. Labels, option dashes,
+//   digits inside words and other punctuation end a run.
+// - Consecutive residue rows are also read joined, as one wrapped sequence.
+function suffixedFenceMayHoldSequence(contents) {
+  let afterHeader = false;
+  let wrapped = [];
+  const wrappedMayHoldSequence = () => {
+    const rows = wrapped;
+    wrapped = [];
+    return rows.length > 1 && suffixedFenceRowMayHoldSequence(rows.join(""));
+  };
+  for (const raw of contents.split(/\r\n?|\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (wrappedMayHoldSequence()) return true;
+      continue;
+    }
+    // A FASTA header or comment is scanned like any other line after its marker.
+    const header = /^[>;]/.test(trimmed);
+    const bare = trimmed.replace(/^[>;]+/, "")
+      .replace(/[53]\s*['\u2032\u2019]+\s*-?|-?\s*[53]\s*['\u2032\u2019]+/g, " ")
+      .replace(/(?<=^|\s)\d+(?=\s|$)/g, " ");
+    const residueRow = SUFFIXED_FENCE_RESIDUE_ROW.test(bare);
+    // After a header, any row of letters counts, J and O included.
+    if (afterHeader && !header && /^[\sA-Za-z*.~-]*[A-Za-z][\sA-Za-z*.~-]*$/.test(bare)) return true;
+    afterHeader = header;
+    if (residueRow && !header) wrapped.push(bare.trim());
+    else if (wrappedMayHoldSequence()) return true;
+    // A sequence label followed by one run of residues counts like a row that is one run.
+    const labelled = SUFFIXED_FENCE_SEQUENCE_LABEL_ROW.exec(bare.trim());
+    if (labelled && suffixedFenceResidueRun(labelled[1])) return true;
+    if (suffixedFenceRowMayHoldSequence(bare)) return true;
+  }
+  return wrappedMayHoldSequence();
+}
+
+// Text that is one run of residues at the minimum, in any case, once gap
+// marks between residues and a trailing stop ("*") are dropped.
+function suffixedFenceResidueRun(text) {
+  return SUFFIXED_FENCE_RESIDUE_RUN_ROW.test(text.trim().replace(/(?<=[A-Za-z])[-.*~]+(?=[A-Za-z])/g, "").replace(/(?<=[A-Za-z])\*+$/, ""));
+}
+
+// One line of a suffixed block, or consecutive residue rows joined.
+function suffixedFenceRowMayHoldSequence(bare) {
+  const residueRow = SUFFIXED_FENCE_RESIDUE_ROW.test(bare);
+  if (residueRow && (bare.match(/[A-Za-z]/g)?.length ?? 0) >= 12) return true;
+  // A whole row that is one run of residues counts at the minimum, in any case.
+  if (suffixedFenceResidueRun(bare)) return true;
+  const line = bare
+    .replace(/(?<=[A-Za-z])[-.*~]+(?=[A-Za-z])/g, "")
+    .replace(/(^|\s)-+(?=[A-Za-z])/g, "$1! ")
+    .replace(/\d+/g, "!")
+    .replace(/[^A-Za-z!\s-]+/g, "!");
+  if (!/[A-Za-z]/.test(line)) return false;
+  const joined = line.split(/\s+/).filter(word => SUFFIXED_FENCE_RESIDUE_WORD.test(word)).join("");
+  for (const text of [line, joined]) {
+    for (const _ of biologicalSequenceRuns(text, undefined, SUFFIXED_FENCE_MINIMUM, false)) return true;
+  }
+  for (const word of [...line.split(/[^A-Za-z]+/), joined]) {
+    if (!word) continue;
+    if (SUFFIXED_FENCE_PROTEIN_WORD.test(word)) return true;
+    for (const run of biologicalSequenceRuns(word.toUpperCase(), () => "plain", SUFFIXED_FENCE_MINIMUM, true)) {
+      if (run.kind === "protein") return true;
+    }
+  }
+  return false;
+}
+
 function sequenceFence(language) {
   return PROTEIN_FENCE.test(language) || RAW_FENCE.test(language)
     || ALIGNMENT_FASTA_LANG.test(language) || ALIGNMENT_CLUSTAL_LANG.test(language) || ALIGNMENT_STOCKHOLM_LANG.test(language);
@@ -742,18 +872,20 @@ function markedFenceSummary(language, contents) {
   return alignmentFenceSummary(language, contents) ?? sequenceValueSummary(contents) ?? "[Sequence withheld]";
 }
 
-function withholdSequenceFences(text) {
+function withholdSequenceFences(text, redactions) {
   if (!/`{3,}|~{3,}/.test(text)) return text;
   for (const range of fencedCodeRanges(text).reverse()) {
-    const language = fenceLanguage(range.info);
+    const { language, suffixed } = sequenceFenceLanguage(range.info);
     // Alignment and Sanger reports write the consensus as a text or bare fence under its own heading.
     const consensus = (language === "text" || language === "")
       && /(?:^|\n)[ >\t]*#{1,6}[ \t]+Consensus(?:\s+Sequence\b[^\r\n]*|\s+#+)?[ \t]*(?:\r?\n[ >\t]*)*$/i.test(text.slice(0, range.start));
     if (!consensus && !sequenceFence(language)) continue;
     const lines = range.unwrapped.trimEnd().split(/\r\n?|\n/);
     const contents = lines.slice(1, range.closed ? -1 : undefined).join("\n");
+    if (suffixed && !suffixedFenceMayHoldSequence(contents)) continue;
     const summary = markedFenceSummary(language, contents);
     if (summary === null) continue;
+    if (suffixed) redactions?.push("possible sequence in a code block");
     const original = text.slice(range.start, range.end);
     const [, prefix, fence] = /^([^~`]*)(`{3,}|~{3,})/.exec(original);
     const continuation = prefix.replace(/[^>\t]/g, " ");
@@ -766,7 +898,7 @@ function withholdSequenceFences(text) {
   let match, cursor = 0;
   const chunks = [];
   while ((match = markers.exec(text))) {
-    const [, prefix, fence, info] = match, language = fenceLanguage(info);
+    const [, prefix, fence, info] = match, { language, suffixed } = sequenceFenceLanguage(info);
     if (!sequenceFence(language)) continue;
     const close = new RegExp("^[> \\t]*" + fence[0] + "{" + fence.length + ",}[ \\t]*$", "gm");
     close.lastIndex = markers.lastIndex;
@@ -776,8 +908,10 @@ function withholdSequenceFences(text) {
       .map(line => (stripBlockquotePrefix(line, depth) ?? line).trimStart()).join("\n");
     markers.lastIndex = end ? close.lastIndex : text.length;
     if (WITHHELD_SUMMARY_BLOCK.test(contents.trim())) continue;
+    if (suffixed && !suffixedFenceMayHoldSequence(contents)) continue;
     const summary = markedFenceSummary(language, contents);
     if (summary === null) continue;
+    if (suffixed) redactions?.push("possible sequence in a code block");
     chunks.push(text.slice(cursor, match.index), prefix + fence + language + "\n",
       ...summary.split("\n").map(line => prefix + line + "\n"), prefix + fence);
     cursor = markers.lastIndex;
@@ -785,7 +919,167 @@ function withholdSequenceFences(text) {
   return cursor ? chunks.join("") + text.slice(cursor) : text;
 }
 
-function withholdSequences(text) {
+/** Where a quoted or bracketed YAML value that opens at `from` closes, or -1. */
+function yamlValueEnd(text, from) {
+  let depth = 0;
+  for (const token of text.slice(from).matchAll(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|[\[\]{}]/g)) {
+    if (token[0] === "[" || token[0] === "{") depth++;
+    else if (token[0] === "]" || token[0] === "}") depth--;
+    if (!depth) return from + token.index + token[0].length;
+  }
+  return -1;
+}
+
+// The line reader pairs quotes from the left. A quoted phrase that holds a
+// colon can therefore hide a sequence label further along the line, as in
+// `don't "Note: v2" seq: "..."`. This pass pairs no quotes to find a label:
+// every colon after the first one behind a quote mark is checked for one, and
+// the value after it is searched for residue runs. Only the runs are replaced,
+// so a value without sequence, and the text around one, stay as written.
+function withholdHiddenLabelSequences(text) {
+  if (!/["']/.test(text)) return text;
+  // Summaries already written hold a colon and letters of their own.
+  const source = text.replace(/\[Sequence withheld[^\]\r\n]*\]/g, summary => "=".repeat(summary.length));
+  const lines = [...source.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)];
+  const aliased = sequenceAliasNames(source, lines);
+  const spans = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index][1];
+    const starts = hiddenSequenceLabelEnds(line);
+    if (aliased.size) for (const anchor of line.matchAll(/(?<=^|[\s,[{(:])&([^\s,[\]{}]+)(?=[ \t]|$)/g)) {
+      if (aliased.has(anchor[1])) starts.push(anchor.index + anchor[0].length);
+    }
+    for (const start of starts.sort((a, b) => a - b)) {
+      const from = lines[index].index + start, end = labelledValueEnd(source, lines, index, start);
+      const last = spans.at(-1);
+      if (last && from <= last.end) last.end = Math.max(last.end, end);
+      else spans.push({ start: from, end });
+    }
+  }
+  let shared = "", cursor = 0;
+  for (const { start, end } of spans) for (const run of labelledResidueRuns(source.slice(start, end))) {
+    shared += text.slice(cursor, start + run.start) + sequenceSummary(run.value);
+    cursor = start + run.end;
+  }
+  return shared + text.slice(cursor);
+}
+
+function hiddenSequenceLabelEnds(line) {
+  const quote = line.search(/["']/);
+  const hidden = quote < 0 ? -1 : line.indexOf(":", quote);
+  return hidden < 0 ? [] : sequenceLabelEnds(line).filter(end => end > hidden + 1);
+}
+
+/** Offsets just after each colon on a line that ends a sequence label. The
+ * label is read from the words since the colon before it, whatever quotes or
+ * punctuation stand between them. */
+function sequenceLabelEnds(line) {
+  const ends = [];
+  for (let from = 0, at = line.indexOf(":"); at >= 0; from = at + 1, at = line.indexOf(":", from)) {
+    const words = line.slice(from, at).replace(/[^\p{L}\p{N}_.-]+/gu, " ").trim();
+    const last = words.slice(words.lastIndexOf(" ") + 1);
+    if (isRawSequenceField(last) || isRawSequenceField(words)) ends.push(at + 1);
+  }
+  return ends;
+}
+
+/** The YAML aliases (`*name`) that sequence labels on any line point to. */
+function sequenceAliasNames(text, lines) {
+  const names = new Set();
+  if (!text.includes("&") || !/:[ \t]*\*[^\s*]/.test(text)) return names;
+  for (const [, line] of lines) {
+    if (!line.includes("*")) continue;
+    for (const end of sequenceLabelEnds(line)) {
+      const alias = /^[ \t]*\*([^\s,[\]{}]+)/.exec(line.slice(end))?.[1];
+      if (alias) names.add(alias);
+    }
+  }
+  return names;
+}
+
+/** Where the value of a label that ends at column `start` of a line ends: past
+ * the close of a quoted or bracketed value, then before the next `, key:` on
+ * that line, or else with the indented lines below. A label with nothing after
+ * it also owns a list at its own indent. */
+function labelledValueEnd(text, lines, index, start) {
+  const { 1: line, index: at } = lines[index];
+  const props = parseYamlNodeProps(line.slice(start).trimStart());
+  const open = at + line.length - props.rest.length;
+  const from = Math.max(open, /^["'[{]/.test(props.rest) ? yamlValueEnd(text, open) : -1);
+  let row = index;
+  while (row + 1 < lines.length && lines[row + 1].index <= from && lines[row + 1][0]) row++;
+  let end = lines[row].index + lines[row][1].length;
+  const entry = /[,;}\])][\\"'\p{L}\p{N}_. \t-]*:/u.exec(text.slice(from, end));
+  if (entry) return from + entry.index;
+  const quote = /^(?:[ \t]*>[ \t]?)+/.exec(line)?.[0] ?? "";
+  const depth = quote.split(">").length - 1;
+  const indent = /^[ \t]*/.exec(line.slice(quote.length))[0].length;
+  const opens = /^(?:[|>][\d+-]*[ \t]*)?(?:#.*)?$/.test(props.rest);
+  for (row++; row < lines.length; row++) {
+    const next = lines[row][1], part = stripBlockquotePrefix(next, depth) ?? next;
+    if (!part.trim()) continue;
+    // A quote marker on only one of the two lines does not end the value.
+    const column = Math.max(...[part, next.replace(/^(?:[ \t]*>[ \t]?)+/, "")].map(row => /^[ \t]*/.exec(row)[0].length));
+    if (column <= indent && !(opens && column === indent && /^[ \t]*-(?:[ \t]|$)/.test(part))) break;
+    end = lines[row].index + lines[row][1].length;
+  }
+  return end;
+}
+
+const NUCLEOTIDE_WORD = /^[ACGTUN]+$/i;
+const UPPER_RESIDUE_WORD = new RegExp(`^[${SUFFIXED_FENCE_UPPER}]+$`);
+
+/** Residue runs in text that follows a sequence label: neighbouring words of
+ * residue letters, joined over spaces, line breaks, numbering and gap marks. */
+function labelledResidueRuns(text) {
+  const runs = [];
+  let words = [];
+  const flush = () => {
+    if (!words.length) return;
+    const before = text.slice(Math.max(0, words[0].start - 16), words[0].start);
+    const after = text.slice(words.at(-1).end, words.at(-1).end + 16);
+    // Whether the run is a whole value: it opens the text, its quotes, its list or its line and ends there too, and is no key.
+    const whole = (words[0].start <= 16 && /^[\s\d.*~'\u2019-]*$/.test(before) || /(?:["'[:]|[\r\n][ \t>]*(?:-[ \t])?)[ \t\d.*~'\u2019-]*$/.test(before))
+      && /^[ \t\d.*~\u2019-]*(?:["'\\\])},;\r\n]|$)(?!["']?[ \t]*:)/.test(after);
+    const add = part => runs.push({ start: part[0].start, end: part.at(-1).end, value: part.map(word => word.text).join("") });
+    if (labelledWordsAreSequence(words.map(word => word.text), whole)) add(words);
+    else for (let from = 0; from < words.length;) {
+      let to = from + 1;
+      for (const kind of [NUCLEOTIDE_WORD, UPPER_RESIDUE_WORD]) {
+        let reach = from;
+        while (reach < words.length && kind.test(words[reach].text)) reach++;
+        if (reach > to && labelledWordsAreSequence(words.slice(from, reach).map(word => word.text), false)) to = reach;
+      }
+      if (to > from + 1 || labelledWordsAreSequence([words[from].text], false)) add(words.slice(from, to));
+      from = to;
+    }
+    words = [];
+  };
+  // The letter of an escape such as \n is not part of a word; one after \\ is.
+  for (const match of text.matchAll(/(?<!(?<!\\)(?:\\\\)*\\)\p{L}+/gu)) {
+    const residues = SUFFIXED_FENCE_RESIDUE_WORD.test(match[0]);
+    if (words.length && !(residues && /^(?:[\s\d.*~>'\u2010-\u2015\u2019-]|\\[nrt])*$/.test(text.slice(words.at(-1).end, match.index)))) flush();
+    if (residues) words.push({ text: match[0], start: match.index, end: match.index + match[0].length });
+  }
+  flush();
+  return runs;
+}
+
+/** Whether neighbouring residue words read as sequence rather than prose. */
+function labelledWordsAreSequence(words, whole) {
+  const joined = words.join("");
+  const nucleotides = words.every(word => NUCLEOTIDE_WORD.test(word)), upper = words.every(word => UPPER_RESIDUE_WORD.test(word));
+  const even = words.length > 1 && words.every((word, at) => at === words.length - 1 ? word.length <= words[0].length : word.length === words[0].length);
+  if (nucleotides || upper) {
+    return joined.length >= (whole ? 3 : SUFFIXED_FENCE_MINIMUM)
+      && (words.length === 1 || whole || nucleotides && upper || even || joined.length >= 12);
+  }
+  if (words.length > 1) return whole && even && joined.length >= 12;
+  if (whole) return joined.length >= SUFFIXED_FENCE_MINIMUM;
+  return [...biologicalSequenceRuns(joined.toUpperCase(), () => "plain", SUFFIXED_FENCE_MINIMUM, true)].some(run => run.kind === "protein");
+}
+
+function withholdSequences(text, redactions) {
 
   function withholdYamlSequences(text) {
     const replacements = new Map();
@@ -892,20 +1186,11 @@ function withholdSequences(text) {
         let start = line.index + prefix.length + (field?.[1].length ?? 0), end = line.index + line[1].length;
         let replacement;
         if (/^["'[{]/.test(leadingProps.rest)) {
-          let depth = 0;
-          let complete = false;
-          const scanStart = start + leadingProps.prefixLength;
-          for (const token of body.text.slice(scanStart).matchAll(/'(?:''|[^'])*'|"(?:\\[\s\S]|[^"\\])*"|[\[\]{}]/g)) {
-            if (token[0] === "[" || token[0] === "{") depth++;
-            else if (token[0] === "]" || token[0] === "}") depth--;
-            if (!depth) {
-              end = scanStart + token.index + token[0].length;
-              value = body.text.slice(start, end);
-              complete = true;
-              break;
-            }
-          }
-          if (!complete && sequence) {
+          const close = yamlValueEnd(body.text, start + leadingProps.prefixLength);
+          if (close >= 0) {
+            end = close;
+            value = body.text.slice(start, end);
+          } else if (sequence) {
             while (index + 1 < lines.length && /^[ \t]+/.test(lines[index + 1][1])) {
               const next = lines[++index];
               end = next.index + next[1].length;
@@ -958,7 +1243,10 @@ function withholdSequences(text) {
           if (withheld) replacement = (anchor ? anchor + " " : "") + JSON.stringify(withheld);
         } else replacement = withholdYamlSequenceValue(value, sequence, start, fieldKey);
         while (index + 1 < lines.length && lines[index + 1].index < end) index++;
-        if (replacement != null && replacement !== value) replace(start, end, replacement);
+        if (replacement != null && replacement !== value) {
+          if (redactions && !sequence && hiddenSequenceLabelEnds(line[1]).length) redactions.push("possible sequence after a label");
+          replace(start, end, replacement);
+        }
       }
     }
     const ordered = [...replacements.entries()]
@@ -978,7 +1266,7 @@ function withholdSequences(text) {
   }
 
   // Handle the report's explicitly marked copies before treating the body as YAML.
-  text = withholdYamlSequences(withholdSequenceFences(text));
+  text = withholdYamlSequences(withholdSequenceFences(text, redactions));
   // Unlabelled DNA in prose or FASTA, including wrapped lines.
   // Keep the scanner's offsets while excluding header letters from residues.
   const scan = text.replace(/^(?:[ \t]*(?:>[ \t]?|[-+*][ \t]+))*[ \t]*(ORIGIN\b[^\r\n]*)$|^>[^\s\r\n][^\r\n]*$/gim, (line, origin) =>
@@ -989,7 +1277,10 @@ function withholdSequences(text) {
     const start = run.offsets[0], end = run.offsets[run.offsets.length - 1] + 1;
     text = text.slice(0, start) + sequenceSummary(run.value) + text.slice(end);
   }
-  return text;
+  // Last, so that it can only withhold more of what the readers above leave.
+  const withheld = withholdHiddenLabelSequences(text);
+  if (withheld !== text) redactions?.push("possible sequence after a label");
+  return withheld;
 }
 
 export function sanitizeGBrainKnowledgeBody(body, privacy, includeSequences = true) {
@@ -998,14 +1289,14 @@ export function sanitizeGBrainKnowledgeBody(body, privacy, includeSequences = tr
   const redactions = archiveProjection.needsReview ? ["Original GenBank archive needs review"] : [];
   text = redactCredentialUrls(text, () => redactions.push("URL credentials"));
   if (/`{3,}|~{3,}/.test(text)) for (const range of fencedCodeRanges(text).reverse()) {
-    const json = /(?:^|[-_])json\b/i.test(fenceLanguage(range.info));
+    const json = /(?:^|[-_.])json\b/i.test(fenceLanguage(range.info));
     if (!json && !/(?:^|\n)---\r?\n[\s\S]*?\bmolbio[-_]kind\s*:/i.test(range.unwrapped)) continue;
     redactions.push(json ? "JSON provenance block" : "embedded note source block");
     const label = json ? "JSON provenance block" : "Embedded note source";
     const newline = text.slice(range.start, range.end).match(/(?:\r\n?|\n)$/)?.[0] ?? "";
     text = text.slice(0, range.start) + "> [" + label + " omitted from the shared-memory projection.]" + newline + text.slice(range.end);
   }
-  if (!includeSequences) text = withholdSequences(text);
+  if (!includeSequences) text = withholdSequences(text, redactions);
   text = text.replace(SECRET_LINE, () => {
     redactions.push("credential-like line");
     return "> [Credential-like line omitted from the shared-memory projection.]";
@@ -1350,7 +1641,7 @@ function normalizeRecord(value) {
   const input = value && typeof value === "object" ? value : {};
   const sourcePath = normalizeVaultPath(input.sourcePath ?? input.path ?? "");
   const frontmatter = input.frontmatter && typeof input.frontmatter === "object" && !Array.isArray(input.frontmatter)
-    ? input.frontmatter
+    ? withoutLoops(input.frontmatter)
     : {};
   const declaredKind = firstString(frontmatter, ["molbio-kind", "molbio_kind"]);
   const researchKind = firstString(frontmatter, ["molbio-research-kind", "molbio_research_kind"]);
@@ -1360,6 +1651,51 @@ function normalizeRecord(value) {
     || basenameWithoutExtension(sourcePath)
     || "Untitled MolBio record";
   return { sourcePath, frontmatter, resolvedReferences: input.resolvedReferences, aliasedValues: input.aliasedValues, body: typeof input.body === "string" ? input.body : "", publicSequenceWhitelist: input.publicSequenceWhitelist, sourceText: typeof input.sourceText === "string" ? input.sourceText : undefined, unreadableFrontmatter: input.unreadableFrontmatter === true, kind, title, managedExport: input.managedExport === true };
+}
+
+/** Whether a list or a mapping holds itself, directly or further down. */
+function holdsLoop(value, state = new Map()) {
+  if (state.has(value)) return state.get(value) === "open";
+  state.set(value, "open");
+  for (const held of Object.values(value)) if (held && typeof held === "object" && holdsLoop(held, state)) return true;
+  state.set(value, "read");
+  return false;
+}
+
+const LOOPED_FRONTMATTER_ENTRIES = 100_000;
+
+/** A YAML alias can make a list or a mapping hold itself, and everything that
+ * walks or prints such front matter would never end. Returns front matter
+ * without a loop as it is, or else a copy with a label wherever an entry meets
+ * itself among its own parents. An entry that is only reused is copied in full
+ * each time, so no property depends on the ones before it. A loop in a property
+ * that decides privacy (a privacy field, tags, artifacts), or a copy that grows
+ * past the limit, makes the note private. Entries are copied level by level, so
+ * the limit cuts off the deepest ones and not a privacy flag near the top. */
+function withoutLoops(frontmatter) {
+  if (!frontmatter || typeof frontmatter !== "object" || !holdsLoop(frontmatter)) return frontmatter;
+  const steps = [];
+  let closed = false;
+  const place = (held, parent, field) => {
+    if (!held || typeof held !== "object") return held;
+    let above = parent;
+    while (above && above.entry !== held) above = above.parent;
+    if (above || steps.length >= LOOPED_FRONTMATTER_ENTRIES) {
+      const key = normalizeResearchFrontmatterKey(field);
+      closed ||= !above || RESEARCH_PRIVACY_FRONTMATTER_KEYS.has(key) || ["tags", "tag", "artifacts"].includes(key);
+      return "[refers to itself]";
+    }
+    const copy = Array.isArray(held) ? [] : {};
+    steps.push({ entry: held, copy, parent, field });
+    return copy;
+  };
+  const copy = place(frontmatter);
+  for (const step of steps) for (const [key, held] of Object.entries(step.entry)) {
+    const value = place(held, step, step.field ?? key);
+    Object.defineProperty(step.copy, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  if (closed) copy["molbio-private"] = true;
+  return copy;
 }
 
 function routeForKind(kind) {

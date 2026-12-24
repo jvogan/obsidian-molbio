@@ -11,6 +11,8 @@
  */
 import { App, FuzzySuggestModal, renderResults, setIcon, type FuzzyMatch, type Scope } from "obsidian";
 import * as Obsidian from "obsidian";
+import { holdFuzzySourcePickerWatch, registerFuzzySourcePickerRelease } from "./fuzzy-source-picker-release";
+export { releaseFuzzySourcePickersIn } from "./fuzzy-source-picker-release";
 
 /** One pickable source. `value` is what the backing <select> stores (a vault path). */
 export interface FuzzySourceChoice {
@@ -43,6 +45,8 @@ export interface FuzzySourcePicker {
   refresh: () => void;
   /** Rename the trigger's accessible label, for example after rows are renumbered. */
   setLabel: (label: string) => void;
+  /** Stop watching the name's width and drop its mark; a dialog calls this for each picker when it closes. */
+  release: () => void;
   button: HTMLButtonElement;
 }
 
@@ -204,11 +208,62 @@ export function attachFuzzySourcePicker(
       : chosen?.dataset.sourcePlaceholder ?? options.emptyText ?? "Choose a plasmid note…";
     button.classList.toggle("is-empty", !hasValue);
     button.setAttribute("aria-label", hasValue ? `${label}: ${buttonText.textContent}` : label);
-    if (hasValue) button.dataset.fullText = chosen?.dataset.sourcePath ?? chosen?.textContent?.trim() ?? "";
+    if (hasValue) button.dataset.fullText = chosen?.dataset.sourcePath ?? buttonText.textContent ?? "";
     else delete button.dataset.fullText;
     button.disabled = select.disabled || fuzzySourceChoicesFromSelect(select).length === 0;
+    // A new value under the pointer or focus is measured again; otherwise the mark waits.
+    if (hovered || focused) markWholeText();
+    else unmarkWholeText();
   };
   select.addEventListener("change", refresh);
+  // The full name shows over the button only when it adds something: the
+  // visible text is cut short, or the full text (a note path) differs from it.
+  // Otherwise the tooltip would repeat the button and cover the label above it.
+  // One layout read when the pointer arrives, the button takes focus, or its value
+  // changes while it has either; the mark is dropped when it has neither.
+  let hovered = false;
+  let focused = false;
+  let wholeWatch: ResizeObserver | null = null;
+  let dropWatchHold: (() => void) | null = null;
+  const unmarkWholeText = (): void => {
+    wholeWatch?.disconnect();
+    wholeWatch = null;
+    dropWatchHold?.();
+    dropWatchHold = null;
+    button.classList.remove("is-text-whole");
+  };
+  const markWholeText = (): void => {
+    unmarkWholeText();
+    const cut = buttonText.scrollWidth > buttonText.clientWidth + 1;
+    if (cut || button.dataset.fullText !== buttonText.textContent) return;
+    button.classList.add("is-text-whole");
+    // A dialog that narrows while the mark is on may cut the name: its first
+    // narrower size drops the mark (no layout read) and stops watching.
+    const Observer = doc.defaultView?.ResizeObserver;
+    if (!Observer) return;
+    let shownWidth = -1;
+    wholeWatch = new Observer((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width ?? 0;
+      // A name that has left the document (its dialog closed) or has no width has
+      // nothing left to measure: stop at once instead of waiting for a narrower size.
+      if (!buttonText.isConnected || width === 0) { unmarkWholeText(); return; }
+      if (shownWidth < 0) shownWidth = width;
+      else if (width < shownWidth - 0.5) unmarkWholeText();
+    });
+    wholeWatch.observe(buttonText);
+    // The dialog holding this picker stops the watch when it closes, even if it has emptied its content by then.
+    dropWatchHold = holdFuzzySourcePickerWatch(button, release);
+  };
+  const release = (): void => {
+    hovered = false;
+    focused = false;
+    unmarkWholeText();
+  };
+  registerFuzzySourcePickerRelease(button, release);
+  button.addEventListener("pointerenter", () => { hovered = true; markWholeText(); });
+  button.addEventListener("pointerleave", () => { hovered = false; if (!focused) unmarkWholeText(); });
+  button.addEventListener("focus", () => { focused = true; markWholeText(); });
+  button.addEventListener("blur", () => { focused = false; if (!hovered) unmarkWholeText(); });
   const choose = (choice: FuzzySourceChoice): void => {
     if (select.value !== choice.value) {
       select.value = choice.value;
@@ -261,11 +316,16 @@ export function attachFuzzySourcePicker(
       inlineScope = new Obsidian.Scope(options.scope);
       inlineScope.register([], "Escape", (event) => {
         if (!panel.isConnected || !button.isConnected) { closeInline(); return; }
+        // True stops the parent binding without cancelling the IME's key.
+        if (event.isComposing || event.keyCode === 229) return true;
         event.preventDefault();
         event.stopPropagation();
         closeInline();
         button.focus();
         return false;
+      });
+      inlineScope.register(null, null, (event) => {
+        if (event.key === "Enter" && (event.isComposing || event.keyCode === 229)) return true;
       });
       app.keymap.pushScope(inlineScope);
     }
@@ -303,6 +363,10 @@ export function attachFuzzySourcePicker(
     };
     search.addEventListener("input", render);
     panel.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) {
+        event.stopPropagation();
+        return;
+      }
       const buttons = Array.from(results.querySelectorAll<HTMLButtonElement>("button"));
       const index = buttons.indexOf(doc.activeElement as HTMLButtonElement);
       if (event.key === "Escape") {
@@ -323,5 +387,5 @@ export function attachFuzzySourcePicker(
     label = next;
     refresh();
   };
-  return { refresh, setLabel, button };
+  return { refresh, setLabel, release, button };
 }

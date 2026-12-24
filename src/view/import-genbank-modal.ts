@@ -25,6 +25,7 @@ import {
   formatSequenceImportWarnings,
 } from "../plasmid/workbench-note";
 import { setButtonDisabledReason, renderFilePickerTrigger } from "./ui-utils";
+import { showDisabledReason } from "./disabled-reason-line";
 import { syncPlasmidMetadata } from "./dataview-sync";
 import { withBusyButton, writeVaultTextWithCollisionPromptBuilt } from "./modal-utils";
 import { plasmidAliasFrontmatter } from "./plasmid-note-aliases";
@@ -220,6 +221,7 @@ export class ImportGenBankModal extends MolBioModal {
         );
       });
     actionSetting.settingEl.addClass("molbio-import-primary-actions");
+    if (this.createBtn && actionSetting.infoEl) showDisabledReason(this.createBtn, actionSetting.infoEl);
     this.dockFooterToFrame(footer);
 
     // Cmd/Ctrl+Enter to submit from anywhere.

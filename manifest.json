@@ -1,7 +1,7 @@
 {
   "id": "molbio",
   "name": "MolBio",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "minAppVersion": "1.12.7",
   "description": "Map plasmids, run digests, plan cloning, design primers, and align sequences in an open-source molecular biology workbench. Keep your research notebook and inventory as plain Markdown notes that your AI agents can read and write.",
   "author": "Jacob Vogan",

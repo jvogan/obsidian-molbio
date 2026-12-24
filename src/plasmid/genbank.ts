@@ -98,6 +98,139 @@ function qualifierValues(qualifiers: GenBankQualifiers, key: string): string[] {
     .map(([, value]) => value);
 }
 
+/** The values of a qualifier that say something: a blank /label or /gene names nothing. */
+function filledValues(qualifiers: GenBankQualifiers, key: string): string[] {
+  return qualifierValues(qualifiers, key).filter((value) => value.trim());
+}
+
+/**
+ * Keys that keep their /gene as their name. A tRNA or rRNA gene is known by its
+ * own symbol, and several share a product: trnM and trnfM both make "tRNA-Met".
+ */
+const GENE_NAMED_KEYS = new Set(["gene", "cds", "mrna", "trna", "rrna", "regulatory"]);
+/** One line of a flat file. A longer description is prose, and a name cut from it would stop in mid-phrase. */
+const NOTE_NAME_MAX = 80;
+
+/** A /note that says what a feature resembles, which is not what it is. */
+const RESEMBLANCE = /^(?:similar|identical|homologous|related) to /i;
+
+/** A /product or part of a /note without the evidence and identifiers that UniProt-derived text ends in. */
+function withoutProvenance(text: string): string {
+  return text.replace(/(?:^|\s)\/(?:evidence|id)=[^()]*$/, "").trim().replace(/([^.])\.$/, "$1");
+}
+
+/** The parts of a /note between semicolons, leaving a semicolon inside parentheses alone. */
+function noteParts(note: string): string[] {
+  const parts = [""];
+  let depth = 0;
+  for (const piece of note.split(/(;\s+|[()])/)) {
+    if (piece === "(") depth++;
+    if (piece === ")" && depth > 0) depth--;
+    if (depth === 0 && /^;\s/.test(piece)) parts.push("");
+    else parts[parts.length - 1] += piece;
+  }
+  return parts;
+}
+
+/**
+ * The name a /note gives a feature inside a gene, or "" when it gives none. It
+ * is the first part that is not a source or an evidence code, whole. One plain
+ * word ("conflict") or less text than the gene's own symbol says too little
+ * alone and follows the gene.
+ */
+function nameFromNote(note: string, gene: string): string {
+  // Not even a part of a note that only repeats the gene.
+  if (note === gene) return "";
+  const part = noteParts(note)
+    .map((text) => withoutProvenance(text).replace(/^Region:\s*/, ""))
+    .find((text) => /[\p{L}\p{N}]/u.test(text) && !/^(?:propagated from |ECO:\d)/i.test(text)) ?? "";
+  if (!part || part === gene || part.length > NOTE_NAME_MAX || RESEMBLANCE.test(part)) return "";
+  return /^[a-z_]+$/.test(part) || part.length < gene.length ? `${gene} ${part}` : part;
+}
+
+/**
+ * The first of /label, /gene, /product, /note and the feature key. A regulatory
+ * site also says of which kind it is. Read with `qualifierValues`, a blank value
+ * counts, as it did in 0.1.7.
+ */
+function firstGivenName(key: string, qualifiers: GenBankQualifiers, values = filledValues): string {
+  const [label] = values(qualifiers, "label");
+  if (label !== undefined) return label;
+  const name = ["gene", "product", "note"].flatMap((qualifier) => values(qualifiers, qualifier))[0] ?? key;
+  const regulatoryClass = key === "regulatory" ? firstQualifier(qualifiers, "regulatory_class")?.replace(/_/g, " ") : undefined;
+  return regulatoryClass && !name.toLowerCase().includes(regulatoryClass.toLowerCase()) ? `${name} ${regulatoryClass}` : name;
+}
+
+/**
+ * A feature's name: its /label; else the /gene for a gene, CDS, mRNA, tRNA,
+ * rRNA or regulatory site; else its /product; else the first phrase of its
+ * /note, when that is short and whole; else the gene and the feature key ("TP53
+ * exon"). RefSeq repeats one /gene on nearly every feature of a transcript, so
+ * the gene alone would not tell them apart. A misc_feature whose note only says
+ * what it resembles keeps the gene's name. Outside a gene nothing is shortened.
+ */
+function genBankFeatureName(key: string, qualifiers: GenBankQualifiers): string {
+  const values = (qualifier: string) => filledValues(qualifiers, qualifier);
+  const [gene] = values("gene");
+  if (!gene || values("label").length || GENE_NAMED_KEYS.has(key.toLowerCase())) return firstGivenName(key, qualifiers);
+  const described = [...values("product").map(withoutProvenance), ...values("note").map((note) => nameFromNote(note, gene))].find(Boolean);
+  if (described) return described;
+  if (key === "misc_feature" && values("note").some((note) => RESEMBLANCE.test(note))) return gene;
+  return [gene, key, ...values("number").slice(0, 1)].join(" ");
+}
+
+/** Keep the original string marker unless the naming rule matters on a later edit. */
+function inferredLabelMarker(name: string, distinguishGeneFirst = false): string {
+  return `[GenBank inferred label: ${JSON.stringify(distinguishGeneFirst ? { version: 2, name } : name)}]`;
+}
+
+/**
+ * Automatic annotations write an optional label, a combined display note,
+ * the library fields, then the original qualifiers and source. Recover the
+ * display note's first line only from that layout, preserving every retained
+ * note in its original order, including repeated values.
+ */
+function unfoldAutoAnnotationNotes(
+  key: string,
+  qualifiers: GenBankQualifiers,
+): { qualifiers: GenBankQualifiers; visibleNoteIndex: number } | undefined {
+  const at = qualifiers[0]?.[0] === "label" && qualifiers[0][1].trim() ? 1 : 0;
+  const display = qualifiers[at];
+  const source = qualifiers[at + 1];
+  const library = qualifiers[at + 2];
+  if (key === "source" || display?.[0] !== "note" || !display[1]
+    || source?.[0] !== "molbio_auto_annotate_source" || !/^(built-in|custom)$/.test(source[1])
+    || library?.[0] !== "molbio_auto_annotate_library_key" || !/^[0-9a-f]{16}$/.test(library[1])) return;
+  const provenance = qualifiers.findIndex(([field]) => field === "molbio_source");
+  if (provenance < 0 || !normalizeFeatureSource(qualifiers[provenance][1])
+    || qualifiers.slice(provenance + 1).some(([field]) => field !== "molbio_malformed_qualifier" && field !== "molbio_fragment_annotation")
+    || qualifiers.slice(at + 3).some(([field, value]) =>
+      (!at && field === "label" && value.trim()) || field === "molbio_auto_annotate_source" || field === "molbio_auto_annotate_library_key")) return;
+  const retained = [...qualifiers.slice(0, at), ...qualifiers.slice(at + 1)];
+  // Empty lines disappear when the writer flattens a display note. Their
+  // individual qualifiers remain in the record.
+  const notes = retained.filter(([field, , kind]) => field === "note" && !kind).map(([, text]) => text);
+  if (!notes.length) return;
+  const extra = notes.filter(Boolean).join(" ");
+  if (!extra) return { qualifiers, visibleNoteIndex: 0 };
+  // A display note has no separate first line only when every note was
+  // already represented by the feature's original name.
+  const repeated = firstGivenName(key, retained, qualifierValues);
+  if (display[1] === extra && notes.every((note) => !note || note === repeated)) {
+    return { qualifiers: retained, visibleNoteIndex: -1 };
+  }
+  // When a note supplies the only name, the writer adds an explicit label
+  // if the combined text would have changed that name.
+  if (!at && !filledValues(qualifiers, "gene").length && !filledValues(qualifiers, "product").length) return;
+  const suffix = ` ${extra}`;
+  if (!display[1].endsWith(suffix)) return;
+  const first = display[1].slice(0, -suffix.length);
+  if (!first) return;
+  const unfolded = qualifiers.slice();
+  unfolded[at] = ["note", first];
+  return { qualifiers: unfolded, visibleNoteIndex: 0 };
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Public entry point
 // ────────────────────────────────────────────────────────────────────────────
@@ -561,8 +694,8 @@ function deduplicateFeatures(features: Feature[]): Feature[] {
  * location at column 21, followed by qualifier lines at column 21 starting
  * with `/key=value`.
  *
- * We only extract a subset of keys we actually use: `/label`, `/gene`,
- * `/product`, `/note` for the display name, and `/ApEinfo_fwdcolor` /
+ * We only extract a subset of keys we actually use: those that
+ * `genBankFeatureName` reads for the display name, and `/ApEinfo_fwdcolor` /
  * `/ApEinfo_revcolor` for explicit colors.
  */
 interface MultipartImportState {
@@ -716,12 +849,11 @@ function parseFeatureChunk(
         ].filter((candidate) => GENBANK_FEATURE_KEY_PATTERN.test(candidate)))];
         for (const malformedKey of malformedQualifierKeys) {
           warnings.push(
-            `Feature "${key}" contains an unterminated quoted /${malformedKey} qualifier; its coding interpretation is unavailable until the source record is corrected.\n` +
+            `Feature "${key}" contains an unterminated ${lostParenthesis(malformedKey, parsedQualifiers) ? "" : "quoted "}/${malformedKey} qualifier; its coding interpretation is unavailable until the source record is corrected.\n` +
               formatLinePointer(sourceLines, sourceLine, 22),
           );
         }
-        const preferredName = firstQualifier(qualifiers, "label") ?? firstQualifier(qualifiers, "gene") ?? firstQualifier(qualifiers, "product") ?? firstQualifier(qualifiers, "note") ?? key;
-        const name = preferredName.trim() ? preferredName : key;
+        const name = genBankFeatureName(key, qualifiers);
         const chars = name.length + qualifiers.reduce((n, [k, v]) => n + k.length + v.length, 0);
         if (multipart.features.length < 10000 && multipart.partCount + parts.length <= 50000 && multipart.qualifierCount + qualifiers.length <= 100000 && multipart.chars + chars <= 2000000) {
           const importedId = firstQualifier(qualifiers, "molbio_id");
@@ -764,33 +896,24 @@ function parseFeatureChunk(
 
   // Parse qualifiers.
   const parsedQualifiers = parseQualifiers(chunk.slice(qualStart));
-  const qualifiers = parsedQualifiers.qualifiers;
+  const automatic = parsedQualifiers.malformedKeys.length ? undefined : unfoldAutoAnnotationNotes(key, parsedQualifiers.qualifiers);
+  const qualifiers = automatic?.qualifiers ?? parsedQualifiers.qualifiers;
   const malformedQualifierKeys = [...new Set([
     ...parsedQualifiers.malformedKeys,
     ...qualifierValues(qualifiers, "molbio_malformed_qualifier"),
   ].filter((candidate) => GENBANK_FEATURE_KEY_PATTERN.test(candidate)))];
   for (const malformedKey of malformedQualifierKeys) {
     warnings.push(
-      `Feature "${key}" contains an unterminated quoted /${malformedKey} qualifier; its coding interpretation is unavailable until the source record is corrected.\n` +
+      `Feature "${key}" contains an unterminated ${lostParenthesis(malformedKey, parsedQualifiers) ? "" : "quoted "}/${malformedKey} qualifier; its coding interpretation is unavailable until the source record is corrected.\n` +
         formatLinePointer(sourceLines, sourceLine, 22),
     );
   }
 
-  // Name: prefer /label, then /gene, then /product, then /note. Keep the
-  // complete value in the model; renderers are responsible for visual
-  // truncation and can expose the full label in their inspectors/tooltips.
-  const explicitLabel = firstQualifier(qualifiers, "label");
-  let name =
-    explicitLabel ??
-    firstQualifier(qualifiers, "gene") ??
-    firstQualifier(qualifiers, "product") ??
-    firstQualifier(qualifiers, "note") ??
-    key;
-  const regulatoryClass = firstQualifier(qualifiers, "regulatory_class")?.replace(/_/g, " ");
-  if (explicitLabel === undefined && key === "regulatory" && regulatoryClass
-    && !name.toLowerCase().includes(regulatoryClass.toLowerCase())) {
-    name = `${name} ${regulatoryClass}`;
-  }
+  // Keep the complete /label, /gene or /product in the model; renderers are
+  // responsible for visual truncation and can expose the full name in their
+  // inspectors/tooltips.
+  const hasLabel = filledValues(qualifiers, "label").length > 0;
+  const name = genBankFeatureName(key, qualifiers);
 
   // Explicit feature colors come from the ApEinfo qualifiers.
   const color =
@@ -803,11 +926,11 @@ function parseFeatureChunk(
   const mappedType = mapGenbankKeyToType(key);
   const type = mappedType === "misc_recomb" ? mappedType : canonicalType(mappedType);
 
-  // Preserve the /note qualifier on the Feature so the round-trip writer can
-  // re-emit it. Skip when /note is absent or duplicates the full display name
-  // exactly (avoids redundant payload for notes that ARE the name).
+  // Keep the same note visible as the gene-first importer, including when
+  // the first naming qualifier is blank. The writer emits this note first.
   const noteValues = qualifierValues(qualifiers, "note");
-  const visibleNoteIndex = noteValues.findIndex((value) => value.length > 0 && value !== name);
+  const repeatedName = firstGivenName(key, qualifiers, qualifierValues);
+  const visibleNoteIndex = automatic?.visibleNoteIndex ?? noteValues.findIndex((value) => value.length > 0 && value !== repeatedName);
   const notes = visibleNoteIndex >= 0 ? noteValues[visibleNoteIndex] : undefined;
 
   // Private molbio_* qualifiers: round-trip the schema fields
@@ -866,8 +989,11 @@ function parseFeatureChunk(
     if (!finalNotes?.includes(marker)) finalNotes = finalNotes ? `${finalNotes}\n${marker}` : marker;
   }
 
-  if (firstQualifier(qualifiers, "label") === undefined) {
-    const marker = `[GenBank inferred label: ${JSON.stringify(name)}]`;
+  if (!hasLabel) {
+    // Only a feature named from its details that currently shares its gene's
+    // name can be mistaken for an old gene-first import when those details change.
+    const sharesGeneName = !GENE_NAMED_KEYS.has(key.toLowerCase()) && filledValues(qualifiers, "gene")[0] === name;
+    const marker = inferredLabelMarker(name, sharesGeneName);
     finalNotes = finalNotes ? `${finalNotes}\n${marker}` : marker;
   }
 
@@ -890,12 +1016,12 @@ function parseFeatureChunk(
   Object.defineProperty(feature, GENBANK_FEATURE_META, {
     value: {
       key,
-      qualifierSignature: stableQualifierSignature(qualifiers),
+      qualifierSignature: stableQualifierSignature(parsedQualifiers.qualifiers),
       location: locationStr,
       fragmentAnnotation: qualifierValues(qualifiers, "molbio_fragment_annotation").length === 1
         ? firstQualifier(qualifiers, "molbio_fragment_annotation") : undefined,
       fragmentProjectionRevision: firstQualifier(qualifiers, "molbio_fragment_annotation")
-        ? fragmentProjectionRevision(locationStr, qualifiers) : undefined,
+        ? fragmentProjectionRevision(locationStr, parsedQualifiers.qualifiers) : undefined,
       partial5: loc.partial5,
       partial3: loc.partial3,
       hasCodingClaim: malformedQualifierKeys.length > 0 || qualifiers.some(([key]) => ["translation", "protein_id", "transl_except", "exception", "ribosomal_slippage", "codon"].includes(key.toLowerCase())),
@@ -1095,16 +1221,62 @@ function parseSafeDecimal(value: string): number | null {
  * Parse the `/key=value` qualifier lines of a feature into an ordered list.
  * GenBank permits repeated keys (notably /db_xref, /note, /citation), so a
  * map would silently discard biologically meaningful values. Multi-line
- * quoted values are folded until their closing quote.
+ * quoted values are folded until their closing quote or a line that looks like
+ * a qualifier; an unquoted value is one line, except a wrapped compound.
  */
 interface ParsedQualifierResult {
   qualifiers: GenBankQualifiers;
   malformedKeys: string[];
+  /** Those of the malformed keys whose value was quoted. */
+  unclosedQuotes: string[];
+}
+
+const ECO_CODES = /ECO:\d{7}(?:\|[\w.:-]*\w)?(?:, ECO:\d{7}(?:\|[\w.:-]*\w)?)*/.source;
+const UNIPROT_ID = /\/id=(?:PRO_\d{10}|(?:CAR|VAR|VSP)_\d{6})/.source;
+/**
+ * Lines that NCBI's copies of UniProt annotation wrap onto inside a quoted
+ * /note or /product: evidence codes, the identifier of a UniProt feature, or
+ * both. The whole line is matched, up to the mark after the tag and the start
+ * of "propagated from UniProtKB/Swiss-Prot". A line that holds anything else
+ * is a qualifier, as /evidence=EXPERIMENTAL is.
+ */
+const UNIPROT_TAG_LINE = new RegExp(`^(?:/evidence=${ECO_CODES}(?:\\. ${UNIPROT_ID})?|${UNIPROT_ID})`
+  + '(?:[.]?"|[,.]|;(?: propagated(?: from(?: UniProtKB/Swiss-Prot)?)?)?)$');
+
+/** Unquoted qualifiers whose value is one parenthesised compound, which may wrap onto a few more lines. */
+const COMPOUND_QUALIFIERS = new Set(["anticodon", "transl_except"]);
+const COMPOUND_WRAP_LINES = 3;
+/** The parts of such a value: pos: and a location, aa: and an amino acid, seq: and bases. */
+const COMPOUND_LINE = /^(?:pos:|aa:[A-Za-z\d]+\b|seq:[A-Za-z]+\b|(?:join|order|complement)(?=\()|[A-Z]+_?\d+(?:\.\d+)?:|[\d.,<>^()])+$/;
+
+/**
+ * How many of the following lines a compound value takes in until its
+ * parentheses close, or -1 when they do not. It goes on only after a comma and
+ * only over its own syntax, so a line of anything else is never joined to it.
+ */
+function compoundWrapLines(value: string, following: string[]): number {
+  let open = 0;
+  for (const [index, line] of [value, ...following.map((more) => more.trim())].entries()) {
+    for (const character of line) {
+      if (character === "(") open++;
+      if (character === ")" && --open < 0) return -1;
+    }
+    if (index === 0 && open === 0) return 0;
+    if (!COMPOUND_LINE.test(line) || (open > 0 && !line.endsWith(","))) return -1;
+    if (open === 0) return index;
+  }
+  return -1;
+}
+
+/** Whether a warning is about parentheses and not a quote. Of a compound reported in an export only the key is known, so "quoted" is left out. */
+function lostParenthesis(malformedKey: string, parsed: ParsedQualifierResult): boolean {
+  return COMPOUND_QUALIFIERS.has(malformedKey.toLowerCase()) && !parsed.unclosedQuotes.includes(malformedKey);
 }
 
 function parseQualifiers(lines: string[]): ParsedQualifierResult {
   const out: GenBankQualifiers = [];
-  const malformedKeys: string[] = [];
+  const unclosedQuotes: string[] = [];
+  const unclosedCompounds: string[] = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i].trim();
@@ -1134,8 +1306,8 @@ function parseQualifiers(lines: string[]): ParsedQualifierResult {
         // must not be swallowed as prose: it can carry translation exceptions
         // or other coding metadata. Retain both records, but mark this feature
         // scientifically untrusted until the source is corrected.
-        if (/^\/[A-Za-z_][A-Za-z0-9_]*(?:=|$)/.test(more)) {
-          malformedKeys.push(key);
+        if (/^\/[A-Za-z_][A-Za-z0-9_]*(?:=|$)/.test(more) && !UNIPROT_TAG_LINE.test(more)) {
+          unclosedQuotes.push(key);
           break;
         }
         if (hasClosingQualifierContinuation(more)) {
@@ -1147,7 +1319,7 @@ function parseQualifiers(lines: string[]): ParsedQualifierResult {
         val += separator + more;
         i++;
       }
-      if (!closed && i >= lines.length) malformedKeys.push(key);
+      if (!closed && i >= lines.length) unclosedQuotes.push(key);
       val = unescapeQualifierValue(val);
     } else if (val.startsWith('"') && hasClosingQualifierQuote(val)) {
       val = val.slice(1, -1);
@@ -1155,11 +1327,17 @@ function parseQualifiers(lines: string[]): ParsedQualifierResult {
       i++;
     } else {
       i++;
+      if (COMPOUND_QUALIFIERS.has(key.toLowerCase())) {
+        const wrapped = compoundWrapLines(val, lines.slice(i, i + COMPOUND_WRAP_LINES));
+        if (wrapped < 0) unclosedCompounds.push(key);
+        else val += lines.slice(i, i + wrapped).map((more) => more.trim()).join("");
+        i += Math.max(wrapped, 0);
+      }
     }
     if (key.toLowerCase() === "translation") val = val.replace(/\s+/g, "");
     out.push([key, val]);
   }
-  return { qualifiers: out, malformedKeys: [...new Set(malformedKeys)] };
+  return { qualifiers: out, malformedKeys: [...new Set([...unclosedQuotes, ...unclosedCompounds])], unclosedQuotes };
 }
 
 function hasClosingQualifierQuote(rawValue: string): boolean {
@@ -1518,10 +1696,17 @@ export function plasmidToGenBank(
         autoSource && autoKey ? visibleAutoAnnotateNotes(feat.notes) : feat.notes,
       ));
       const retainedQualifiers = genBankQualifiersFromNotes(feat.notes);
-      let inferredName = firstQualifier(retainedQualifiers, "gene") ?? firstQualifier(retainedQualifiers, "product") ?? visibleNotes ?? firstQualifier(retainedQualifiers, "note") ?? key;
-      const regulatoryClass = firstQualifier(retainedQualifiers, "regulatory_class")?.replace(/_/g, " ");
-      if (key === "regulatory" && regulatoryClass && !inferredName.toLowerCase().includes(regulatoryClass.toLowerCase())) inferredName += ` ${regulatoryClass}`;
-      const inferredLabel = feat.notes?.split(/\r?\n/).includes(`[GenBank inferred label: ${JSON.stringify(feat.name)}]`) && inferredName === feat.name;
+      // Preserve the name with a /label when the exported qualifiers would
+      // infer a different name. String markers also cover older gene-first imports.
+      const written = (notes: string[]): GenBankQualifiers =>
+        [...notes.map((note): GenBankQualifier => ["note", note]), ...retainedQualifiers.filter(([qualifier]) => qualifier !== "label")];
+      const visible = visibleNotes ? [visibleNotes] : [];
+      const markers = feat.notes?.split(/\r?\n/);
+      const stringMarker = markers?.includes(inferredLabelMarker(feat.name));
+      const inferredLabel = (stringMarker && firstGivenName(key, written(visible), qualifierValues) === feat.name)
+        || ((stringMarker || markers?.includes(inferredLabelMarker(feat.name, true)))
+          && genBankFeatureName(key, written(autoSource && autoKey && filledValues(retainedQualifiers, "gene").length
+            ? visibleNotes?.split("\n") ?? [] : visible)) === feat.name);
       if (!inferredLabel) lines.push(`                     /label="${gbEscape(feat.name)}"`);
       if (visibleNotes) {
         lines.push(`                     /note="${gbEscape(visibleNotes)}"`);

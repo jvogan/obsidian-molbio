@@ -11,6 +11,8 @@ export interface SchemeItem {
   end?: number;
   ends?: { fivePrime?: string; threePrime?: string };
   note?: string;
+  /** CSS colour this item is drawn in; set for features so they keep the colour they have on the map. */
+  color?: string;
 }
 export interface SchemeLink {
   from: number;
@@ -72,8 +74,10 @@ function nameRegion(el: HTMLElement, label: string) {
   text.hidden = true;
   el.setAttribute("aria-labelledby", text.id);
 }
-function tint(el: Element, index: number) {
+/** Colour an element like the feature on the map when the item carries its colour; otherwise by list position. */
+function tint(el: Element, index: number, item?: SchemeItem) {
   el.setAttribute("data-tint", String(index % 8));
+  if (item?.color) (el as HTMLElement).style.setProperty("--scheme-color", item.color);
 }
 
 const minZoom = 80, maxZoom = 200;
@@ -519,7 +523,7 @@ export class SchemeVisual {
     if (item.strand === -1) el.dataset.strand = "reverse";
     else if (item.strand === 1) el.dataset.strand = "forward";
     el.setAttribute("aria-description", measurements(item));
-    tint(el, index);
+    tint(el, index, item);
     this.target(el, { type: "item", index });
     const label = cls === "tread" ? element(el, "span", "step-label") : el;
     element(label, "span", "index", String(index + 1));
@@ -640,7 +644,7 @@ export class SchemeVisual {
       const a = degrees(start) + gap, b = degrees(end) - gap;
       arc.setAttribute("d", "M" + point(a) + " A88 88 0 " + (b - a > Math.PI ? 1 : 0) + " 1 " + point(b));
       arc.dataset.arc = String(index);
-      tint(arc, index);
+      tint(arc, index, items[index]);
       const title = doc.createElementNS(ns, "title");
       title.textContent = items[index].name;
       arc.appendChild(title);
@@ -728,7 +732,7 @@ export class SchemeVisual {
       const seg = doc.createElementNS(ns, "path");
       seg.setAttribute("d", `M ${sx} ${y} L ${ex} ${y}`);
       seg.dataset.arc = String(index);
-      tint(seg, index);
+      tint(seg, index, items[index]);
       const title = doc.createElementNS(ns, "title");
       title.textContent = items[index].name;
       seg.appendChild(title);

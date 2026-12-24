@@ -180,8 +180,9 @@ export class RestrictionHeatmapModal extends MolBioModal {
     // Viz-with-canvas preset. The enzyme × plasmid heatmap needs more horizontal
     // room than Obsidian's default modal (~520px). The table is 30 enzymes wide by
     // default: open wide enough to show it, and tall enough that the body, its
-    // header and the docked Close fit.
-    this.setVizCanvasSize({ maxW: 1280, maxH: 860, vwFrac: 0.8 });
+    // header and the docked Close fit. Nearly the window's height, so the matrix
+    // gets the room below the controls; the stylesheet keeps it below the top margin.
+    this.setVizCanvasSize({ maxW: 1280, maxH: 860, vwFrac: 0.8, vhFrac: 0.88 });
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("molbio-rxh-modal");
@@ -691,6 +692,8 @@ export class RestrictionHeatmapModal extends MolBioModal {
       // matrix compute blocks the main thread.
       await new Promise((r) => setTimeout(r, 0));
       this.renderHeatmap();
+      // The table is drawn below the pickers, out of view in a short window. Focus stays where it is.
+      this.bodyEl.querySelector(".molbio-rxh-table-wrap")?.scrollIntoView?.({ block: "nearest" });
     });
   }
 

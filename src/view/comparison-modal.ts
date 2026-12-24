@@ -600,6 +600,10 @@ export class ComparisonModal extends MolBioModal {
       const cueCoversReason = !!activeCue && !this.selectedB;
       const disabled = !ready || this.selectedA?.path === this.selectedB?.path;
       setButtonDisabledReason(compareBtn, disabled, reason, cueCoversReason ? workflowCue : compareReason);
+      // The cue is shown only while it is the reason (its id); once the reason line or
+      // a ready button takes over, the id goes with it.
+      if (!cueCoversReason) workflowCue.removeAttribute("id");
+      workflowCue.classList.toggle("molbio-sr-only", !cueCoversReason);
       compareReason.setText(disabled && !cueCoversReason ? reason : "");
     };
     refreshCompareState();

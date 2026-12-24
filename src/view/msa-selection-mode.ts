@@ -2,8 +2,7 @@
  * msa-selection-mode.ts — MSA selection mode controller.
  *
  * Module-singleton behind the "Sanger read tray":
- *   • Floating tray overlay (bottom-right of viewport; styles.css hides it while
- *     a modal without add chips is open)
+ *   • Floating tray overlay (starts at the bottom and can move to the top)
  *   • body.molbio-selection-mode-on CSS class gate for chip visibility
  *   • Session-only tray state (sequence payloads never enter settings.json)
  *   • Reads leave the tray only when added to MSA Builder or when the user
@@ -462,6 +461,24 @@ class MSASelectionModeController {
     const titleIcon = titleEl.createSpan({ cls: "molbio-selection-cart-title-icon" });
     setIcon(titleIcon, "mouse-pointer-2");
     titleEl.createSpan({ text: "Sanger read tray" });
+
+    // Keep the position on the tray itself, which survives a change to its contents.
+    const moveBtn = header.createEl("button", {
+      cls: "clickable-icon molbio-selection-cart-move-btn",
+      attr: { type: "button" },
+    });
+    const syncMoveButton = () => {
+      const atTop = el.classList.contains("molbio-selection-cart--top");
+      const label = atTop ? "Move Sanger read tray to bottom" : "Move Sanger read tray to top";
+      moveBtn.setAttribute("aria-label", label);
+      moveBtn.dataset.passiveHint = label;
+      setIcon(moveBtn, atTop ? "arrow-down" : "arrow-up");
+    };
+    syncMoveButton();
+    moveBtn.addEventListener("click", () => {
+      el.classList.toggle("molbio-selection-cart--top");
+      syncMoveButton();
+    });
 
     const closeBtn = header.createEl("button", {
       cls: "molbio-selection-cart-cancel-btn",

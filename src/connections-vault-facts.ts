@@ -67,6 +67,12 @@ import {
 } from "./vault-scope";
 import { getVaultNoteIndex } from "./vault-note-index";
 import { buildVaultPathResolver, type VaultPathResolver } from "./vault-path-resolver";
+import {
+  activityDateOnly,
+  normalizeProvenanceKind as normalizeKind,
+  notePropertyProvenanceEvent,
+  type NoteOperationActivityEntry,
+} from "./notebook-graph-note-events";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -78,7 +84,10 @@ export interface ProvenanceEvent {
   /** True when `id` came from an explicit Activity Episode id. */
   explicitId?: boolean;
   timestamp: number;
+  /** Original `YYYY-MM-DD` day when the source records a date-only value. */
+  dateOnly?: string;
   kind: string;
+  /** Activity author; "user" when the entry or the note names none. */
   actor: string;
   notePath: string;
   checksum: string | undefined;
@@ -921,17 +930,12 @@ async function collectProvenanceEvents(
       const sidecarFrontmatter = sidecarPath
         ? (sidecarFmByPath.has(sidecarPath) ? sidecarFmByPath.get(sidecarPath) ?? null : null)
         : undefined;
-      appendEventsForPath(
-        out,
-        seenIds,
-        warnings,
-        file.path,
-        file.path,
-        await readActivityAsync(app, file, {
-          sourceFrontmatter: sourceEntry.frontmatter,
-          ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
-        }),
-      );
+      const entries = await readActivityAsync(app, file, {
+        sourceFrontmatter: sourceEntry.frontmatter,
+        ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
+      });
+      appendEventsForPath(out, seenIds, warnings, file.path, file.path, entries);
+      appendNotePropertyEvent(out, file, sourceEntry.frontmatter, entries, app);
     } else {
       const source = await readSourceSnapshot(app, file);
       const sourceFrontmatter = source
@@ -941,17 +945,12 @@ async function collectProvenanceEvents(
       const sidecarFrontmatter = sidecarPath
         ? (sidecarFmByPath.has(sidecarPath) ? sidecarFmByPath.get(sidecarPath) ?? null : null)
         : undefined;
-      appendEventsForPath(
-        out,
-        seenIds,
-        warnings,
-        file.path,
-        file.path,
-        await readActivityAsync(app, file, {
-          sourceFrontmatter,
-          ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
-        }),
-      );
+      const entries = await readActivityAsync(app, file, {
+        sourceFrontmatter,
+        ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
+      });
+      appendEventsForPath(out, seenIds, warnings, file.path, file.path, entries);
+      appendNotePropertyEvent(out, file, sourceFrontmatter, entries, app);
     }
   }
   return { events: out, warnings: dedupeStrings(warnings) };
@@ -1020,10 +1019,12 @@ function appendEventsForPath(
       seenIds.set(id, { notePath, explicit: explicitId });
     }
     const summary = entry.detail || entry.action.replace(/-/g, " ");
+    const dateOnly = activityDateOnly(entry.time);
     out.push({
       id,
       explicitId,
       timestamp: ts,
+      ...(dateOnly ? { dateOnly } : {}),
       kind: normalizeKind(entry.action),
       actor: entry.by,
       notePath,
@@ -1036,6 +1037,36 @@ function appendEventsForPath(
       source: readActivityString(entry.source),
     });
   }
+}
+
+/**
+ * Add the event a note's operation properties describe, built by the same
+ * function as the standalone Provenance timeline, so the graph snapshot an
+ * agent reads lists the events a person sees there.
+ */
+export function appendNotePropertyEvent(
+  out: ProvenanceEvent[],
+  file: { path: string; basename: string },
+  frontmatter: Record<string, unknown> | null | undefined,
+  entries: readonly NoteOperationActivityEntry[],
+  findPath?: NoteReferenceLookup,
+): void {
+  const event = notePropertyProvenanceEvent(file, frontmatter, entries, findPath);
+  if (!event) return;
+  out.push({
+    id: event.id,
+    explicitId: false,
+    timestamp: event.timestamp,
+    ...(event.dateOnly ? { dateOnly: event.dateOnly } : {}),
+    kind: event.kind,
+    actor: event.actor,
+    notePath: event.notePath,
+    checksum: undefined,
+    parentChecksum: undefined,
+    summary: event.summary,
+    artifacts: event.artifacts,
+    source: event.source,
+  });
 }
 
 function readActivityString(value: unknown): string | undefined {
@@ -1071,21 +1102,3 @@ function stableEventId(
   return `ev:${(hash >>> 0).toString(36)}`;
 }
 
-function normalizeKind(action: string): string {
-  const slug = action.toLowerCase().trim();
-  if (slug.startsWith("export-")) return "export";
-  if (slug.startsWith("import-")) return "import";
-  if (slug.startsWith("create-")) return "create";
-  if (slug.startsWith("review-")) return "review";
-  if (slug.includes("annotate")) return "annotate";
-  if (slug.includes("digest")) return "digest";
-  if (slug.includes("ligation")) return "ligation";
-  if (slug.includes("pcr")) return "pcr";
-  if (slug.includes("assembly") || slug.includes("gibson") || slug.includes("golden")) return "assembly";
-  if (slug.includes("verify") || slug.includes("verification")) return "verify";
-  if (slug.includes("primer")) return "primer";
-  if (slug.includes("rename")) return "rename";
-  if (slug.includes("delete")) return "delete";
-  if (slug.includes("edit")) return "edit";
-  return slug || "other";
-}

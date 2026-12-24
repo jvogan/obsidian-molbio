@@ -98,6 +98,9 @@ function nextAlignmentControlId(prefix: string): string {
   return `molbio-align-${prefix}-${alignmentControlId}`;
 }
 
+/** Most alignment cells (length of A times length of B) for which a short Local match has its other strand checked. */
+const MAX_SHORT_LOCAL_STRAND_CHECK_CELLS = 25_000_000;
+
 export class AlignmentModal extends MolBioModal {
   /** A small fixed form: no resize grip. */
   static FIXED_SIZE = true;
@@ -1010,14 +1013,22 @@ export class AlignmentModal extends MolBioModal {
         });
       } else {
         // A forward result this poor may be a strand mismatch; check the other strand once, quietly.
+        // A local match can read as fairly high over a few bases on the wrong strand, so a short, inexact one is
+        // checked too, unless the inputs are large: this check shows no progress and has no Cancel.
         const forward = { identity: result.identity, compared: pairwiseComparedPositions(result) };
-        if (forward.identity < 0.6) {
+        const shortLocal = mode === "local" && forward.identity < 0.9
+          && forward.compared < Math.min(seqA.length, seqB.length) / 2
+          && seqA.length * seqB.length <= MAX_SHORT_LOCAL_STRAND_CHECK_CELLS;
+        if (forward.identity < 0.6 || shortLocal) {
           void alignPair(reverseComplement(seqB)).then((flipped) => {
             if (!isCurrent() || aborter.signal.aborted || !this.resultsEl.isConnected) return;
-            if (!reverseComplementLooksBetter(forward, { identity: flipped.identity, compared: pairwiseComparedPositions(flipped) })) return;
+            const compared = pairwiseComparedPositions(flipped);
+            if (!reverseComplementLooksBetter(forward, { identity: flipped.identity, compared })) return;
+            // Two percentages over very different lengths need the lengths to be read.
+            const over = (count: number): string => shortLocal ? ` over ${count.toLocaleString("en-US")} bp` : "";
             const hint = this.resultsEl.createEl("p", {
               cls: "molbio-modal-hint molbio-align-modal-rc-hint",
-              text: `B matches A much better as its reverse complement (${formatAlignmentIdentity(flipped.identity)}% identity, against ${formatAlignmentIdentity(forward.identity)}% as supplied). Select Reverse-complement B and align again.`,
+              text: `B matches A much better as its reverse complement (${formatAlignmentIdentity(flipped.identity)}% identity${over(compared)}, against ${formatAlignmentIdentity(forward.identity)}%${over(forward.compared)} as supplied). Select Reverse-complement B and align again.`,
               attr: { role: "status" },
             });
             this.resultsEl.querySelector(".molbio-align-modal-difference-summary")?.after(hint);
@@ -1045,6 +1056,10 @@ export class AlignmentModal extends MolBioModal {
           try {
             if (!await sourcesAreCurrent()) return;
             const title = `Alignment ${labelA} vs ${labelB}`;
+            const compared = pairwiseComparedPositions(result);
+            // Comma groups without the locale: a saved note reads the same on every machine.
+            const counts = [Math.round(result.identity * compared), compared]
+              .map((count) => String(count).replace(/\B(?=(\d{3})+$)/g, ",")).join("/");
             // The alignment note is a saved report: it goes to the report folder and keeps private sources private.
             const captured = await captureStandaloneExportPrivacy(this.app, sourceNotePaths, isPrivate);
             if (!isCurrent()) return;
@@ -1066,7 +1081,7 @@ export class AlignmentModal extends MolBioModal {
               title,
               modeLabel,
               // The note lists the differences itself, with both coordinates, unless the headline names one replaced region or one indel.
-              summary: (hasIdentity ? `${formatAlignmentIdentity(result.identity)}% identity` : "Identity unavailable")
+              summary: (hasIdentity ? `${formatAlignmentIdentity(result.identity)}% identity (${counts} bp)` : "Identity unavailable")
                 + formatAmbiguousPositions(result.ambiguousPositions),
               rotationNote,
               replacement: singleIndel ? differenceSummary : undefined,

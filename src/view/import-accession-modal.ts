@@ -41,6 +41,7 @@ import {
   formatSequenceImportWarnings,
 } from "../plasmid/workbench-note";
 import { setButtonDisabledReason } from "./ui-utils";
+import { showDisabledReason } from "./disabled-reason-line";
 import { confirmCollision } from "./modal-utils";
 import { plasmidAliasFrontmatter } from "./plasmid-note-aliases";
 import { MolBioModal } from "./molbio-modal";
@@ -311,7 +312,7 @@ export class ImportAccessionModal extends MolBioModal {
         if (this.isModalSessionCurrent(session)) notify.error("Import record", error);
       });
     };
-    new Setting(contentEl)
+    const fetchActions = new Setting(contentEl)
       .setClass("molbio-import-accession-actions")
       .addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()))
       .addButton((btn) => {
@@ -342,6 +343,7 @@ export class ImportAccessionModal extends MolBioModal {
           this.statusEl,
         );
       });
+    if (this.fetchBtn && fetchActions.infoEl) showDisabledReason(this.fetchBtn, fetchActions.infoEl);
 
     // Cmd/Ctrl+Enter shortcut.
     if (this.submitShortcut) this.scope.unregister(this.submitShortcut);
@@ -356,6 +358,15 @@ export class ImportAccessionModal extends MolBioModal {
     this.focusInitialControl(this.inputEl, {
       selectText: Boolean(this.initialAccession),
     });
+  }
+
+  open(): void {
+    super.open();
+    // Obsidian focuses its first control after onOpen, here the source switch:
+    // typing or pasting went nowhere. Finish on the record field.
+    this.inputEl?.focus({ preventScroll: true });
+    // A prefilled accession is selected, so typing replaces it.
+    if (this.initialAccession) this.inputEl?.select();
   }
 
   close(): void {
@@ -373,6 +384,8 @@ export class ImportAccessionModal extends MolBioModal {
     if (activeImportAccessionModal === this) {
       activeImportAccessionModal = null;
     }
+    this.fetchBtn = null;
+    this.cancelFetchBtn = null;
     this.contentEl.empty();
     super.onClose();
   }

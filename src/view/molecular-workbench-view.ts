@@ -12,6 +12,7 @@ import { AtomicVaultTextConflictError, parseSourceFrontmatter } from "../util/so
 import { applyInlineMapInk } from "./svg-export-style";
 import { MOLBIO_PALETTE_CHANGE_EVENT } from "../molbio-theme";
 import { renderLibraryAnnotationReview } from "./library-annotation-review";
+import { countChecksAttention, runWhenIdle } from "./workbench-checks-attention";
 import { formatAmbiguousPositions } from "../plasmid/msa-conservation";
 import { formatMsaAlphabetLabel } from "../plasmid/msa";
 import { formatMsaPercent, msaConservationIdentity } from "./msa-result-overview";
@@ -49,6 +50,7 @@ import type { LinearLayout } from "../plasmid/linear-layout";
 import { sequenceCanvasFontFamily } from "../plasmid/canvas-row-renderer";
 import {
   CANVAS_MIN_PLASMID_LENGTH,
+  markFoldedRestrictionSelection,
   absoluteToRangeOffsetPosition,
   measureSelectionArmSpan,
   rangeOffsetToAbsolutePosition,
@@ -220,7 +222,7 @@ import {
   type WorkbenchFeatureSortDirection,
   type WorkbenchFeatureSortKey,
 } from "./molecular-workbench-features";
-import { focusWorkbenchSequenceInput, installCompactSequenceControls } from "./workbench-sequence-controls";
+import { createSequenceFindScope, focusWorkbenchSequenceInput, installCompactSequenceControls, syncCutControlRow } from "./workbench-sequence-controls";
 import {
   formatWorkbenchLinearTrackSummary,
   mountMolecularWorkbenchLinearPane,
@@ -231,6 +233,7 @@ import {
 import {
   resolveWorkbenchLinearAutoWrap,
   syncWorkbenchLinearAutoWrapSelect,
+  workbenchTextRowFixedColumns,
 } from "./workbench-linear-auto-wrap";
 import { renderWorkbenchSequenceOverviewRulerTicks, syncWorkbenchRulerFeatureKeyboard } from "./molecular-workbench-ruler";
 import {
@@ -251,6 +254,7 @@ import {
   buildMolecularWorkbenchStatusChips,
   fitWorkbenchStatusTrack,
   patchWorkbenchStatusChipElement,
+  setWorkbenchStatusChipValue,
   workbenchMoreDetailsLabel,
   resolveMolecularWorkbenchRuntime,
   type WorkbenchStatusChip,
@@ -392,6 +396,12 @@ interface MolecularWorkbenchTabPanelEntry {
   panel: HTMLElement;
 }
 
+/** What one read of a note's activity log came to: taken in, failed, or dropped because the held log was cleared meanwhile. */
+type ActivityReadOutcome =
+  | { state: "loaded"; entries: readonly ActivityEntry[] }
+  | { state: "failed" }
+  | { state: "stale" };
+
 interface WorkbenchSnapshot {
   file: TFile | null;
   source: string;
@@ -487,6 +497,8 @@ interface WorkbenchInlineFeatureEditorState {
     feature: Feature;
   } | null;
   saving: boolean;
+  /** The width class in which opening this form also opened the rail; Cancel closes it again there. */
+  openedRail: WorkbenchRailLayout | null;
 }
 
 type WorkbenchDigestPluginLike = {
@@ -626,6 +638,13 @@ const mapPrimerLibraryByApp = new WeakMap<object, { key: string; primers: Librar
 const LINEAR_ZOOM_MIN = 0.75;
 const LINEAR_ZOOM_MAX = 2.5;
 const LINEAR_ZOOM_FACTOR = 1.25;
+
+/** A zoom step from `from` that passes 1x, or ends within 3% of it, lands on 1x. */
+function landOnDefaultLinearZoom(from: number, next: number): number {
+  // Already at 1x (updateLinearZoom ignores a smaller difference): let it leave.
+  if (Math.abs(from - 1) < 0.001) return next;
+  return (from - 1) * (next - 1) < 0 || Math.abs(next - 1) <= 0.03 ? 1 : next;
+}
 const LINEAR_MAP_ZOOM_MIN = 1;
 const LINEAR_MAP_ZOOM_MAX = 8;
 /** Idle time after the last wheel or pinch zoom frame before the map is rebuilt. */
@@ -702,9 +721,9 @@ export class MolecularWorkbenchView extends ItemView {
   /** Rendered rail state: the preference for the current width class, or
    * closed while focus canvas is active. */
   private rightRailOpen = true;
-  /** Rail preference at Workbench widths of WORKBENCH_RAIL_COMPACT_BELOW_PX and up. */
+  /** Rail preference at Workbench widths of WORKBENCH_RAIL_WIDE_FROM_PX and up. */
   private rightRailWideOpen = true;
-  /** Rail preference below WORKBENCH_RAIL_COMPACT_BELOW_PX; starts as the icon strip. */
+  /** Rail preference below WORKBENCH_RAIL_WIDE_FROM_PX; starts as the icon strip. */
   private rightRailCompactOpen = false;
   private sangerRailNarrow = false;
   private sangerRailManuallyOpened = false;
@@ -767,7 +786,8 @@ export class MolecularWorkbenchView extends ItemView {
   private tabPanelHostEl: HTMLElement | null = null;
   private readonly concurrentMapShells = new WeakMap<HTMLElement, ConcurrentMapShell>();
   private readonly dirtySelectionRailPanels = new WeakMap<HTMLElement, Set<WorkbenchRightRailTab>>();
-  private readonly cachedActivityByPath = new Map<string, { revision: VaultRevision | null; entries: readonly ActivityEntry[] }>();
+  /** A placeholder while a fresh snapshot reads activity, which can change independently of the note. */
+  private readonly cachedActivityByPath = new Map<string, readonly ActivityEntry[]>();
   private pendingHiddenModifyFile: TFile | null = null;
   private pendingHiddenPrimerRefresh = false;
   private pendingHiddenCssRefresh = false;
@@ -901,9 +921,19 @@ export class MolecularWorkbenchView extends ItemView {
   private statusStripEl: HTMLElement | null = null;
   private statusFitWidth = 0;
   private statusActivity = new WeakMap<WorkbenchSnapshot, readonly ActivityEntry[]>();
+  /** How many items the Checks panel asks the reader to look at, once per snapshot (see syncChecksAttention). */
+  private checksAttention = new WeakMap<WorkbenchSnapshot, number>();
+  private checksAttentionQueued = new WeakSet<WorkbenchSnapshot>();
+  /** Snapshots whose activity log could not be read: the mark then counts the annotation updates alone. */
+  private checksLogUnreadable = new WeakSet<WorkbenchSnapshot>();
+  /** Counts up each time the held activity is cleared, so a read that began earlier cannot refill it. */
+  private activityGeneration = 0;
   /** The note's last action the bar showed, kept while an edit's new snapshot is being read. */
   private statusLastActivity: { path: string; entry: ActivityEntry | null } | null = null;
+  /** Snapshots whose log the status bar has asked for; a failed ask stays here until the held log is cleared. */
   private activityReads = new WeakSet<WorkbenchSnapshot>();
+  /** The one read of a snapshot's log now in flight, shared by the status bar and the Checks panel. */
+  private activityReadsInFlight = new WeakMap<WorkbenchSnapshot, { generation: number; read: Promise<ActivityReadOutcome> }>();
   private statusDiagnosticsOpen = false;
   /** Opens or closes the details of the bar now on screen; set with each render of the bar. */
   private statusDiagnosticsSet: ((open: boolean, refocus?: boolean) => void) | null = null;
@@ -950,7 +980,15 @@ export class MolecularWorkbenchView extends ItemView {
   private lastAutoLinearWrapCanvasPitch: string | null = null;
   /** Length of the plasmid the linear pane is mounting, before `snapshot` is set. */
   private linearWrapPlasmidLength: number | null = null;
-  private canvasPitchProbe: { font: string; pitch: number } | null = null;
+  /** Measures letters before a canvas row paints them. It keeps no width: a font can change its letters and keep its name. */
+  private canvasPitchProbe: CanvasRenderingContext2D | null = null;
+  /**
+   * The letter width the mounted canvas rows reported at a zoom step, with the letter size
+   * they were painted at. While they still report it they have not repainted since, and it
+   * is out of date unless the zoom has come back to that size. A theme change leaves it: the
+   * rows may still be waiting to repaint, and reading their old width would cut bases off.
+   */
+  private linearCanvasPitchBeforeZoom: { charWidth: string; fontSize: string } | null = null;
   /** Pane width the sequence viewport does not get (scrollbar gutter, padding), learned from a mounted pane. */
   private linearViewportInsetPx = 0;
   private pendingLinearAutoWrap: number | null = null;
@@ -1414,6 +1452,20 @@ export class MolecularWorkbenchView extends ItemView {
     this.setupFeatureHoverDelegation();
     this.registerDomEvent(this.contentEl, "contextmenu", (ev: MouseEvent) => this.openMapFeatureMenu(ev));
     this.registerDomEvent(this.contentEl, "keydown", (ev: KeyboardEvent) => this.handleWorkbenchKeydown(ev));
+    this.scope = createSequenceFindScope(this.app, this.contentEl, () => {
+      if (this.activeTab !== "sequence") return null;
+      if (this.rightRailOpen && this.workbenchRailLayout === "sheet") {
+        const comment = this.currentFile && this.commentDrafts.get(this.currentFile);
+        if (this.inlineFeatureEditorState || comment?.text || comment?.saving) return null;
+      }
+      return this.contentEl.querySelector<HTMLInputElement>(".molbio-seq-search-input");
+    }, () => {
+      // Only uncover Find once it has the keyboard. Restoring the sheet opener
+      // here would take focus straight back out of the search field.
+      if (this.rightRailOpen && this.workbenchRailLayout === "sheet") {
+        this.setRightRailOpen(false, this.snapshot, { persist: false });
+      }
+    });
     // GenBank, FASTA and SnapGene files dropped on the Workbench import as
     // new plasmid notes, as they do on the plasmid panel.
     registerSequenceFileDrop(this, this.contentEl, (files) => {
@@ -1797,6 +1849,7 @@ export class MolecularWorkbenchView extends ItemView {
     // zoom changes null it in updateLinearZoom, and theme/snippet swaps null
     // it via the workspace css-change listener.
     this.linearDomBasePitch = null;
+    this.canvasPitchProbe = null;
     this.disposeLinearSequence();
     if (this.sequenceCanvasWarmup !== null) {
       if (typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(this.sequenceCanvasWarmup);
@@ -2714,7 +2767,7 @@ export class MolecularWorkbenchView extends ItemView {
       cls: "molbio-molecular-workbench-tab-menu",
       attr: { type: "button", "aria-label": "More sections", "aria-haspopup": "menu" },
     });
-    setIcon(trigger, "chevron-down");
+    setIcon(trigger, "ellipsis");
     // A narrow pane folds Description, Metadata and Relations into this menu; it then reads "More".
     const moreLabel = trigger.ownerDocument.createElement("span");
     moreLabel.className = "molbio-molecular-workbench-tab-menu-label";
@@ -3128,6 +3181,7 @@ export class MolecularWorkbenchView extends ItemView {
     });
     syncMapToggle.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (syncMapToggle.getAttribute("aria-disabled") === "true") return;
       if (this.isCompanionMapShownNow()) {
         this.setSequenceMapCollapsed(true);
       } else {
@@ -4017,7 +4071,7 @@ export class MolecularWorkbenchView extends ItemView {
                 strand: item.strand ?? 1,
                 type: item.kind || "part",
               }))
-            : plasmid.features;
+            : plasmid.features.map((feature, index) => ({ ...feature, color: feature.color ?? `var(${colorVarForFeature(index)})` }));
           seqMount = mountSchemeSequence(visual, plasmidName, plasmid.sequence, seqFeatures, linkedSequence, {
             preserveOrder: mappedRecordedParts,
           });
@@ -5824,35 +5878,57 @@ export class MolecularWorkbenchView extends ItemView {
   }
 
   private updateLinearZoom(zoom: number): void {
-    const next = clamp(zoom, LINEAR_ZOOM_MIN, LINEAR_ZOOM_MAX);
+    const next = landOnDefaultLinearZoom(this.linearZoom, clamp(zoom, LINEAR_ZOOM_MIN, LINEAR_ZOOM_MAX));
     if (Math.abs(next - this.linearZoom) < 0.001) return;
     const previousWrap = this.linearWrap;
     const plasmid = this.snapshot?.plasmid ?? null;
-    const readingAnchor = this.linearSequenceHostEl?.isConnected && this.linearLayout?.options.wrap === previousWrap
-      ? this.captureSequenceReadingAnchor()
-      : null;
-    const readingPosition = !readingAnchor && plasmid && this.linearSequenceHostEl?.isConnected && this.linearLayout?.options.wrap === previousWrap
-      ? this.linearViewportPositionToKeep(plasmid)
-      : null;
+    const paintedCharWidth = this.linearAutoWrapHost
+      ?.querySelector<HTMLCanvasElement>(".molbio-seq-canvas[data-char-width]")?.dataset.charWidth ?? null;
+    const canvasRowsMounted = paintedCharWidth !== null;
+    if (paintedCharWidth === null) {
+      this.linearCanvasPitchBeforeZoom = null;
+    } else if (paintedCharWidth !== this.linearCanvasPitchBeforeZoom?.charWidth) {
+      this.linearCanvasPitchBeforeZoom = { charWidth: paintedCharWidth, fontSize: this.canvasRowFontSize() };
+    }
     this.linearZoom = next;
     this.linearDomBasePitch = null;
     this.scheduleWorkbenchStatePersist();
+    const autoWrapHost = this.linearAutoWrapHost;
+    // Canvas rows repaint frames after a zoom, so their new letter width comes
+    // from their font, not from the page. They re-wrap before the new letter size
+    // reaches the page: it moves the rows, and the reader's place has to be read
+    // from where they still are.
+    if (canvasRowsMounted && this.linearWrapMode === "auto" && autoWrapHost?.isConnected) {
+      this.updateLinearWrapAuto(autoWrapHost);
+    }
+    // Rows about to be replaced are not held: the re-wrap keeps the place itself.
+    const rowsStay = this.linearSequenceHostEl?.isConnected
+      && this.linearWrap === previousWrap
+      && this.linearLayout?.options.wrap === previousWrap;
+    const readingAnchor = rowsStay && this.pendingLinearViewportRestoreBp === null && !this.pendingLinearReveal
+      ? this.captureSequenceReadingAnchor() : null;
+    // DOM zoom also rescales the heights of virtual rows. Capture the place
+    // before that happens, even when a bases line is available to hold.
+    const readingPosition = rowsStay && plasmid && (this.linearWrapMode === "auto" || !readingAnchor)
+      ? this.linearViewportPositionToKeep(plasmid)
+      : null;
     this.linearPaneHandle?.updateZoom(next);
     this.syncLinearZoomPill();
-    const autoWrapHost = this.linearAutoWrapHost;
     if (autoWrapHost?.isConnected) {
       if (this.linearWrapMode === "auto") {
         // DOM glyph metrics update synchronously, so keep the control responsive
-        // immediately. Canvas rows repaint one frame later; the coalesced second
-        // measurement reads their fresh `data-char-width` instead of freezing
-        // Auto-fit at the previous zoom's pitch.
-        this.updateLinearWrapAuto(autoWrapHost);
+        // immediately. The coalesced second measurement picks up a canvas that
+        // has repainted since.
+        if (!canvasRowsMounted) this.updateLinearWrapAuto(autoWrapHost, readingPosition);
         if (this.linearAutoWrapZoomRaf !== 0) window.cancelAnimationFrame(this.linearAutoWrapZoomRaf);
         this.linearAutoWrapZoomRaf = window.requestAnimationFrame(() => {
           this.linearAutoWrapZoomRaf = 0;
           if (autoWrapHost.isConnected && this.linearWrapMode === "auto") {
             this.lastAutoLinearWrapResolved = null;
-            this.updateLinearWrapAuto(autoWrapHost);
+            this.updateLinearWrapAuto(
+              autoWrapHost,
+              !this.linearViewportUserScrollIntent ? readingPosition : null,
+            );
           }
         });
       } else {
@@ -5891,7 +5967,8 @@ export class MolecularWorkbenchView extends ItemView {
     this.linearPaneHandle?.updateWrap(wrap);
   }
 
-  private updateLinearWrapAuto(host: HTMLElement): void {
+  /** `placeToKeep` is the reader's place when it was read before the rows moved; without it the rows are read now. */
+  private updateLinearWrapAuto(host: HTMLElement, placeToKeep: { bp: number; offsetPx: number } | null = null): void {
     const canvasPitch = host.querySelector<HTMLCanvasElement>(".molbio-seq-canvas[data-char-width]")?.dataset.charWidth ?? null;
     const canReuse = this.linearWrapMode === "auto"
       && this.linearAutoWrapViewportWidthPx !== null
@@ -5914,11 +5991,11 @@ export class MolecularWorkbenchView extends ItemView {
     if (wasManual || wrapChanged) this.scheduleWorkbenchStatePersist();
     if (wrapChanged) {
       this.noteLinearReflow();
-      this.queueLinearViewportRestore();
+      this.queueLinearViewportRestore(placeToKeep);
       this.linearWrap = next;
-      if (this.linearPaneHandle && this.linearLayout?.options.wrap !== next) {
-        this.pendingLinearAutoWrap = next;
-      }
+      // A quick step out and back asks for the rows that are still mounted: nothing is pending then,
+      // and the wrap asked for in between never mounts to clear its own mark.
+      this.pendingLinearAutoWrap = this.linearPaneHandle && this.linearLayout?.options.wrap !== next ? next : null;
       this.linearPaneHandle?.updateWrap(next);
     }
     this.syncLinearWrapControl(host, next);
@@ -5954,15 +6031,25 @@ export class MolecularWorkbenchView extends ItemView {
     }
     const canvas = host.querySelector<HTMLCanvasElement>(".molbio-seq-canvas[data-char-width]");
     const canvasPitch = Number.parseFloat(canvas?.dataset.charWidth ?? "");
-    // Canvas rows paint one six-character coordinate prefix. DOM rows retain
-    // both coordinate gutters, so budgeting twelve columns remains correct.
+    // Canvas rows paint one six-character coordinate prefix. DOM rows also
+    // print an end number, so they budget its digits as well.
     // Budget for the renderer the pane uses, not for what is mounted now: a
     // remount has no canvas yet, so using the DOM budget on remount would shift
     // Auto-fit across tab switches.
-    const canvasRows = (Number.isFinite(canvasPitch) && canvasPitch > 0) || this.linearPaneUsesCanvasRows();
+    const canvasPainted = Number.isFinite(canvasPitch) && canvasPitch > 0;
+    const canvasRows = canvasPainted || this.linearPaneUsesCanvasRows();
     let measuredBasePitch: number | undefined;
-    if (Number.isFinite(canvasPitch) && canvasPitch > 0) {
+    const beforeZoom = this.linearCanvasPitchBeforeZoom;
+    const awaitsRepaint = beforeZoom !== null
+      && canvas?.dataset.charWidth === beforeZoom.charWidth
+      && beforeZoom.fontSize !== this.canvasRowFontSize();
+    if (canvasPainted && !awaitsRepaint) {
       measuredBasePitch = canvasPitch;
+    } else if (canvasPainted) {
+      // Painted before the last zoom: fitting to that width would cut off the
+      // end of every row after a zoom in, and leave the pane part empty after
+      // a zoom out.
+      measuredBasePitch = this.canvasRowPitchBeforePaint(host) ?? canvasPitch;
     } else if (canvasRows) {
       // The same measurement the canvas makes once it paints, so the first
       // layout and the painted one agree on bases per row.
@@ -5986,6 +6073,10 @@ export class MolecularWorkbenchView extends ItemView {
             fontSizeKey,
             pitch: domPitch,
           };
+        } else if (!base) {
+          // No row to read yet: the first layout uses the letters' real width too,
+          // or it could settle one step short of the rows that fit.
+          measuredBasePitch = this.canvasRowPitchBeforePaint(host);
         }
       }
     }
@@ -5993,9 +6084,9 @@ export class MolecularWorkbenchView extends ItemView {
       viewportWidthPx: width,
       zoom: this.linearZoom,
       basePitchPx: measuredBasePitch && measuredBasePitch > 0 ? measuredBasePitch : undefined,
-      // Before any row paints, estimate the pitch from the font size the rows will use.
+      // Where nothing can be measured, estimate the pitch from the font size the rows will use.
       baseFontSizePx: this.workbenchSequenceFontSize(),
-      fixedColumns: canvasRows ? 6 : 12,
+      fixedColumns: canvasRows ? 6 : workbenchTextRowFixedColumns(this.linearWrapPlasmidLength ?? this.snapshot?.plasmid?.length),
       fallback: NARROW_LINEAR_WRAP,
     });
   }
@@ -6018,28 +6109,32 @@ export class MolecularWorkbenchView extends ItemView {
     return Math.max(0, hostWidth - this.linearViewportInsetPx);
   }
 
+  /** The size canvas rows paint their letters at: the sequence font size times the zoom, as the pane sets it. */
+  private canvasRowFontSize(): string {
+    return `${(this.workbenchSequenceFontSize() * this.linearZoom).toFixed(1)}px`;
+  }
+
   /**
-   * The base pitch canvas rows will report: `measureText("A")` in their font
-   * (sequence font size times zoom, in --font-monospace), measured before any
-   * row exists. Undefined where 2D canvas is unavailable.
+   * The base pitch rows will report: `measureText("A")` in their font,
+   * measured before any row paints. The weight and face are read from a mounted
+   * row, as the painter reads them, or from the pane when none is mounted.
+   * Undefined where 2D canvas is unavailable.
    */
   private canvasRowPitchBeforePaint(host: HTMLElement): number | undefined {
-    const view = host.ownerDocument.defaultView;
-    const family = sequenceCanvasFontFamily(view?.getComputedStyle(host).getPropertyValue("--font-monospace").trim() || "monospace");
-    const font = `${(this.workbenchSequenceFontSize() * this.linearZoom).toFixed(1)}px ${family}`;
-    if (this.canvasPitchProbe?.font === font) return this.canvasPitchProbe.pitch;
-    let context: CanvasRenderingContext2D | null = null;
+    const row = host.querySelector<HTMLElement>(".molbio-seq-canvas")?.closest<HTMLElement>(".molbio-seq-bases-line") ?? host;
+    const style = host.ownerDocument.defaultView?.getComputedStyle(row);
+    const family = sequenceCanvasFontFamily(style?.getPropertyValue("--font-monospace").trim() || style?.fontFamily || "monospace");
+    const weight = style?.fontWeight && style.fontWeight !== "400" ? `${style.fontWeight} ` : "";
     try {
-      context = host.ownerDocument.createElement("canvas").getContext("2d");
+      this.canvasPitchProbe ??= host.ownerDocument.createElement("canvas").getContext("2d");
     } catch {
-      context = null;
+      this.canvasPitchProbe = null;
     }
+    const context = this.canvasPitchProbe;
     if (!context) return undefined;
-    context.font = font;
+    context.font = `${weight}${this.canvasRowFontSize()} ${family}`;
     const pitch = context.measureText("A").width;
-    if (!Number.isFinite(pitch) || pitch <= 0) return undefined;
-    this.canvasPitchProbe = { font, pitch };
-    return pitch;
+    return Number.isFinite(pitch) && pitch > 0 ? pitch : undefined;
   }
 
   /** Whether the linear pane paints canvas rows (the setting, the length, and reduced motion agree). */
@@ -6157,6 +6252,7 @@ export class MolecularWorkbenchView extends ItemView {
     this.lastAutoLinearWrapZoom = null;
     this.lastAutoLinearWrapCanvasPitch = null;
     this.lastAutoLinearWrapResolved = null;
+    this.linearCanvasPitchBeforeZoom = null;
   }
 
   private disconnectLinearAutoWrapObserver(): void {
@@ -6347,6 +6443,29 @@ export class MolecularWorkbenchView extends ItemView {
         if (!hadPendingReveal) this.updateLinearSelectionAffordances();
         this.flushPendingLinearReveal();
         this.restorePendingLinearViewportAnchor(livePlasmid());
+      },
+      onRestrictionRowBuilt: (rowEl) => {
+        // Rows built after the selection was marked (they came into view, or a
+        // settled zoom repacked their names) get the selected site's marks too.
+        if (generation !== this.linearRenderGeneration) return;
+        if (this.selection?.kind !== "range" || this.selection.range.kind !== "restriction-site") return;
+        if (this.selectedFeatureIdForSelection() !== null) return;
+        this.updateLinearRestrictionSelectionAffordances(this.activeRangeSelection(), rowEl);
+      },
+      selectedRestrictionSiteId: () => {
+        if (generation !== this.linearRenderGeneration) return null;
+        if (this.selection?.kind !== "range" || this.selection.range.kind !== "restriction-site") return null;
+        return this.selection.range.restrictId ?? null;
+      },
+      // The digest command reads this view's selected site, so the dialog opens with its enzyme chosen.
+      selectedSiteDigest: () => {
+        if (generation !== this.linearRenderGeneration || this.activeRangeSelection()?.kind !== "restriction-site") return null;
+        const { file } = liveSnapshot();
+        const enzyme = this.getDigestPreselectedEnzymes(file?.path)[0];
+        return enzyme ? {
+          enzyme,
+          open: () => executeWorkbenchCommand(this.app, "simulate-digest", "Could not open Restriction digest.", { file, workbench: this }),
+        } : null;
       },
       onTrackStateChange: (state) => {
         if (generation !== this.linearRenderGeneration) return;
@@ -8091,6 +8210,7 @@ export class MolecularWorkbenchView extends ItemView {
       shell.everScrolled = true;
     }, { passive: true });
     this.rightRailShells.set(parent, shell);
+    this.syncChecksAttention(snapshot);
     this.mountedRailPanelTabs.set(parent, new Set());
     this.mountedRailPanelGenerations.set(parent, new Map());
     this.applyWorkbenchRightRailLayout(parent);
@@ -8352,6 +8472,12 @@ export class MolecularWorkbenchView extends ItemView {
     clear.setText("Clear selection");
     clear.disabled = !this.selection;
     clear.addEventListener("click", () => this.clearWorkbenchSelection({ syncLinear: true }));
+    // The button goes with the selection. Its focus moves to the bases where they show.
+    clear.addEventListener("click", () => {
+      if (this.activeTab === "sequence" && this.workbenchRailLayout !== "sheet") {
+        this.linearSequenceHostEl?.querySelector<HTMLElement>(".molbio-seq-root")?.focus({ preventScroll: true });
+      }
+    });
 
     if (
       plasmid
@@ -9082,17 +9208,115 @@ export class MolecularWorkbenchView extends ItemView {
     });
   }
 
+  /**
+   * The Checks tab's attention mark. The count comes from the sources the Checks
+   * panel lists (workflow outputs with warnings, annotations with a library update),
+   * is worked out once per snapshot while the window is idle, and is kept until the
+   * activity log changes. Selecting, scrolling, zooming and resizing never reach it.
+   */
+  private syncChecksAttention(snapshot: WorkbenchSnapshot | null): void {
+    if (!snapshot) return;
+    const known = this.checksAttention.get(snapshot);
+    if (known !== undefined) {
+      this.paintChecksAttention(known);
+      return;
+    }
+    // The activity log is read once per snapshot; that read calls back here when it lands, or when it
+    // fails (then only the annotation updates count).
+    if (snapshot.file && this.statusActivity.get(snapshot) === undefined && !this.checksLogUnreadable.has(snapshot)) return;
+    if (this.checksAttentionQueued.has(snapshot)) return;
+    this.checksAttentionQueued.add(snapshot);
+    runWhenIdle(this.contentEl.ownerDocument.defaultView, () => {
+      this.checksAttentionQueued.delete(snapshot);
+      if (this.snapshot !== snapshot || !this.contentEl.isConnected) return;
+      const entries = this.statusActivity.get(snapshot);
+      if (snapshot.file && entries === undefined && !this.checksLogUnreadable.has(snapshot)) return;
+      const count = countChecksAttention({
+        entries: entries ?? null,
+        plasmid: snapshot.plasmid,
+        hasSourceNote: snapshot.file !== null,
+        sourceEntity: snapshot.plasmid?.name ?? snapshot.file?.basename ?? "active entity",
+        sourcePath: snapshot.file?.path ?? "",
+      });
+      this.checksAttention.set(snapshot, count);
+      this.paintChecksAttention(count);
+    });
+  }
+
+  /**
+   * Take a finished read of a note's activity log into what the view holds. A read that began before the
+   * held log was cleared is dropped. The mark's count is dropped whenever the entries held change, so it is
+   * worked out again from the entries the Checks panel shows.
+   */
+  private acceptActivityRead(snapshot: WorkbenchSnapshot, file: TFile, entries: readonly ActivityEntry[], generation: number): boolean {
+    if (generation !== this.activityGeneration) return false;
+    const changed = this.statusActivity.get(snapshot) !== entries || this.checksLogUnreadable.has(snapshot);
+    this.statusActivity.set(snapshot, entries);
+    if (this.snapshot === snapshot) this.cachedActivityByPath.set(file.path, entries);
+    this.checksLogUnreadable.delete(snapshot);
+    if (changed) this.checksAttention.delete(snapshot);
+    return true;
+  }
+
+  /**
+   * A read of the log failed: with no log held, the mark counts the annotation updates alone. The failure is
+   * remembered for the snapshot until the held log is cleared, so later status updates neither read the log
+   * again nor count again. Returns whether the failure still applied (a read from before a clear is dropped).
+   */
+  private noteActivityReadFailed(snapshot: WorkbenchSnapshot, generation: number): boolean {
+    if (generation !== this.activityGeneration || this.statusActivity.get(snapshot) !== undefined) return false;
+    if (this.checksLogUnreadable.has(snapshot)) return true;
+    this.checksLogUnreadable.add(snapshot);
+    this.checksAttention.delete(snapshot);
+    if (this.snapshot === snapshot) {
+      if (snapshot.file) this.cachedActivityByPath.delete(snapshot.file.path);
+      if (this.statusLastActivity?.entry && this.statusLastActivity.path === snapshot.file?.path) {
+        this.statusLastActivity = null;
+        this.updateStatusStrip(snapshot);
+      }
+      this.syncChecksAttention(snapshot);
+    }
+    return true;
+  }
+
+  /**
+   * Read a note's activity log for a snapshot. The status bar and the Checks panel both ask, and while one
+   * read is in flight for the same snapshot and generation they share it, so both see the same result and a
+   * failure is the same failure for both. A read that finishes after the held log was cleared is dropped.
+   */
+  private readSnapshotActivity(snapshot: WorkbenchSnapshot, file: TFile): Promise<ActivityReadOutcome> {
+    const generation = this.activityGeneration;
+    const shared = this.activityReadsInFlight.get(snapshot);
+    if (shared && shared.generation === generation) return shared.read;
+    const read: Promise<ActivityReadOutcome> = readActivityAsync(this.app, file, { sourceText: snapshot.source }).then(
+      (entries): ActivityReadOutcome => this.acceptActivityRead(snapshot, file, entries, generation)
+        ? { state: "loaded", entries }
+        : { state: "stale" },
+      (): ActivityReadOutcome => this.noteActivityReadFailed(snapshot, generation)
+        ? { state: "failed" }
+        : { state: "stale" },
+    ).finally(() => {
+      // Also when taking the result in threw, so a failed promise is never handed out again.
+      if (this.activityReadsInFlight.get(snapshot)?.read === read) this.activityReadsInFlight.delete(snapshot);
+    });
+    this.activityReadsInFlight.set(snapshot, { generation, read });
+    return read;
+  }
+
+  private paintChecksAttention(count: number): void {
+    this.contentEl
+      .querySelectorAll<HTMLElement>('.molbio-molecular-workbench-rail[data-molbio-workbench-rail="tabbed"]')
+      .forEach((rail) => this.rightRailShells.get(rail)?.setChecksAttention(count));
+  }
+
   private renderRailChecksPanel(
     parent: HTMLElement,
     snapshot: WorkbenchSnapshot,
     activityEntries?: readonly ActivityEntry[],
   ): void {
     const plasmid = snapshot.plasmid;
-    const cachedForSnapshot = this.statusActivity.get(snapshot);
+    const snapshotEntries = activityEntries ?? this.statusActivity.get(snapshot);
     const cachedByPath = snapshot.file ? this.cachedActivityByPath.get(snapshot.file.path) : undefined;
-    const exactCachedEntries = activityEntries
-      ?? cachedForSnapshot
-      ?? (cachedByPath && cachedByPath.revision === snapshot.revision ? cachedByPath.entries : undefined);
     parent.dataset.workbenchChecksSelection = this.selection ? "1" : "0";
     this.renderRailPanelHeader(parent, "Checks", "Source and workflow readiness", "badge-check");
     const workflowHost = parent.createDiv({ cls: "molbio-molecular-workbench-checks-workflow-host" });
@@ -9105,10 +9329,9 @@ export class MolecularWorkbenchView extends ItemView {
         onRunCommand: (commandId) => this.runWorkflowReviewCommand(commandId),
       });
     };
-    if (exactCachedEntries !== undefined) {
-      renderWorkflowInto(workflowHost, exactCachedEntries);
-    } else if (cachedByPath) {
-      renderWorkflowInto(workflowHost, cachedByPath.entries);
+    const initialEntries = snapshotEntries ?? cachedByPath;
+    if (initialEntries !== undefined) {
+      renderWorkflowInto(workflowHost, initialEntries);
     } else if (snapshot.file) {
       workflowHost.createDiv({
         cls: "molbio-molecular-workbench-linear-loading",
@@ -9117,18 +9340,24 @@ export class MolecularWorkbenchView extends ItemView {
     } else {
       renderWorkflowInto(workflowHost, []);
     }
-    if (exactCachedEntries === undefined && snapshot.file) {
+    if (snapshotEntries === undefined && snapshot.file) {
       const targetFile = snapshot.file;
-      void readActivityAsync(this.app, targetFile, { sourceText: snapshot.source }).then((loadedEntries) => {
-        this.statusActivity.set(snapshot, loadedEntries);
-        this.cachedActivityByPath.set(targetFile.path, { revision: snapshot.revision, entries: loadedEntries });
-        if (!workflowHost.isConnected || this.snapshot?.file?.path !== targetFile.path) return;
-        workflowHost.empty();
-        renderWorkflowInto(workflowHost, loadedEntries);
-      }).catch(() => {
-        if (!workflowHost.isConnected || this.snapshot?.file?.path !== targetFile.path) return;
+      if (this.checksLogUnreadable.has(snapshot)) {
+        // This snapshot's log already failed to read; that stays so until the held log is cleared.
         workflowHost.setText("Workflow history unavailable.");
-      });
+      } else {
+        void this.readSnapshotActivity(snapshot, targetFile).then((outcome) => {
+          if (outcome.state === "stale" || this.snapshot !== snapshot) return;
+          if (outcome.state === "loaded") this.syncChecksAttention(snapshot);
+          if (!workflowHost.isConnected) return;
+          if (outcome.state === "failed") {
+            workflowHost.setText("Workflow history unavailable.");
+          } else if (outcome.entries !== initialEntries) {
+            workflowHost.empty();
+            renderWorkflowInto(workflowHost, outcome.entries);
+          }
+        });
+      }
     }
 
     if (plasmid && snapshot.file) this.renderLibraryAnnotationReview(parent, snapshot);
@@ -9752,6 +9981,7 @@ export class MolecularWorkbenchView extends ItemView {
     if (!host) return;
     host.empty();
     host.hidden = true;
+    syncCutControlRow(host);
 
     const plasmid = snapshot?.plasmid ?? null;
     const range = this.activeRangeSelection();
@@ -9789,6 +10019,7 @@ export class MolecularWorkbenchView extends ItemView {
       },
     });
     readout.dataset.enzyme = site.enzyme.name;
+    syncCutControlRow(host);
     readout.dataset.overhangKind = geometry.overhangKind;
     if (site.enzyme.typeIIs) readout.dataset.typeIIs = "true";
 
@@ -10279,7 +10510,8 @@ export class MolecularWorkbenchView extends ItemView {
     }
   }
 
-  private showHeaderMenu(menu: Menu, opener: HTMLButtonElement, trigger = opener, onHide?: () => void): void {
+  /** Opens under its button. The actions at the header's right end share the button's right edge; a button beside the name shares its left. */
+  private showHeaderMenu(menu: Menu, opener: HTMLButtonElement, trigger = opener, onHide?: () => void, edge: "left" | "right" = "right"): void {
     this.headerMenu?.hide();
     this.headerMenu = menu;
     trigger.setAttribute("aria-expanded", "true");
@@ -10292,7 +10524,9 @@ export class MolecularWorkbenchView extends ItemView {
       if (trigger !== opener) opener.setAttribute("aria-expanded", "false");
     });
     const rect = opener.getBoundingClientRect();
-    menu.showAtPosition({ x: rect.right, y: rect.bottom + 4, left: true }, opener.ownerDocument);
+    menu.showAtPosition(edge === "left"
+      ? { x: rect.left, y: rect.bottom + 4 }
+      : { x: rect.right, y: rect.bottom + 4, left: true }, opener.ownerDocument);
   }
 
   /**
@@ -11732,11 +11966,12 @@ export class MolecularWorkbenchView extends ItemView {
     return live;
   }
 
-  private queueLinearViewportRestore(): void {
+  private queueLinearViewportRestore(measured: { bp: number; offsetPx: number } | null = null): void {
     const plasmid = this.snapshot?.plasmid ?? null;
     if (!plasmid || this.pendingLinearReveal) return;
     const filePath = this.currentFile?.path ?? null;
-    const position = this.linearViewportPositionToKeep(plasmid)
+    const position = measured
+      ?? this.linearViewportPositionToKeep(plasmid)
       ?? (filePath ? this.linearViewportPositionByFile.get(filePath) : null)
       ?? (this.linearViewportAnchorBp === null ? null : { bp: this.linearViewportAnchorBp, offsetPx: 0 });
     if (!position) return;
@@ -12539,8 +12774,8 @@ export class MolecularWorkbenchView extends ItemView {
     });
   }
 
-  private updateLinearRestrictionSelectionAffordances(range: WorkbenchSelectedRange | null): void {
-    const host = this.linearSequenceHostEl;
+  private updateLinearRestrictionSelectionAffordances(range: WorkbenchSelectedRange | null, scope?: HTMLElement): void {
+    const host = scope ?? this.linearSequenceHostEl;
     if (!host) return;
     host.querySelectorAll<HTMLElement>(".molbio-seq-restrict-label").forEach((label) => {
       const selected = range?.kind === "restriction-site" && linearRestrictionLabelMatchesRange(label, range);
@@ -12550,6 +12785,12 @@ export class MolecularWorkbenchView extends ItemView {
       label.setAttribute("aria-selected", String(selected));
       label.setAttribute("aria-pressed", String(selected));
     });
+    // A selected site folded into "+N more" is marked on its entry in the list, and the
+    // chip shows that it holds the selection.
+    const foldedSelected = markFoldedRestrictionSelection(
+      host,
+      (entry) => range?.kind === "restriction-site" && linearRestrictionLabelMatchesRange(entry, range),
+    );
     host
       .querySelectorAll<HTMLElement>(
         ".molbio-seq-restrict-cut-region, .molbio-seq-restrict-recognition-region",
@@ -12562,6 +12803,14 @@ export class MolecularWorkbenchView extends ItemView {
         if (selected) region.dataset.restrictSelected = "true";
         else region.removeAttribute("data-restrict-selected");
       });
+    // A selection that has just landed on a folded name rebuilds that one row's names,
+    // so the site gets its own lane now rather than at the next zoom. The rebuilt row
+    // is marked through the scoped call, which never rebuilds.
+    if (!scope) {
+      for (const entry of foldedSelected) {
+        if (entry.isConnected) this.linearPaneHandle?.rebuildRestrictionRowOf?.(entry);
+      }
+    }
   }
 
   private updateFeatureVisibilityAffordances(root: HTMLElement = this.contentEl): void {
@@ -12875,6 +13124,9 @@ export class MolecularWorkbenchView extends ItemView {
       return;
     }
     if (!open) this.captureRightRailScrollPositions();
+    // Closing the rail by hand under an open form makes its next opening the person's own.
+    // A narrow pane that closes it for a while does not.
+    if (!open && options.persist !== false && this.inlineFeatureEditorState) this.inlineFeatureEditorState.openedRail = null;
     const focused = this.contentEl.ownerDocument.activeElement as HTMLElement | null;
     this.railOpener = open && focused && this.contentEl.contains(focused) ? focused : null;
     this.rightRailOpen = open;
@@ -12924,8 +13176,9 @@ export class MolecularWorkbenchView extends ItemView {
   }
 
   /**
-   * Closes the rail where it covers the pane as a sheet, and returns focus to
-   * the control that opened it or, when that is gone, to a header control.
+   * Closes the rail where it covers the pane as a sheet or a cancelled form had
+   * opened it, and returns focus to the control that opened it or, when that is
+   * gone, to a header control.
    */
   private closeRailSheet(): void {
     const opener = this.railOpener;
@@ -13239,20 +13492,41 @@ export class MolecularWorkbenchView extends ItemView {
   }
 
   private syncSequenceMapToggleButton(button: HTMLButtonElement): void {
-    const shown = this.isCompanionMapShownNow();
-    const label = shown ? "Hide side map" : "Show side map";
+    // A pane with no room for the map beside the bases (even with the
+    // Inspector as its strip) keeps the switch in place, inert, and its name
+    // says what it needs.
+    const unavailable = this.isSideMapTooNarrow();
+    const shown = !unavailable && this.isCompanionMapShownNow();
+    const label = unavailable ? "Side map (needs wider pane)" : shown ? "Hide side map" : "Show side map";
     const iconName = "columns-2";
     button.toggleClass("is-active", shown);
     button.setAttribute("aria-expanded", String(shown));
+    if (unavailable) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
     button.setAttribute("aria-label", label);
     button.setAttribute("data-full-text", label);
-    button.dataset.workbenchIcon = iconName;
     setTooltip(button, label);
     const icon = button.querySelector<HTMLElement>(".molbio-molecular-workbench-button-icon");
-    if (icon) {
+    if (icon && (button.dataset.workbenchIcon !== iconName || !icon.firstChild)) {
       icon.empty();
       setIcon(icon, iconName);
     }
+    button.dataset.workbenchIcon = iconName;
+  }
+
+  /**
+   * True while the Workbench cannot show the map beside the bases: Sequence and
+   * Map fit either beside an open rail (>= 930px) or with the rail collapsed
+   * (>= 728px). A hidden leaf (0px) is never too narrow.
+   */
+  private isSideMapTooNarrow(): boolean {
+    const mainWidth = this.syncMapContainerWidthPx;
+    const rootWidth = this.workbenchRootWidthPx;
+    const minRootForCompanionMap = WORKBENCH_SIDE_BY_SIDE_MIN_PX + WORKBENCH_RIGHT_RAIL_COLLAPSED_WIDTH;
+    const wideEnough = rootWidth > 0
+      ? rootWidth >= minRootForCompanionMap || mainWidth >= WORKBENCH_SIDE_BY_SIDE_MIN_PX
+      : (mainWidth > 0 ? mainWidth >= WORKBENCH_SIDE_BY_SIDE_MIN_PX : true);
+    return !wideEnough;
   }
 
   private syncSyncMapToggleAvailability(): void {
@@ -13264,16 +13538,17 @@ export class MolecularWorkbenchView extends ItemView {
       && main?.isConnected
       && main.classList.contains("molbio-molecular-workbench-main--sequence-focus"),
     );
-    const mainWidth = this.syncMapContainerWidthPx;
-    const rootWidth = this.workbenchRootWidthPx;
-    // Show the companion Map pill whenever Sequence+Map can fit either beside an
-    // open rail (>= 930px) or with the rail collapsed (>= 728px), so opening the
-    // inspector on 728-929px panes never makes the Map button vanish.
-    const minRootForCompanionMap = WORKBENCH_SIDE_BY_SIDE_MIN_PX + WORKBENCH_RIGHT_RAIL_COLLAPSED_WIDTH;
-    const wideEnough = rootWidth > 0
-      ? rootWidth >= minRootForCompanionMap || mainWidth >= WORKBENCH_SIDE_BY_SIDE_MIN_PX
-      : (mainWidth > 0 ? mainWidth >= WORKBENCH_SIDE_BY_SIDE_MIN_PX : true);
-    strip.toggleClass("has-sync-map-toggle", sequenceFocusActive && wideEnough);
+    // Show the companion Map pill whenever Sequence+Map can fit, so opening the
+    // inspector on 728-929px panes never makes the Map button vanish. Where
+    // they cannot, the strip marks the switch unavailable instead; styles.css
+    // shows it dimmed when the tab row has room for it.
+    const tooNarrow = this.isSideMapTooNarrow();
+    strip.toggleClass("has-sync-map-toggle", sequenceFocusActive && !tooNarrow);
+    strip.toggleClass("is-sync-map-unavailable", sequenceFocusActive && tooNarrow);
+    const toggle = this.syncMapToggleBtnEl;
+    if (toggle && (toggle.getAttribute("aria-disabled") === "true") !== tooNarrow) {
+      this.syncSequenceMapToggleButton(toggle);
+    }
   }
 
   private syncSequenceMapCollapsedDom(): void {
@@ -13558,6 +13833,9 @@ export class MolecularWorkbenchView extends ItemView {
       this.cachedActivityByPath.delete(this.snapshot.file.path);
       this.statusActivity.delete(this.snapshot);
       this.activityReads.delete(this.snapshot);
+      this.checksAttention.delete(this.snapshot);
+      this.checksLogUnreadable.delete(this.snapshot);
+      this.activityGeneration++;
     }
     // Properties is not derived from the activity log, so it stays mounted: redrawing it on a rename or delete
     // anywhere in the vault would dismiss an open inline edit and collapse its expanded lists.
@@ -13828,6 +14106,8 @@ export class MolecularWorkbenchView extends ItemView {
       appearanceOpen: Boolean(draft.colorOverride || (draft.shape && draft.shape !== "auto")),
       editing,
       saving: false,
+      openedRail: editing || this.focusCanvasRestoreState ? null
+        : this.rightRailOpen ? this.inlineFeatureEditorState?.openedRail ?? null : this.workbenchRailLayout,
     };
     this.showPropertiesRail(liveSnapshot, { forceMount: true, scrollToTop: true });
   }
@@ -14087,6 +14367,7 @@ export class MolecularWorkbenchView extends ItemView {
         ? this.inlineFeatureEditorFormHandle?.startInput
         : this.inlineFeatureEditorFormHandle?.endInput;
     setInlineStatus(this.inlineFeatureEditorStatusEl, error.message, { error: true });
+    this.inlineFeatureEditorFormHandle?.markBadCoordinates();
     input?.setAttribute("aria-invalid", "true");
     if (this.inlineFeatureEditorStatusEl?.id) {
       input?.setAttribute("aria-describedby", this.inlineFeatureEditorStatusEl.id);
@@ -14122,10 +14403,32 @@ export class MolecularWorkbenchView extends ItemView {
     if (this.inlineFeatureEditorState?.saving) return;
     // A cancelled add returns to the sequence; an edit returns to its Properties rail.
     const toSequence = this.inlineFeatureEditorState?.mode === "add" && isSequenceMapWorkbenchTab(this.activeTab);
+    const closeRail = this.inlineFeatureEditorState?.openedRail === this.workbenchRailLayout;
     this.resetInlineFeatureEditor();
     const snapshot = this.snapshot;
     if (!snapshot) return;
+    if (closeRail) {
+      // A rail that only the form opened gives the bases their width back. Its
+      // Properties are drawn when it next opens. The wider bases may be drawn anew,
+      // so the focus stays with the control that opened the form or in the header.
+      this.contentEl
+        .querySelectorAll<HTMLElement>('.molbio-molecular-workbench-rail[data-molbio-workbench-rail="tabbed"]')
+        .forEach((rail) => {
+          this.rightRailShells.get(rail)?.panels.properties.empty();
+          this.mountedRailPanelTabs.get(rail)?.delete("properties");
+        });
+      this.closeRailSheet();
+      return;
+    }
     this.showPropertiesRail(snapshot, { forceMount: true });
+    if (this.workbenchRailLayout === "sheet") {
+      // The sheet still covers the bases. Its active Properties tab stays
+      // available even when there is no selection to clear.
+      this.tabPanelEls.get(this.activeTab)
+        ?.querySelector<HTMLButtonElement>('.molbio-molecular-workbench-rail-tab[aria-selected="true"]')
+        ?.focus({ preventScroll: true });
+      return;
+    }
     if (toSequence) { void this.restoreSequenceEditorFocus(); return; }
     window.requestAnimationFrame(() => {
       this.contentEl
@@ -15665,15 +15968,12 @@ export class MolecularWorkbenchView extends ItemView {
       ? loadedActivity[0] ?? null
       : this.statusLastActivity?.path === notePath ? this.statusLastActivity.entry : null;
     if (loadedActivity) this.statusLastActivity = { path: notePath, entry: lastActivity };
-    if (snapshot.file && !loadedActivity && !this.activityReads.has(snapshot)) {
+    if (snapshot.file && !loadedActivity && !this.activityReads.has(snapshot) && !this.checksLogUnreadable.has(snapshot)) {
       this.activityReads.add(snapshot);
-      const targetFile = snapshot.file;
-      void readActivityAsync(this.app, targetFile, { sourceText: snapshot.source }).then((entries) => {
-        this.statusActivity.set(snapshot, entries);
-        this.cachedActivityByPath.set(targetFile.path, { revision: snapshot.revision, entries });
-        if (this.snapshot === snapshot) this.updateStatusStrip(snapshot);
-      }).catch(() => {
-        this.activityReads.delete(snapshot);
+      void this.readSnapshotActivity(snapshot, snapshot.file).then((outcome) => {
+        if (outcome.state !== "loaded" || this.snapshot !== snapshot) return;
+        this.syncChecksAttention(snapshot);
+        this.updateStatusStrip(snapshot);
       });
     }
     const noSourceSelection = !selected && !selectedRange && (!metrics.selectedText || metrics.selectedText === "none");
@@ -16157,12 +16457,21 @@ export class MolecularWorkbenchView extends ItemView {
             if (topology !== plasmid.topology && button.isConnected) void this.confirmTopologyChange(snapshot, topology, button);
           }));
       }
-      this.showHeaderMenu(menu, button);
+      this.showHeaderMenu(menu, button, button, undefined, "left");
       const toggle = Array.from(this.contentEl.querySelectorAll(".molbio-molecular-workbench-map-projection-toggle"))
         .find(el => el.getClientRects().length > 0);
       if (toggle) {
         const rect = button.getBoundingClientRect();
-        keepMenuAboveBar(menu, this.statusStripEl, { x: rect.right, y: rect.bottom + 4 }, null, [toggle]);
+        // Where the start of the map's projection switch is below the button, the menu ends before the switch and
+        // stays directly under the header. Where that would leave the button, it opens below the switch.
+        const el = (menu as unknown as { dom?: HTMLElement }).dom;
+        const box = el?.getBoundingClientRect();
+        const keep = toggle.getBoundingClientRect();
+        const right = Math.min(rect.right, keep.left - 4);
+        if (el && box && box.left < keep.right && box.right > keep.left && box.bottom > keep.top && right > rect.left + rect.width / 2) {
+          el.style.left = `${Math.max(0, right - box.width - 2)}px`;
+        }
+        keepMenuAboveBar(menu, this.statusStripEl, { x: rect.left, y: rect.bottom + 4 }, null, [toggle]);
       }
     });
   }
@@ -16263,7 +16572,8 @@ export class MolecularWorkbenchView extends ItemView {
     if (chip.id === "linear-tracks" || chip.priority === "fault") el.setAttribute("aria-label", chip.title);
     else if (chip.id !== "selected" || chip.label) el.title = chip.id === "selected" ? `${chip.label} ${chip.value}` : chip.title;
     if (chip.label) el.createSpan({ cls: "molbio-molecular-workbench-status-chip-label", text: chip.label });
-    el.createSpan({ cls: "molbio-molecular-workbench-status-chip-value", text: chip.value });
+    const value = el.createSpan({ cls: "molbio-molecular-workbench-status-chip-value" });
+    setWorkbenchStatusChipValue(value, chip);
     return el;
   }
 

@@ -400,7 +400,7 @@ export class CodonClusterModal extends MolBioModal {
     contentEl.addClass("molbio-codon-cluster-modal");
 
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint molbio-modal-workflow-cue",
+      cls: "molbio-modal-hint molbio-modal-workflow-cue molbio-sr-only",
       text: "Group a set of CDSs by their codon usage patterns — useful for finding host-adapted homologs.",
     });
 

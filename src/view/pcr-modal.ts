@@ -1609,13 +1609,8 @@ export class PcrModal extends MolBioModal {
       if (!file) { this.savedPrimers = {}; return; }
       const { primers } = parsePrimerLibrary(await this.app.vault.read(file));
       if (generation !== this.libraryPickerGeneration || template !== this.currentTemplate) return;
-      const row = container.createDiv({ cls: "molbio-pcr-prefill-row" });
+      const row = container.createDiv({ cls: "molbio-pcr-prefill-row molbio-pcr-prefill-row--saved" });
       this.libraryPrefillEl = row;
-      const allLabel = row.createEl("label");
-      const all = allLabel.createEl("input", { type: "checkbox" });
-      all.checked = this.showAllPrimers;
-      allLabel.append("Show all library primers");
-      all.addEventListener("change", () => { this.showAllPrimers = all.checked; void this.renderSavedPrimerPickers(); });
       for (const direction of ["forward", "reverse"] as const) {
         const previous = previousPrimers?.[direction];
         const isPrevious = (primer: LibraryPrimer) => primer.name === previous?.name && primer.sequence === previous.sequence;
@@ -1653,6 +1648,12 @@ export class PcrModal extends MolBioModal {
           input.dispatchEvent(new Event("input", { bubbles: true }));
         });
       }
+      // Last in the row, so the keyboard reaches it in the order it is drawn.
+      const allLabel = row.createEl("label");
+      const all = allLabel.createEl("input", { type: "checkbox" });
+      all.checked = this.showAllPrimers;
+      allLabel.append("Show all library primers");
+      all.addEventListener("change", () => { this.showAllPrimers = all.checked; void this.renderSavedPrimerPickers(); });
     } catch {
       if (generation === this.libraryPickerGeneration) this.savedPrimers = {};
       /* Manual entry remains available. */

@@ -136,6 +136,7 @@ export class MsaTreeCompareModal extends MolBioModal {
   private readonly fileReads = new Map<HTMLSelectElement, { chosen: number; applied: number; pending: Set<number> }>();
   private leftSelect: HTMLSelectElement | null = null;
   private rightSelect: HTMLSelectElement | null = null;
+  private preloadedNotice: HTMLElement | null = null;
   private modeSelect: HTMLSelectElement | null = null;
   private saveBtn: HTMLButtonElement | null = null;
   private openReportBtn: HTMLButtonElement | null = null;
@@ -171,10 +172,8 @@ export class MsaTreeCompareModal extends MolBioModal {
     this.reports = this.preloadedTreeA
       ? [this.preloadedTreeA, ...savedReports.filter((r) => r.path !== this.preloadedTreeA!.path || r.newick !== this.preloadedTreeA!.newick)]
       : savedReports;
-    if (this.preloadedTreeA) {
-      const banner = this.contentEl.createDiv({ cls: "molbio-export-warning molbio-export-warning--info" });
-      banner.setText(`Left tree loaded from MSA: ${this.preloadedTreeA.title}. Choose the right tree.`);
-    }
+    // Its sentence is written by renderComparison, which knows whether a right tree is chosen.
+    if (this.preloadedTreeA) this.preloadedNotice = this.contentEl.createDiv({ cls: "molbio-export-warning molbio-export-warning--info" });
 
     const picker = this.contentEl.createDiv({ cls: "molbio-msa-tree-compare-picker" });
     // When preloaded, the synthetic tree sits at index 0 — keep it as
@@ -345,6 +344,7 @@ export class MsaTreeCompareModal extends MolBioModal {
     this.lastSavedReportPath = null;
     const left = this.leftSelect.value ? this.reports[Number(this.leftSelect.value)] : undefined;
     const right = this.rightSelect.value ? this.reports[Number(this.rightSelect.value)] : undefined;
+    this.preloadedNotice?.setText(`Left tree loaded from MSA: ${this.preloadedTreeA?.title}.${right ? "" : " Choose the right tree."}`);
     const same = this.syncCompareState();
     if (!left && !right) {
       const empty = this.resultEl.createDiv({ cls: "molbio-modal-empty-state molbio-msa-tree-empty" });
@@ -421,7 +421,7 @@ export class MsaTreeCompareModal extends MolBioModal {
     for (const warning of comparison.warnings) {
       this.resultEl.createDiv({ cls: "molbio-export-warning molbio-export-warning--warning", text: warning });
     }
-    this.renderList("Common Leaves", comparison.commonLeaves);
+    this.renderList("Common leaves", comparison.commonLeaves);
     this.renderList(labels.leftOnly, comparison.leftUniqueSplits.map(readableSplit));
     this.renderList(labels.rightOnly, comparison.rightUniqueSplits.map(readableSplit));
 

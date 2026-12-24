@@ -5,6 +5,6 @@ type: software
 authors:
   - family-names: Vogan
     given-names: Jacob
-version: 0.1.7
+version: 0.1.8
 license: MIT
 repository-code: "https://github.com/jvogan/obsidian-molbio"

@@ -360,6 +360,8 @@ export class PrimerDesignModal extends MolBioModal {
     }
     if (this.modalEl?.style) this.modalEl.style.minWidth = dock ? "0" : "";
     if (dock) this.setVizCanvasSize({ maxW: dock.width, maxH: 820 });
+    // In a short window the form gets nearly the whole height; the stylesheet still keeps the dialog on screen.
+    if (window.innerHeight < 700) this.setVizCanvasSize({ maxW: dock?.width ?? 860, maxH: 820, vhFrac: 1 });
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("molbio-primer-modal");
@@ -842,8 +844,8 @@ export class PrimerDesignModal extends MolBioModal {
     preset.value = this.polymerase;
     preset.addEventListener("change", () => { this.polymerase = polymerasePreset(preset.value); this.scheduleDraftSave(); });
 
-    const advanced = form.createEl("details");
-    advanced.createEl("summary", { text: "Advanced constraints" });
+    const advanced = form.createEl("details", { cls: "molbio-primer-advanced" });
+    advanced.createEl("summary", { text: "Advanced constraints", cls: "molbio-primer-section-header" });
     const limit = (label: string, key: keyof PrimerDesignConstraints, max: number, scale = 1) => {
       const row = advanced.createEl("label", { text: label + " " });
       const field = row.createEl("input", { type: "number", cls: "molbio-primer-input-sm", attr: { min: "0", max: String(max), step: key === "maxTmDifference" ? "0.1" : "1" } });
@@ -1821,8 +1823,10 @@ export class PrimerDesignModal extends MolBioModal {
       },
     });
     actions.insertBefore(pcrBtn, libraryDetails);
-    row.createDiv({ cls: "molbio-modal-hint", text: pcrCyclingEstimate(this.polymerase, pair.forward.quality.tm, pair.reverse.quality.tm,
+    const cycling = row.createDiv({ cls: "molbio-modal-hint", text: pcrCyclingEstimate(this.polymerase, pair.forward.quality.tm, pair.reverse.quality.tm,
       pair.forward.seq.length, pair.reverse.seq.length, pair.productSize + forwardTail.length + reverseTail.length) });
+    // The cycling estimate is a fact about the pair: it reads with the other facts, before the actions.
+    row.insertBefore(cycling, actions);
     pcrBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       this.openPcrWithPair(pair);

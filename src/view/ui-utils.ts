@@ -3,6 +3,7 @@
  */
 import { graphemes } from "../util/graphemes";
 import { setIcon, setTooltip } from "obsidian";
+import { syncDisabledReasonLine } from "./disabled-reason-line";
 export { clearObsidianTooltips } from "./tooltip-utils";
 
 interface OverflowLabel {
@@ -55,12 +56,14 @@ function overflowScheduler(doc: Document): OverflowScheduler {
       label.width = widths[index];
       const width = label.width;
       if (!width) return;
-      const className = el.className;
-      let font = fonts.get(className);
+      // One font read per tag and class: elements with no class (a bold title and a
+      // monospace value) must not share the font of whichever came first.
+      const fontKey = `${el.tagName}:${el.className}`;
+      let font = fonts.get(fontKey);
       if (font === undefined) {
         const style = view?.getComputedStyle(el);
         font = style?.font || `${style?.fontStyle ?? "normal"} ${style?.fontWeight ?? "normal"} ${style?.fontSize ?? "10px"} ${style?.fontFamily ?? "sans-serif"}`;
-        fonts.set(className, font);
+        fonts.set(fontKey, font);
       }
       let cache = measured.get(font);
       if (!cache) {
@@ -696,6 +699,7 @@ export function setButtonDisabledReason(
     btn.removeAttribute("data-disabled-reason");
     btn.removeAttribute("aria-describedby");
   }
+  syncDisabledReasonLine(btn);
 }
 
 export function setInlineStatus(

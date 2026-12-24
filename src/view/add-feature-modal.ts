@@ -462,6 +462,7 @@ export class FeatureModal extends MolBioModal {
       colorOverride: this.colorOverride,
     };
     const form = renderFeatureWorkbenchForm(contentEl, state, {
+      quietDescriptions: true,
       plasmidLength: this.plasmidLength,
       hint: hintText,
       titleIdPrefix: "molbio-feature",
@@ -616,6 +617,7 @@ export class FeatureModal extends MolBioModal {
 
   private showValidationError(message: string, input?: HTMLInputElement): void {
     setInlineStatus(this.statusEl, message, { error: true });
+    this.formHandle?.markBadCoordinates();
     input?.setAttribute("aria-invalid", "true");
     input?.setAttribute("aria-describedby", this.statusId);
     input?.focus();

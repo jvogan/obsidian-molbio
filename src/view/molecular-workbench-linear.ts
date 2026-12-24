@@ -1,4 +1,4 @@
-import { focusWorkbenchSequenceInput } from "./workbench-sequence-controls";
+import { focusWorkbenchSequenceInput, syncCutControlRow } from "./workbench-sequence-controls";
 import type { App, TFile } from "obsidian";
 import { getMolBioPlugin } from "../plugin-id";
 import { computeLinearLayout, type LinearLayout, type LinearLayoutOptions } from "../plasmid/linear-layout";
@@ -6,6 +6,7 @@ import { isWholeRecordSourceFeature } from "../plasmid/display-features";
 import { precomputeLinearLayoutOptions } from "../plasmid/layout-precompute";
 import { installLinearControlsStackBoundary } from "./workbench-linear-controls-boundary";
 import {
+  monospaceCellEm,
   renderLinearSequence,
   shouldUseCanvasRendererForLength,
   type ChipPartialRefreshCallbacks,
@@ -38,6 +39,7 @@ import { formatNoteReference } from "../note-references";
 import { plasmidAliasFrontmatter } from "./plasmid-note-aliases";
 import { logActivity } from "./activity-log";
 import { openCreatedPlasmidNote } from "./molbio-note-navigation";
+import { keepReadingRowInView } from "./sequence-reading-row";
 import { CreatePrimerFromSelectionModal } from "./create-primer-modal";
 import {
   attachFrameSelector,
@@ -51,6 +53,8 @@ import {
 
 const DEFAULT_WORKBENCH_WRAP = 60;
 const LOCAL_LINEAR_RERENDER_DEBOUNCE_MS = 80;
+/** Quiet time after the last zoom step before feature and enzyme names are fitted to the new size. */
+const NAME_METRICS_SETTLE_MS = 160;
 
 // wrapTail carries the post-origin [1..end] half of an origin-spanning
 // selection so it persists across rerenders (chip toggle / CRUD) — without it an
@@ -92,6 +96,8 @@ export interface WorkbenchLinearPaneHandle {
   updateZoom: (zoom: number) => void;
   refreshCanvasRows: () => void;
   updateWrap: (wrap: number) => void;
+  /** Rebuild the enzyme track of the row that holds `el` (see the renderer's callback). */
+  rebuildRestrictionRowOf?: (el: Element) => boolean;
   /**
    * Redraw the rows' enzyme set. `beforeNextPaint` computes the layout on the
    * main thread, so rows a closing dialog uncovers never show the old cuts.
@@ -140,6 +146,12 @@ export interface MountMolecularWorkbenchLinearPaneOptions {
   extraViewControls?: (host: HTMLElement) => void;
   onSequenceHostReady?: (host: HTMLElement | null) => void;
   onLayoutRendered?: (layout: LinearLayout) => void;
+  /** A row's enzyme names and cut marks were built or rebuilt; the host marks its selected site on them again. */
+  onRestrictionRowBuilt?: (rowEl: HTMLElement) => void;
+  /** The id of the selected cut site, if any (see the renderer's option). */
+  selectedRestrictionSiteId?: () => string | null | undefined;
+  /** The selected cut site's enzyme and its digest, if any (see the renderer's option). */
+  selectedSiteDigest?: () => { enzyme: string; open: () => void } | null;
   onTrackStateChange?: (state: WorkbenchLinearTrackState) => void;
   initialPins?: StoredFileTranslationPins | null;
   /** A pin was added, removed or cleared on a sequence of `shape`; `shown` is what the pane now draws. */
@@ -268,6 +280,8 @@ export async function mountMolecularWorkbenchLinearPane(
     opts.onPinsChange?.({ add, remove, clear: change.clear }, toStoredFilePins(plasmid, pins), plasmid);
   };
   let renderToken = 0;
+  /** True from the start of the newest rows rebuild until it has finished. */
+  let renderInFlight = false;
   let currentRenderer: "canvas" | "dom" = "dom";
   let currentWorkerLayout = false;
   let liveZoom = opts.zoom;
@@ -381,8 +395,39 @@ export async function mountMolecularWorkbenchLinearPane(
     sequenceFontSize = next;
     applyZoomVariable();
     refreshCanvasRows();
+    scheduleNameMetricsRefresh();
   };
   document.addEventListener("molbio-sequence-font-size-change", onFontSizeChange);
+  // Feature names are fitted, and enzyme names packed, for one base-cell width. A zoom,
+  // a font size change or a font that finishes loading changes it; the built rows are
+  // fitted again once the change settles, never on each zoom step.
+  let nameMetricsRefreshTimer = 0;
+  // The refit fell due while the rows were about to be rebuilt; it runs again after the rebuild.
+  let nameMetricsRefreshAfterRender = false;
+  function scheduleNameMetricsRefresh(): void {
+    if (destroyed) return;
+    window.clearTimeout(nameMetricsRefreshTimer);
+    nameMetricsRefreshTimer = window.setTimeout(() => {
+      nameMetricsRefreshTimer = 0;
+      if (destroyed) return;
+      // A queued or running rebuild fits names and packs enzyme names for the new cell
+      // width itself. Refitting the rows it is about to replace would repack their enzyme
+      // tracks for nothing (a zoom-out often changes the row width a frame later).
+      if (localRerenderTimer !== 0 || renderInFlight) {
+        nameMetricsRefreshAfterRender = true;
+        return;
+      }
+      chipCallbacks?.refreshFeatureNameMetrics(currentFeatureNameCellPx());
+    }, NAME_METRICS_SETTLE_MS);
+  }
+  const documentFonts = (seqContainer.ownerDocument as Document & { fonts?: FontFaceSet }).fonts;
+  const onFontsLoaded = (): void => scheduleNameMetricsRefresh();
+  documentFonts?.addEventListener?.("loadingdone", onFontsLoaded);
+  // A theme or snippet can switch the interface font to another installed face with
+  // no zoom, no font size change and no font load: fit the names again then too.
+  const cssChangeRef = typeof app.workspace?.on === "function"
+    ? app.workspace.on("css-change", scheduleNameMetricsRefresh)
+    : undefined;
   opts.onSequenceHostReady?.(seqContainer);
   applyZoomVariable();
 
@@ -416,6 +461,9 @@ export async function mountMolecularWorkbenchLinearPane(
   function cleanup(): void {
     destroyed = true;
     document.removeEventListener("molbio-sequence-font-size-change", onFontSizeChange);
+    documentFonts?.removeEventListener?.("loadingdone", onFontsLoaded);
+    if (cssChangeRef && typeof app.workspace?.offref === "function") app.workspace.offref(cssChangeRef);
+    window.clearTimeout(nameMetricsRefreshTimer);
     controlsStack.removeEventListener("focusin", onControlsFocusIn);
     controlsToggleObserver?.disconnect();
     controlsToggleObserver = null;
@@ -443,6 +491,11 @@ export async function mountMolecularWorkbenchLinearPane(
     opts.onSequenceHostReady?.(null);
   }
 
+  /** Width of one base cell at the current zoom, in the monospace face the rows use. */
+  function currentFeatureNameCellPx(): number {
+    return sequenceFontSize * liveZoom * monospaceCellEm();
+  }
+
   function applyZoomVariable(): void {
     const fontSize = `${(sequenceFontSize * liveZoom).toFixed(1)}px`;
     sequenceHost.style.setProperty("--molbio-seq-font-size", fontSize);
@@ -466,6 +519,7 @@ export async function mountMolecularWorkbenchLinearPane(
     seqContainer.dispatchEvent(new CustomEvent("molbio:sequence-zoom", {
       detail: { ratio: zoom / previousZoom },
     }));
+    scheduleNameMetricsRefresh();
     if (zoomRepaintRaf !== 0) window.cancelAnimationFrame(zoomRepaintRaf);
     zoomRepaintRaf = window.requestAnimationFrame(() => {
       zoomRepaintRaf = 0;
@@ -730,9 +784,13 @@ export async function mountMolecularWorkbenchLinearPane(
   }
 
   function updateTrackVisibility(track: string, active: boolean): void {
-    if (active) activeTracks.add(track);
-    else activeTracks.delete(track);
-    applyActiveTracksAttr();
+    const apply = (): void => {
+      if (active) activeTracks.add(track);
+      else activeTracks.delete(track);
+      applyActiveTracksAttr();
+    };
+    if (track === "minimap") keepReadingRowInView(seqContainer, apply);
+    else apply();
     if (track === "translation") syncTranslationTrackPicker();
     emitTrackState();
   }
@@ -777,6 +835,7 @@ export async function mountMolecularWorkbenchLinearPane(
 
   async function rerender(): Promise<void> {
     const myToken = ++renderToken;
+    renderInFlight = true;
     const restrictionToken = restrictionRefreshToken;
     seqContainer.setAttribute("aria-busy", "true");
     opts.onWrapChange?.(liveOpts.wrap ?? DEFAULT_WORKBENCH_WRAP);
@@ -808,12 +867,18 @@ export async function mountMolecularWorkbenchLinearPane(
       cleanupRender = renderLinearSequence(seqContainer, layout, {
         app,
         recordPath: opts.file?.path ?? null,
+        onRestrictionRowBuilt: opts.onRestrictionRowBuilt,
+        selectedRestrictionSiteId: opts.selectedRestrictionSiteId,
+        selectedSiteDigest: opts.selectedSiteDigest,
         actionBarHost,
         featureLayout: liveRenderOpts.featureLayout,
         // Annotation tracks (translation/ORF) sit above the bases.
         annotationsAbove: true,
         surface: "workbench",
         density: "workbench",
+        // Names are fitted to their bars by width; a base cell is this wide at the current zoom,
+        // in the monospace face the rows actually use.
+        featureNameCellPx: currentFeatureNameCellPx(),
         ariaLabel: `${currentPlasmid.name} linear sequence workbench`,
         miniMapScrollContainer: seqContainer,
         prevRowHeightCache: persistedRowHeightCache,
@@ -939,6 +1004,13 @@ export async function mountMolecularWorkbenchLinearPane(
     } finally {
       if (!destroyed && myToken === renderToken && seqContainer.isConnected) {
         seqContainer.removeAttribute("aria-busy");
+      }
+      if (myToken === renderToken) {
+        renderInFlight = false;
+        if (nameMetricsRefreshAfterRender) {
+          nameMetricsRefreshAfterRender = false;
+          scheduleNameMetricsRefresh();
+        }
       }
     }
   }
@@ -1070,7 +1142,7 @@ export async function mountMolecularWorkbenchLinearPane(
   }
 
   const initialRangeSeq = pendingInitialLayout.rows.map((row) => row.bases).join("");
-  searchBarHandle = attachSearchBar(controlsStack, seqContainer, initialRangeSeq, undefined, { getLayout: () => currentLayout ?? pendingInitialLayout, circular: pendingInitialLayout.plasmid.topology === "circular" && initialRangeSeq.length === pendingInitialLayout.plasmid.length });
+  searchBarHandle = attachSearchBar(controlsStack, seqContainer, initialRangeSeq, undefined, { onStatusChange: () => syncCutControlRow(controlsStack), getLayout: () => currentLayout ?? pendingInitialLayout, circular: pendingInitialLayout.plasmid.topology === "circular" && initialRangeSeq.length === pendingInitialLayout.plasmid.length });
   jumpDatalistUpdater = attachJumpInput(controlsStack, seqContainer, liveOpts, currentPlasmid);
 
   const frameChipsRef: FrameChipsRef = { setTranslationChipActive: null };
@@ -1104,7 +1176,8 @@ export async function mountMolecularWorkbenchLinearPane(
   });
 
   void rerender();
-  return { cleanup, hasAnnotationSlot: () => annotationEmptyCallout !== null, updateZoom, refreshCanvasRows, updateWrap, updateRestrictionEnzymes, updateRestrictionSites, updatePrimerSites, updatePlasmid, setPins };
+  const rebuildRestrictionRowOf = (el: Element): boolean => chipCallbacks?.rebuildRestrictionRowOf?.(el) ?? false;
+  return { cleanup, hasAnnotationSlot: () => annotationEmptyCallout !== null, updateZoom, refreshCanvasRows, updateWrap, updateRestrictionEnzymes, updateRestrictionSites, updatePrimerSites, updatePlasmid, setPins, rebuildRestrictionRowOf };
 }
 
 function resolveWorkbenchRuntime(app: App): MolBioWorkbenchRuntime | undefined {

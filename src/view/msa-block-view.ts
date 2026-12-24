@@ -299,13 +299,18 @@ export function renderAlignmentGrid(
   opts?: { comparedWith?: "reference" | "consensus"; exportRows?: { name: string; sequence: string }[] },
 ): () => void {
   const alignLen = result.consensus.length;
-  const chunkSize = resolveBlockChunkSize(app);
+  const settingColumns = resolveBlockChunkSize(app);
+  let chunkSize = settingColumns;
+  let chunkFitted = false;
   const renderedRowCount = result.aligned.length + 2; // consensus + conservation context
   const consensusMode = opts?.comparedWith === "consensus";
   const comparatorSeq = consensusMode ? result.consensus : (result.aligned[0]?.sequence ?? result.consensus);
   let colorMode: MsaColorMode = "mismatches";
   let showMatchDots = false;
   let requestedStart = 0;
+  const currentPage = () => computeMsaColumnPage(
+    renderedRowCount, alignLen, requestedStart, MSA_SAVED_REPORT_DOM_CELL_BUDGET, chunkSize,
+  );
 
   const viewBar = root.createDiv({ cls: "molbio-msa-view-options" });
   const colorLabel = viewBar.createEl("label", { cls: "molbio-msa-color-mode-label" });
@@ -358,7 +363,7 @@ export function renderAlignmentGrid(
       paintMsaFindHit(gridEl, null);
       return;
     }
-    const page = computeMsaColumnPage(renderedRowCount, alignLen, requestedStart, MSA_SAVED_REPORT_DOM_CELL_BUDGET, chunkSize);
+    const page = currentPage();
     if (hit.start < page.start || hit.start >= page.end) {
       pendingFindNavigation = true;
       requestedStart = hit.start;
@@ -372,26 +377,100 @@ export function renderAlignmentGrid(
   const printCleanup = renderAlignmentPrint(gridEl, () =>
     formatClustalAln(msaExportRows(opts?.exportRows ?? result.aligned), result.conservation, result.alphabet));
   let renderGeneration = 0;
+  let disposed = false;
   let wasMounted = root.isConnected;
+  let progressiveNote: HTMLElement | null = null;
+  // The partial-result note goes right after the grid's print copy, before
+  // anything the caller adds below the grid (a saved block adds its tree).
+  const noteAnchor = gridEl.nextElementSibling ?? gridEl;
+  let fitObserver: ResizeObserver | null = null;
+
+  // Fit whole tens of columns on first layout. Only probe again when the
+  // setting may fit, since the name column can widen with the note.
+  let settingWidth = 0; // the grid width the setting needs, while blocks are narrower
+  const fitChunkToWidth = (): boolean => {
+    if (disposed || !gridEl.isConnected || (chunkFitted && !settingWidth)) return false;
+    const available = gridEl.clientWidth;
+    if (!(available > 0) || available < settingWidth) return false;
+    const restoring = chunkFitted;
+    chunkFitted = true;
+    const probe = root.ownerDocument.createElement("div");
+    probe.className = "molbio-msa-block";
+    const probeRow = probe.createDiv({ cls: "molbio-msa-seq-row" });
+    probeRow.createSpan({ cls: "molbio-msa-seq-label", text: result.aligned[0]?.name ?? "" });
+    const probeChars = probeRow.createSpan({ cls: "molbio-msa-seq-chars" });
+    for (let i = 0; i < 10; i++) probeChars.createSpan({ cls: "molbio-msa-char", text: "M" });
+    gridEl.appendChild(probe);
+    const rowLeft = probeRow.getBoundingClientRect().left;
+    const charsBox = probeChars.getBoundingClientRect();
+    probe.remove();
+    const cell = charsBox.width / 10;
+    if (!(cell > 0)) return false;
+    const fixedWidth = charsBox.left - rowLeft + 4;
+    const needed = fixedWidth + Math.ceil(settingColumns / 10) * 10 * cell;
+    settingWidth = available < needed ? needed : 0;
+    if (restoring && settingWidth) return false;
+    const fitted = settingWidth
+      ? Math.max(10, Math.floor((available - fixedWidth) / cell / 10) * 10)
+      : settingColumns;
+    if (fitted === chunkSize) return false;
+
+    // Anchor a visible Find match across page boundary changes. If the user
+    // paged away, their requested page takes precedence over the old match.
+    const hit = find.current();
+    if (hit) {
+      const page = currentPage();
+      if (hit.start >= page.start && hit.start < page.end) requestedStart = hit.start;
+    }
+    chunkSize = fitted;
+    return true;
+  };
+
+  // A block first drawn with no width (a background tab, or before it is attached)
+  // fits itself the first time its grid gets a width. A narrowed block then waits
+  // for the width its setting needs. Either way it stops watching once at the setting.
+  const watchWidth = (): void => {
+    if (disposed || fitObserver || (chunkFitted && !settingWidth)) return;
+    const Observer = gridEl.ownerDocument.defaultView?.ResizeObserver;
+    if (!Observer) return;
+    fitObserver = new Observer(() => {
+      const redraw = fitChunkToWidth();
+      if (chunkFitted && !settingWidth) {
+        fitObserver?.disconnect();
+        fitObserver = null;
+      }
+      if (redraw) renderPage();
+    });
+    fitObserver.observe(gridEl);
+  };
+
+  // Count the page for the current block width and show it: pager, status and,
+  // while only part of the alignment is shown, the note that says so.
+  const showPage = (): { page: ReturnType<typeof computeMsaColumnPage>; label: string } => {
+    const page = currentPage();
+    requestedStart = page.start;
+    controls.hidden = page.pageCount <= 1;
+    if (page.pageCount > 1 && !progressiveNote) {
+      progressiveNote = root.createDiv({
+        cls: "molbio-msa-progressive-note",
+        text: "Showing part of the alignment. Copy, export and print include all columns.",
+      });
+      noteAnchor.after(progressiveNote);
+    }
+    if (progressiveNote) progressiveNote.hidden = page.pageCount <= 1;
+    previous.disabled = page.pageIndex === 0;
+    next.disabled = page.pageIndex >= page.pageCount - 1;
+    const label = alignLen === 0
+      ? "No alignment columns"
+      : `Columns ${(page.start + 1).toLocaleString()}-${page.end.toLocaleString()} of ${alignLen.toLocaleString()} · page ${page.pageIndex + 1}/${page.pageCount}`;
+    progress.textContent = label;
+    return { page, label };
+  };
 
   const renderPage = (): void => {
     const generation = ++renderGeneration;
     gridEl.dataset.msaColorMode = colorMode;
-    const page = computeMsaColumnPage(
-      renderedRowCount,
-      alignLen,
-      requestedStart,
-      MSA_SAVED_REPORT_DOM_CELL_BUDGET,
-      chunkSize,
-    );
-    requestedStart = page.start;
-    controls.hidden = page.pageCount <= 1;
-    previous.disabled = page.pageIndex === 0;
-    next.disabled = page.pageIndex >= page.pageCount - 1;
-    const pageLabel = alignLen === 0
-      ? "No alignment columns"
-      : `Columns ${(page.start + 1).toLocaleString()}-${page.end.toLocaleString()} of ${alignLen.toLocaleString()} · page ${page.pageIndex + 1}/${page.pageCount}`;
-    progress.textContent = pageLabel;
+    let { page, label: pageLabel } = showPage();
 
     // Keep the previous complete page selectable while the next page builds.
     // A generation token drops unfinished work after rapid Previous/Next clicks.
@@ -401,10 +480,20 @@ export function renderAlignmentGrid(
     let rowIndex = 0;
     let blockEl: HTMLElement | null = null;
     let loadingShown = false;
+    let firstFrame = true;
     const renderFrame = (): void => {
       if (generation !== renderGeneration) return;
       if (root.isConnected) wasMounted = true;
       else if (wasMounted) return;
+      if (firstFrame) {
+        firstFrame = false;
+        // Narrower blocks change the page; recount it and build it in this same frame.
+        if (!chunkFitted && fitChunkToWidth()) {
+          ({ page, label: pageLabel } = showPage());
+          chunk = page.start;
+        }
+        watchWidth();
+      }
       let cells = 0;
       while (chunk < page.end && cells < 1200) {
         const chunkEnd = Math.min(chunk + chunkSize, page.end);
@@ -504,24 +593,12 @@ export function renderAlignmentGrid(
   });
 
   previous.addEventListener("click", () => {
-    const current = computeMsaColumnPage(
-      renderedRowCount,
-      alignLen,
-      requestedStart,
-      MSA_SAVED_REPORT_DOM_CELL_BUDGET,
-      chunkSize,
-    );
+    const current = currentPage();
     requestedStart = Math.max(0, current.start - current.columnsPerPage);
     renderPage();
   });
   next.addEventListener("click", () => {
-    const current = computeMsaColumnPage(
-      renderedRowCount,
-      alignLen,
-      requestedStart,
-      MSA_SAVED_REPORT_DOM_CELL_BUDGET,
-      chunkSize,
-    );
+    const current = currentPage();
     requestedStart = Math.min(
       Math.max(0, alignLen - 1),
       current.start + current.columnsPerPage,
@@ -529,19 +606,15 @@ export function renderAlignmentGrid(
     renderPage();
   });
   renderPage();
-  if (computeMsaColumnPage(
-    renderedRowCount,
-    alignLen,
-    0,
-    MSA_SAVED_REPORT_DOM_CELL_BUDGET,
-    chunkSize,
-  ).pageCount > 1) {
-    root.createDiv({
-      cls: "molbio-msa-progressive-note",
-      text: "Showing part of the alignment. Copy, export and print include all columns.",
-    });
-  }
-  return () => { unbindFind(); printCleanup(); };
+  return () => {
+    // A frame still waiting to draw must find the block gone and start no watcher.
+    disposed = true;
+    renderGeneration++;
+    unbindFind();
+    printCleanup();
+    fitObserver?.disconnect();
+    fitObserver = null;
+  };
 }
 
 function conservationClass(score: number, ch: string): string {

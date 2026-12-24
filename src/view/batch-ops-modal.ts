@@ -263,7 +263,7 @@ export class BatchOpsModal extends MolBioModal {
 
   private buildCompareMapsTab(parent: HTMLElement): void {
     parent.createEl("p", {
-      cls: "molbio-batch-hint",
+      cls: "molbio-batch-hint molbio-sr-only",
       text: "Select two or more plasmids to compare their restriction maps.",
     });
 
@@ -455,7 +455,7 @@ export class BatchOpsModal extends MolBioModal {
 
   private buildBatchDigestTab(parent: HTMLElement): void {
     parent.createEl("p", {
-      cls: "molbio-batch-hint",
+      cls: "molbio-batch-hint molbio-sr-only",
       text: "Run the same digest on multiple plasmids. Select plasmids and enzymes, then click Digest.",
     });
 
@@ -621,7 +621,7 @@ export class BatchOpsModal extends MolBioModal {
 
   private buildFindBySiteTab(parent: HTMLElement): void {
     parent.createEl("p", {
-      cls: "molbio-batch-hint",
+      cls: "molbio-batch-hint molbio-sr-only",
       text: "Type an enzyme name to find all plasmids in the vault that contain a recognition site for it.",
     });
 

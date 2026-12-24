@@ -23,7 +23,7 @@ These rules govern how you work with a MolBio vault:
 
 ## Agent and tool interfaces
 
-- [mcp-server/README.md](mcp-server/README.md): MCP setup and reference for all 128 tools
+- [mcp-server/README.md](mcp-server/README.md): MCP setup and reference for all 133 tools
 - [docs/non-claude-mcp-guide.md](docs/non-claude-mcp-guide.md): setup for other MCP clients
 - [docs/custom-modules.md](docs/custom-modules.md): the local module schema, its safety rules, and adapter examples
 - [docs/extension-api.md](docs/extension-api.md): events and operations for other Obsidian plugins

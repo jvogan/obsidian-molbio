@@ -1,5 +1,6 @@
 import { readCloningNoteMetadata } from "../cloning-note-metadata";
 import type { Plasmid } from "../plasmid/types";
+import { colorVarForFeature } from "../plasmid/colors";
 import { parseSourceFrontmatter } from "../util/source-frontmatter";
 import type { SchemeItem, SchemeLink, SchemePresentation } from "./scheme-visual";
 
@@ -195,19 +196,25 @@ export function cloningRecordView(source: string, plasmid: Plasmid): SchemePrese
       links,
     };
   }
-  const items: SchemeItem[] = [...plasmid.features].sort((a, b) => a.start - b.start).map(feature => {
-    const rawLength = feature.end - feature.start + 1 + (feature.end < feature.start ? plasmid.length : 0);
-    return {
-      ...(feature.id ? { id: feature.id } : {}),
-      name: feature.name,
-      kind: feature.type,
-      strand: feature.strand,
-      start: feature.start,
-      end: feature.end,
-      range: feature.start.toLocaleString() + "–" + feature.end.toLocaleString(),
-      length: rawLength > 0 ? rawLength : undefined,
-    };
-  });
+  // Each feature keeps its position in the record while the list is sorted by start, so its
+  // automatic colour follows the record's order without searching the list again per feature.
+  const items: SchemeItem[] = plasmid.features
+    .map((feature, index) => ({ feature, index }))
+    .sort((a, b) => a.feature.start - b.feature.start)
+    .map(({ feature, index }) => {
+      const rawLength = feature.end - feature.start + 1 + (feature.end < feature.start ? plasmid.length : 0);
+      return {
+        ...(feature.id ? { id: feature.id } : {}),
+        name: feature.name,
+        kind: feature.type,
+        strand: feature.strand,
+        start: feature.start,
+        end: feature.end,
+        color: feature.color ?? `var(${colorVarForFeature(index)})`,
+        range: feature.start.toLocaleString() + "–" + feature.end.toLocaleString(),
+        length: rawLength > 0 ? rawLength : undefined,
+      };
+    });
   return {
     source: "Feature overview",
     topology: plasmid.topology,

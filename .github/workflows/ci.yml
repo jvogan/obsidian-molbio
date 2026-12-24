@@ -15,22 +15,19 @@ concurrency:
 
 jobs:
   verify:
-    name: build and test (Node ${{ matrix.node }})
+    name: build and test (Node 26)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["22", "24", "26"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
-      - name: Use Node.js ${{ matrix.node }}
+      - name: Use Node.js 26
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version: "26"
+          check-latest: true
           cache: npm
 
       - name: Install dependencies
@@ -40,7 +37,6 @@ jobs:
         run: npm ci --prefix addons/gbrain --ignore-scripts
 
       - name: Check the MCP companion lockfile
-        if: ${{ matrix.node == '26' }}
         run: npm ci --prefix mcp-server --omit=dev
 
       - name: Check release version
@@ -62,11 +58,9 @@ jobs:
           sha256sum main.js manifest.json styles.css
 
       - name: Package release files
-        if: ${{ matrix.node == '26' }}
         run: node scripts/package-release.mjs
 
       - name: Check release files
-        if: ${{ matrix.node == '26' }}
         run: npm run test:release-package -- --smoke-gbrain
 
       - name: Lint
@@ -78,7 +72,7 @@ jobs:
         run: npm run lint:a11y
 
   reproducible-build:
-    name: main.js is identical on Node 22, 24 and 26
+    name: main.js is identical on Node 26.15.1 and latest 26
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -86,42 +80,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use Node.js 22
+      - name: Use Node.js 26.15.1
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "26.15.1"
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Build with Node 22
+      - name: Build with Node 26.15.1
         run: |
           npm run build
-          cp main.js "$RUNNER_TEMP/main-22.js"
+          cp main.js "$RUNNER_TEMP/main-26-min.js"
 
-      - name: Use Node.js 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-
-      - name: Build with Node 24
-        run: |
-          npm run build
-          cp main.js "$RUNNER_TEMP/main-24.js"
-
-      - name: Use Node.js 26
+      - name: Use latest Node.js 26
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
+          check-latest: true
 
-      - name: Build with Node 26
+      - name: Build with latest Node 26
         run: |
           npm run build
-          cp main.js "$RUNNER_TEMP/main-26.js"
+          cp main.js "$RUNNER_TEMP/main-26-latest.js"
 
-      - name: Compare the three builds
+      - name: Compare the two builds
         run: |
-          sha256sum "$RUNNER_TEMP"/main-22.js "$RUNNER_TEMP"/main-24.js "$RUNNER_TEMP"/main-26.js
-          cmp "$RUNNER_TEMP/main-22.js" "$RUNNER_TEMP/main-24.js"
-          cmp "$RUNNER_TEMP/main-22.js" "$RUNNER_TEMP/main-26.js"
+          sha256sum "$RUNNER_TEMP"/main-26-min.js "$RUNNER_TEMP"/main-26-latest.js
+          cmp "$RUNNER_TEMP/main-26-min.js" "$RUNNER_TEMP/main-26-latest.js"

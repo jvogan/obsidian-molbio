@@ -115,8 +115,15 @@ import {
 import {
   type ProvenanceEvent,
   type ConnectionsVaultFacts,
+  appendNotePropertyEvent,
   isNotebookCandidate,
 } from "./connections-vault-facts";
+import {
+  activityDateOnly,
+  normalizeProvenanceKind as normalizeKind,
+  notePropertyEventResolvesLinks,
+  type NoteOperationActivityEntry,
+} from "./notebook-graph-note-events";
 import { isRepairStubFrontmatter } from "./notebook-repair-policy";
 import { classifyNotebookKind } from "./notebook-classify";
 // @ts-expect-error TS5097 -- test-runtime-compatible explicit TypeScript path.
@@ -157,6 +164,11 @@ interface PerPathSlice {
   /** Provenance events contributed by this file (events about itself,
    * OR the events read from a sidecar this file IS). */
   provenance: readonly ProvenanceEvent[];
+  /** For an operation report, the parts of its activity entries that decide
+   * whether its properties add an event. A structural delta on a note the
+   * report links to rebuilds only that event from these and the report's
+   * frontmatter, without extracting the whole report again. */
+  notePropertyEntries?: readonly NoteOperationActivityEntry[];
 }
 
 /**
@@ -644,7 +656,7 @@ export async function extractPerPathSlice(
   // full snapshot pass overwrites with the collector-attributed list
   // because cross-file sidecar events need vault-wide context). Delta
   // application re-derives this for the specific path.
-  const provenance: readonly ProvenanceEvent[] = await collectProvenanceForPath(
+  const { events: provenance, entries: activityEntries } = await collectProvenanceForPath(
     app,
     file,
     fm,
@@ -666,7 +678,77 @@ export async function extractPerPathSlice(
     constructDep,
     quarantined,
     provenance,
+    ...(activityEntries && notePropertyEventResolvesLinks(fm)
+      ? { notePropertyEntries: activityEntries.map(notePropertyEntryParts) }
+      : {}),
   };
+}
+
+function notePropertyEntryParts(entry: NoteOperationActivityEntry): NoteOperationActivityEntry {
+  const metadata = entry.metadata;
+  return {
+    action: entry.action,
+    time: entry.time,
+    metadata: metadata ? {
+      operationId: metadata.operationId,
+      outputNotePath: metadata.outputNotePath,
+      reportPath: metadata.reportPath,
+      fullOutputName: metadata.fullOutputName,
+    } : metadata,
+  };
+}
+
+/**
+ * True when an operation report's event can depend on one of these notes: its
+ * source or one of its artifacts names it. A mention in the report's prose
+ * does not change the event.
+ */
+function reportEventNamesAny(frontmatter: Record<string, unknown> | null | undefined, keys: ReadonlySet<string>): boolean {
+  if (!frontmatter) return false;
+  const named = new Set<string>();
+  for (const key of ["molbio-source-note", "source_note", "source_plasmid", "artifacts"]) {
+    const value = frontmatter[key];
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item === "string") addReferenceKeys(item, named);
+    }
+  }
+  for (const key of named) if (keys.has(key)) return true;
+  return false;
+}
+
+function isNotePropertyEvent(event: ProvenanceEvent, path: string): boolean {
+  return event.source === "from note properties" && event.id.startsWith(`note-property:${path}:`);
+}
+
+function sameProvenanceEvent(a: ProvenanceEvent, b: ProvenanceEvent): boolean {
+  const aArtifacts = a.artifacts ?? [];
+  const bArtifacts = b.artifacts ?? [];
+  return a.id === b.id && a.timestamp === b.timestamp && a.dateOnly === b.dateOnly && a.kind === b.kind
+    && a.actor === b.actor && a.notePath === b.notePath && a.summary === b.summary && a.source === b.source
+    && aArtifacts.length === bArtifacts.length && aArtifacts.every((artifact, index) => artifact === bArtifacts[index]);
+}
+
+/**
+ * An operation report's slice with its note-property event rebuilt against
+ * the current vault (its artifact links may resolve differently after a
+ * linked note was created, deleted or renamed). Returns the same slice when
+ * the event is unchanged, and undefined when the slice kept no entries to
+ * rebuild from.
+ */
+function sliceWithCurrentNotePropertyEvent(app: App, file: TFile, slice: PerPathSlice): PerPathSlice | undefined {
+  if (!slice.notePropertyEntries) return undefined;
+  const rebuilt: ProvenanceEvent[] = [];
+  appendNotePropertyEvent(rebuilt, file, slice.lineage.note.frontmatter ?? null, slice.notePropertyEntries, app);
+  const next = rebuilt[0];
+  const priorIndex = slice.provenance.findIndex((event) => isNotePropertyEvent(event, file.path));
+  const prior = priorIndex >= 0 ? slice.provenance[priorIndex] : undefined;
+  if (!prior && !next) return slice;
+  if (prior && next && sameProvenanceEvent(prior, next)) return slice;
+  const provenance = [...slice.provenance];
+  if (prior && next) provenance[priorIndex] = next;
+  else if (prior) provenance.splice(priorIndex, 1);
+  else if (next) provenance.push(next);
+  return { ...slice, provenance: Object.freeze(provenance) };
 }
 
 /**
@@ -1192,6 +1274,26 @@ export async function applySnapshotPathDelta(
   for (const key of targetKeys) {
     for (const path of notebookReferenceRefs.get(key) ?? []) notebookPaths.add(path);
   }
+  // An operation report's provenance event lists artifacts after resolving
+  // its links, so a report that links to a created, deleted or renamed note
+  // gets that one event rebuilt from its kept frontmatter and activity entries
+  // (no read, no whole-note extraction); a report whose event is unchanged is
+  // left alone. It is not reported as freshly extracted, so a pending edit to
+  // that report still gets its own delta.
+  for (const path of notebookPaths) {
+    if (changedPaths.has(path)) continue;
+    const slice = snapshot.byPath.get(path);
+    const file = fileByPath.get(path);
+    if (!slice || !file || !notePropertyEventResolvesLinks(slice.lineage.note.frontmatter)) continue;
+    if (!reportEventNamesAny(slice.lineage.note.frontmatter, targetKeys)) continue;
+    if (!canCommit()) throw new Error("applySnapshotPathDelta: structural event superseded");
+    const refreshed = sliceWithCurrentNotePropertyEvent(app, file, slice)
+      ?? await extractPerPathSlice(app, file, perFileCache, undefined, undefined, exportRoots, includeExports);
+    if (refreshed === slice) continue;
+    changedSlices.set(path, refreshed);
+    changedPaths.add(path);
+  }
+  if (!canCommit()) throw new Error("applySnapshotPathDelta: structural event superseded");
   let pathLookup: PathLookup;
   if (snapshot.pathLookup.addPath && snapshot.pathLookup.removePath && snapshot.pathLookup.setScope) {
     pathLookup = snapshot.pathLookup;
@@ -1694,13 +1796,13 @@ async function collectProvenanceForPath(
   sidecarFrontmatterFromSource = false,
   exportRoots?: ReadonlySet<string>,
   includeExports = getVaultNoteIndex(app)?.includeExports ?? false,
-): Promise<readonly ProvenanceEvent[]> {
+): Promise<{ events: readonly ProvenanceEvent[]; entries?: readonly NoteOperationActivityEntry[] }> {
   const out: ProvenanceEvent[] = [];
   const seenIds = new Set<string>();
 
   if (isLegacyProvenanceSidecarPath(file.path)) {
     const sourcePath = sourceNoteFromSidecarFm(fm, app, file.path);
-    if (!sourcePath || (exportRoots && !isDefaultScopePath(sourcePath, { exportRoots, includeExports }))) return [];
+    if (!sourcePath || (exportRoots && !isDefaultScopePath(sourcePath, { exportRoots, includeExports }))) return { events: [] };
     const sourceFile = app.vault.getAbstractFileByPath(sourcePath);
     if (isFileLike(sourceFile)) {
       const tfile = sourceFile;
@@ -1726,25 +1828,23 @@ async function collectProvenanceForPath(
       });
       appendEventsForPath(out, seenIds, sourcePath, file.path, entries);
     }
-    return out;
+    return { events: out };
   }
 
   // Regular note: read inline activity from frontmatter.
-  appendEventsForPath(
-    out,
-    seenIds,
-    file.path,
-    file.path,
-    await readActivityAsync(app, file, {
-      sourceFrontmatter: fm,
-      sourceFrontmatterFromSource,
-      ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
-      ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatterFromSource } : {}),
-      ...(sourceText !== undefined ? { sourceText } : {}),
-      ...(sidecarText !== undefined ? { sidecarText } : {}),
-    }),
-  );
-  return out;
+  const entries = await readActivityAsync(app, file, {
+    sourceFrontmatter: fm,
+    sourceFrontmatterFromSource,
+    ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatter } : {}),
+    ...(sidecarFrontmatter !== undefined ? { sidecarFrontmatterFromSource } : {}),
+    ...(sourceText !== undefined ? { sourceText } : {}),
+    ...(sidecarText !== undefined ? { sidecarText } : {}),
+  });
+  appendEventsForPath(out, seenIds, file.path, file.path, entries);
+  // Operation properties (an import or an operation report) are events too;
+  // the standalone Provenance timeline builds them with the same function.
+  appendNotePropertyEvent(out, file, fm, entries, app);
+  return { events: out, entries };
 }
 
 /**
@@ -1812,10 +1912,12 @@ function appendEventsForPath(
     if (seenIds.has(id)) continue;
     seenIds.add(id);
     const summary = entry.detail || entry.action.replace(/-/g, " ");
+    const dateOnly = activityDateOnly(entry.time);
     out.push({
       id,
       explicitId: entry.id != null && entry.id.length > 0,
       timestamp: ts,
+      ...(dateOnly ? { dateOnly } : {}),
       kind: normalizeKind(entry.action),
       actor: entry.by,
       notePath,
@@ -1859,24 +1961,6 @@ function stableEventId(
   return `ev:${(hash >>> 0).toString(36)}`;
 }
 
-function normalizeKind(action: string): string {
-  const slug = action.toLowerCase().trim();
-  if (slug.startsWith("export-")) return "export";
-  if (slug.startsWith("import-")) return "import";
-  if (slug.startsWith("create-")) return "create";
-  if (slug.startsWith("review-")) return "review";
-  if (slug.includes("annotate")) return "annotate";
-  if (slug.includes("digest")) return "digest";
-  if (slug.includes("ligation")) return "ligation";
-  if (slug.includes("pcr")) return "pcr";
-  if (slug.includes("assembly") || slug.includes("gibson") || slug.includes("golden")) return "assembly";
-  if (slug.includes("verify") || slug.includes("verification")) return "verify";
-  if (slug.includes("primer")) return "primer";
-  if (slug.includes("rename")) return "rename";
-  if (slug.includes("delete")) return "delete";
-  if (slug.includes("edit")) return "edit";
-  return slug || "other";
-}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Debug surface — used by `MolBioGraphIndex.getDebugSnapshot()` and the

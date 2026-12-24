@@ -295,6 +295,9 @@ async function buildWorkflow(
         actor: e.actor,
         summary: e.summary,
         artifacts: e.artifacts ? [...e.artifacts] : [],
+        // A calendar-day event, or one rebuilt from note properties, says so.
+        ...(e.dateOnly ? { dateOnly: e.dateOnly } : {}),
+        ...(e.source ? { source: e.source } : {}),
       })),
     },
     citations,
@@ -401,6 +404,8 @@ async function buildGlobal(
         kind: e.kind,
         notePath: e.notePath,
         summary: e.summary,
+        ...(e.dateOnly ? { dateOnly: e.dateOnly } : {}),
+        ...(e.source ? { source: e.source } : {}),
       })),
       topConnectedNotes: topDegree,
       conflictCounts: {

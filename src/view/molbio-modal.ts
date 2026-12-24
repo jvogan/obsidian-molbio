@@ -24,6 +24,7 @@ import { captureAndRestoreFocus, setModalTitleHeading } from "./modal-utils";
 import { clearObsidianTooltips } from "./tooltip-utils";
 import { getMolBioPlugin } from "../plugin-id";
 import { pinModalForResize, publishContentInsets } from "./modal-layout-stability";
+import { releaseFuzzySourcePickersIn } from "./fuzzy-source-picker-release";
 import {
   computeVizCanvasSize,
   type VizCanvasSizeOpts,
@@ -890,6 +891,8 @@ export abstract class MolBioModal extends Modal {
     }
     this.dockedFooterResizeObserver?.disconnect();
     this.dockedFooterResizeObserver = null;
+    // A source picker in this dialog may be watching its name's width; a closed dialog reports no sizes.
+    if (typeof closedHost?.querySelectorAll === "function") releaseFuzzySourcePickersIn(closedHost);
   }
 
   /**
@@ -933,6 +936,9 @@ export abstract class MolBioModal extends Modal {
     // resize listener fighting a user's manual modal size.
     host.style.maxWidth = `min(${dims.maxWidth}px, calc(100vw - 28px))`;
     host.style.maxHeight = `min(${dims.maxHeight}px, calc(100vh - 16px))`;
+    // The same cap as a custom property: a stylesheet that opens dialogs below the
+    // window's top edge lowers the viewport part of this ceiling by that margin.
+    host.style.setProperty("--molbio-viz-max-h", `${Math.round(dims.maxHeight)}px`);
     // Mark the inline width as framework-managed and record the preset ceiling
     // so automatic width sync respects it without blocking user drag-resize.
     if (host.dataset) {
@@ -994,6 +1000,9 @@ export abstract class MolBioModal extends Modal {
       // a subsequent render.
       if (!focusIsPassive && !focusIsLoadingPlaceholder) return;
 
+      // Nobody chose this control: the mark says so until focus moves on.
+      target.classList.add("molbio-opening-focus");
+      target.addEventListener("blur", () => target.classList.remove("molbio-opening-focus"), { once: true });
       target.focus({ preventScroll: true });
       if (options.selectText && target === control) {
         const selectable = control as HTMLElement & { select?: () => void };

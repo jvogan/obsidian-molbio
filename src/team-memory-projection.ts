@@ -29,6 +29,7 @@ import {
   buildGBrainProjectionAsync,
   buildGBrainSetupPlan,
   PRIVATE_CONTENT_SKIP_REASON,
+  UNREADABLE_NOTE_SKIP_REASON,
   shellQuote,
 } from "../addons/gbrain/src/projection.mjs";
 import {
@@ -627,6 +628,16 @@ function assembleTeamMemoryPreview(
         statusLabel: STATUS_LABELS.attention,
         reason: "Frontmatter could not be read",
         attention: ["Frontmatter could not be read. MolBio leaves this note out and treats it as private until the frontmatter is fixed."],
+      });
+      continue;
+    }
+    if (skip.reason === UNREADABLE_NOTE_SKIP_REASON) {
+      rows.push({
+        ...base,
+        status: "attention",
+        statusLabel: STATUS_LABELS.attention,
+        reason: "A line could not be checked for sequences",
+        attention: ["A line could not be checked for sequences. MolBio leaves this note out until the line is reworded. Look for one that starts with a quoted phrase holding a colon."],
       });
       continue;
     }

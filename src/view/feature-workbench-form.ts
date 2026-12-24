@@ -21,6 +21,8 @@ export interface FeatureWorkbenchFormHandle {
   endInput: HTMLInputElement;
   appearanceDetails?: HTMLDetailsElement;
   refreshPreview: () => void;
+  /** After a refused save: says of each coordinate whether it is good, not only of the one the message names. */
+  markBadCoordinates: () => void;
 }
 
 const FEATURE_TYPES = [
@@ -69,6 +71,8 @@ export function renderFeatureWorkbenchForm(
     hint: string;
     titleIdPrefix: string;
     allowCircularWrapEnd?: boolean;
+    /** Keep the Appearance and Preview descriptions for screen readers only. */
+    quietDescriptions?: boolean;
     compact?: boolean;
     appearanceOpen?: boolean;
     onAppearanceToggle?: (open: boolean) => void;
@@ -82,12 +86,14 @@ export function renderFeatureWorkbenchForm(
   const shell = contentEl.createDiv({ cls: "molbio-feature-workbench-form" });
   shell.toggleClass("molbio-feature-workbench-form--compact", opts.compact === true);
 
+  const descCls = opts.quietDescriptions ? "molbio-sr-only" : "";
   const basics = createSection(shell, "Basics");
   const nameInput = createLabeledInput(basics, {
     id: `${opts.titleIdPrefix}-name`,
     label: "Name",
     value: state.name,
     placeholder: "e.g. sfGFP",
+    required: true,
     onInput: (value) => {
       state.name = value;
       refreshPreview();
@@ -131,41 +137,58 @@ export function renderFeatureWorkbenchForm(
     return true;
   };
   const startMax = opts.plasmidLength;
-  const endMax = () => opts.allowCircularWrapEnd
-    ? Math.min(startMax, Math.max(1, Number(state.start) || 1)) + opts.plasmidLength - 1
+  // End can pass the length only from a Start inside the sequence.
+  const endMax = () => opts.allowCircularWrapEnd && validateCoord(startInput.value, startMax)
+    ? Number(startInput.value) + opts.plasmidLength - 1
     : opts.plasmidLength;
+  // A field nobody has filled in yet is not wrong yet: it is marked once it
+  // holds a bad value or has been typed in. Submitting marks it too.
+  const markCoord = (input: HTMLInputElement, raw: string, fieldMax: number, edited: boolean) => {
+    const invalid = (edited || raw.trim() !== "") && !validateCoord(raw, fieldMax);
+    input.setAttribute("aria-invalid", invalid ? "true" : "false");
+  };
+  // Words, not a bare number, so an empty field cannot pass for a filled one.
+  const coordHint = (fieldMax: number) => `1 to ${fieldMax}`;
+  const refreshEndRange = () => {
+    endInput.max = String(endMax());
+    endInput.placeholder = coordHint(endMax());
+  };
+  let endEdited = false;
   const startInput = createLabeledInput(coordGrid, {
     id: `${opts.titleIdPrefix}-start`,
     label: "Start (bp)",
     value: state.start,
-    placeholder: "1",
+    placeholder: coordHint(startMax),
     type: "number",
     min: "1",
     max: String(opts.plasmidLength),
+    required: true,
     onInput: (value) => {
       state.start = value;
-      endInput.max = String(endMax());
-      endInput.setAttribute("aria-invalid", validateCoord(state.end, endMax()) ? "false" : "true");
-      startInput.setAttribute("aria-invalid", validateCoord(value, startMax) ? "false" : "true");
+      refreshEndRange();
+      if (endEdited || state.end.trim()) markCoord(endInput, state.end, endMax(), endEdited);
+      markCoord(startInput, value, startMax, true);
       refreshPreview();
     },
   });
-  startInput.setAttribute("aria-invalid", validateCoord(state.start, startMax) ? "false" : "true");
+  markCoord(startInput, state.start, startMax, false);
   const endInput = createLabeledInput(coordGrid, {
     id: `${opts.titleIdPrefix}-end`,
     label: "End (bp)",
     value: state.end,
-    placeholder: String(opts.plasmidLength),
+    placeholder: coordHint(endMax()),
     type: "number",
     min: "1",
     max: String(endMax()),
+    required: true,
     onInput: (value) => {
       state.end = value;
-      endInput.setAttribute("aria-invalid", validateCoord(value, endMax()) ? "false" : "true");
+      endEdited = true;
+      markCoord(endInput, value, endMax(), true);
       refreshPreview();
     },
   });
-  endInput.setAttribute("aria-invalid", validateCoord(state.end, endMax()) ? "false" : "true");
+  markCoord(endInput, state.end, endMax(), false);
 
   const strandGroup = position.createDiv({ cls: "molbio-feature-workbench-field" });
   strandGroup.createDiv({ text: "Orientation", cls: "molbio-feature-workbench-label" });
@@ -222,7 +245,7 @@ export function renderFeatureWorkbenchForm(
       opts.onAppearanceToggle?.(appearanceDetails!.open);
     });
   } else {
-    appearance = createSection(shell, "Appearance", "Use Auto for the standard glyph, or override shape and color.");
+    appearance = createSection(shell, "Appearance", "Use Auto for the standard glyph, or override shape and color.", descCls);
   }
   createLabeledSelect(appearance, {
     id: `${opts.titleIdPrefix}-shape`,
@@ -306,7 +329,7 @@ export function renderFeatureWorkbenchForm(
 
   const previewSection = opts.compact
     ? appearance.createDiv({ cls: "molbio-feature-workbench-compact-preview" })
-    : createSection(shell, "Preview", "Shape, orientation, and color before saving.");
+    : createSection(shell, "Preview", "Shape, orientation, and color before saving.", descCls);
   const preview = previewSection.createDiv({ cls: "molbio-feature-preview" });
   const previewGlyph = preview.createDiv({ cls: "molbio-feature-preview-glyph" });
   previewGlyph.setAttribute("aria-hidden", "true");
@@ -349,13 +372,24 @@ export function renderFeatureWorkbenchForm(
 
   refreshPreview();
 
-  return { nameInput, startInput, endInput, appearanceDetails, refreshPreview };
+  const markBadCoordinates = () => {
+    refreshEndRange();
+    const start = startInput.value;
+    markCoord(startInput, start, startMax, true);
+    markCoord(endInput, endInput.value, endMax(), true);
+    if (!opts.allowCircularWrapEnd && validateCoord(start, startMax) && Number(endInput.value) < Number(start)) {
+      endInput.setAttribute("aria-invalid", "true");
+    }
+  };
+  return { nameInput, startInput, endInput, appearanceDetails, refreshPreview, markBadCoordinates };
 }
 
-function createSection(parent: HTMLElement, title: string, desc?: string): HTMLElement {
-  const section = parent.createDiv({ cls: "molbio-feature-workbench-section" });
+function createSection(parent: HTMLElement, title: string, desc?: string, descCls = ""): HTMLElement {
+  const section = parent.createDiv({
+    cls: `molbio-feature-workbench-section molbio-feature-workbench-section--${title.toLowerCase()}`,
+  });
   section.createEl("h3", { text: title, cls: "molbio-feature-workbench-title" });
-  if (desc) section.createEl("p", { text: desc, cls: "molbio-feature-workbench-desc" });
+  if (desc) section.createEl("p", { text: desc, cls: `molbio-feature-workbench-desc ${descCls}`.trim() });
   return section;
 }
 
@@ -369,6 +403,7 @@ function createLabeledInput(
     type?: string;
     min?: string;
     max?: string;
+    required?: boolean;
     onInput: (value: string) => void;
   },
 ): HTMLInputElement {
@@ -389,6 +424,7 @@ function createLabeledInput(
       ...(opts.type === "number" ? { inputmode: "numeric" } : {}),
       ...(opts.min ? { min: opts.min } : {}),
       ...(opts.max ? { max: opts.max } : {}),
+      ...(opts.required ? { "aria-required": "true" } : {}),
     },
   });
   input.addEventListener("input", () => opts.onInput(input.value));

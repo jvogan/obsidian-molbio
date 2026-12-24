@@ -15,6 +15,7 @@ import {
   isVerifiedSiblingRecord,
   msaRecordReference,
   msaReviewForBlock,
+  msaReviewSectionHandEdited,
   msaReviewState,
   readMsaVerificationSnapshot, msaReviewRecords, readFlatMsaSnapshot, readVerificationsList,
   serializeMsaBlockReviewRecord,
@@ -22,7 +23,7 @@ import {
   writeReverseVerificationLink,
   removeReverseVerificationLink,
 } from "../../vault-metadata";
-import { loadSangerReviewEvidenceHashes, sangerReferenceFingerprints, sangerReviewBlocks } from "./sanger-msa-document";
+import { loadSangerReviewEvidenceHashes, sangerReferenceFingerprints, sangerReviewBlocks, sangerReviewedReferenceAnnotations } from "./sanger-msa-document";
 import { SafeProcessConflictError } from "../../util/frontmatter-safe";
 import { AtomicVaultTextConflictError, parseSourceFrontmatter } from "../../util/source-frontmatter";
 import { computeVaultBinaryRevision, computeVaultRevision } from "../../vault-revision";
@@ -137,7 +138,9 @@ function isConcurrentSiblingReviewOnlyHostChange(
   // sibling save moved that newer review into a sibling slot.
   const beforeOwnSig = serializeMsaBlockReviewRecord(beforeFm, ownBlockId, multipleBlocks, app, msaPath);
   const afterOwnSig = serializeMsaBlockReviewRecord(afterFm, ownBlockId, multipleBlocks, app, msaPath);
-  return beforeOwnSig === afterOwnSig;
+  // The write replaces the whole generated section, so text a person put there
+  // meanwhile would be lost.
+  return beforeOwnSig === afterOwnSig && !msaReviewSectionHandEdited(afterHost, beforeHost, ownBlockId);
 }
 
 class AlignmentReviewChangedError extends Error {
@@ -786,12 +789,36 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
     const initialPrunedRefs = new Set<string>(priorVerifiedCrossRefs);
     await pruneStaleSiblings(initialPrunedRefs);
     assertCurrent(false);
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // Nothing is written yet, so a reference that changed still stops the save
+    // cleanly. Another review's link and prose around the block are not what was
+    // reviewed; the bases and the annotations are. The transaction cannot read
+    // the reference, so it compares the stat of the copy checked here.
+    const separateTextReference = plasmidPath !== msaSourcePath && referenceRevision.kind === "text";
+    let checkedReference = { mtime: referenceRevision.mtime, size: referenceRevision.size };
+    const referenceMoved = (): boolean => separateTextReference
+      && (plasmidTFile.stat.mtime !== checkedReference.mtime || plasmidTFile.stat.size !== checkedReference.size);
+    const checkReference = async (): Promise<void> => {
+      if (!separateTextReference) return;
+      checkedReference = { mtime: plasmidTFile.stat.mtime, size: plasmidTFile.stat.size };
+      const text = await app.vault.read(plasmidTFile);
+      if (computeVaultRevision(text) === referenceRevision.revision) return;
+      const fingerprint = snapshot.reviewedReferenceFingerprint;
+      const before = refTextAtStart !== null && fingerprint
+        ? sangerReviewedReferenceAnnotations(refTextAtStart, plasmidPath, fingerprint) : null;
+      if (before === null || sangerReviewedReferenceAnnotations(text, plasmidPath, fingerprint!) !== before) {
+        throw new SangerVerificationSourcesChangedError(plasmidPath);
+      }
+    };
+    for (let hostRetries = 0, referenceRetries = 0; ;) {
       try {
+        await checkReference();
         await writeMsaBuiltAgainst(app, msaTFile, plasmidPath, {
           expectedMtime: activeHostMtime,
           expectedRevision: activeHostRevision,
-          assertCurrent: () => assertCurrent(false),
+          assertCurrent: () => {
+            assertCurrent(false);
+            if (referenceMoved()) throw new SafeProcessConflictError(plasmidTFile, checkedReference.mtime, plasmidTFile.stat.mtime);
+          },
           snapshot,
           multipleBlocks: hasMultipleBlocks,
           verifiedSiblingBlockIds,
@@ -799,18 +826,19 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
         });
         break;
       } catch (err) {
-        if (!(err instanceof SafeProcessConflictError) || attempt >= 2) throw err;
+        if (!(err instanceof SafeProcessConflictError)) throw err;
+        if (separateTextReference && err.file === plasmidTFile) {
+          // Only the reference was rewritten: check it again, and the other blocks' verdicts on it.
+          if (referenceRetries++ >= 3) throw err;
+          await pruneStaleSiblings(initialPrunedRefs);
+          continue;
+        }
+        if (hostRetries++ >= 2) throw err;
         const latestHost = await app.vault.read(msaTFile);
         if (!isConcurrentSiblingReviewOnlyHostChange(hostTextAtStart, latestHost, doc.blockId, currentBlockBody, hasMultipleBlocks, app, msaSourcePath)) {
           throw err;
         }
         await assertSangerSourceRevisions(app, nonRefNonHostSources);
-        if (plasmidPath !== msaSourcePath && snapshot.reviewedReferenceFingerprint && plasmidTFile.extension.toLowerCase() === "md") {
-          const currentRef = await app.vault.read(plasmidTFile);
-          if (!sangerReferenceFingerprints(currentRef, plasmidPath, reviewedDocForCheck).has(snapshot.reviewedReferenceFingerprint)) {
-            throw new SangerVerificationSourcesChangedError(plasmidPath);
-          }
-        }
         activeHostMtime = msaTFile.stat.mtime;
         activeHostRevision = computeVaultRevision(latestHost);
         lastHostMtime = activeHostMtime;
@@ -877,6 +905,11 @@ export async function handleMarkVerifiedClick(args: MarkVerifiedClickArgs): Prom
         await cleanupPrunedOtherRefLinks(refreshedStaleRefs);
         if (!pruned && !currentStaleNow) return changed;
         changed = true;
+        // Marking a verdict out of date rewrites the section: leave a person's edit
+        // to it alone and report the change instead.
+        if (msaReviewSectionHandEdited(currentHost, snapshot, doc.blockId)) {
+          throw new SafeProcessConflictError(msaTFile, lastHostMtime, msaTFile.stat.mtime);
+        }
         try {
           await writeMsaBuiltAgainst(app, msaTFile, plasmidPath, {
             expectedRevision: currentRev,

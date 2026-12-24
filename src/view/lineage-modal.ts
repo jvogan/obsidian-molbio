@@ -191,7 +191,7 @@ export class LineageModal extends MolBioModal {
     const hasPlasmids = plasmids.length > 0;
 
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint molbio-modal-workflow-cue",
+      cls: "molbio-modal-hint molbio-modal-workflow-cue molbio-sr-only",
       text: "Parent-linked plasmids → derived notes.",
     });
 

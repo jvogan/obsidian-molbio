@@ -2376,7 +2376,7 @@ export class InventoryModal extends MolBioModal {
           cls: "molbio-inventory-filter-pill molbio-inventory-hidden-sort-pill",
           attr: { role: "listitem" },
         });
-        sortPill.createSpan({ cls: "molbio-inventory-hidden-sort-label", text: summary, attr: { title: summary } });
+        sortPill.createSpan({ cls: "molbio-inventory-hidden-sort-label", text: summary });
         const clear = sortPill.createEl("button", {
           cls: "molbio-inventory-filter-pill-remove",
           attr: {
@@ -2837,41 +2837,34 @@ export class InventoryModal extends MolBioModal {
     if (!result.deleted) return;
     const persisted = await this.persistSavedViews(result.views);
     if (!persisted || !this.isModalSessionCurrent(session)) return;
-    const removedActive = this.activeViewId === view.id;
-    if (removedActive) {
+    if (this.activeViewId === view.id) {
       this.clearActiveView();
       this.syncColumnsChipState();
-      if (this.view === "table") this.renderTableBody();
+      if (this.view === "table") {
+        // Deletion can finish after the user has moved to another control.
+        const doc = this.contentEl.ownerDocument;
+        const restore = doc.activeElement === doc.body
+          || doc.activeElement === this.viewStripEl?.querySelector(".molbio-inventory-view-trigger");
+        this.renderTableBody();
+        if (restore && doc.activeElement === doc.body
+          && (!this.isEmbeddedPageSurface || focusedView(this.app)?.containerEl.contains(this.contentEl))) {
+          const target = this.viewStripEl?.querySelector<HTMLButtonElement>(
+            ".molbio-inventory-view-trigger, .molbio-inventory-save-view-btn",
+          );
+          (target ?? this.searchInputEl)?.focus({ preventScroll: true });
+        }
+      }
+    } else if (this.view === "table") {
+      this.syncViewStrip();
     }
-    this.renderViewStrip(this.savedViews.length > 0 ? ".molbio-inventory-view-trigger" : undefined);
     void this.persistToSettings();
     notify.ok(`Deleted view "${view.name}"`);
   }
 
   private resetAllDisplayPreferences(): void {
     this.columnsByKind = {};
-    this.clearActiveView();
-    this.search = "";
-    this.filterKind = "all";
-    this.filterStatus = "all";
-    this.filterLocation = "";
-    this.restockOnly = false;
-    this.filterPlasmid = null;
-    this.plasmidScopeChipEl?.remove();
-    this.plasmidScopeChipEl = null;
-    this.filters = [];
-    this.sortKey = "name";
-    this.sortDirection = "asc";
-    this.filterPopoverMode = null;
-    this.viewNamePromptMode = null;
     this.tableScrollLeft = 0;
-    this.syncToolbarFilterInputs();
-    this.syncColumnsChipState();
-    this.inventoryPage = 1;
-    this.restoreLastViewedPage = false;
-    this.renderViewStrip();
-    this.renderTableBody();
-    void this.persistToSettings();
+    this.applyDefaultView();
     notify.ok("Reset inventory display preferences");
   }
 

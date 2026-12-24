@@ -729,7 +729,7 @@ export class StrategyCanvasFormModal extends MolBioModal {
 
     // ── Inline preview region ─────────────────────────────────────────
     // Live preview of the canvas the user is about to emit.
-    // Shows node count + warnings + a 200×120 SVG sketch of the column
+    // Shows node count + warnings + a 264×120 SVG sketch of the column
     // layout. Updates on every form change via the debounced scheduler.
     // The whole region is wrapped in role="region" + aria-live="polite"
     // so screen-reader users hear the live updates without the focus

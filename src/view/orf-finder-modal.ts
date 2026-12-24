@@ -76,7 +76,15 @@ export function orfFinderAlternativeStartsDescription(geneticCode: 1 | 11 = 1): 
 // primer-library-modal's nextPrimerLibraryControlId pattern; kept as a
 // sibling helper rather than reusing those classes/ids across the two
 // tables).
+/** Residues kept in a row's Preview cell; the stylesheet cuts the line at the column's edge. */
+const ORF_PREVIEW_MAX_RESIDUES = 240;
+
 let orfFinderControlId = 0;
+
+/** One ORF as the dialog remembers it once added. */
+function addedOrfKey(orf: Orf): string {
+  return `${orf.strand}:${orf.start}..${orf.end}:${orf.geneticCodeTable ?? 1}`;
+}
 function nextOrfFinderControlId(prefix: string): string {
   orfFinderControlId += 1;
   return `molbio-orf-finder-${prefix}-${orfFinderControlId}`;
@@ -98,6 +106,8 @@ export class OrfFinderModal extends MolBioModal {
   private currentOrfs: Orf[] = [];
   /** Tracks which ORF rows have already been added (by start..end key). */
   private readonly addedOrfs = new Set<string>();
+  /** Says beside "Add all as features" how many features it will write. */
+  private addAllCountEl: HTMLElement | null = null;
   /**
    * Tracks the in-flight ORF scan so closing the modal mid-scan (or starting
    * a fresh scan by moving the slider) aborts the prior request instead of
@@ -304,7 +314,7 @@ export class OrfFinderModal extends MolBioModal {
     // (renderModalFooter, same component the digest/Gibson modals use) alongside
     // Close, as the primary (mod-cta) action. The footer's own busy-state
     // handling covers the disabled/"Adding…" label swap.
-    renderModalFooter(contentEl, this, {
+    const { actionsEl } = renderModalFooter(contentEl, this, {
       actions: [
         {
           label: "Add all as features",
@@ -315,6 +325,24 @@ export class OrfFinderModal extends MolBioModal {
       ],
       closeLabel: "Close",
     });
+    const row = actionsEl?.querySelector<HTMLElement>(".molbio-modal-footer-buttons");
+    if (row) {
+      const countId = `molbio-orf-add-all-count-${++orfFinderControlId}`;
+      this.addAllCountEl = row.createDiv({ cls: "molbio-footer-reason molbio-orf-add-all-count", attr: { id: countId } });
+      // It reads left of Close, and the primary button stays the row's last child.
+      row.prepend(this.addAllCountEl);
+      row.querySelector("button.mod-cta")?.setAttribute("aria-describedby", countId);
+      this.updateAddAllCount();
+    }
+  }
+
+  private updateAddAllCount(): void {
+    if (!this.addAllCountEl) return;
+    const total = this.currentOrfs.length;
+    const pending = this.currentOrfs.filter((orf) => !this.addedOrfs.has(addedOrfKey(orf))).length;
+    this.addAllCountEl.setText(
+      total === 0 ? "" : pending === 0 ? "All listed ORFs are added." : `Adds ${pending} feature${pending === 1 ? "" : "s"}.`,
+    );
   }
 
   onClose(): void {
@@ -371,6 +399,7 @@ export class OrfFinderModal extends MolBioModal {
 
   private renderList(): void {
     this.listContainer.empty();
+    this.updateAddAllCount();
 
     const n = this.currentOrfs.length;
     this.countEl.setText(
@@ -427,15 +456,17 @@ export class OrfFinderModal extends MolBioModal {
         cls: "molbio-orf-length",
         text: orf.lengthAa.toLocaleString(),
       });
-      // The full protein stays on data-full-text
-      // (same convention as the primer-library table's name/sequence/
-      // purpose cells) so the single-line ellipsis preview never loses the
-      // full value.
+      // The cell holds as many residues as fit the column: the stylesheet
+      // cuts the single line with an ellipsis where the column ends, so a
+      // wide dialog shows more of the protein than a narrow one. Only a very
+      // long protein is cut here, to keep the row's text small. The full
+      // protein stays on data-full-text (same convention as the primer-library
+      // table's name/sequence/purpose cells) and behind "View protein".
       row.createSpan({
         cls: "molbio-orf-preview",
         text:
-          orf.protein.length > 32
-            ? orf.protein.slice(0, 32) + "…"
+          orf.protein.length > ORF_PREVIEW_MAX_RESIDUES
+            ? orf.protein.slice(0, ORF_PREVIEW_MAX_RESIDUES) + "…"
             : orf.protein,
         attr: { "data-full-text": orf.protein },
       });
@@ -446,7 +477,7 @@ export class OrfFinderModal extends MolBioModal {
       // primer-library-modal renderPrimerRow pattern (sibling classes here, not
       // reused). "Add feature" stops propagation so
       // clicking it doesn't open the protein BioResultModal.
-      const orfKey = `${orf.strand}:${orf.start}..${orf.end}:${orf.geneticCodeTable ?? 1}`;
+      const orfKey = addedOrfKey(orf);
       const actionsCell = row.createSpan({ cls: "molbio-orf-actions" });
 
       const viewBtn = actionsCell.createEl("button", {
@@ -522,7 +553,7 @@ export class OrfFinderModal extends MolBioModal {
     iconEl: HTMLElement,
     labelEl: HTMLElement,
   ): Promise<void> {
-    const orfKey = `${orf.strand}:${orf.start}..${orf.end}:${orf.geneticCodeTable ?? 1}`;
+    const orfKey = addedOrfKey(orf);
     if (this.addedOrfs.has(orfKey)) return;
 
     // Compute the ORF name BEFORE we mark the orf added so the numbering
@@ -539,6 +570,8 @@ export class OrfFinderModal extends MolBioModal {
     setIcon(iconEl, "loader-2");
     labelEl.setText(`Adding ORF ${orf.start} to ${orf.end} as CDS feature`);
     this.addedOrfs.add(orfKey);
+    // Add all skips this row from now on, so the count drops before the write settles.
+    this.updateAddAllCount();
 
     const strandGlyph = orf.strand === -1 ? "-" : "+";
 
@@ -560,6 +593,7 @@ export class OrfFinderModal extends MolBioModal {
       labelEl.setText(`Added ORF ${orf.start} to ${orf.end} as CDS feature`);
       btn.addClass("molbio-orf-icon-btn--added");
       notify.ok(`Added ORF as feature: ${name}`);
+      this.updateAddAllCount();
     } catch (err) {
       // Roll back so the user can retry.
       this.addedOrfs.delete(orfKey);
@@ -567,6 +601,7 @@ export class OrfFinderModal extends MolBioModal {
       setIcon(iconEl, "plus");
       labelEl.setText(originalLabelText);
       notify.error("Failed to add feature", err);
+      this.updateAddAllCount();
     }
   }
 
@@ -576,7 +611,7 @@ export class OrfFinderModal extends MolBioModal {
   private async handleAddAll(): Promise<void> {
     const sorted = [...this.currentOrfs].sort((a, b) => b.lengthAa - a.lengthAa);
     const pending = sorted.filter(
-      (orf) => !this.addedOrfs.has(`${orf.strand}:${orf.start}..${orf.end}:${orf.geneticCodeTable ?? 1}`),
+      (orf) => !this.addedOrfs.has(addedOrfKey(orf)),
     );
 
     if (pending.length === 0) {
@@ -586,7 +621,7 @@ export class OrfFinderModal extends MolBioModal {
 
     let added = 0;
     for (const orf of pending) {
-      const orfKey = `${orf.strand}:${orf.start}..${orf.end}:${orf.geneticCodeTable ?? 1}`;
+      const orfKey = addedOrfKey(orf);
       if (this.addedOrfs.has(orfKey)) continue;
       const name = this.nextOrfName();
       const strandGlyph = orf.strand === -1 ? "-" : "+";

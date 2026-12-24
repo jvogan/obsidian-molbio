@@ -1348,9 +1348,11 @@ export class CrisprGuideModal extends MolBioModal {
     const flankCell = row.createSpan({ cls: "molbio-crispr-flank" });
     flankCell.createDiv({ text: guide.flankKind === "none" ? guide.flankLabel : `${guide.flankKind} ${guide.flankSequence}` });
     if (guide.flankKind !== "none") {
+      const { flankStart, flankEnd } = guide;
+      const flankAt = flankStart === undefined || flankEnd === undefined ? `${flankStart}..${flankEnd}` : this.formatRange(flankStart, flankEnd);
       flankCell.createDiv({
         cls: "molbio-crispr-subtle",
-        text: `${guide.flankStart}..${guide.flankEnd} · top ${guide.flankTopSequence}`,
+        text: `${flankAt} · top ${guide.flankTopSequence}`,
       });
     }
 

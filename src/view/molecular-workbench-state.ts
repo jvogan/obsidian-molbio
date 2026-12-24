@@ -30,12 +30,22 @@ export const WORKBENCH_RIGHT_RAIL_COLLAPSED_WIDTH = 48;
 export const WORKBENCH_RIGHT_RAIL_WIDTH_MIN = 240;
 export const WORKBENCH_RIGHT_RAIL_WIDTH_MAX = 500;
 /**
- * Below this Workbench width the inspector follows `rightRail.compactOpen`,
- * which starts collapsed to the icon strip, so the scientific canvas keeps
- * the width. From 930px upward (680px Sequence+Map + 10px splitter + 240px
- * rail floor) all three panes fit side-by-side and the rail follows `rightRail.open`.
+ * Narrowest Workbench width at which Sequence, the side map and an open
+ * inspector fit side by side (680px Sequence+Map + 10px splitter + 240px rail
+ * floor). It answers only that fit question: below it, showing the side map
+ * closes an open inspector, and a pane preset narrower than this cannot hold
+ * all three panes. Which open preference the inspector follows is decided by
+ * WORKBENCH_RAIL_WIDE_FROM_PX alone, through `resolveWorkbenchRailLayout`.
  */
 export const WORKBENCH_RAIL_COMPACT_BELOW_PX = 930;
+/**
+ * Width from which the inspector follows `rightRail.open`; below it (down to
+ * the sheet width) it follows `rightRail.compactOpen`, which starts as the
+ * icon strip. It is the width at which the three panes fit, as in 0.1.7: a
+ * 1440px window with the file list open shows the inspector's panel without
+ * a click, with Sequence near its 400px floor (40 bases a row).
+ */
+export const WORKBENCH_RAIL_WIDE_FROM_PX = WORKBENCH_RAIL_COMPACT_BELOW_PX;
 /**
  * Threshold used by `resolveWorkbenchSurfaceLayout`. The Workbench view
  * renders Sequence and Map as full-pane layers (`data-workbench-surface-layout="single"`)
@@ -185,11 +195,11 @@ export interface WorkbenchViewportState {
 }
 
 export interface WorkbenchRightRailState {
-  /** Open preference at Workbench widths of WORKBENCH_RAIL_COMPACT_BELOW_PX and above. */
+  /** Open preference at Workbench widths of WORKBENCH_RAIL_WIDE_FROM_PX and above. */
   open: boolean;
   activeTab: WorkbenchRightRailTab;
   widthPx: number;
-  /** Open preference below WORKBENCH_RAIL_COMPACT_BELOW_PX. */
+  /** Open preference below WORKBENCH_RAIL_WIDE_FROM_PX. */
   compactOpen: boolean;
 }
 
@@ -202,7 +212,7 @@ export type WorkbenchRailLayout = "wide" | "compact" | "sheet";
  */
 export function resolveWorkbenchRailLayout(widthPx: number): WorkbenchRailLayout | null {
   if (!Number.isFinite(widthPx) || widthPx <= 0) return null;
-  return widthPx <= 620 ? "sheet" : widthPx < WORKBENCH_RAIL_COMPACT_BELOW_PX ? "compact" : "wide";
+  return widthPx <= 620 ? "sheet" : widthPx < WORKBENCH_RAIL_WIDE_FROM_PX ? "compact" : "wide";
 }
 
 export type WorkbenchSurfaceLayout = "single" | "split";
@@ -310,9 +320,9 @@ const DEFAULT_RIGHT_RAIL: WorkbenchRightRailState = {
   open: true,
   activeTab: "properties",
   widthPx: 360,
-  // Below WORKBENCH_RAIL_COMPACT_BELOW_PX Sequence, Map, and the inspector
-  // cannot all sit side-by-side. Start as the icon strip; expanding it there
-  // is remembered separately from the wide preference.
+  // Below WORKBENCH_RAIL_WIDE_FROM_PX the three panes do not fit. Start as
+  // the icon strip; expanding it there is remembered separately from the
+  // wide preference.
   compactOpen: false,
 };
 

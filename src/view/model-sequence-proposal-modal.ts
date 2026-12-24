@@ -56,7 +56,7 @@ import { getMolBioPlugin } from "../plugin-id";
 import { notify } from "../util/notify";
 import { MolBioModal } from "./molbio-modal";
 import { resolveActivePlasmidFile, resolveActiveWorkbenchSelectionContext } from "./active-plasmid-file";
-import { clearObsidianTooltips, setButtonDisabledReason } from "./ui-utils";
+import { addTooltipOnOverflow, clearObsidianTooltips, setButtonDisabledReason } from "./ui-utils";
 import type { WorkbenchAgentSelectionContext } from "./molecular-workbench-view";
 import { openEditorsDiffer } from "../util/open-note-editor";
 import { atomicProcessVaultText } from "../util/source-frontmatter";
@@ -131,6 +131,8 @@ const MODEL_SEQUENCE_DRAFT_IDS = new Set<ModelSequenceProposalModelId>([
 ]);
 const UPDATING_PROPOSAL_PREVIEW = "Updating proposal preview…";
 const RESELECT_PROPOSAL_RANGE = "Select the range again in the Workbench, then reopen Model review.";
+/** Pixels needed under the Draft row for a pasted proposal's first candidate to show its first lines. */
+const FIRST_CANDIDATE_ROOM = 96;
 let modelReadinessHeadingId = 0;
 
 /** The protein request authorizes complete codons; infill remains selection-exact. */
@@ -247,7 +249,6 @@ export class ModelSequenceProposalModal extends MolBioModal {
     const advancedBody = this.advancedEl.createDiv({ cls: "molbio-model-proposal-advanced-body" });
 
     this.renderLocalModuleRunActions(advancedBody);
-    this.renderAdapterReadiness(advancedBody);
 
     const inputWrap = advancedBody.createDiv({ cls: "molbio-model-proposal-input" });
     inputWrap.createEl("label", {
@@ -297,6 +298,9 @@ export class ModelSequenceProposalModal extends MolBioModal {
     }
 
     this.previewEl = this.contentEl.createDiv({ cls: "molbio-model-proposal-preview" });
+    // After the candidates, so Proposal JSON and the first candidate are high in the review. styles.css hides
+    // the table while the section above is collapsed.
+    this.renderAdapterReadiness(this.contentEl);
 
     new Setting(this.contentEl)
       .addButton((btn) => {
@@ -322,8 +326,28 @@ export class ModelSequenceProposalModal extends MolBioModal {
     });
 
     this.parseAndPreview();
-    this.textareaEl.focus();
+    this.focusProposalJson();
     clearObsidianTooltips();
+  }
+
+  /**
+   * The review opens with Proposal JSON focused, so typing or pasting right away writes into it. Candidates appear
+   * under the field's Draft row: where the window has room there for the first one to start, the review opens at
+   * its top. A shorter window opens at the field's own block, so the field and a pasted proposal's first candidate
+   * are above the dialog's buttons.
+   */
+  private focusProposalJson(): void {
+    const field = this.textareaEl;
+    if (!field) return;
+    field.focus({ preventScroll: true });
+    const content = this.contentEl;
+    const origin = content.getBoundingClientRect().top - content.scrollTop;
+    const footer = content.querySelector<HTMLElement>(":scope > .setting-item");
+    const end = content.querySelector<HTMLElement>(".molbio-model-proposal-draft-actions") ?? field;
+    const room = content.clientHeight - (footer?.offsetHeight ?? 0) - (end.getBoundingClientRect().bottom - origin);
+    if (room >= FIRST_CANDIDATE_ROOM) return;
+    const block = field.closest<HTMLElement>(".molbio-model-proposal-input") ?? field;
+    content.scrollTop = Math.ceil(block.getBoundingClientRect().top - origin - 4);
   }
 
   onClose(): void {
@@ -461,19 +485,22 @@ export class ModelSequenceProposalModal extends MolBioModal {
       const title = row.createDiv({ cls: "molbio-model-proposal-readiness-title" });
       const icon = title.createSpan({ cls: "molbio-model-proposal-readiness-icon", attr: { "aria-hidden": "true" } });
       setIcon(icon, moduleRunIcon(adapter.id));
-      title.createEl("strong", { text: adapter.label });
+      addTooltipOnOverflow(title.createEl("strong", { cls: "molbio-model-proposal-readiness-name", text: adapter.label }), adapter.label);
       title.createSpan({ cls: "molbio-model-proposal-readiness-status", text: adapter.statusLabel });
 
       this.renderReadinessMeta(row, "Command", adapter.commandPath);
-      this.renderReadinessMeta(row, "State", adapter.detail);
+      // The state is a sentence about what to do next: it wraps instead of being cut.
+      this.renderReadinessMeta(row, "State", adapter.detail, true);
       this.renderReadinessMeta(row, "Capabilities", adapter.capabilities.slice(0, 5).join(", ") || "model-sequence-proposal");
     }
   }
 
-  private renderReadinessMeta(parent: HTMLElement, label: string, value: string): void {
-    const item = parent.createDiv({ cls: "molbio-model-proposal-readiness-meta" });
+  /** A labelled value; a value that does not fit its cell shows in full as the app's tooltip. */
+  private renderReadinessMeta(parent: HTMLElement, label: string, value: string, wraps = false): void {
+    const item = parent.createDiv({ cls: wraps ? "molbio-model-proposal-readiness-meta is-wrapping" : "molbio-model-proposal-readiness-meta" });
     item.createSpan({ text: label });
-    item.createEl("code", { text: value });
+    const code = item.createEl("code", { cls: "molbio-model-proposal-readiness-value", text: value });
+    if (!wraps) addTooltipOnOverflow(code, value);
   }
 
   private modelAdapterReadiness(): ModelAdapterReadiness[] {

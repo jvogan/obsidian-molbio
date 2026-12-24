@@ -2120,7 +2120,7 @@ export class GibsonAssemblyModal extends MolBioModal {
       }), "arrow-down");
       moveDownBtn.addEventListener("click", () => moveFragmentEntry(entryEl, 1));
 
-      const roleRow = entryEl.createDiv({ cls: "molbio-ligation-row" });
+      const roleRow = entryEl.createDiv({ cls: "molbio-ligation-row molbio-gibson-role-row" });
       const roleId = `${fragmentControlPrefix}-assembly-role`;
       roleRow.createEl("label", { text: "Assembly role", cls: "molbio-ligation-label", attr: { for: roleId } });
       const roleSelect = roleRow.createEl("select", {
@@ -2137,7 +2137,7 @@ export class GibsonAssemblyModal extends MolBioModal {
         persistEntries();
       });
 
-      const prepRow = entryEl.createDiv({ cls: "molbio-ligation-row" });
+      const prepRow = entryEl.createDiv({ cls: "molbio-ligation-row molbio-gibson-prep-row" });
       const prepId = `${fragmentControlPrefix}-prep`;
       prepRow.createEl("label", { text: "Preparation", cls: "molbio-ligation-label", attr: { for: prepId } });
       const prep = prepRow.createEl("select", { cls: "molbio-ligation-select", attr: { id: prepId } });
@@ -4013,6 +4013,8 @@ export class GibsonAssemblyModal extends MolBioModal {
         // A designed PCR product is longer than its span: its length says what it counts.
         text: `${fragment.start === undefined ? "" : `${fragment.start.toLocaleString()}..${fragment.end?.toLocaleString()} · `}${fragment.length.toLocaleString()} bp${this.previewPcrProducts?.some(product => product.fragmentIndex === i) ? " PCR product" : ""}`,
       });
+      // Says what the coordinates count. The stylesheet shows it before them.
+      if (fragment.start !== undefined) row.createSpan({ cls: "molbio-gibson-preview-part-place", text: "in product" });
     });
     const joins = shell.createDiv({ cls: "molbio-golden-gate-junction-context-list" });
     for (const junction of preview.junctions) {
@@ -4321,12 +4323,18 @@ export class GibsonAssemblyModal extends MolBioModal {
         cls: "molbio-ligation-junction-label",
       });
       if (hasOverlap) {
-        const quality = [
-          typeof j.tm === "number" ? `Tm ${j.tm.toFixed(1)}\u00a0°C` : null,
-          typeof j.gcPercent === "number" ? `GC ${j.gcPercent.toFixed(0)}%` : null,
-          ...(j.warnings ?? []),
-        ].filter((v): v is string => !!v);
-        text.append(`${upName} → ${downName} — ${j.overhang ? `overhang ${j.overhang.sequence} (${j.overlapLength} nt; ${j.overhang.unique ? "unique" : "reused"}${j.overhang.palindromic ? "; palindromic" : ""})` : `overlap ${j.overlapLength} bp`}${quality.length ? ` · ${quality.join(" · ")}` : ""}`);
+        // A measured value keeps its label and number on one line when the row wraps; a warning wraps as text.
+        const quality: Array<{ text: string; measured: boolean }> = [
+          typeof j.tm === "number" ? { text: `Tm ${j.tm.toFixed(1)}\u00a0°C`, measured: true } : null,
+          typeof j.gcPercent === "number" ? { text: `GC ${j.gcPercent.toFixed(0)}%`, measured: true } : null,
+          ...(j.warnings ?? []).map((warning) => ({ text: warning, measured: false })),
+        ].filter((v): v is { text: string; measured: boolean } => !!v);
+        text.append(`${upName} → ${downName} — ${j.overhang ? `overhang ${j.overhang.sequence} (${j.overlapLength} nt; ${j.overhang.unique ? "unique" : "reused"}${j.overhang.palindromic ? "; palindromic" : ""})` : `overlap ${j.overlapLength} bp`}`);
+        for (const item of quality) {
+          text.append(" · ");
+          if (item.measured) text.createSpan({ cls: "molbio-gibson-junction-fact", text: item.text });
+          else text.append(item.text);
+        }
         // Schematic of the overlap so users can SEE the junction's strand
         // geometry (junctions would otherwise be text-only).
         const overlap = j.overlapSequence ?? "";

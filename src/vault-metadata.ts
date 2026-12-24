@@ -189,7 +189,10 @@ function appendReviewBody(source: string, name: string, body: string): string {
 const FIRST_SIGNED_DIRECT_VERIFICATION_EVIDENCE_VERSION = 7;
 
 /** Follow an observed vault rename, retaining the exact revision and fingerprint that were reviewed. */
-export function renameDirectReviewSource(source: string, kind: "binary" | "text", oldPath: string, newPath: string): string {
+export function renameDirectReviewSource(
+  source: string, kind: "binary" | "text", oldPath: string, newPath: string,
+  mutate: (source: string, mutator: (fm: Record<string, unknown>) => void) => string = mutateSourceFrontmatter,
+): string {
   if (oldPath === newPath || !source.includes("molbio-verification-")) return source;
   const parsedFrontmatter = parseSourceFrontmatter(source).frontmatter;
   if (!parsedFrontmatter) return source;
@@ -221,7 +224,7 @@ export function renameDirectReviewSource(source: string, kind: "binary" | "text"
   const referenceName = kind !== "text" ? review.referenceName
     : review.referenceName === oldPath ? newPath
     : review.referenceName === basename(oldPath) ? basename(newPath) : review.referenceName;
-  const next = mutateSourceFrontmatter(source, fm => {
+  const next = mutate(source, fm => {
     if (referenceName) fm["molbio-verification-reference"] = referenceName;
     if (kind === "binary") fm["molbio-verification-trace"] = newPath;
     const old = fm["molbio-verification-reviewed-sources"];
@@ -1170,8 +1173,14 @@ interface ParsedSangerBlockMeta {
   unparsed?: boolean;
   templateRefPath?: string;
   templateName?: string;
-  readFiles: string[];
+  readFileUses: ReadonlyMap<string, number>;
   readCount: number;
+}
+
+function countReadFileUses(paths: readonly string[]): Map<string, number> {
+  const uses = new Map<string, number>();
+  for (const path of paths) uses.set(path, (uses.get(path) ?? 0) + 1);
+  return uses;
 }
 
 interface ExtractedMsaSectionFindings {
@@ -1216,14 +1225,21 @@ function isInlineDnaTemplate(template: string, templateSource: string): boolean 
   return compact.length >= 10 && /^[ACGTUNRYSWKMBDHV]+$/i.test(compact);
 }
 
-function extractPriorMsaReviewFindings(source: string): ExtractedMsaSectionFindings[] {
+function msaReviewSectionText(source: string): string | null {
   const start = "<!-- molbio:msa-review:start -->";
   const end = "<!-- molbio:msa-review:end -->";
   const masked = maskFencedCode(source);
   const startAt = masked.lastIndexOf(start);
   const endAt = startAt < 0 ? -1 : masked.indexOf(end, startAt + start.length);
-  if (endAt < 0) return [];
-  const inner = source.slice(startAt + start.length, endAt);
+  return endAt < 0 ? null : source.slice(startAt + start.length, endAt);
+}
+
+function extractPriorMsaReviewFindings(source: string): ExtractedMsaSectionFindings[] {
+  const inner = msaReviewSectionText(source);
+  return inner === null ? [] : msaReviewSectionFindings(inner);
+}
+
+function msaReviewSectionFindings(inner: string): ExtractedMsaSectionFindings[] {
   const sections: ExtractedMsaSectionFindings[] = [];
   let current: ExtractedMsaSectionFindings | null = null;
   let pastFindings = false;
@@ -1289,6 +1305,41 @@ function extractPriorMsaReviewFindings(source: string): ExtractedMsaSectionFindi
   return sections;
 }
 
+/**
+ * Whether a person edited the generated review section, which the next write
+ * replaces whole. `before` is the note as it was (a section unchanged since then
+ * is fine) or the review this save wrote. Each block's part is rendered again
+ * from its saved record. Findings are kept only in the text: another block's are
+ * carried into the next write, this block's must be the ones it had.
+ */
+export function msaReviewSectionHandEdited(
+  source: string, before: string | MsaVerificationSnapshot, blockId: string | undefined,
+): boolean {
+  const lines = (text: string): string => text.split(/\r?\n/).map(line => line.trimEnd()).join("\n").trim();
+  const inner = msaReviewSectionText(source);
+  const innerBefore = typeof before === "string" ? msaReviewSectionText(before) : msaSnapshotBody(before);
+  if (inner === innerBefore) return false;
+  if (inner === null) return true;
+  const sections = msaReviewSectionFindings(inner);
+  const records = msaReviewRecords(parseSourceFrontmatter(source).frontmatter ?? {})
+    .flatMap(record => readMsaSnapshotFromRecord(record) ?? []);
+  if (sections.length !== records.length) return true;
+  let rest = lines(inner);
+  for (const [index, record] of records.entries()) {
+    const { differences, omittedFindings = 0 } = sections[index];
+    // A review from before block ids gets one in its record, not in its section.
+    const blockId = sections[index].blockId && record.blockId;
+    const part = [false, true].map(outdated => lines(msaSnapshotBody({ ...record, blockId, differences, omittedFindings }, outdated)))
+      .find(text => rest === text || rest.startsWith(`${text}\n\n`));
+    if (part === undefined) return true;
+    rest = rest.slice(part.length).trimStart();
+  }
+  const own = sections.find(section => section.blockId === blockId);
+  const ownBefore = innerBefore === null ? undefined
+    : msaReviewSectionFindings(innerBefore).find(section => section.blockId === blockId);
+  return rest !== "" || Boolean(own && ownBefore && !sameStringList(own.differences, ownBefore.differences));
+}
+
 function parseSangerReviewBlockMetas(source: string, app?: App, msaPath?: string): ParsedSangerBlockMeta[] {
   const slices = extractWorkbenchMsaBlockSlices(source).filter(block => block.kind === "molbio-sanger-msa");
   const raw = slices.map(slice => {
@@ -1298,7 +1349,7 @@ function parseSangerReviewBlockMetas(source: string, app?: App, msaPath?: string
         doc.errors.length > 0
         || doc.warnings.some(w => w.code !== "BAD_INDENT" && w.code !== "BAD_ALIAS")
       ) {
-        return { hasExplicitBlockId: false, unparsed: true, readFiles: [] as string[], readCount: 0 };
+        return { hasExplicitBlockId: false, unparsed: true, readFileUses: new Map<string, number>(), readCount: 0 };
       }
       const parsed = doc.toJS() as {
         blockId?: unknown;
@@ -1316,17 +1367,17 @@ function parseSangerReviewBlockMetas(source: string, app?: App, msaPath?: string
           id: computeVaultRevision("[]"),
           hasExplicitBlockId: false,
           unparsed: true,
-          readFiles: [] as string[],
+          readFileUses: new Map<string, number>(),
           readCount: 0,
         };
       }
       const explicit = [parsed.blockId, parsed.buildAttemptId]
         .find((v): v is string => typeof v === "string" && v.trim().length > 0)?.trim();
       const reads = Array.isArray(parsed.reads) ? parsed.reads : [];
-      const readFiles = [...new Set(reads
+      const readFileUses = countReadFileUses(reads
         .map(read => read && typeof read === "object" && typeof (read as { file?: unknown }).file === "string"
           ? resolveBlockLinkPath((read as { file: string }).file, app, msaPath) : "")
-        .filter(Boolean))].sort();
+        .filter(Boolean));
       const id = explicit ?? computeVaultRevision(JSON.stringify(parsed.reads ?? []));
       const consensusOnly = Boolean(parsed.options && typeof parsed.options === "object" && parsed.options.consensusOnly === true);
       const rawTemplate = !consensusOnly && typeof parsed.template === "string" ? parsed.template.trim() : "";
@@ -1357,9 +1408,9 @@ function parseSangerReviewBlockMetas(source: string, app?: App, msaPath?: string
       const explicitTemplateName = !consensusOnly && typeof parsed.templateName === "string" && parsed.templateName.trim()
         ? parsed.templateName.trim() : undefined;
       const templateName = explicitTemplateName ?? (!consensusOnly && unlinkedTemplate && !templateRefPath ? unlinkedTemplate : undefined);
-      return { id, hasExplicitBlockId: !!explicit, consensusOnly, templateRefPath, templateName, readFiles, readCount: reads.length };
+      return { id, hasExplicitBlockId: !!explicit, consensusOnly, templateRefPath, templateName, readFileUses, readCount: reads.length };
     } catch {
-      return { hasExplicitBlockId: false, unparsed: true, readFiles: [] as string[], readCount: 0 };
+      return { hasExplicitBlockId: false, unparsed: true, readFileUses: new Map<string, number>(), readCount: 0 };
     }
   });
   const counts = new Map<string, number>();
@@ -1373,7 +1424,7 @@ function parseSangerReviewBlockMetas(source: string, app?: App, msaPath?: string
     unparsed: item.unparsed,
     templateRefPath: item.templateRefPath,
     templateName: item.templateName,
-    readFiles: item.readFiles,
+    readFileUses: item.readFileUses,
     readCount: item.readCount,
   }));
 }
@@ -1440,10 +1491,18 @@ function matchUnclaimedSiblingBlock(
     }
     return false;
   };
+  // The review may name its own note by an earlier path. No read is a note.
+  const reviewedReads = legacyReads.filter(path => !/\.md$/i.test(path));
+  const named = (legacy.reviewedSources ?? []).map(item => item.path).filter(path => reviewedReads.includes(path));
+  // Only a complete inventory distinguishes a replaced occurrence from an unrecorded read.
+  const reviewedUses = named.length === legacy.totalReads ? countReadFileUses(named) : undefined;
+  const sameUses = (block: ParsedSangerBlockMeta, path: string, candidate = path): boolean =>
+    !reviewedUses || reviewedUses.get(path) === block.readFileUses.get(candidate);
   const blockMatchesLegacy = (block: ParsedSangerBlockMeta): boolean =>
     refMatchesLegacy(block)
     && block.readCount === legacy.totalReads
-    && (legacyReads.length === 0 || sameStringList(block.readFiles, legacyReads));
+    && (legacyReads.length === 0 || (block.readFileUses.size === legacyReads.length
+      && legacyReads.every(path => block.readFileUses.has(path) && sameUses(block, path))));
 
   const recordId = asString(record[MSA_REVIEW_PREFIX + "block-id"]);
   const isDerivedId = Boolean(recordId && isVaultRevision(recordId));
@@ -1465,11 +1524,31 @@ function matchUnclaimedSiblingBlock(
       uniqueExact = exactMatches.length === 1;
     }
   }
-  // 3. Unclaimed id-less block with matching reference and read count (e.g. a trace was
-  // renamed on this sibling block before an unrelated block was saved).
+  // 3. Unclaimed id-less block with matching reference and read count whose reviewed traces
+  // were only renamed before an unrelated block was saved. A rename leaves no file at the
+  // recorded path and one of the recorded size at the new path; other reads end the review.
+  const readsOnlyRenamed = (block: ParsedSangerBlockMeta): boolean => {
+    const added = [...block.readFileUses.keys()].filter(path => !reviewedReads.includes(path));
+    const onlyRenamed = reviewedReads.every(path => {
+      if (block.readFileUses.has(path)) return sameUses(block, path);
+      if (app.vault.getAbstractFileByPath(path)) return false;
+      const recorded = legacy.reviewedSources?.find(item => item.path === path);
+      const at = added.findIndex(candidate => {
+        const file = app.vault.getAbstractFileByPath(candidate);
+        return isReviewFile(file) && file.stat?.size === recorded?.size && sameUses(block, path, candidate);
+      });
+      if (at < 0) return false;
+      added.splice(at, 1);
+      return true;
+    });
+    // A trace reviewed twice may have been replaced once. Only reads the review names no
+    // file for (pasted bases, or the reference itself) can account for another path.
+    return onlyRenamed && (added.length === 0 || added.length <= legacy.totalReads - named.length);
+  };
   if (!match && (!recordId || isDerivedId)) {
     match = otherUnclaimed.find(({ block }) =>
-      !block.hasExplicitBlockId && refMatchesLegacy(block) && block.readCount === legacy.totalReads);
+      !block.hasExplicitBlockId && refMatchesLegacy(block) && block.readCount === legacy.totalReads
+      && readsOnlyRenamed(block));
   }
   if (!match) return { keep: false };
   claimedUnclaimedIndices?.add(match.index);

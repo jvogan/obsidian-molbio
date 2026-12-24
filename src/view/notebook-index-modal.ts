@@ -3146,7 +3146,8 @@ export class NotebookIndexModal extends MolBioModal {
    * fully visible cell does not repeat the same words in a popup.
    */
   private syncTruncationLabel(target: EventTarget | null): void {
-    const el = (target as Element | null)?.closest?.<HTMLElement>(".molbio-notebook-name, .molbio-notebook-name-summary, .molbio-notebook-context-cell > div");
+    const el = (target as Element | null)?.closest?.<HTMLElement>(".molbio-notebook-name, .molbio-notebook-name-summary, .molbio-notebook-context-cell > div")
+      ?? (target as Element | null)?.closest?.<HTMLElement>(".molbio-notebook-compact-reason");
     if (!el) return;
     const text = el.dataset.fullText || el.textContent || "";
     const clipped = el.classList.contains("has-more")
@@ -3547,6 +3548,8 @@ export class NotebookIndexModal extends MolBioModal {
       const compactSummary = [compactStatus, about === "—" ? null : about, (nameCounts.get(nameKey) ?? 0) > 1 ? row.folder : null].filter(Boolean).join(" · ");
       if (compactSummary) nameCell.createDiv({ text: compactSummary, cls: "molbio-notebook-name-summary", attr: { "aria-hidden": "true" } });
       if (compactStatus) nameCell.createSpan({ text: compactStatus, cls: "molbio-sr-only molbio-notebook-compact-status" });
+      // Why the row needs a look, in its own element: narrow panes show it on the summary's line.
+      if (compactStatus && statusModel.reason) nameCell.createDiv({ text: statusModel.reason, cls: "molbio-notebook-compact-reason" });
 
       // Context lines are single-line with an ellipsis. syncTruncationLabel()
       // adds a tooltip on hover only when a line is clipped.
@@ -3761,7 +3764,7 @@ export class NotebookIndexModal extends MolBioModal {
     return `${sangerScopedVerdict("Verified", directSpan, direct?.reviewedScope?.referenceLength ?? row.length ?? undefined)}${outsideNote}`;
   }
 
-  private rowStatusModel(row: NotebookRow): { label: string; detail: string | null; tone: "clean" | "draft" | "review" | "warning"; title: string } {
+  private rowStatusModel(row: NotebookRow): { label: string; detail: string | null; reason?: string | null; tone: "clean" | "draft" | "review" | "warning"; title: string } {
     const reviewIssues = notebookReviewIssueReasons(row.review.reasons);
     const reviewIssueCount = reviewIssues.length;
     const firstReason = reviewIssues[0]?.label ?? null;
@@ -3776,7 +3779,7 @@ export class NotebookIndexModal extends MolBioModal {
     ].filter(Boolean).join(" · ");
 
     if (row.operationStatus === "failed") {
-      return { label: "Failed", detail: firstReason ?? lastActivity, tone: "warning", title };
+      return { label: "Failed", detail: firstReason ?? lastActivity, reason: firstReason, tone: "warning", title };
     }
     if (notebookRowVerification(row) !== "verified") {
       if (row.checkingReviews?.length || row.directReview === "checking") return { label: "Checking", detail: lastActivity, tone: "review", title };
@@ -3785,7 +3788,7 @@ export class NotebookIndexModal extends MolBioModal {
         const verdict = msaReviewVerdict(this.app, row.warningReviews[0], row.path,
           row.file ? referenceFingerprintsOf(row.file, row.content) : undefined, this.reviewEvidenceHashes) ?? "Warning";
         const [label, detail] = verdict.split(/ over (.*)/s);
-        return { label, detail: detail ? `over ${detail}` : lastActivity, tone: "warning", title };
+        return { label, detail: detail ? `over ${detail}` : lastActivity, reason: detail ? `over ${detail}` : null, tone: "warning", title };
       }
       if (row.reviewCheckFailed || row.directReview === "unreadable") return { label: "Could not check", detail: lastActivity, tone: "warning", title };
       if (row.outdatedReviews?.length) return { label: "Verdict out of date", detail: lastActivity, tone: "warning", title };
@@ -3793,9 +3796,11 @@ export class NotebookIndexModal extends MolBioModal {
       if (row.directReview === "earlier") return { label: "Reviewed earlier", detail: lastActivity, tone: "review", title };
     }
     if (row.review.status === "needs-review") {
+      const reason = firstReason ?? (row.staleMetadata ? "Sync available" : null);
       return {
         label: `Review · ${reviewIssueCount.toLocaleString()}`,
-        detail: firstReason ?? (row.staleMetadata ? "Sync available" : lastActivity),
+        detail: reason ?? lastActivity,
+        reason,
         tone: "review",
         title,
       };
@@ -3806,7 +3811,7 @@ export class NotebookIndexModal extends MolBioModal {
       return { label: "Verified", detail: this.verifiedSpan(row)?.replace(/^Verified /, "") ?? lastActivity, tone: "clean", title };
     }
     if (verdict === "warning") {
-      return { label: "Check", detail: row.verificationDetails[0] ?? lastActivity, tone: "warning", title };
+      return { label: "Check", detail: row.verificationDetails[0] ?? lastActivity, reason: row.verificationDetails[0], tone: "warning", title };
     }
     const noteStatus = asString(row.frontmatter?.["molbio-status"]) ?? asString(row.frontmatter?.status);
     return { label: noteStatus?.toLowerCase() === "draft" || row.kind === "plasmid" ? "Draft" : "Ready", detail: lastActivity, tone: "draft", title };

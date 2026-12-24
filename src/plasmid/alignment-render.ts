@@ -359,6 +359,7 @@ export function renderAlignment(
       const indCh = indicatorChar(ca, cb, result.alphabet ?? "dna");
       const indSpan = doc.createElement("span");
       indSpan.textContent = indCh;
+      if (indCh === "|") indSpan.className = "molbio-align-tick";
       fragInd.appendChild(indSpan);
 
       // Advance non-gap counters as we paint, single linear pass.

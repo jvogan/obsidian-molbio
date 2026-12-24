@@ -454,9 +454,9 @@ export function computeStrategyPreview(
  * Tests assert the rect data shape without parsing string SVG.
  */
 export interface ThumbnailRect {
-  /** X coordinate in the 200×120 viewport. */
+  /** X coordinate in the 264×120 viewport. */
   x: number;
-  /** Y coordinate in the 200×120 viewport. */
+  /** Y coordinate in the 264×120 viewport. */
   y: number;
   /** Rectangle width. */
   width: number;
@@ -499,10 +499,11 @@ export interface ThumbnailGeometry {
  * layout (col0 can hold many cards, col2 is the single assembly card).
  *
  * Pure: no DOM, no SVG-string assembly — callers compose the visual
- * surface. Dimensions: 200×120.
+ * surface. Dimensions: 264×120.
  */
 export function computeThumbnailGeometry(preview: StrategyPreview): ThumbnailGeometry {
-  const width = 200;
+  // 264 wide: four columns are 60 wide, enough for the column head "Assembly" to clear its neighbours.
+  const width = 264;
   const height = 120;
   const cols = preview.columns;
   if (cols.length === 0) {

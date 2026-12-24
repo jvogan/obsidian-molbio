@@ -185,7 +185,7 @@ export class WelcomeModal extends MolBioModal {
     // Guarded for headless test harnesses where modalEl may not include the close
     // button.
     const closeButtonEl = this.modalEl?.querySelector?.<HTMLElement>(
-      ".modal-close-button",
+      ".modal-header-button:not(.mod-start), .modal-close-button",
     );
     if (closeButtonEl) {
       closeButtonEl.classList.add("molbio-welcome-close-button");

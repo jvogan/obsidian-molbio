@@ -469,8 +469,7 @@ export class TeamInventoryDashboard {
         await this.persist();
         return result;
       } catch (error) {
-        // Once the folder move succeeded, a failed reload must stay suspended:
-        // saving the old in-memory view would recreate the original data loss.
+        // Keep writes suspended after a move if reloading fails. The in-memory view is stale.
         const stateMayHaveMoved = runtimeFinished || (error as { teamInventoryStateMoved?: unknown } | null)?.teamInventoryStateMoved === true;
         if (!stateMayHaveMoved) this.options.cancelStateMigration?.();
         else this.stateMigrationFailed = true;

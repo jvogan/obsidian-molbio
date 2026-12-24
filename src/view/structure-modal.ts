@@ -1156,8 +1156,7 @@ export class StructureModal extends MolBioModal {
 
   private handleCopyUrl(source: StructureSource): void {
     if (source.kind === "esmfold") {
-      // ESMFold has no per-sequence URL; copy the raw PDB text instead so
-      // the user can paste it into ChimeraX / PyMOL.
+      // ESMFold has no per-sequence URL. Other structure viewers can open the PDB text.
       this.copyText(source.prediction.pdb, "Copied ESMFold PDB text");
       return;
     }

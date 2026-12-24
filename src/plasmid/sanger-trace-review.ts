@@ -19,9 +19,7 @@ export interface TraceDifference {
  * Default trace zoom in CSS pixels between neighbouring base calls. A 12 px
  * monospace call is about 7.4 px wide, so 12 px leaves a gap between calls
  * and between their peaks: about 125 calls fit a 1,500 px pane and 40 fit a
- * 480 px pane. The old fixed 2 samples/pixel drew ABI 3730 calls about 6 px
- * apart (about 260 per screen), where calls overlap. A note's trace block
- * keeps this pitch.
+ * 480 px pane. A trace block in a note keeps this pitch.
  */
 export const TRACE_DEFAULT_BASE_PITCH_PX = 12;
 /**
@@ -39,7 +37,7 @@ export const TRACE_MAX_SAMPLES_PER_PIXEL = 8;
  * (twice that pitch, 32 px between calls) must stay reachable on a trace whose calls are close together.
  */
 export const TRACE_VIEW_MIN_SAMPLES_PER_PIXEL = 0.2;
-/** The zoom buttons go in to twice the default (about 32 px between calls, a little wider than the old limit of 26). */
+/** The zoom buttons reach twice the default pitch, about 32 px between calls. */
 export const TRACE_VIEW_MAX_ZOOM = 2;
 
 export function clampTraceSamplesPerPixel(
@@ -93,8 +91,7 @@ export function stepTraceSamplesPerPixel(
   const next = defaultSamplesPerPixel / 2 ** (direction > 0 ? Math.floor(power + 1e-6) + 1 : Math.ceil(power - 1e-6) - 1);
   const closest = Math.max(minSamplesPerPixel, defaultSamplesPerPixel / TRACE_VIEW_MAX_ZOOM);
   if (next >= closest - 1e-9 && next <= TRACE_MAX_SAMPLES_PER_PIXEL + 1e-9) return next;
-  // Zooming out ends on the widest view (8 samples a pixel), as the old viewer's last step did; a zoom closer than
-  // 2x (a restored one can be) goes out to 2x; a step in past 2x stays where it is.
+  // Zoom out to at most 8 samples per pixel. A restored zoom above 2x steps back to 2x.
   if (direction < 0 && next > TRACE_MAX_SAMPLES_PER_PIXEL && samplesPerPixel < TRACE_MAX_SAMPLES_PER_PIXEL - 1e-9) return TRACE_MAX_SAMPLES_PER_PIXEL;
   if (direction < 0 && next < closest && samplesPerPixel < closest - 1e-9) return closest;
   return samplesPerPixel;

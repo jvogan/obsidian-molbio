@@ -768,6 +768,8 @@ export class InventoryColumnsModal extends MolBioModal {
     coverage: InventoryPropertyCoverage,
   ): void {
     const covRow = parent.createDiv({ cls: "molbio-inventory-cols-coverage" });
+    // Marks a column every item fills; its full bar is drawn like any other.
+    covRow.toggleClass("is-complete", coverage.total > 0 && coverage.missing === 0);
     const bar = covRow.createDiv({
       cls: "molbio-inventory-cols-coverage-bar",
       attr: { "aria-hidden": "true" },

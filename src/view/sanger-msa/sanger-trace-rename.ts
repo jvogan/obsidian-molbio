@@ -1,7 +1,8 @@
+import { MSA_VERIFICATION_SNAPSHOT_KEYS } from "../../molbio-relation-keys";
 import { renameDirectReviewSource } from "../../vault-metadata";
 import { type App, type TFile } from "obsidian";
 import { isMap, isScalar, isSeq, parseDocument } from "../../plasmid/yaml-browser";
-import { atomicProcessVaultText, AtomicVaultTextConflictError } from "../../util/source-frontmatter";
+import { atomicProcessVaultText, AtomicVaultTextConflictError, parseSourceFrontmatter, patchSourceFrontmatterStrings } from "../../util/source-frontmatter";
 import { notify } from "../../util/notify";
 import { extractWorkbenchMsaBlockSlices } from "../molecular-workbench-msa-block-parser";
 import { queueSangerReferenceRename } from "./sanger-reference-rename";
@@ -85,19 +86,43 @@ export function rewriteSangerTracePaths(source: string, changes: readonly PathRe
   return source;
 }
 
+/** Check YAML keys before the frontmatter writer treats them as strings. For example, 1 and 01 may be duplicates. */
+function reviewFrontmatterMode(source: string): "skip" | "patch" | "serialize" {
+  const fmMatch = /^\uFEFF?---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
+  const doc = fmMatch && parseDocument(fmMatch[1], { uniqueKeys: true, logLevel: "silent" });
+  if (!doc || doc.errors.length || !isMap(doc.contents)) return "skip";
+  return doc.contents.flow || doc.contents.anchor || doc.contents.has("<<") ? "patch" : "serialize";
+}
+
 function tryRenameDirectReviewSource(source: string, kind: "binary" | "text", oldPath: string, newPath: string): string {
   if (!source.includes("molbio-verification-")) return source;
-  const fmMatch = /^\uFEFF?---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
-  if (!fmMatch) return source;
   try {
-    const doc = parseDocument(fmMatch[1], { uniqueKeys: true, logLevel: "silent" });
-    if (doc.errors.length > 0 || !isMap(doc.contents) || doc.contents.flow || doc.contents.anchor || doc.contents.has("<<")) {
-      return source;
-    }
-    return renameDirectReviewSource(source, kind, oldPath, newPath);
+    const mode = reviewFrontmatterMode(source);
+    if (mode === "skip") return source;
+    return renameDirectReviewSource(source, kind, oldPath, newPath, mode === "patch" ? patchSourceFrontmatterStrings : undefined);
   } catch {
     return source;
   }
+}
+
+/** How the properties of a direct review, an alignment review and an older alignment review begin. */
+const REVIEW_PROPERTIES = ["molbio-verification-", "molbio-msa-review-", ...MSA_VERIFICATION_SNAPSHOT_KEYS];
+
+/** A review outside the normal serializer may still name the old trace after a rename. */
+function reviewValuesToCheck(source: string): Set<unknown> {
+  // Values seen in a review and outside one. Each is visited once, also when a property refers to itself.
+  const named = new Set<unknown>(), others = new Set<unknown>();
+  const visit = (value: unknown, seen: Set<unknown>): void => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (value && typeof value === "object") for (const [key, entry] of Object.entries(value)) {
+      visit(entry, REVIEW_PROPERTIES.some(property => key.startsWith(property)) ? named : seen);
+    }
+  };
+  if (REVIEW_PROPERTIES.some(property => source.includes(property)) && reviewFrontmatterMode(source) !== "serialize") {
+    visit(parseSourceFrontmatter(source).frontmatter, others);
+  }
+  return named;
 }
 
 class DirtyTraceEditor extends Error {}
@@ -185,6 +210,12 @@ async function followTraceRenames(app: App, incomingChanges: readonly TraceRenam
       used = observed.filter(change =>
         rewriteSangerTracePaths(source, [change]) !== source
         || tryRenameDirectReviewSource(source, "binary", change.oldPath, change.newPath) !== source);
+      const reviewed = observed.length ? reviewValuesToCheck(source) : new Set<unknown>();
+      for (const change of observed) {
+        if (!reviewed.has(change.oldPath)) continue;
+        const renamed = tryRenameDirectReviewSource(source, "binary", change.oldPath, change.newPath);
+        if (reviewValuesToCheck(renamed).has(change.oldPath)) notify.warn(`${notePath} still names ${change.oldPath}, which is now ${change.newPath}. Update the path in its properties, or its trace stops counting as private.`);
+      }
       if (!used.length) {
         noteSuperseded();
         continue;

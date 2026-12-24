@@ -54,7 +54,7 @@ export function assertNativeGBrainRuntimeConfig(runtime) {
 
 function runtimeEnvironment(runtime) {
   assertNativeGBrainRuntimeConfig(runtime);
-  return { PATH: `${dirname(runtime.bunPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, GBRAIN_HOME: runtime.home, GBRAIN_SWEEP: '0',
+  return { PATH: `${dirname(runtime.bunPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: runtime.home, GBRAIN_HOME: runtime.home, GBRAIN_SWEEP: '0',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
 }
 function withNativeSourceLock(runtime, sourceId, fn) {
@@ -382,7 +382,7 @@ async function syncNativeLocked(options, replacePendingForRevoke = false) {
   checkNativeSnapshot(snapshot, state);
   for (const entry of manifest.entries) {
     const markdown = readFileSync(confinedOutputPath(local.output, entry.relativePath), 'utf8');
-    const metadata = yaml.load(markdown.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? '');
+    const metadata = yaml.load(markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '');
     requireThat(metadata.visibility === policy?.visibility, 'Reviewed visibility differs from projected metadata.');
     projectedTags(metadata.tags);
   }

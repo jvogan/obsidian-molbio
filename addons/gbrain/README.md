@@ -9,11 +9,11 @@ in MolBio.
 
 ## Install the add-on
 
-Use `molbio-gbrain-0.1.7.zip` from the [MolBio release](https://github.com/jvogan/obsidian-molbio/releases/tag/0.1.7)
+Use `molbio-gbrain-0.1.8.zip` from the [MolBio release](https://github.com/jvogan/obsidian-molbio/releases/tag/0.1.8)
 or the matching public source checkout. The plugin ZIP comes separately.
 Check the download's SHA-256 and byte count against the add-on line in
-`obsidian-molbio-0.1.7-checksums.txt`. Run `shasum -a 256 molbio-gbrain-0.1.7.zip`
-and `wc -c < molbio-gbrain-0.1.7.zip` to get both values. Extract outside the
+`obsidian-molbio-0.1.8-checksums.txt`. Run `shasum -a 256 molbio-gbrain-0.1.8.zip`
+and `wc -c < molbio-gbrain-0.1.8.zip` to get both values. Extract outside the
 vault. Keep `LICENSE` and the entire `addons/gbrain/` tree together.
 
 With **Node.js 26.15.1 or later** and npm, run these commands from the folder
@@ -77,7 +77,10 @@ You can stop here. None of the steps above starts GBrain.
 - **Knowledge** (`--profile knowledge`) adds redacted bodies. It removes
   credential-like lines, provenance blocks and private references. Recognized
   sequences are withheld by default, including marked alignment data.
-  Unmarked protein text can remain. Review every page. `--include-sequences`
+  A block marked `sequence-diagram` or a phrase after a sequence label
+  can resemble sequence data. Check the preview for removals. Your original
+  notes stay unchanged. Unmarked protein text can remain.
+  Review every page. `--include-sequences`
   opts into sequence text in Knowledge only.
 - For a personal vault, replace `"$work/demo"` with the vault path. By default
   `project` considers all eligible notes. To limit it, add `--scope-file FILE`

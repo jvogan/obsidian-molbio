@@ -329,7 +329,7 @@ export class SdmModal extends MolBioModal {
     contentEl.addClass("molbio-sdm-modal");
 
     contentEl.createEl("p", {
-      cls: "molbio-modal-hint molbio-modal-workflow-cue",
+      cls: "molbio-modal-hint molbio-modal-workflow-cue molbio-sr-only",
       text: "Design primers for site-directed mutagenesis — point mutations, insertions, or deletions at a specific position.",
     });
 
@@ -1028,7 +1028,8 @@ export class SdmModal extends MolBioModal {
       // The note may have moved or reversed the CDS the codon change was written for: say so, never design it on new coordinates.
       const now = this.plasmid.features[this.cdsFeatureIndex];
       const was = this.cdsAtChoice;
-      if (this.codonChange && now && was && (now.start !== was.start || now.end !== was.end || now.strand !== was.strand)) {
+      const readsCodonChange = this.activeTab === "point" && this.pointModeNow() === "codon";
+      if (readsCodonChange && this.codonChange && now && was && (now.start !== was.start || now.end !== was.end || now.strand !== was.strand)) {
         this.showError(`The CDS ${now.name} was changed in the note (its position or strand) after you chose it. Choose it again, then press Design primers.`);
         return;
       }
@@ -1432,7 +1433,10 @@ export class SdmModal extends MolBioModal {
       this.clearDraftState();
       this.close();
       if (file instanceof TFile) {
-        await logActivity(this.app, file, "create-plasmid", `SDM ${label} of ${this.plasmid.name} → ${naming.displayName}`);
+        // The operation id marks this entry as the product's own save, so the
+        // provenance views do not add a second creation event for the note.
+        await logActivity(this.app, file, "create-plasmid", `SDM ${label} of ${this.plasmid.name} → ${naming.displayName}`,
+          "user", { operationId: "sdm", outputNotePath: file.path });
         await openCloningProduct(this.app, file);
         const mutationPosition = result.mutation.kind === "delete" ? result.mutation.start
           : result.mutation.kind === "insert" ? result.mutation.position + 1

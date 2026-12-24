@@ -126,6 +126,9 @@ export class ConstructWorkflowModal extends MolBioModal {
         continue;
       }
       for (const action of stageActions) {
+        // A hidden action draws no button, so it gets no card: an empty card
+        // left a blank slot in the grid and an empty item in the list.
+        if (action.availability?.(this.actionCtx)?.visible === false) continue;
         const card = grid.createDiv({
           cls: "molbio-construct-workflow-card",
           attr: { role: "listitem" },

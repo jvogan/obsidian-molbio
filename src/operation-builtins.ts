@@ -1054,7 +1054,7 @@ registerOperation({
       events: {
         type: "array",
         items: { type: "object" },
-        description: "ProvenanceEvent records (id, timestamp, kind, notePath, optional checksum/parentChecksum/actor/summary/artifacts).",
+        description: "ProvenanceEvent records (id, timestamp, kind, notePath, optional checksum/parentChecksum/actor/summary/artifacts/dateOnly/source).",
       },
       targetPath: {
         type: "string",
@@ -1634,7 +1634,7 @@ registerOperation({
       expiry: { type: "string", description: "Expiry date (YYYY-MM-DD)." },
       vendor: { type: "string", description: "Supplier or vendor name." },
       catalog: { type: "string", description: "Vendor catalog or SKU number." },
-      lot: { type: "string", description: "Manufacturer or lab lot number." },
+      lot: { type: "string", description: "Manufacturer or in-house lot number." },
       owner: { type: "string", description: "Responsible person or custodian." },
       biosafety: { type: "string", description: "Biosafety level or hazard classification." },
       storageTemp: { type: "string", description: "Storage temperature (e.g., \"-80°C\")." },

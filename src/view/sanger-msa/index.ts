@@ -10031,11 +10031,13 @@ function renderReadNamePanel(
   } else setPassiveSangerHint(nameEl, read.name);
   topRow.appendChild(nameEl);
 
-  // A narrow pane truncates the name. Hover shows it in full and a
-  // keyboard-focused read shows it in full over the track.
+  // A narrow pane truncates the name: cut to one line, or clamped to two
+  // lines in a narrow block (then it overflows downward). Hover shows it in
+  // full and a keyboard-focused read shows it in full over the track.
   topRow.dataset.fullName = read.name;
   parent.addEventListener("focus", () => {
-    topRow.classList.toggle("is-name-truncated", nameText.scrollWidth > nameText.clientWidth + 1);
+    topRow.classList.toggle("is-name-truncated",
+      nameText.scrollWidth > nameText.clientWidth + 1 || nameText.scrollHeight > nameText.clientHeight + 1);
   });
 
   // Hide (X) button — removes read from view. A trace review has

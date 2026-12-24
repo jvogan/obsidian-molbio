@@ -12,6 +12,7 @@ import { writeWithPrivateOwnership } from "../standalone-export-privacy";
  *   setModalTitleHeading(this.titleEl, "Generate strategy canvas — pET28a");
  */
 import { Modal, TFile, type App } from "obsidian";
+import * as Obsidian from "obsidian";
 import { assertNonInventoryOutputTarget } from "../inventory-stock-constraints";
 import { computeVaultRevision } from "../vault-revision";
 import { processEditorSafeText } from "../util/editor-safe-write";
@@ -82,6 +83,13 @@ export function parseJsonArray<T>(
   return parsed as T[];
 }
 
+/** A second dialog may be mounted but still waiting for its opening frame. */
+function coveredByDialog(modal: Modal, target: HTMLElement): boolean {
+  const dialogs = target.ownerDocument.querySelectorAll(".modal-container:not(.is-closing):not([hidden])");
+  const top = dialogs[dialogs.length - 1];
+  return !!top && top !== modal.containerEl && !top.contains(target);
+}
+
 /**
  * When a modal opens, the previously-focused element (the "opener") loses
  * focus to the modal's inner controls. Obsidian doesn't restore opener focus
@@ -94,9 +102,8 @@ export function parseJsonArray<T>(
  *   - In `onClose`, after running the modal's original `onClose`, restore
  *     focus to the captured opener if it's still in the DOM.
  *
- * Call once in the modal's constructor (or before `open()`). Safe to call
- * even if `onOpen`/`onClose` aren't yet defined on the subclass — we read
- * the prototype-bound method and re-bind to the instance.
+ * Call after assigning any instance lifecycle handlers and before `open()`.
+ * Subclasses with prototype methods can do this in the constructor.
  */
 export function captureAndRestoreFocus(modal: Modal): void {
   // Capture the opener at the moment the modal opens so we restore the
@@ -128,6 +135,11 @@ export function captureAndRestoreFocus(modal: Modal): void {
     // wrap in try/catch in case of detached
     // nodes that pass contains() but are not focusable.
     if (opener && ownerDocument?.contains(opener)) {
+      // A new dialog or an explicit handoff may already own focus.
+      const active = ownerDocument.activeElement;
+      if (active && active !== ownerDocument.body && active !== ownerDocument.documentElement
+        && !modal.containerEl?.contains?.(active)) return result;
+      if (coveredByDialog(modal, opener)) return result;
       try {
         opener.focus({ preventScroll: true });
       } catch {
@@ -136,6 +148,26 @@ export function captureAndRestoreFocus(modal: Modal): void {
     }
     return result;
   };
+}
+
+/** The shared prompt, choice and confirm boxes wear the same frame as the plugin's other dialogs. */
+function frameSharedDialog(modal: Modal): void {
+  modal.modalEl?.classList?.add("molbio-modal-frame", "molbio-modal-frame--fixed", "molbio-shared-dialog");
+}
+
+/** Wait for the host's opening focus, without undoing a later choice or handoff. */
+function focusSharedField(modal: Modal, field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): void {
+  const doc = field.ownerDocument;
+  const openingFocus = doc.activeElement;
+  doc.defaultView?.requestAnimationFrame(() => {
+    if (!field.isConnected || coveredByDialog(modal, field)) return;
+    const active = doc.activeElement;
+    if (active && active !== openingFocus && active !== doc.body && active !== doc.documentElement
+      && active !== field && active !== modal.modalEl
+      && !(modal.containerEl.contains(active) && active.matches(".modal-close-button"))) return;
+    field.focus();
+    if (field.tagName === "INPUT") (field as HTMLInputElement).select();
+  });
 }
 
 /**
@@ -196,6 +228,7 @@ export function confirmCollision(
 
     const modal = new Modal(app);
     modal.containerEl?.classList?.add("molbio-dialog-layer");
+    frameSharedDialog(modal);
     modal.titleEl.setText("File already exists");
     modal.titleEl.setAttribute("role", "heading");
     modal.titleEl.setAttribute("aria-level", "2");
@@ -460,6 +493,7 @@ export function confirmDialog(
 
     const modal = new Modal(app);
     modal.containerEl?.classList?.add("molbio-dialog-layer");
+    frameSharedDialog(modal);
     setModalTitleHeading(modal.titleEl, opts.title);
     nextConfirmDialogId += 1;
     const titleId = `molbio-confirm-title-${nextConfirmDialogId}`;
@@ -592,8 +626,9 @@ export function promptDialog(
 
     const modal = new Modal(app);
     modal.containerEl?.classList?.add("molbio-dialog-layer");
-    captureAndRestoreFocus(modal);
+    frameSharedDialog(modal);
     setModalTitleHeading(modal.titleEl, opts.title);
+    let compositionScope: Obsidian.Scope | undefined;
 
     modal.onOpen = () => {
       const { contentEl } = modal;
@@ -633,6 +668,8 @@ export function promptDialog(
             placeholder: opts.placeholder ?? "",
             value: opts.initialValue ?? "",
             "aria-label": opts.title,
+            // A path or file name is not prose: no spelling marks under it.
+            ...(/[\\/]|\.[A-Za-z0-9]{1,5}$/.test(opts.initialValue ?? "") ? { spellcheck: "false" } : {}),
           },
         });
         inputEl = input;
@@ -664,29 +701,21 @@ export function promptDialog(
         modal.close();
       };
 
-      if (opts.multiline) {
-        inputEl.addEventListener("keydown", (ev) => {
-          const kev = ev as KeyboardEvent;
-          // Cmd/Ctrl+Enter submits; bare Enter inserts newline (default).
-          if (kev.key === "Enter" && (kev.metaKey || kev.ctrlKey)) {
-            ev.preventDefault();
-            trySubmit();
-          }
-        });
-      } else {
-        inputEl.addEventListener("keydown", (ev) => {
-          const kev = ev as KeyboardEvent;
-          if (kev.key === "Enter") {
-            if (opts.suggestions?.length) {
-              // Let the browser commit a highlighted datalist option first.
-              window.setTimeout(trySubmit, 0);
-              return;
-            }
-            ev.preventDefault();
-            trySubmit();
-          }
-        });
-      }
+      inputEl.addEventListener("keydown", (ev) => {
+        const key = ev as KeyboardEvent;
+        if (key.isComposing || key.keyCode === 229) {
+          key.stopPropagation();
+          return;
+        }
+        if (key.key !== "Enter" || (opts.multiline && !key.metaKey && !key.ctrlKey)) return;
+        if (!opts.multiline && opts.suggestions?.length) {
+          // Let the browser commit a highlighted datalist option first.
+          window.setTimeout(trySubmit, 0);
+          return;
+        }
+        key.preventDefault();
+        trySubmit();
+      });
 
       const buttons = contentEl.createDiv({ cls: "molbio-confirm-buttons" });
 
@@ -713,20 +742,28 @@ export function promptDialog(
         return false;
       });
 
-      requestAnimationFrame(() => {
-        inputEl.focus();
-        if (!opts.multiline && inputEl instanceof HTMLInputElement) {
-          inputEl.select();
-        }
-      });
+      focusSharedField(modal, inputEl);
     };
 
     modal.onClose = () => {
+      if (compositionScope) app.keymap.popScope(compositionScope);
+      compositionScope = undefined;
       modal.contentEl.empty();
       settle(null);
     };
 
+    captureAndRestoreFocus(modal);
     modal.open();
+    // Obsidian handles the modal's own Escape before DOM keydown. A child
+    // scope can stop that binding while leaving the native IME action intact.
+    if (!settled && app.keymap && typeof Obsidian.Scope === "function") {
+      compositionScope = new Obsidian.Scope(modal.scope);
+      // A named binding would shadow ordinary Escape in the parent scope.
+      compositionScope.register(null, null, (event) => {
+        if ((event.isComposing || event.keyCode === 229) && (event.key === "Escape" || event.key === "Enter")) return true;
+      });
+      app.keymap.pushScope(compositionScope);
+    }
   });
 }
 
@@ -760,7 +797,7 @@ export function selectDialog(
 
     const modal = new Modal(app);
     modal.containerEl?.classList?.add("molbio-dialog-layer");
-    captureAndRestoreFocus(modal);
+    frameSharedDialog(modal);
     setModalTitleHeading(modal.titleEl, opts.title);
 
     modal.onOpen = () => {
@@ -821,9 +858,7 @@ export function selectDialog(
         return false;
       });
 
-      requestAnimationFrame(() => {
-        selectEl.focus();
-      });
+      focusSharedField(modal, selectEl);
     };
 
     modal.onClose = () => {
@@ -831,6 +866,7 @@ export function selectDialog(
       settle(null);
     };
 
+    captureAndRestoreFocus(modal);
     modal.open();
   });
 }

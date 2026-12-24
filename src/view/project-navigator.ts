@@ -288,6 +288,7 @@ export class ProjectNavigatorView extends ItemView {
     const matches = this.projects.filter(({ name, file }) => !term || name.toLocaleLowerCase().includes(term)
       || file.path.toLocaleLowerCase().includes(term));
     const visible = matches.slice(0, this.limit);
+    this.total.parentElement?.toggleClass("molbio-nav-partial", visible.length < this.projects.length);
     const repeated = repeatedTitles(this.projects.map(project => project.name));
     const counts = projectEntryCounts(this.app, visible.map(({ file }) => file.path),
       path => !resultType(this.host.vaultNoteIndex.get(path)));
@@ -368,6 +369,8 @@ export class ProjectNavigatorView extends ItemView {
       const group = { entries: "Entries", results: "Results", stocks: "Linked stocks" }[key];
       const heading = children.createDiv({ cls: "molbio-nav-group", text: group });
       count(heading, items.length);
+      // The count is the only total a person sees while the list shows part of it.
+      heading.toggleClass("molbio-nav-partial", items.length > details.limits[key]);
       if (key === "stocks" && !items.length) {
         const help = heading.createEl("button", {
           cls: "clickable-icon",

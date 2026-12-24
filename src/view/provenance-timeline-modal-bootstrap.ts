@@ -36,9 +36,9 @@ import { resolveActivePlasmidFile } from "./active-plasmid-file";
 import { consumeLastHubState } from "./visualize-hub-state";
 import { isLegacyProvenanceSidecarPath } from "../vault-scope";
 import {
-  noteOperationFromFrontmatter,
-  noteOperationMatchesActivity,
-  type NoteOperationFact,
+  activityDateOnly,
+  normalizeProvenanceKind as normalizeKind,
+  notePropertyProvenanceEvent,
 } from "../notebook-graph-note-events";
 import { parseSourceFrontmatter } from "../util/source-frontmatter";
 
@@ -206,23 +206,9 @@ async function collectEventsWithDiagnostics(app: App): Promise<ProvenanceCollect
         sourceFrontmatterFromSource: parsedFm.present,
       });
       appendEventsFromActivity(out, seenIds, file, entries);
-      const fact = noteOperationFromFrontmatter(file.path, frontmatter, app);
-      if (fact && !entries.some((entry) => entryDuplicatesNoteOperation(entry, fact, file)
-        && noteOperationMatchesActivity(fact, entry.time))) {
-        out.push({
-          id: `note-property:${file.path}:${fact.operation}`,
-          timestamp: Date.parse(fact.timestamp),
-          ...(fact.dateOnly ? { dateOnly: fact.dateOnly } : {}),
-          kind: normalizeKind(fact.operation),
-          notePath: file.path,
-          actor: typeof frontmatter?.by === "string"
-            ? frontmatter.by
-            : undefined,
-          summary: `${fact.report ? "Operation report" : "Imported note"}: ${fact.operation}`,
-          artifacts: fact.outputs,
-          source: "from note properties",
-        });
-      }
+      // The graph snapshot and its per-file deltas build the same event.
+      const notePropertyEvent = notePropertyProvenanceEvent(file, frontmatter, entries, app);
+      if (notePropertyEvent) out.push(notePropertyEvent);
     } catch (error) {
       warnings.push({
         path: file.path,
@@ -315,9 +301,7 @@ function appendEventsForPath(
     // forward valid_from / invalidated_by /
     // source so the lens can render the supersession trail.
     const validFromMs = entry.valid_from ? Date.parse(entry.valid_from) : Number.NaN;
-    const dateOnly = typeof entry.time === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.time.trim())
-      ? entry.time.trim()
-      : undefined;
+    const dateOnly = activityDateOnly(entry.time);
     const event: ProvenanceEvent = {
       id,
       timestamp: ts,
@@ -377,83 +361,6 @@ function stableHash(value: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(36);
-}
-
-function normalizeOperationSlug(value: string): string {
-  return value.toLowerCase().trim().replace(/[\s_]+/g, "-");
-}
-
-function sameOperationForDedupe(entryAction: string, factOperation: string): boolean {
-  const entrySlug = normalizeOperationSlug(entryAction);
-  const factSlug = normalizeOperationSlug(factOperation);
-  if (!entrySlug || !factSlug) return false;
-  if (entrySlug === factSlug) return true;
-  // Allow a coarse bucket (such as "assembly" vs "gibson-assembly" or "digest"
-  // vs "simulate-digest") only when one side is the coarse bucket itself, never
-  // when both sides name distinct specific operations (e.g. "import-fasta" vs "import-genbank").
-  const entryKind = normalizeKind(entrySlug);
-  const factKind = normalizeKind(factSlug);
-  if (entryKind !== factKind) return false;
-  return entrySlug === entryKind || factSlug === factKind;
-}
-
-function entryDuplicatesNoteOperation(
-  entry: ActivityEntry,
-  fact: NoteOperationFact,
-  file: TFile,
-): boolean {
-  if (!sameOperationForDedupe(entry.action, fact.operation)) return false;
-  const outputNotePath = typeof entry.metadata?.outputNotePath === "string"
-    ? entry.metadata.outputNotePath.trim()
-    : "";
-  const reportPath = typeof entry.metadata?.reportPath === "string"
-    ? entry.metadata.reportPath.trim()
-    : "";
-  const fullOutputName = typeof entry.metadata?.fullOutputName === "string"
-    ? entry.metadata.fullOutputName.trim()
-    : "";
-  if (fact.report) {
-    const factOutputs = new Set(fact.outputs);
-    const matchesOutput = (candidate: string): boolean => candidate === file.path || factOutputs.has(candidate);
-    if (reportPath) return matchesOutput(reportPath);
-    if (outputNotePath) return matchesOutput(outputNotePath);
-    if (fullOutputName) {
-      return fullOutputName === file.basename
-        || fact.outputs.some((out) => {
-          const base = out.split("/").pop() ?? out;
-          return out === fullOutputName || base === fullOutputName || base.replace(/\.md$/i, "") === fullOutputName;
-        });
-    }
-    return true;
-  }
-  if (reportPath && reportPath !== file.path) return false;
-  if (outputNotePath) return outputNotePath === file.path;
-  if (fullOutputName) return fullOutputName === file.basename;
-  return true;
-}
-
-function normalizeKind(action: string): string {
-  // Compact the action slug into a kind bucket. This keeps the chip filter
-  // tractable when many similar actions are present (e.g. export-genbank,
-  // export-fasta, export-feature-table-csv all collapse into "export").
-  const slug = action.toLowerCase().trim();
-  if (slug.startsWith("export-")) return "export";
-  if (slug.startsWith("import-")) return "import";
-  if (slug.startsWith("create-")) return "create";
-  if (slug.startsWith("review-")) return "review";
-  if (slug.includes("annotate")) return "annotate";
-  if (slug.includes("digest")) return "digest";
-  if (slug.includes("ligation")) return "ligation";
-  if (slug.includes("pcr")) return "pcr";
-  if (slug.includes("assembly") || slug.includes("gibson") || slug.includes("golden")) {
-    return "assembly";
-  }
-  if (slug.includes("verify") || slug.includes("verification")) return "verify";
-  if (slug.includes("primer")) return "primer";
-  if (slug.includes("rename")) return "rename";
-  if (slug.includes("delete")) return "delete";
-  if (slug.includes("edit")) return "edit";
-  return slug || "other";
 }
 
 function actionLabelFallback(action: string): string {

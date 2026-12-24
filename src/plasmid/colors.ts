@@ -151,6 +151,34 @@ export function colorVarForFeature(yamlIndex: number): string {
   return FEATURE_HUE_PALETTE[i];
 }
 
+/** `#rrggbb` as linear-light red, green and blue; null for any other form. */
+function linearRgb(hex: string): number[] | null {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return null;
+  return [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+}
+
+/**
+ * A feature's own colour, never weaker on the page than its type's colour: when it is, it is darkened on a light
+ * page, or lightened on a dark one, just as far as the type's colour. Its hue stays. A colour that is not
+ * `#rrggbb` comes back as it is.
+ */
+export function ownColorAsStrongAsType(own: string, type: string, darkPage: boolean): string {
+  const from = linearRgb(own);
+  const to = linearRgb(type);
+  if (!from || !to) return own;
+  const luminance = (rgb: number[]): number => rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+  const end = darkPage ? 1 : 0;
+  const share = (luminance(to) - luminance(from)) / (end - luminance(from));
+  // Black on a light page has nothing darker to go to: the share is then infinite.
+  if (!(share > 0) || !Number.isFinite(share)) return own;
+  // Rounded towards black or white, so the result is never a shade short.
+  const round = darkPage ? Math.ceil : Math.floor;
+  return "#" + from.map((c) => c + (end - c) * share)
+    .map((c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055))
+    .map((c) => Math.min(255, Math.max(0, round(c * 255))).toString(16).padStart(2, "0")).join("");
+}
+
 /**
  * The full list of canonical types in palette order. Used by styles.css
  * generation and (later) by a legend component.

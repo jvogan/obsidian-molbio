@@ -13,6 +13,10 @@ updates:
       # Keep obsidian types at or below manifest.json minAppVersion.
       - dependency-name: "obsidian"
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      # obsidian declares exact peer versions of these two, and npm ci refuses any other.
+      # They move only together with obsidian; the bundle takes them from the app at run time.
+      - dependency-name: "@codemirror/state"
+      - dependency-name: "@codemirror/view"
 
   - package-ecosystem: npm
     directory: /mcp-server
